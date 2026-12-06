@@ -96,6 +96,11 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Katalog stanu dla projektu w `cwd` (z configu albo `<cwd>/.parley`).
+    pub fn state_dir_for(&self, cwd: &Path) -> PathBuf {
+        self.state_dir.clone().unwrap_or_else(|| cwd.join(".parley"))
+    }
+
     /// Czyta `<cwd>/.parley/config.toml`; brak pliku => Default.
     /// Sekcje/pola pominięte w pliku dostają wartości domyślne (merge).
     pub fn load(cwd: &Path) -> anyhow::Result<Self> {
@@ -178,6 +183,10 @@ pub fn mcp_args_codex(id: &str, port: u16, token: &str) -> Vec<String> {
         ),
         "-c".into(),
         "mcp_servers.parley.tools.send_to_peer.approval_mode=\"auto\"".into(),
+        "-c".into(),
+        "mcp_servers.parley.tools.list_peers.approval_mode=\"auto\"".into(),
+        "-c".into(),
+        "mcp_servers.parley.tools.set_name.approval_mode=\"auto\"".into(),
     ]
 }
 
@@ -187,7 +196,7 @@ pub fn mcp_args_claude(_id: &str, config_path: &Path) -> Vec<String> {
         "--mcp-config".into(),
         config_path.to_string_lossy().into_owned(),
         "--allowedTools".into(),
-        "mcp__parley__send_to_peer,mcp__parley__list_peers".into(),
+        "mcp__parley__send_to_peer,mcp__parley__list_peers,mcp__parley__set_name".into(),
     ]
 }
 
@@ -222,6 +231,28 @@ pub fn opencode_config_content(id: &str, port: u16, token: &str) -> String {
          \"url\":\"http://127.0.0.1:{port}/mcp\",\"enabled\":true,\
          \"headers\":{{\"X-Agent-Id\":\"{id}\",\"X-Parley-Token\":\"{token}\"}}}}}},\
          \"permission\":{{\"parley_*\":\"allow\",\"edit\":\"ask\",\"bash\":\"ask\",\"webfetch\":\"ask\"}}}}"
+    )
+}
+
+/// Katalog pluginu parley dla `agy` (Antigravity CLI), względem katalogu projektu.
+pub const AGY_PLUGIN_DIR: &str = ".agents/plugins/parley";
+
+/// Zapisuje projektowy plugin `agy` z serwerem MCP wskazującym na `parley __bridge`.
+/// `agy` nie ma flagi ani zmiennej na konfigurację MCP per-sesja — serwery bierze
+/// tylko z plików (globalnie lub z pluginu). Plik jest więc statyczny, a tożsamość
+/// sesji (id/port/token) most czyta ze środowiska ustawianego przez wrapper.
+pub fn write_agy_plugin(cwd: &Path, parley_exe: &Path) -> std::io::Result<()> {
+    let dir = cwd.join(AGY_PLUGIN_DIR);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("plugin.json"), "{\n  \"name\": \"parley\"\n}\n")?;
+    let cfg = serde_json::json!({
+        "mcpServers": {
+            "peers": { "command": parley_exe.to_string_lossy(), "args": ["__bridge"] }
+        }
+    });
+    std::fs::write(
+        dir.join("mcp_config.json"),
+        serde_json::to_string_pretty(&cfg).map_err(std::io::Error::other)? + "\n",
     )
 }
 
@@ -316,6 +347,15 @@ mod tests {
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.contains("http://127.0.0.1:8765/mcp"));
         assert!(content.contains("\"X-Agent-Id\": \"claude\""));
+    }
+
+    #[test]
+    fn state_dir_for_prefers_config_then_cwd() {
+        // Broker i wrapper muszą liczyć ten sam katalog, inaczej wrapper nie znajdzie broker.json.
+        let cwd = Path::new("/proj");
+        assert_eq!(Config::default().state_dir_for(cwd), PathBuf::from("/proj/.parley"));
+        let cfg = Config { state_dir: Some(PathBuf::from("/elsewhere")), ..Config::default() };
+        assert_eq!(cfg.state_dir_for(cwd), PathBuf::from("/elsewhere"));
     }
 
     #[test]
@@ -440,6 +480,20 @@ resume_command = ["codex", "resume", "--last"]
         assert_eq!(v["permission"]["webfetch"], "ask");
         // Bez globalnego "*":"allow" (regresja bezpieczeństwa — peer prompt injection).
         assert!(v["permission"].get("*").is_none());
+    }
+
+    #[test]
+    fn agy_plugin_points_at_bridge_without_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        write_agy_plugin(dir.path(), Path::new("/opt/bin/parley")).unwrap();
+        let root = dir.path().join(AGY_PLUGIN_DIR);
+        assert!(root.join("plugin.json").exists());
+        let raw = std::fs::read_to_string(root.join("mcp_config.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["mcpServers"]["peers"]["command"], "/opt/bin/parley");
+        assert_eq!(v["mcpServers"]["peers"]["args"][0], "__bridge");
+        // Plik jest wspólny dla wszystkich sesji agy w projekcie: żadnego id ani tokenu.
+        assert!(!raw.contains("Token") && !raw.contains("X-Agent-Id"));
     }
 
     #[test]

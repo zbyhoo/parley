@@ -30,9 +30,20 @@ pub enum RegisterError {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub enum RenameError {
+    /// Nazwa zajęta przez innego peera (albo zarezerwowana jako czyjeś id połączenia).
+    Taken(String),
+    /// Nazwa niedozwolona (pusta, za długa, znaki spoza `A-Za-z0-9._-`, albo `all`).
+    Invalid(String),
+    NotRegistered,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum SendOutcome {
     Delivered(String),
-    Queued(String),
+    /// Peer istnieje, ale wiadomość nie została przyjęta: brak kanału odbioru
+    /// (goły CLI bez wrappera) albo pełna skrzynka. Nic nie jest buforowane.
+    Undeliverable(String),
     NoSuchPeer { to: String, present: Vec<String> },
     NotRegistered,
 }
@@ -44,24 +55,74 @@ struct Peer {
 }
 
 pub struct Registry {
+    /// Klucz = aktualna nazwa peera (ta, którą widzą i adresują inni).
     peers: HashMap<String, Peer>,
+    /// Id połączenia → aktualna nazwa, dla peerów przemianowanych w trakcie pracy.
+    /// Id połączenia jest wpisane na stałe w konfiguracji MCP agenta i w wrapperze
+    /// (nagłówek `X-Agent-Id`, `/poll/{id}`), więc nie da się go zmienić w locie.
+    aliases: HashMap<String, String>,
 }
 
 impl Registry {
     pub fn new() -> Self {
-        Registry { peers: HashMap::new() }
+        Registry { peers: HashMap::new(), aliases: HashMap::new() }
     }
 
     /// Najniższe wolne id dla danej binarki: `binary`, potem `binary-2`, `binary-3`…
     /// Recykluje zwolnione nazwy (w przeciwieństwie do monotonicznego licznika).
+    /// Czy `name` jest w użyciu: jako nazwa peera albo jako id połączenia peera
+    /// przemianowanego (nowy peer z takim id podszyłby się pod tamtego).
+    fn in_use(&self, name: &str) -> bool {
+        self.peers.contains_key(name) || self.aliases.contains_key(name)
+    }
+
+    /// Aktualna nazwa dla id połączenia (to samo id, jeśli peer nie był przemianowany).
+    pub fn resolve(&self, conn_id: &str) -> String {
+        self.aliases.get(conn_id).cloned().unwrap_or_else(|| conn_id.to_string())
+    }
+
+    /// Zmienia nazwę peera połączonego jako `conn_id`. Kanał dostarczania zostaje.
+    pub fn rename(&mut self, conn_id: &str, new_name: &str) -> Result<String, RenameError> {
+        let valid = !new_name.is_empty()
+            && new_name.len() <= 32
+            && new_name != "all"
+            && new_name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+        if !valid {
+            return Err(RenameError::Invalid(new_name.to_string()));
+        }
+        let current = self.resolve(conn_id);
+        if !self.peers.contains_key(&current) {
+            return Err(RenameError::NotRegistered);
+        }
+        if new_name == current {
+            return Ok(current);
+        }
+        // Powrót do własnego id połączenia jest dozwolony (cofnięcie zmiany nazwy).
+        if self.in_use(new_name) && new_name != conn_id {
+            return Err(RenameError::Taken(new_name.to_string()));
+        }
+        let peer = self.peers.remove(&current).expect("checked above");
+        self.peers.insert(new_name.to_string(), peer);
+        if new_name == conn_id {
+            self.aliases.remove(conn_id);
+        } else {
+            self.aliases.insert(conn_id.to_string(), new_name.to_string());
+        }
+        Ok(new_name.to_string())
+    }
+
+    fn drop_aliases_to(&mut self, name: &str) {
+        self.aliases.retain(|_, v| v != name);
+    }
+
     fn alloc_id(&self, binary: &str) -> String {
-        if !self.peers.contains_key(binary) {
+        if !self.in_use(binary) {
             return binary.to_string();
         }
         let mut n = 2;
         loop {
             let cand = format!("{binary}-{n}");
-            if !self.peers.contains_key(&cand) {
+            if !self.in_use(&cand) {
                 return cand;
             }
             n += 1;
@@ -75,7 +136,7 @@ impl Registry {
     ) -> Result<(String, mpsc::Receiver<IncomingMsg>), RegisterError> {
         let id = match as_id {
             Some(a) => {
-                if self.peers.contains_key(a) {
+                if self.in_use(a) {
                     return Err(RegisterError::Collision(a.to_string()));
                 }
                 a.to_string()
@@ -103,6 +164,7 @@ impl Registry {
 
     pub fn deregister(&mut self, id: &str) {
         self.peers.remove(id);
+        self.drop_aliases_to(id);
     }
 
     pub fn is_live(&self, id: &str) -> bool {
@@ -126,6 +188,7 @@ impl Registry {
             .collect();
         for id in &dead {
             self.peers.remove(id);
+            self.drop_aliases_to(id);
         }
         dead
     }
@@ -173,11 +236,11 @@ impl Registry {
                     };
                     match tx.try_send(msg) {
                         Ok(()) => out.push(SendOutcome::Delivered(t)),
-                        Err(_) => out.push(SendOutcome::Queued(t)),
+                        Err(_) => out.push(SendOutcome::Undeliverable(t)),
                     }
                 }
                 None if self.peers.contains_key(&t) => {
-                    out.push(SendOutcome::Queued(t));
+                    out.push(SendOutcome::Undeliverable(t));
                 }
                 None => {
                     let mut present = self.peers.keys().cloned().collect::<Vec<_>>();
@@ -232,6 +295,48 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn rename_keeps_channel_and_resolves_connection_id() {
+        let mut r = Registry::new();
+        let (codex, mut rx) = r.register("codex", None).unwrap();
+        let (claude, _rxc) = r.register("claude", None).unwrap();
+        assert_eq!(r.rename(&codex, "reviewer"), Ok("reviewer".into()));
+        assert_eq!(r.resolve("codex"), "reviewer");
+        assert!(r.is_live("reviewer") && !r.is_live("codex"));
+        // wiadomość na nową nazwę trafia do tego samego kanału
+        assert_eq!(r.route(&claude, "reviewer", "hi"), vec![SendOutcome::Delivered("reviewer".into())]);
+        assert_eq!(rx.recv().await.unwrap().text, "hi");
+    }
+
+    #[test]
+    fn renamed_peers_connection_id_is_not_reissued() {
+        // Nowy `codex` nie może dostać id "codex": jego nagłówek wskazywałby na "reviewer".
+        let mut r = Registry::new();
+        let (codex, _rx) = r.register("codex", None).unwrap();
+        r.rename(&codex, "reviewer").unwrap();
+        let (second, _rx2) = r.register("codex", None).unwrap();
+        assert_eq!(second, "codex-2");
+        assert!(matches!(r.register("x", Some("codex")), Err(RegisterError::Collision(_))));
+        // po wyjściu przemianowanego id wraca do puli
+        r.deregister("reviewer");
+        assert_eq!(r.resolve("codex"), "codex");
+    }
+
+    #[test]
+    fn rename_rejects_taken_and_invalid_names() {
+        let mut r = Registry::new();
+        let (a, _rxa) = r.register("claude", None).unwrap();
+        let (_b, _rxb) = r.register("codex", None).unwrap();
+        assert_eq!(r.rename(&a, "codex"), Err(RenameError::Taken("codex".into())));
+        assert_eq!(r.rename(&a, "all"), Err(RenameError::Invalid("all".into())));
+        assert_eq!(r.rename(&a, "has space"), Err(RenameError::Invalid("has space".into())));
+        assert_eq!(r.rename("ghost", "x"), Err(RenameError::NotRegistered));
+        // tam i z powrotem na własne id połączenia
+        r.rename(&a, "boss").unwrap();
+        assert_eq!(r.rename(&a, "claude"), Ok("claude".into()));
+        assert_eq!(r.resolve("claude"), "claude");
+    }
+
     #[test]
     fn route_to_unknown_lists_present() {
         let mut r = Registry::new();
@@ -282,6 +387,18 @@ mod tests {
         assert!(r.is_live("claude"));
         let out = r.route("claude", "all", "x");
         assert_eq!(out, vec![]);
+    }
+
+    #[test]
+    fn send_to_mcp_only_peer_is_undeliverable() {
+        // Regresja: nadawca dostawał "queued", choć wiadomość przepadała.
+        let mut r = Registry::new();
+        let (claude, _rx) = r.register("claude", None).unwrap();
+        r.register_mcp_only("bare").unwrap();
+        assert_eq!(
+            r.route(&claude, "bare", "hi"),
+            vec![SendOutcome::Undeliverable("bare".into())]
+        );
     }
 
     #[test]

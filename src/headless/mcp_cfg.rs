@@ -31,7 +31,7 @@ pub fn merge_parley_server(existing: Option<&str>, port: u16, token: &str, id: &
 
 pub fn run() -> Result<()> {
     let cwd = std::env::current_dir()?;
-    let state_dir = cwd.join(".parley");
+    let state_dir = crate::headless::state_dir(&cwd)?;
     let self_exe = std::env::current_exe()?;
     let info = crate::headless::discovery::ensure_broker(&state_dir, &cwd, &self_exe)?;
     let path = cwd.join(".mcp.json");

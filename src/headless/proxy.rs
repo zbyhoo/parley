@@ -2,7 +2,7 @@
 //! może wstrzyknąć tekst do stdin agenta (wiadomości od peerów).
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,17 +28,62 @@ extern "C" fn handle_winch(_sig: libc::c_int) {
 #[derive(Clone)]
 pub struct ProxyHandle {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// Czy agent włączył bracketed paste (`ESC[?2004h`) — śledzone z jego wyjścia.
+    bracketed_paste: Arc<AtomicBool>,
+}
+
+/// Pauza między wklejeniem tekstu a Enterem. TUI agentów (codex) wykrywają „burst"
+/// wklejania i Enter zaraz po nim traktują jako nową linię, nie wysłanie.
+fn submit_delay() -> Duration {
+    let ms = std::env::var("PARLEY_SUBMIT_DELAY_MS").ok().and_then(|v| v.parse().ok());
+    Duration::from_millis(ms.unwrap_or(400))
+}
+
+/// Usuwa znaki sterujące z tekstu peera (zostają `\n` i `\t`): ESC pozwoliłby
+/// wstrzyknąć sekwencje terminala albo przedwcześnie zamknąć bracketed paste.
+pub fn sanitize(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t').collect()
+}
+
+/// Bajty wklejenia: w trybie bracketed paste tekst idzie w ramce `ESC[200~ … ESC[201~`
+/// (wieloliniowa treść nie wysyła się po pierwszej linii); bez niego nowe linie
+/// spłaszczamy do spacji, bo `\n` wysłałby wiadomość w połowie.
+pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let clean = sanitize(text);
+    if bracketed {
+        format!("\x1b[200~{clean}\x1b[201~").into_bytes()
+    } else {
+        clean.replace('\n', " ").into_bytes()
+    }
+}
+
+/// Aktualizuje stan bracketed paste na podstawie kolejnego kawałka wyjścia agenta.
+/// `carry` trzyma końcówkę poprzedniego kawałka (sekwencja może być rozcięta).
+fn track_bracketed_paste(carry: &mut Vec<u8>, chunk: &[u8], state: &AtomicBool) {
+    const ON: &[u8] = b"\x1b[?2004h";
+    const OFF: &[u8] = b"\x1b[?2004l";
+    carry.extend_from_slice(chunk);
+    let last = |pat: &[u8]| carry.windows(pat.len()).rposition(|w| w == pat);
+    match (last(ON), last(OFF)) {
+        (Some(on), Some(off)) => state.store(on > off, Ordering::SeqCst),
+        (Some(_), None) => state.store(true, Ordering::SeqCst),
+        (None, Some(_)) => state.store(false, Ordering::SeqCst),
+        (None, None) => {}
+    }
+    let keep = carry.len().min(ON.len() - 1);
+    carry.drain(..carry.len() - keep);
 }
 
 impl ProxyHandle {
-    /// Write `text` into agent stdin, pause 75 ms, then send `\r`.
+    /// Paste `text` into agent stdin, pause, then send `\r` to submit it.
     pub fn inject(&self, text: &str) {
+        let bytes = paste_bytes(text, self.bracketed_paste.load(Ordering::SeqCst));
         {
             let mut w = self.writer.lock().unwrap();
-            let _ = w.write_all(text.as_bytes());
+            let _ = w.write_all(&bytes);
             let _ = w.flush();
         }
-        std::thread::sleep(Duration::from_millis(75));
+        std::thread::sleep(submit_delay());
         {
             let mut w = self.writer.lock().unwrap();
             let _ = w.write_all(b"\r");
@@ -136,13 +181,17 @@ impl Proxy {
         let writer = Arc::new(Mutex::new(writer));
 
         // master → stdout
+        let bracketed_paste = Arc::new(AtomicBool::new(false));
+        let bp = Arc::clone(&bracketed_paste);
         std::thread::spawn(move || {
             let mut out = std::io::stdout();
             let mut buf = [0u8; 8192];
+            let mut carry: Vec<u8> = Vec::new();
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        track_bracketed_paste(&mut carry, &buf[..n], &bp);
                         if out.write_all(&buf[..n]).is_err() {
                             break;
                         }
@@ -210,7 +259,7 @@ impl Proxy {
             });
         }
 
-        let handle = ProxyHandle { writer };
+        let handle = ProxyHandle { writer, bracketed_paste };
         let child_part = ProxyChild { child, master: master_arc, orig_termios };
         Ok((handle, child_part))
     }
@@ -249,5 +298,39 @@ fn restore_raw(orig: &libc::termios) {
     #[cfg(unix)]
     unsafe {
         libc::tcsetattr(0, libc::TCSANOW, orig);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bracketed_paste_wraps_and_keeps_newlines() {
+        assert_eq!(paste_bytes("a\nb", true), b"\x1b[200~a\nb\x1b[201~".to_vec());
+    }
+
+    #[test]
+    fn plain_paste_flattens_newlines() {
+        assert_eq!(paste_bytes("a\nb", false), b"a b".to_vec());
+    }
+
+    #[test]
+    fn peer_text_cannot_smuggle_escape_sequences() {
+        // ESC zamknąłby ramkę wklejenia i pozwolił peerowi „nacisnąć" klawisze.
+        let out = paste_bytes("x\x1b[201~\ry", true);
+        assert_eq!(out, b"\x1b[200~x[201~y\x1b[201~".to_vec());
+    }
+
+    #[test]
+    fn tracks_bracketed_paste_across_split_chunks() {
+        let state = AtomicBool::new(false);
+        let mut carry = Vec::new();
+        track_bracketed_paste(&mut carry, b"hello\x1b[?20", &state);
+        assert!(!state.load(Ordering::SeqCst));
+        track_bracketed_paste(&mut carry, b"04h world", &state);
+        assert!(state.load(Ordering::SeqCst));
+        track_bracketed_paste(&mut carry, b"bye\x1b[?2004l", &state);
+        assert!(!state.load(Ordering::SeqCst));
     }
 }

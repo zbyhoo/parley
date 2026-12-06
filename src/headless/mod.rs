@@ -1,3 +1,4 @@
+pub mod bridge;
 pub mod cli;
 pub mod discovery;
 pub mod hub;
@@ -16,6 +17,12 @@ pub enum Dispatch {
     Done,
 }
 
+/// Katalog stanu headless — ten sam, którego używa broker (`hub::serve`), żeby
+/// wrapper, `stop` i `mcp` znajdowały `broker.json` także przy ustawionym `state_dir`.
+pub fn state_dir(cwd: &std::path::Path) -> Result<std::path::PathBuf> {
+    Ok(crate::config::Config::load(cwd)?.state_dir_for(cwd))
+}
+
 pub fn dispatch(args: Vec<String>) -> Result<Dispatch> {
     match cli::parse(&args).map_err(anyhow::Error::msg)? {
         Invocation::Tui => Ok(Dispatch::RunTui),
@@ -24,9 +31,13 @@ pub fn dispatch(args: Vec<String>) -> Result<Dispatch> {
             hub::serve(cwd)?;
             Ok(Dispatch::Done)
         }
+        Invocation::Bridge => {
+            bridge::run()?;
+            Ok(Dispatch::Done)
+        }
         Invocation::Stop => {
             let cwd = std::env::current_dir()?;
-            let state_dir = cwd.join(".parley");
+            let state_dir = state_dir(&cwd)?;
             discovery::stop_broker(&state_dir)?;
             Ok(Dispatch::Done)
         }

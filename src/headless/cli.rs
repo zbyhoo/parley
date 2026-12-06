@@ -6,6 +6,8 @@ pub enum Invocation {
     Tui,
     /// `parley __serve` → broker-demon (foreground).
     Serve,
+    /// `parley __bridge` → most MCP stdio→HTTP (uruchamiany przez agenta, nie ręcznie).
+    Bridge,
     /// `parley stop` → ubicie demona.
     Stop,
     /// `parley mcp` → zapis/scalanie .mcp.json.
@@ -35,6 +37,7 @@ AGENTS (headless):
     parley claude                claude code, connected to peers
     parley codex                 codex CLI, connected to peers
     parley opencode              opencode CLI, connected to peers
+    parley agy                   Antigravity CLI, connected to peers
     Extra args pass through, e.g.  parley codex resume --last
 
 Peers talk via the send_to_peer / list_peers MCP tools, injected automatically.
@@ -61,6 +64,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                 i += 2;
             }
             "__serve" if i == 0 => return Ok(Invocation::Serve),
+            "__bridge" if i == 0 => return Ok(Invocation::Bridge),
             "stop" if i == 0 => return Ok(Invocation::Stop),
             "mcp" if i == 0 => return Ok(Invocation::Mcp),
             "-h" | "--help" | "help" if i == 0 => return Ok(Invocation::Help),
@@ -93,6 +97,7 @@ mod tests {
     #[test]
     fn reserved_subcommands() {
         assert_eq!(p(&["__serve"]), Ok(Invocation::Serve));
+        assert_eq!(p(&["__bridge"]), Ok(Invocation::Bridge));
         assert_eq!(p(&["stop"]), Ok(Invocation::Stop));
         assert_eq!(p(&["mcp"]), Ok(Invocation::Mcp));
     }

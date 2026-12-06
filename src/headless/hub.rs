@@ -10,7 +10,7 @@ use rmcp::service::RequestContext;
 use rmcp::{tool, tool_handler, tool_router, RoleServer, ServerHandler};
 use serde::Deserialize;
 
-use crate::headless::peer::{RegisterError, Registry, SendOutcome};
+use crate::headless::peer::{RegisterError, Registry, RenameError, SendOutcome};
 use crate::timeline::{Entry, Kind, Timeline, now_ts};
 
 pub struct HubState {
@@ -46,7 +46,10 @@ pub fn send_reply_text(outcomes: &[SendOutcome], has_poller: &dyn Fn(&str) -> bo
                     format!("queued for {id}")
                 }
             }
-            SendOutcome::Queued(id) => format!("queued for {id}"),
+            SendOutcome::Undeliverable(id) => format!(
+                "NOT delivered to {id}: that peer cannot receive messages \
+                 (not started via `parley <agent>`, or its inbox is full)"
+            ),
             SendOutcome::NoSuchPeer { to, .. } => format!("no such peer {to}"),
             SendOutcome::NotRegistered => "not registered".into(),
         })
@@ -67,6 +70,12 @@ struct SendArgs {
     to: String,
     /// Message content.
     message: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct NameArgs {
+    /// New peer name: 1-32 characters from A-Z a-z 0-9 . _ -
+    name: String,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -100,7 +109,8 @@ impl HubBroker {
             return Ok(CallToolResult::success(vec![Content::text("error: invalid parley token")]));
         }
         let from = match header(&ctx, "x-agent-id") {
-            Some(f) => f,
+            // nagłówek niesie id połączenia; peer mógł w międzyczasie zmienić nazwę
+            Some(f) => self.state.reg.lock().unwrap().resolve(&f),
             None => {
                 return Ok(CallToolResult::success(vec![Content::text(
                     "error: missing X-Agent-Id",
@@ -144,8 +154,13 @@ impl HubBroker {
         Parameters(NoArgs {}): Parameters<NoArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let me = header(&ctx, "x-agent-id");
-        let list = self.state.reg.lock().unwrap().list();
+        if header(&ctx, "x-parley-token").as_deref() != Some(self.state.token.as_str()) {
+            return Ok(CallToolResult::success(vec![Content::text("error: invalid parley token")]));
+        }
+        let (me, list) = {
+            let reg = self.state.reg.lock().unwrap();
+            (header(&ctx, "x-agent-id").map(|h| reg.resolve(&h)), reg.list())
+        };
         let text = if list.is_empty() {
             "no peers connected".to_string()
         } else {
@@ -159,6 +174,52 @@ impl HubBroker {
         };
         Ok(CallToolResult::success(vec![Content::text(text)]))
     }
+
+    #[tool(
+        description = "Change your own peer name - the name other agents see in list_peers and \
+                       address in send_to_peer. Call it when the user asks to rename you. \
+                       Allowed: 1-32 characters from A-Z a-z 0-9 . _ -"
+    )]
+    async fn set_name(
+        &self,
+        Parameters(NameArgs { name }): Parameters<NameArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        if header(&ctx, "x-parley-token").as_deref() != Some(self.state.token.as_str()) {
+            return Ok(CallToolResult::success(vec![Content::text("error: invalid parley token")]));
+        }
+        let Some(conn) = header(&ctx, "x-agent-id") else {
+            return Ok(CallToolResult::success(vec![Content::text("error: missing X-Agent-Id")]));
+        };
+        let text = rename_peer(&self.state, &conn, name.trim());
+        Ok(CallToolResult::success(vec![Content::text(text)]))
+    }
+}
+
+/// Zmienia nazwę peera i przepina jego kolejkę odbioru; zwraca tekst dla agenta.
+pub fn rename_peer(state: &HubState, conn: &str, name: &str) -> String {
+    let mut reg = state.reg.lock().unwrap();
+    let old = reg.resolve(conn);
+    match reg.rename(conn, name) {
+        Ok(new) => {
+            if new != old {
+                let mut recv = state.receivers.lock().unwrap();
+                if let Some(rx) = recv.remove(&old) {
+                    recv.insert(new.clone(), rx);
+                }
+                let mut poll = state.pollers.lock().unwrap();
+                if poll.remove(&old) {
+                    poll.insert(new.clone());
+                }
+            }
+            format!("your peer name is now '{new}' (was '{old}')")
+        }
+        Err(RenameError::Taken(n)) => format!("error: the name '{n}' is already in use"),
+        Err(RenameError::Invalid(n)) => format!(
+            "error: invalid name '{n}' (use 1-32 characters from A-Z a-z 0-9 . _ -; not \"all\")"
+        ),
+        Err(RenameError::NotRegistered) => "error: you are not a registered peer".into(),
+    }
 }
 
 #[tool_handler]
@@ -170,7 +231,7 @@ impl ServerHandler for HubBroker {
             "You are connected to other peer agents. Use list_peers to see who is present. \
              Use send_to_peer(to, message) to talk to one peer (or to=\"all\" to broadcast). \
              When you receive an incoming message, reply with a separate send_to_peer call \
-             addressed to its sender."
+             addressed to its sender. If the user asks to rename you, call set_name(name)."
                 .into(),
         );
         info
@@ -222,6 +283,10 @@ struct DeregisterReq {
 #[derive(Serialize)]
 struct PollResp {
     message: Option<crate::headless::peer::IncomingMsg>,
+    /// true = broker nie zna tego id (peer został zreapowany/wyrejestrowany) — wrapper
+    /// ma się zarejestrować ponownie zamiast odpytywać w kółko.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    gone: bool,
 }
 
 fn ok_token(state: &HubState, t: &str) -> bool {
@@ -284,12 +349,15 @@ async fn poll(
     Query(q): Query<TokenQ>,
 ) -> Json<PollResp> {
     if !ok_token(&state, &q.token) {
-        return Json(PollResp { message: None });
+        return Json(PollResp { message: None, gone: false });
     }
+    // `id` w ścieżce to id połączenia wrappera; peer mógł zmienić nazwę.
+    let conn = id;
+    let id = state.reg.lock().unwrap().resolve(&conn);
     state.reg.lock().unwrap().touch(&id, Instant::now());
     let rx = state.receivers.lock().unwrap().get(&id).cloned();
     let Some(rx) = rx else {
-        return Json(PollResp { message: None });
+        return Json(PollResp { message: None, gone: true });
     };
     state.pollers.lock().unwrap().insert(id.clone());
     let mut guard = rx.lock().await;
@@ -297,8 +365,10 @@ async fn poll(
         Ok(Some(m)) => Some(m),
         _ => None,
     };
+    // nazwa mogła się zmienić w trakcie long-polla — zdejmij znacznik spod aktualnej
+    let id = state.reg.lock().unwrap().resolve(&conn);
     state.pollers.lock().unwrap().remove(&id);
-    Json(PollResp { message: msg })
+    Json(PollResp { message: msg, gone: false })
 }
 
 async fn deregister(
@@ -307,9 +377,10 @@ async fn deregister(
     Json(req): Json<DeregisterReq>,
 ) -> Json<serde_json::Value> {
     if ok_token(&state, &q.token) {
-        state.reg.lock().unwrap().deregister(&req.id);
-        state.receivers.lock().unwrap().remove(&req.id);
-        state.pollers.lock().unwrap().remove(&req.id);
+        let id = state.reg.lock().unwrap().resolve(&req.id);
+        state.reg.lock().unwrap().deregister(&id);
+        state.receivers.lock().unwrap().remove(&id);
+        state.pollers.lock().unwrap().remove(&id);
     }
     Json(serde_json::json!({ "ok": true }))
 }
@@ -358,7 +429,7 @@ pub fn serve(cwd: PathBuf) -> anyhow::Result<()> {
     let token = random_token();
 
     let cfg = crate::config::Config::load(&cwd)?;
-    let state_dir = cfg.state_dir.clone().unwrap_or_else(|| cwd.join(".parley"));
+    let state_dir = cfg.state_dir_for(&cwd);
     let session = format!("session-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
     let timeline = Timeline::open(&state_dir.join(&session).join("timeline.jsonl"))?;
 
@@ -429,6 +500,15 @@ mod tests {
         let out =
             vec![SendOutcome::NoSuchPeer { to: "x".into(), present: vec!["claude".into()] }];
         assert_eq!(send_reply_text(&out, &none), "no such peer 'x'; present: [claude]");
+    }
+
+    #[test]
+    fn reply_undeliverable_is_not_reported_as_queued() {
+        let none = |_: &str| false;
+        let out = vec![SendOutcome::Undeliverable("bare".into())];
+        let text = send_reply_text(&out, &none);
+        assert!(text.starts_with("NOT delivered to bare"), "{text}");
+        assert!(!text.contains("queued"));
     }
 
     #[test]

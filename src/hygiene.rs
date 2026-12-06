@@ -5,17 +5,23 @@ use std::path::Path;
 /// (tworząc plik, jeśli trzeba), wspinając się od `cwd` do korzenia repo.
 /// Poza repo: nic nie robi.
 pub fn ensure_gitignore(cwd: &Path) -> std::io::Result<()> {
+    ensure_gitignore_entry(cwd, ".parley/")
+}
+
+/// Jak `ensure_gitignore`, ale dla dowolnego wpisu katalogu (z końcowym `/`).
+pub fn ensure_gitignore_entry(cwd: &Path, entry: &str) -> std::io::Result<()> {
+    let bare = entry.trim_end_matches('/');
     let root = match cwd.ancestors().find(|d| d.join(".git").exists()) {
         Some(r) => r,
         None => return Ok(()),
     };
     let path = root.join(".gitignore");
     let current = std::fs::read_to_string(&path).unwrap_or_default();
-    if current.lines().any(|l| l.trim() == ".parley/" || l.trim() == ".parley") {
+    if current.lines().any(|l| l.trim() == entry || l.trim() == bare) {
         return Ok(());
     }
     let sep = if current.is_empty() || current.ends_with('\n') { "" } else { "\n" };
-    std::fs::write(&path, format!("{current}{sep}.parley/\n"))
+    std::fs::write(&path, format!("{current}{sep}{entry}\n"))
 }
 
 #[cfg(test)]

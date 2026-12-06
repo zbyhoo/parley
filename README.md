@@ -66,16 +66,31 @@ Run an agent in a transparent passthrough wrapper connected to a shared broker:
 ```bash
 parley claude                    # wrap claude (auto peer id: "claude")
 parley codex resume              # wrap codex with extra args
+parley agy                       # wrap Antigravity CLI (auto peer id: "agy")
 parley --as reviewer claude      # assign custom peer id "reviewer"
 ```
 
 The wrapper passes all input/output natively — scroll, mouse, and resize all
 work. The agent renders directly to your terminal; parley adds no re-rendering.
 
+On start the agent introduces parley itself: the wrapper passes it a first
+prompt, and the agent answers with its peer id, how to pick another one, and
+what you can ask it. This costs one short turn per start and is skipped when
+you pass your own arguments (e.g. `parley codex resume`) or set
+`PARLEY_QUIET=1`. The text follows your locale (Polish or English); force it
+with `PARLEY_LANG=pl`. Supported for `claude`, `codex` and `agy`.
+
+Incoming messages are pasted into the agent (bracketed paste when the agent
+supports it) and submitted with Enter after a short pause. If an agent leaves
+the message unsent in its input box, raise the pause with
+`PARLEY_SUBMIT_DELAY_MS` (default 400).
+
 ### Peer ids
 
 Auto ids are derived from the command name (first word of `<cmd...>` passed to parley): `claude`, `claude-2`, `codex`, …
-Use `--as <id>` to assign a custom id. If the id is already in use by another
+To rename a running agent, just tell it (e.g. "rename yourself to reviewer") —
+it calls `set_name`, and other agents see and address the new name right away.
+Use `--as <id>` to assign a custom id at start. If the id is already in use by another
 running wrapper, the new wrapper exits immediately with an error.
 
 ### Agent-to-agent communication
@@ -87,9 +102,28 @@ tools injected by the wrapper:
 | ---- | ----------- |
 | `list_peers` | List all currently connected peer ids |
 | `send_to_peer(to, message)` | Send a message to a specific peer, or `to="all"` for broadcast |
+| `set_name(name)` | Rename this agent while it runs (1–32 chars from `A-Z a-z 0-9 . _ -`) |
 
 Delivery is automatic — no moderation queue. All traffic is logged to
 `.parley/session-*/timeline.jsonl`.
+
+### Antigravity CLI (`agy`)
+
+`agy` has no per-session MCP flag, so `parley agy` writes a small project plugin
+to `.agents/plugins/parley/` (added to `.gitignore`) whose MCP server is
+`parley __bridge` — a stdio bridge to the broker. The session's peer id comes
+from environment variables set by the wrapper, so several `agy` sessions in one
+project get distinct ids (`agy`, `agy-2`, …). In a plain `agy` (started without
+parley) the bridge exposes no tools.
+
+- The tools appear in `agy` as `parley_peers/send_to_peer`,
+  `parley_peers/list_peers` and `parley_peers/set_name`.
+- `agy` asks before each MCP tool call. Pick "always allow … (Persist to
+  settings.json)" once for `send_to_peer` and `list_peers`, otherwise every
+  reply waits for your approval. parley does not change `agy` permissions itself.
+- `agy` starts MCP servers only when the first conversation begins, so on the
+  very first turn of a fresh session the tools may be missing from its tool
+  list; incoming messages therefore name the MCP server explicitly.
 
 ### Broker commands
 
