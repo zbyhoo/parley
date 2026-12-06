@@ -106,6 +106,10 @@ fn main() -> Result<()> {
         disable_keyboard_enhancement();
     }
     ratatui::restore();
+    eprintln!(
+        "note: the parley TUI is deprecated and no longer developed — \
+         use `parley <agent>` (e.g. `parley claude`, `parley codex`, `parley agy`); see `parley -h`"
+    );
     if let Some(w) = hygiene_warning {
         eprintln!("{w}");
     }

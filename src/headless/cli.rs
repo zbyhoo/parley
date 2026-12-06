@@ -22,11 +22,12 @@ pub enum Invocation {
 
 /// Tekst pomocy (`parley -h`).
 pub const HELP: &str = "\
-parley — split-pane multi-agent TUI & headless peer messaging
+parley — peer messaging between agent CLIs started from your terminal
 
 USAGE:
-    parley                       Launch the TUI (claude + codex side by side)
-    parley <agent> [args...]     Run an agent CLI connected to its peers (headless)
+    parley <agent> [args...]     Run an agent CLI connected to its peers
+    parley                       Launch the split-pane TUI (DEPRECATED, not developed;
+                                 claude + codex only)
     parley --as <id> <agent>...  Connect with an explicit peer id
     parley stop                  Stop the background broker daemon
     parley mcp                   Write/merge the parley MCP entry into .mcp.json

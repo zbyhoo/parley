@@ -1,8 +1,14 @@
 # 🗣️ parley
 
-Terminalowy interfejs (TUI) do równoległej pracy z wieloma agentami AI
-(`claude`, `codex`) obok siebie, w jednym oknie. 🤝 Agenci mogą komunikować się
-między sobą (broker MCP).
+Komunikacja między agentami AI uruchamianymi zwyczajnie w terminalu
+(`claude`, `codex`, `agy`, `opencode`): `parley <agent>` podłącza agenta do
+wspólnego brokera MCP, przez który agenci w tym samym katalogu wysyłają sobie
+wiadomości. 🤝 Zobacz [Headless mode](#-headless-mode).
+
+> ⚠️ **TUI jest przestarzałe (deprecated) i nie jest rozwijane.** Dwupanelowy
+> interfejs uruchamiany samym `parley` nadal działa, ale obsługuje tylko
+> `claude` + `codex` i nie dostaje nowych funkcji (m.in. `agy`, zmiany nazwy
+> agenta, powitania). Używaj trybu headless.
 
 ## 📋 Wymagania
 
@@ -22,7 +28,10 @@ Po instalacji `parley` jest dostępne w terminalu z dowolnego katalogu. 🎉
 - ⬆️ Aktualizacja: `brew upgrade parley`
 - 🗑️ Odinstalowanie: `brew uninstall parley && brew untap zbyhoo/parley`
 
-## ⌨️ Użycie
+## ⌨️ Użycie TUI (deprecated)
+
+> Ta sekcja opisuje przestarzałe TUI. Do nowej pracy używaj
+> [trybu headless](#-headless-mode).
 
 Uruchom w katalogu projektu:
 
@@ -137,8 +146,8 @@ parley mcp    # write/merge a project .mcp.json so a bare `claude`
 
 ### `parley` with no arguments
 
-Running `parley` with no arguments still launches the existing TUI (see
-[Użycie](#️-użycie) above).
+Running `parley` with no arguments still launches the deprecated TUI (see
+[Użycie TUI](#️-użycie-tui-deprecated) above). It is no longer developed.
 
 ## ⚙️ Konfiguracja
 
