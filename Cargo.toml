@@ -2,6 +2,9 @@
 name = "parley-tui"
 version = "0.5.0"
 edition = "2024"
+description = "Peer messaging between AI agent CLIs started from your terminal"
+license = "MIT"
+repository = "https://github.com/zbyhoo/parley"
 
 [[bin]]
 name = "parley"
