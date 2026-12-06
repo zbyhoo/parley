@@ -12,15 +12,23 @@ wiadomości. 🤝 Zobacz [Headless mode](#-headless-mode).
 
 ## 📋 Wymagania
 
-- macOS na Apple Silicon (arm64)
-- CLI agentów dostępne w `PATH`:
+- macOS albo Linux
+- CLI agentów dostępne w `PATH` — te, których chcesz używać:
   - `claude` — [instalacja](https://docs.claude.com/claude-code)
-  - `codex`
+  - `codex`, `agy` (Antigravity), `opencode`
 
 ## 📦 Instalacja (użytkownik)
 
+Homebrew (macOS, Linux) — buduje ze źródeł, więc pierwsza instalacja chwilę trwa:
+
 ```bash
 brew install zbyhoo/parley/parley
+```
+
+Dowolny system z Rustem (`cargo`):
+
+```bash
+cargo install --git https://github.com/zbyhoo/parley --bin parley --locked
 ```
 
 Po instalacji `parley` jest dostępne w terminalu z dowolnego katalogu. 🎉
@@ -160,19 +168,27 @@ Opcjonalny plik konfiguracyjny pozwala nadpisać komendy agentów
 ./build.sh            # release binarka -> dist/parley
 ```
 
-`cargo` nie musi być w `PATH` — skrypt sam dołącza toolchain rustup
+Na Macu `cargo` nie musi być w `PATH` — skrypt sam dołącza toolchain rustup
 (`~/.rustup/toolchains/stable-aarch64-apple-darwin/bin`).
 
 ## 🚀 Wydanie nowej wersji
 
-1. Podbij `version` w `Cargo.toml`.
-2. Uruchom:
+Jedno wydanie = jeden tag `vX.Y.Z` w tym repo. Wszystkie kanały (Homebrew, AUR,
+`cargo install`) budują z tarballa źródeł tego tagu, więc każda platforma
+dostaje ten sam kod. Skrypt działa na macOS i Linuksie.
+
+1. Podbij `version` w `Cargo.toml`, zbuduj (`cargo build` odświeża `Cargo.lock`)
+   i zacommituj na `main`.
+2. Sprawdź na sucho, potem wydaj:
 
    ```bash
+   ./packaging/release.sh --dry-run   # nic nie taguje ani nie pushuje
    ./packaging/release.sh
    ```
 
-   Skrypt buduje binarkę, publikuje GitHub Release w publicznym repo tapa
-   (`zbyhoo/homebrew-parley`) i aktualizuje `Formula/parley.rb`.
+   Skrypt taguje `main`, pushuje tag, tworzy GitHub Release, aktualizuje
+   formułę w tapie (`zbyhoo/homebrew-parley`) i paczkę `parley-ai` w AUR
+   (z szablonu `packaging/aur/PKGBUILD.in`; wymaga `makepkg` i klucza SSH w AUR,
+   inaczej ten krok jest pomijany). `--no-brew` / `--no-aur` pomijają kanał.
 
 Szczegóły dystrybucji: `packaging/`.

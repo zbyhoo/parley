@@ -1,0 +1,48 @@
+# Maintainer: zbyhoo <https://github.com/zbyhoo>
+#
+# Paczka Arch/AUR. Instaluje binarkę `parley`; nazwa paczki to `parley-ai`, bo
+# `parley` w repo extra to program KDE (ten sam /usr/bin/parley -> conflicts).
+#
+# To jest SZABLON: packaging/release.sh podstawia @VERSION@ i @SHA256@ (suma
+# tarballa tagu vX.Y.Z z GitHuba) i wypycha wynik do AUR. Nie edytuj wersji ręcznie.
+pkgname=parley-ai
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc="Peer messaging between AI agent CLIs (claude, codex, agy, opencode) started from your terminal"
+arch=('x86_64' 'aarch64')
+url="https://github.com/zbyhoo/parley"
+license=('MIT')
+depends=('gcc-libs' 'glibc')
+makedepends=('cargo')
+conflicts=('parley')
+# aws-lc-sys (TLS w reqwest) nie linkuje się z domyślnym -flto makepkg.
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('@SHA256@')
+
+prepare() {
+  cd "parley-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "parley-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --bin parley
+}
+
+check() {
+  cd "parley-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --release --lib
+}
+
+package() {
+  cd "parley-$pkgver"
+  install -Dm755 target/release/parley "$pkgdir/usr/bin/parley"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

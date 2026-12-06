@@ -1,19 +1,23 @@
 ---
 name: release
-description: Use when cutting a new parley release, bumping the version, or publishing a new version to Homebrew (e.g. "zrób release", "wydaj nową wersję", "release to homebrew").
+description: Use when cutting a new parley release, bumping the version, or publishing a new version to Homebrew / AUR (e.g. "zrób release", "wydaj nową wersję", "release to homebrew").
 ---
 
 # Release parley
 
-Bump the version based on what changed since the last release, **confirm the
-proposed version with the user**, commit the bump, then publish to the Homebrew
-tap via `packaging/release.sh`.
+One release = one tag `vX.Y.Z` in the source repo (`zbyhoo/parley`). Every
+channel (Homebrew tap, AUR `parley-ai`, `cargo install --git`) builds from that
+tag's source tarball, so all platforms ship the same code. Bump the version
+based on what changed, **confirm the proposed version with the user**, commit
+the bump, then run `packaging/release.sh`. It works on macOS and Linux.
 
 ## Preconditions (check first, abort if unmet)
 
-- On branch `main` with a clean working tree (`git status`). Commit/stash pending work first.
-- `gh` is authenticated (`gh auth status`) — `release.sh` needs it to publish.
-- `cargo` builds (toolchain on PATH; `build.sh`/`release.sh` add rustup automatically).
+- On branch `main` with a clean working tree, not behind `origin/main`.
+- `gh` is authenticated (`gh auth status`).
+- `cargo` on PATH.
+- For the AUR channel: `makepkg` and an SSH key registered at aur.archlinux.org.
+  Without them the script skips AUR and says so; Homebrew still publishes.
 
 ## Procedure
 
@@ -41,26 +45,37 @@ tap via `packaging/release.sh`.
 
 4. **Bump `Cargo.toml`** — set `version = "X.Y.Z"` (the `[package]` version near the top).
 
-5. **Sanity build + commit:**
+5. **Build + commit** (the build refreshes `Cargo.lock`, which must be in the bump commit —
+   every `--locked` build of the tag fails otherwise):
    ```bash
-   ./build.sh
+   cargo build
    git commit -am "chore: bump version to X.Y.Z"
    ```
 
-6. **Publish to Homebrew:**
+6. **Dry run, then confirm publishing with the user:**
+   ```bash
+   ./packaging/release.sh --dry-run
+   ```
+   Writes the formula and PKGBUILD to `target/release-dry/` without tagging or pushing.
+   Publishing pushes `main` and the tag and is not reversible — ask before step 7.
+
+7. **Publish:**
    ```bash
    ./packaging/release.sh
    ```
-   This builds the release binary, creates the tarball, publishes a GitHub Release
-   in the tap repo (`zbyhoo/homebrew-parley`), and updates+pushes `Formula/parley.rb`.
-   It reads the version straight from `Cargo.toml`, so step 4 must be committed first.
+   Tags HEAD as `vX.Y.Z`, pushes `main` + tag, creates the GitHub Release in the source
+   repo, pushes the source-build formula to `zbyhoo/homebrew-parley`, and pushes
+   `PKGBUILD` + `.SRCINFO` (from `packaging/aur/PKGBUILD.in`) to AUR.
+   `--no-brew` / `--no-aur` skip a channel.
 
-7. **Report** the install command and remind the user the source `main` bump commit
-   is local — ask before `git push` (per the repo's git workflow).
+8. **Report** the install commands (`brew install zbyhoo/parley/parley`,
+   `yay -S parley-ai`) and which channels were actually published or skipped.
 
 ## Common mistakes
 
-- Running `release.sh` before committing the `Cargo.toml` bump → tarball/tag/version mismatch.
+- Running `release.sh` before committing the `Cargo.toml` + `Cargo.lock` bump → the script aborts.
 - Skipping the confirm step — the proposed bump is a suggestion, not the decision.
-- Releasing from a feature branch or dirty tree → tap gets unmerged/uncommitted code.
-- Assuming git tags exist in the source repo: there are none; the only tag (`vX.Y.Z`) lives in the tap repo, created by `release.sh`.
+- Reusing a version: a tag is never moved. If `vX.Y.Z` exists on another commit, bump again.
+- Editing `pkgver`/checksums in `PKGBUILD.in` by hand — the script fills `@VERSION@` and `@SHA256@`.
+- Assuming the release is built on this machine: nothing is compiled locally; each channel
+  builds from the tag tarball on the user's machine.

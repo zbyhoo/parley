@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Buduje produkcyjną binarkę `parley` (release, Apple Silicon / aarch64).
+# Buduje lokalnie binarkę `parley` (release) do dist/ — do testów. Wydania robi packaging/release.sh.
 # Wynik: dist/parley — samodzielna binarka, działa na innym Macu (Apple Silicon)
 # bez instalowania Rusta.
 #

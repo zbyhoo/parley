@@ -1,12 +1,12 @@
 # parley
 
-Terminalowy interfejs (TUI) do równoległej pracy z agentami AI (`claude`, `codex`)
-obok siebie, w jednym oknie.
+Komunikacja między agentami AI uruchamianymi w terminalu (`claude`, `codex`,
+`agy`, `opencode`). Kod i dokumentacja: https://github.com/zbyhoo/parley
 
 ## Wymagania
 
-- macOS na Apple Silicon (arm64)
-- [Homebrew](https://brew.sh)
+- macOS albo Linux
+- [Homebrew](https://brew.sh) (formuła buduje ze źródeł — doinstaluje `rust`)
 - CLI agentów dostępne w `PATH`:
   - `claude` — [instalacja](https://docs.claude.com/claude-code)
   - `codex`
@@ -21,22 +21,15 @@ Po instalacji `parley` jest dostępne w terminalu z dowolnego katalogu.
 
 ## Użycie
 
-Uruchom w katalogu projektu:
+W katalogu projektu, każdy agent w swoim terminalu:
 
 ```bash
-parley
+parley claude
+parley codex
+parley agy
 ```
 
-Skróty klawiszowe:
-
-| Klawisz        | Akcja                          |
-| -------------- | ------------------------------ |
-| `Tab`          | przełącz aktywnego agenta      |
-| `Enter`        | wyślij wiadomość do agenta     |
-| `@all ...`     | wyślij do wszystkich agentów   |
-| `?`            | pomoc                          |
-| `Ctrl+R`       | restart aktywnego agenta       |
-| `Ctrl+C` / `Ctrl+Q` | wyjście                   |
+Agenci w tym samym katalogu mogą wysyłać sobie wiadomości. Więcej: `parley -h`.
 
 ## Aktualizacja
 
