@@ -93,7 +93,8 @@ else
   rm -rf "$OUT"; mkdir -p "$OUT"
   TARBALL="$OUT/parley-${VERSION}.tar.gz"
   curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o "$TARBALL" "$SRC_URL"
-  TOP="$(tar -tzf "$TARBALL" | head -1 | cut -d/ -f1)"
+  # awk czyta całe wejście — `head -1` zamknąłby potok i przy pipefail ubił skrypt (SIGPIPE).
+  TOP="$(tar -tzf "$TARBALL" | awk -F/ 'NR==1{print $1}')"
   [ "$TOP" = "parley-${VERSION}" ] || die "nieoczekiwany katalog w tarballu: '$TOP' (PKGBUILD zakłada parley-${VERSION})"
 
   if gh release view "$TAG" --repo "$SRC_REPO" >/dev/null 2>&1; then
