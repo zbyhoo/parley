@@ -1,0 +1,175 @@
+//! Orkiestracja wrappera PTY: instalacja skilla → rejestracja w skrzynce →
+//! spawn czystego agenta → nasłuch inboxu → wstrzyknięcie wiadomości → wyrejestrowanie.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+
+use crate::mailbox::{self, ENV_DIR, ENV_SELF};
+use crate::proxy::{Proxy, ProxyHandle};
+
+const INBOX_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+pub fn run(as_id: Option<String>, command: Vec<String>) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let state_dir = mailbox::wrapper_state_dir(&cwd);
+    if let Err(e) = crate::hygiene::ensure_gitignore(&cwd) {
+        eprintln!("[parley] warning: failed to update .gitignore: {e}");
+    }
+    if let Err(e) = crate::skill::ensure_installed() {
+        eprintln!("[parley] warning: failed to install parley skill: {e}");
+    }
+
+    let binary = command.first().context("empty command")?.clone();
+    let lease = mailbox::register(&state_dir, &binary, as_id.as_deref())?;
+    let id = lease.initial_name().to_string();
+
+    let quiet = std::env::var_os("PARLEY_QUIET").is_some();
+    if !quiet {
+        let lang = detect_lang();
+        eprintln!("{}", banner(&id, &command, &lang));
+        set_terminal_title(&id);
+    }
+
+    // Przekazujemy agentowi wyłącznie zmienne środowiskowe sesji (+ katalog binarki parley
+    // w PATH, gdyby parley nie było w systemowym PATH). Zero flag i zero per-agentowych obejść.
+    let mut env: Vec<(String, String)> = vec![
+        (ENV_DIR.into(), state_dir.to_string_lossy().into_owned()),
+        (ENV_SELF.into(), lease.token().to_string()),
+    ];
+    if let Ok(self_exe) = std::env::current_exe()
+        && let Some(path_val) = path_with_self_dir(&self_exe, std::env::var_os("PATH").as_deref())
+    {
+        env.push(("PATH".into(), path_val));
+    }
+
+    let (handle, proxy_child) = Proxy::spawn(&command, &cwd, &env)?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let peer_dir = lease.peer_dir().to_path_buf();
+        let handle = handle.clone();
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || inbox_loop(&peer_dir, &handle, &stop))
+    };
+
+    let code = proxy_child.wait();
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = watcher.join();
+    lease.deregister();
+    std::process::exit(code);
+}
+
+fn inbox_loop(peer_dir: &Path, handle: &ProxyHandle, stop: &AtomicBool) {
+    while !stop.load(Ordering::SeqCst) {
+        let msgs = mailbox::drain_inbox(peer_dir);
+        if msgs.is_empty() {
+            std::thread::sleep(INBOX_POLL_INTERVAL);
+            continue;
+        }
+        for msg in msgs {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            handle.inject(&incoming_text(&msg.from, &msg.text));
+        }
+    }
+}
+
+fn set_terminal_title(id: &str) {
+    #[cfg(unix)]
+    unsafe {
+        if libc::isatty(2) != 1 {
+            return;
+        }
+    }
+    let mut err = std::io::stderr();
+    let _ = write!(err, "\x1b]0;parley: {id}\x07");
+    let _ = err.flush();
+}
+
+/// Jeśli katalog zawierający binarkę `parley` nie jest jeszcze w `PATH`, dokleja go.
+fn path_with_self_dir(self_exe: &Path, current_path: Option<&std::ffi::OsStr>) -> Option<String> {
+    let exe_dir = self_exe.parent()?;
+    let existing: Vec<PathBuf> = current_path
+        .map(|p| std::env::split_paths(p).collect())
+        .unwrap_or_default();
+    if existing.iter().any(|p| p == exe_dir) {
+        return None;
+    }
+    let mut paths = vec![exe_dir.to_path_buf()];
+    paths.extend(existing);
+    std::env::join_paths(paths).ok()?.into_string().ok()
+}
+
+fn detect_lang() -> String {
+    ["PARLEY_LANG", "LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|v| !v.is_empty())
+        .unwrap_or_default()
+}
+
+fn banner(id: &str, command: &[String], lang: &str) -> String {
+    let cmd = command.join(" ");
+    if lang.to_lowercase().starts_with("pl") {
+        format!(
+            "[parley] Ten agent działa pod parley i może rozmawiać z innymi agentami w tym katalogu.\r\n\
+             [parley] Nazywa się: {id}\r\n\
+             [parley] Inna nazwa: uruchom  parley --as <nazwa> {cmd}\r\n\
+             [parley] Napisz agentowi np. „wyślij do <nazwa>: …” albo „pokaż listę agentów”."
+        )
+    } else {
+        format!(
+            "[parley] This agent runs under parley and can talk to other agents in this directory.\r\n\
+             [parley] Its name is: {id}\r\n\
+             [parley] Different name: start it with  parley --as <name> {cmd}\r\n\
+             [parley] Ask the agent e.g. \"send to <name>: ...\" or \"list agents\"."
+        )
+    }
+}
+
+pub fn incoming_text(from: &str, text: &str) -> String {
+    format!(
+        "[parley message from {from}]: {text}  \
+         ({from} cannot see your chat output; to reply to {from}, run the shell command: parley send {from} \"<your reply>\")"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn banner_names_peer_and_rename_command_in_user_language() {
+        let cmd = vec!["codex".to_string(), "resume".to_string()];
+        let pl = banner("codex-2", &cmd, "pl_PL.UTF-8");
+        assert!(pl.contains("Nazywa się: codex-2"));
+        assert!(pl.contains("parley --as <nazwa> codex resume"));
+        let en = banner("codex-2", &cmd, "en_US.UTF-8");
+        assert!(en.contains("Its name is: codex-2"));
+        assert!(en.contains("parley --as <name> codex resume"));
+        assert_eq!(banner("a", &cmd, ""), banner("a", &cmd, "de_DE"));
+    }
+
+    #[test]
+    fn incoming_text_uses_parley_send() {
+        let t = incoming_text("codex", "hi");
+        assert!(t.starts_with("[parley message from codex]: hi"));
+        assert!(t.contains("cannot see your chat output"));
+        assert!(t.contains("parley send codex"));
+    }
+
+    #[test]
+    fn path_with_self_dir_prepends_only_when_missing() {
+        let exe = Path::new("/opt/parley/bin/parley");
+        let p = path_with_self_dir(exe, Some(std::ffi::OsStr::new("/usr/bin:/bin"))).unwrap();
+        assert!(p.starts_with("/opt/parley/bin:"));
+        assert!(path_with_self_dir(exe, Some(std::ffi::OsStr::new("/opt/parley/bin:/usr/bin"))).is_none());
+    }
+}

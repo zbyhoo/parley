@@ -1,19 +1,20 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+//! Append-only dziennik wiadomości w formacie JSONL (tryb 0600 na Unixach).
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
-    /// Wiadomość użytkownika doręczona do agenta.
     Message,
-    /// Zdarzenie sesji: crash, restart, błąd doręczenia itp.
     Event,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub ts: String,
     pub from: String,
@@ -22,115 +23,88 @@ pub struct Entry {
     pub text: String,
 }
 
+/// Bieżący znacznik czasu UTC w formacie RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
 pub fn now_ts() -> String {
-    chrono::Local::now().to_rfc3339()
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as libc::time_t)
+        .unwrap_or(0);
+    #[cfg(unix)]
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if !libc::gmtime_r(&secs, &mut tm).is_null() {
+            return format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+                tm.tm_year + 1900,
+                tm.tm_mon + 1,
+                tm.tm_mday,
+                tm.tm_hour,
+                tm.tm_min,
+                tm.tm_sec
+            );
+        }
+    }
+    format!("{secs}")
 }
 
-pub struct Timeline {
-    file: File,
-    pub entries: Vec<Entry>,
-}
-
-impl Timeline {
-    /// Otwiera (tworząc katalogi) plik JSONL w trybie append; wczytuje istniejące wpisy.
-    /// Na unixach wymusza 0600 — timeline zawiera treść wiadomości użytkownika.
-    pub fn open(path: &Path) -> io::Result<Self> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut opts = OpenOptions::new();
-        opts.create(true).append(true).read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600); // skuteczne tylko przy tworzeniu pliku
-        }
-        let file = opts.open(path)?;
-        #[cfg(unix)]
-        {
-            // egzekwuj 0600 także dla plików istniejących przed tą wersją
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        }
-        let mut entries = Vec::new();
-        // Osobny uchwyt do odczytu: `file` jest w trybie append (kursor na końcu),
-        // więc czytanie przez niego zwróciłoby pustkę.
-        for line in BufReader::new(File::open(path)?).lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<Entry>(&line) {
-                Ok(e) => entries.push(e),
-                Err(_) => continue, // uszkodzona linia nie blokuje sesji
-            }
-        }
-        Ok(Timeline { file, entries })
+/// Dopisuje pojedynczy wpis do `path` bez trzymania historii w pamięci.
+pub fn append(path: &Path, entry: &Entry) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
     }
-
-    pub fn append(&mut self, entry: Entry) -> io::Result<()> {
-        let line = serde_json::to_string(&entry)?;
-        writeln!(self.file, "{line}")?;
-        self.file.flush()?;
-        self.entries.push(entry);
-        Ok(())
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    let mut line = serde_json::to_string(entry)?;
+    line.push('\n');
+    file.write_all(line.as_bytes())?;
+    file.flush()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn entry(text: &str) -> Entry {
-        Entry {
+    #[test]
+    fn now_ts_is_iso8601_utc() {
+        let ts = now_ts();
+        assert_eq!(ts.len(), 20, "unexpected ts: {ts}");
+        assert!(ts.ends_with('Z'));
+        assert_eq!(&ts[4..5], "-");
+        assert_eq!(&ts[10..11], "T");
+    }
+
+    #[test]
+    fn append_writes_jsonl_with_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("timeline.jsonl");
+        let e = Entry {
             ts: now_ts(),
-            from: "user".into(),
-            to: "claude".into(),
+            from: "claude".into(),
+            to: "codex".into(),
             kind: Kind::Message,
-            text: text.into(),
-        }
-    }
+            text: "hello".into(),
+        };
+        append(&path, &e).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        let parsed: Entry = serde_json::from_str(raw.trim()).unwrap();
+        assert_eq!(parsed, e);
 
-    #[test]
-    fn append_and_reload() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s1/timeline.jsonl");
+        #[cfg(unix)]
         {
-            let mut tl = Timeline::open(&path).unwrap();
-            tl.append(entry("hello")).unwrap();
-            tl.append(entry("world")).unwrap();
-            assert_eq!(tl.entries.len(), 2);
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
         }
-        let tl = Timeline::open(&path).unwrap();
-        assert_eq!(tl.entries.len(), 2);
-        assert_eq!(tl.entries[1].text, "world");
-        assert_eq!(tl.entries[0].kind, Kind::Message);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn file_mode_is_0600() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("timeline.jsonl");
-        let _tl = Timeline::open(&path).unwrap();
-        let mode = fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
-
-    #[test]
-    fn corrupted_line_is_skipped() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("timeline.jsonl");
-        {
-            let mut tl = Timeline::open(&path).unwrap();
-            tl.append(entry("ok")).unwrap();
-        }
-        // dopisz śmieci (symulacja niepełnego zapisu po crashu)
-        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
-        writeln!(f, "{{\"ts\": \"niepełny json").unwrap();
-        let tl = Timeline::open(&path).unwrap();
-        assert_eq!(tl.entries.len(), 1);
-        assert_eq!(tl.entries[0].text, "ok");
     }
 }

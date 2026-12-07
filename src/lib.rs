@@ -1,12 +1,98 @@
-pub mod app;
-pub mod broker;
-pub mod config;
-pub mod headless;
-pub mod history;
+pub mod cli;
 pub mod hygiene;
-pub mod keys;
-pub mod pending;
-pub mod pty;
-pub mod router;
+pub mod mailbox;
+pub mod proxy;
+pub mod skill;
 pub mod timeline;
-pub mod ui;
+pub mod wrapper;
+
+use std::io::Read;
+
+use anyhow::{bail, Result};
+use cli::Invocation;
+
+pub fn dispatch(args: Vec<String>) -> Result<()> {
+    match cli::parse(&args).map_err(anyhow::Error::msg)? {
+        Invocation::Help => {
+            println!("{}", cli::HELP);
+            Ok(())
+        }
+        Invocation::Version => {
+            println!("parley {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Invocation::Peers => cmd_peers(),
+        Invocation::Send { to, message, from } => cmd_send(to, message, from),
+        Invocation::Rename { name } => cmd_rename(name),
+        Invocation::InstallSkill => cmd_install_skill(),
+        Invocation::Wrapper { as_id, command } => wrapper::run(as_id, command),
+    }
+}
+
+fn cmd_peers() -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let state_dir = mailbox::resolve_state_dir(&cwd);
+    let self_token = mailbox::self_token_from_env();
+    let peers = mailbox::list_peers(&state_dir)?;
+    if peers.is_empty() {
+        println!("no peers connected");
+        return Ok(());
+    }
+    for p in peers {
+        let you = if self_token.as_deref() == Some(p.token.as_str()) { " (you)" } else { "" };
+        println!("{} ({}){you}", p.name, p.binary);
+    }
+    Ok(())
+}
+
+fn cmd_send(to: String, message: Option<String>, from: Option<String>) -> Result<()> {
+    let text = match message {
+        Some(m) => m,
+        None => {
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf)?;
+            buf.trim_end_matches(&['\r', '\n'][..]).to_string()
+        }
+    };
+    if text.trim().is_empty() {
+        bail!("message is empty");
+    }
+    let cwd = std::env::current_dir()?;
+    let state_dir = mailbox::resolve_state_dir(&cwd);
+    let self_token = mailbox::self_token_from_env();
+    match mailbox::send(&state_dir, self_token.as_deref(), from.as_deref(), &to, &text)? {
+        mailbox::SendReport::Delivered(names) => {
+            println!("delivered to {}", names.join(", "));
+            Ok(())
+        }
+        mailbox::SendReport::NoPeers => {
+            println!("no peers to deliver to");
+            Ok(())
+        }
+        mailbox::SendReport::NoSuchPeer { to, present } => {
+            bail!("no such peer '{to}'; present: [{}]", present.join(", "))
+        }
+    }
+}
+
+fn cmd_rename(name: String) -> Result<()> {
+    let Some(token) = mailbox::self_token_from_env() else {
+        bail!("not running inside a parley agent session (PARLEY_SELF is not set)");
+    };
+    let cwd = std::env::current_dir()?;
+    let state_dir = mailbox::resolve_state_dir(&cwd);
+    let (old, new) = mailbox::rename(&state_dir, &token, name.trim())?;
+    println!("your peer name is now '{new}' (was '{old}')");
+    Ok(())
+}
+
+fn cmd_install_skill() -> Result<()> {
+    let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+        bail!("HOME is not set");
+    };
+    let paths = skill::install_in(std::path::Path::new(&home))?;
+    for p in paths {
+        println!("installed {}", p.display());
+    }
+    Ok(())
+}

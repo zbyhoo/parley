@@ -23,7 +23,8 @@ echo "==> cargo build --release --bin parley"
 cargo build --release --bin parley
 
 mkdir -p dist
-cp target/release/parley dist/parley
+cp target/release/parley dist/parley.tmp
+mv -f dist/parley.tmp dist/parley
 
 echo
 echo "Gotowe: $(pwd)/dist/parley"

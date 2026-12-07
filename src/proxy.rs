@@ -24,7 +24,7 @@ extern "C" fn handle_winch(_sig: libc::c_int) {
     }
 }
 
-/// Clone-able handle used by the poll thread to inject messages into the agent stdin.
+/// Clone-able handle used by the inbox thread to inject messages into the agent stdin.
 #[derive(Clone)]
 pub struct ProxyHandle {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
@@ -108,13 +108,9 @@ impl ProxyChild {
         if let Some(orig) = self.orig_termios.take() {
             restore_raw(&orig);
         }
-        // master Arc is dropped here; SIGWINCH thread holds its own Arc clone
-        // and will fail gracefully on lock once the process exits anyway.
         code
     }
 
-    /// Resize the PTY to match the current terminal size.
-    /// resize_to_current remains available for callers; SIGWINCH now drives resizing automatically.
     pub fn resize_to_current(&self) {
         let (rows, cols) = term_size();
         if let Ok(m) = self.master.lock() {
@@ -141,17 +137,12 @@ impl Proxy {
         let mut cmd = CommandBuilder::new(program);
         cmd.args(args);
         cmd.cwd(cwd);
-        // Per-proces zmienne środowiskowe (dziedziczy resztę env rodzica).
-        // Używane m.in. przez opencode: config MCP idzie przez OPENCODE_CONFIG_CONTENT, nie flagą.
         for (k, v) in env {
             cmd.env(k, v);
         }
         let child = pair.slave.spawn_command(cmd).map_err(|e| anyhow::anyhow!("spawn: {e}"))?;
         drop(pair.slave);
 
-        // Self-pipe + SIGWINCH handler: the handler writes one byte to the pipe
-        // (async-signal-safe), waking the resize thread immediately — no poll latency.
-        // (sigwait() does not reliably deliver SIGWINCH here on macOS, hence a handler.)
         #[cfg(unix)]
         let winch_read_fd: libc::c_int = unsafe {
             let mut fds = [0 as libc::c_int; 2];
@@ -166,7 +157,6 @@ impl Proxy {
             fds[0]
         };
 
-        // Wrap master in Arc<Mutex<...>> so the SIGWINCH thread can resize it.
         let master_arc: Arc<Mutex<Box<dyn MasterPty + Send>>> =
             Arc::new(Mutex::new(pair.master));
 
@@ -201,7 +191,6 @@ impl Proxy {
             }
         });
 
-        // Enter raw mode before starting stdin thread (returns None when not a tty).
         let orig_termios = enter_raw();
 
         // stdin → master
@@ -225,17 +214,13 @@ impl Proxy {
             });
         }
 
-        // SIGWINCH thread: blocks on the self-pipe read end; wakes the instant the
-        // handler writes, then resizes the PTY to the new terminal size. Runs forever;
-        // torn down on process exit.
+        // SIGWINCH resize thread
         #[cfg(unix)]
         {
             let master_arc = Arc::clone(&master_arc);
             std::thread::spawn(move || {
                 let mut buf = [0u8; 64];
                 loop {
-                    // SA_RESTART means read() resumes across signals; a non-positive
-                    // return is EOF/error, so we stop.
                     let n = unsafe {
                         libc::read(
                             winch_read_fd,
@@ -264,8 +249,6 @@ impl Proxy {
         Ok((handle, child_part))
     }
 }
-
-// ── helpers ──────────────────────────────────────────────────────────────────
 
 fn term_size() -> (u16, u16) {
     #[cfg(unix)]
@@ -317,7 +300,6 @@ mod tests {
 
     #[test]
     fn peer_text_cannot_smuggle_escape_sequences() {
-        // ESC zamknąłby ramkę wklejenia i pozwolił peerowi „nacisnąć" klawisze.
         let out = paste_bytes("x\x1b[201~\ry", true);
         assert_eq!(out, b"\x1b[200~x[201~y\x1b[201~".to_vec());
     }
