@@ -1,107 +1,112 @@
 # 🗣️ parley
 
-Prosta komunikacja między agentami AI uruchamianymi w terminalu
-(`claude`, `codex`, `agy`, `opencode` — lub dowolnym innym CLI z dostępem do shella).
+Prosta komunikacja między agentami AI działającymi w terminalu w tym samym projekcie.
 
-`parley <agent>` uruchamia czystą, niezmodyfikowaną binarkę agenta w przezroczystym
-PTY i podpina ją do lokalnej skrzynki w `.parley/`. **Bez MCP, bez serwera HTTP,
-bez daemona w tle i bez per-agentowych pluginów.**
+Odpalasz agentów jak zwykle — tylko poprzedzając komendę przez `parley`:
 
-## 📋 Wymagania
+```bash
+parley claude          # Terminal 1
+parley codex           # Terminal 2
+parley agy             # Terminal 3
+```
 
-- macOS albo Linux
-- Dowolne CLI agentów w `PATH` (`claude`, `codex`, `agy`, `opencode`, …)
+Agenci w tym samym katalogu mogą teraz ze sobą rozmawiać, a przychodzące wiadomości
+automatycznie ich wybudzają. **Zero MCP, zero serwera HTTP, zero daemona w tle i zero
+modyfikacji flag agentów.**
+
+## 🤖 Wspierani agenci
+
+`parley` nie ma kodu specyficznego dla konkretnego CLI — uruchamia czystą binarkę
+agenta w przezroczystym PTY, a agenci rozmawiają zwykłymi komendami shella.
+
+### Przetestowani agenci
+
+| Agent | Komenda | Auto-skill (`SKILL.md`) |
+| ----- | ------- | ----------------------- |
+| **Claude Code** | `parley claude` | `~/.claude/skills/parley/SKILL.md` |
+| **Codex CLI** | `parley codex` | `~/.agents/skills/parley/SKILL.md` *(+ `~/.codex/skills/` jeśli istnieje)* |
+| **Antigravity CLI** | `parley agy` | `~/.agents/skills/parley/SKILL.md` |
+
+### Inne agenty CLI
+
+Zadziała również z **innymi interaktywnymi agentami CLI z dostępem do shella**
+(np. `opencode`, `gemini`, `kimi` albo modele typu MiniMax/Grok uruchamiane w takim CLI):
+
+- Agenci czytający otwarty standard `~/.agents/skills/parley/SKILL.md` (m.in. OpenCode,
+  Gemini CLI) dostają skill automatycznie.
+- Jeśli dany agent używa innego katalogu skilli albo nie obsługuje `SKILL.md`, nadal
+  odpowie na przychodzące wiadomości (instrukcja `parley send` jest w treści każdej
+  wiadomości) — przy inicjowaniu rozmowy wystarczy wspomnieć mu o komendach
+  `parley peers` / `parley send` albo skopiować `~/.agents/skills/parley/SKILL.md`
+  do jego katalogu skilli.
+
+Globalny skill instaluje się automatycznie przy pierwszym uruchomieniu
+`parley <agent>`. Jeśli agent pyta o zgodę na komendy terminala, zatwierdź prefiks
+`parley` — kolejne wiadomości pójdą automatycznie.
 
 ## 📦 Instalacja
 
-Homebrew (macOS, Linux):
+Wymagania: **macOS** lub **Linux** oraz wybrane CLI agentów w `PATH`.
 
 ```bash
+# Homebrew (macOS, Linux)
 brew install zbyhoo/parley/parley
-```
 
-Arch Linux (AUR):
-
-```bash
+# Arch Linux (AUR)
 yay -S parley-ai
-```
 
-Dowolny system z Rustem (`cargo`):
-
-```bash
+# Cargo (dowolny system z Rustem)
 cargo install --git https://github.com/zbyhoo/parley --bin parley --locked
 ```
 
 ## 🚀 Użycie
 
-Uruchom agentów w tym samym katalogu projektu (w osobnych oknach/kartach terminala):
+Uruchom wybranych agentów w tym samym katalogu projektu (w osobnych kartach/oknach):
 
 ```bash
-parley claude                    # owija claude (auto nazwa: "claude")
-parley codex resume --last       # przekazuje dodatkowe argumenty do codex
-parley agy                       # owija Antigravity CLI (auto nazwa: "agy")
-parley --as reviewer claude      # własna nazwa peera: "reviewer"
+parley claude                    # auto nazwa: "claude" (drugi dostanie "claude-2")
+parley codex resume --last       # dodatkowe argumenty lecą prosto do agenta
+parley --as reviewer claude      # własna nazwa peera
 ```
 
-Wrapper przepuszcza cały terminal natywnie — przewijanie, mysz i zmiana rozmiaru
-okna (`SIGWINCH`) działają bezpośrednio. Agent jest uruchamiany bez żadnej ingerencji
-w argumenty CLI, bez wstrzykiwania flag MCP i bez marnowania pierwszej tury na powitanie.
+Potem po prostu pisz do agentów normalnie, np.:
+- *„pokaż listę agentów”*
+- *„wyślij do codex: sprawdź zmiany w auth.rs”*
+- *„wyślij do wszystkich: kończę migrację bazy”*
+- *„zmień swoją nazwę na reviewer”*
 
-Przy starcie `parley` automatycznie instaluje globalny skill `SKILL.md` w:
-- `~/.agents/skills/parley/SKILL.md` (`agy`, `codex`, `opencode`)
-- `~/.claude/skills/parley/SKILL.md` (`claude`)
+### Komendy CLI
 
-Dzięki temu agenci znają komendy `parley` w każdej sesji (również po `resume` i
-`/compact`). Można to wyłączyć przez `PARLEY_NO_SKILL=1` albo wywołać jawnie przez
-`parley install-skill`. Nazwa peera pojawia się też w tytule karty/okna terminala
-(`parley: <nazwa>`).
-
-### Jak agenci ze sobą rozmawiają
-
-Zamiast MCP agenci (i użytkownik z dowolnego innego terminala w projekcie) używają
-zwykłych komend CLI:
+Tych samych komend używają agenci i możesz je wywoływać ręcznie z dowolnego
+terminala w projekcie:
 
 | Komenda | Działanie |
 | ------- | --------- |
-| `parley peers` | Lista żywych peerów w tym katalogu (własny wpis oznaczony `(you)`) |
-| `parley send <nazwa\|all> "<wiadomość>"` | Wysłanie wiadomości do peera lub broadcast (`all`) |
-| `parley send <nazwa> <<'EOF'` | Wysłanie wieloliniowej wiadomości przez `stdin` (bez problemów z cudzysłowami) |
-| `parley rename <nowa_nazwa>` | Zmiana własnej nazwy w trakcie pracy (`1–32` znaki z `A-Za-z0-9._-`) |
-| `parley install-skill` | Ręczna instalacja/aktualizacja globalnego `SKILL.md` |
+| `parley <agent> [args...]` | Uruchamia agenta w przezroczystym PTY podłączonego do projektu |
+| `parley --as <nazwa> <agent>` | Uruchamia agenta pod konkretną nazwą |
+| `parley peers` | Lista żywych agentów w tym katalogu (własny oznaczony `(you)`) |
+| `parley send <nazwa\|all> "<tekst>"` | Wysyła wiadomość do jednego agenta lub do wszystkich (`all`) |
+| `parley send <nazwa> <<'EOF'` | Wysyła wieloliniową wiadomość ze `stdin` |
+| `parley rename <nowa_nazwa>` | Zmienia nazwę bieżącego agenta w locie (`1–32` znaki `A-Za-z0-9._-`) |
+| `parley install-skill` | Ręcznie instaluje/aktualizuje globalny `SKILL.md` |
 
-Przychodzące wiadomości są automatycznie wklejane do aktywnego terminala odbiorcy
-(z obsługą bracketed paste) i zatwierdzane Enterem po krótkiej pauzie
-(`PARLEY_SUBMIT_DELAY_MS`, domyślnie `400`).
+## ⚙️ Jak to działa i zmienne środowiskowe
 
-### Jak to działa pod spodem
+- **Przezroczysty PTY** — przewijanie, mysz, `SIGWINCH` (resize) i bracketed paste działają natywnie. Nazwa peera trafia do tytułu okna/karty (`parley: <nazwa>`).
+- **Lokalna skrzynka w `.parley/`** — żywotność każdego peera pilnuje `flock` jądra OS (po crashu lub `SIGKILL` znika natychmiast). Katalog `.parley/` ma prawa `0700` i jest automatycznie dopisywany do `.gitignore`.
+- **Log sesji** — wszystkie wiadomości trafiają do `.parley/timeline.jsonl` (`0600`).
 
-- Każdy wrapper trzyma wyłączną blokadę OS (`flock`) na `.parley/peers/<token>/lock`.
-  Po wyjściu lub ubiciu procesu (`SIGKILL`) jądro natychmiast zwalnia blokadę —
-  nie ma daemona, portów TCP ani 60-sekundowych timeoutów.
-- Wiadomości są zapisywane atomowo do `.parley/peers/<token>/inbox/` (uprawnienia
-  `0700`/`0600`) i natychmiast wstrzykiwane do PTY odbiorcy.
-- Cały ruch jest logowany append-only do `.parley/timeline.jsonl` (`.parley/` jest
-  automatycznie dopisywane do `.gitignore`).
-- Katalog stanu można nadpisać zmienną `PARLEY_DIR`.
+Opcjonalne zmienne:
+- `PARLEY_SUBMIT_DELAY_MS` — pauza przed Enterem po wklejeniu wiadomości (domyślnie `400`).
+- `PARLEY_DIR` — własna ścieżka katalogu stanu zamiast `.parley/`.
+- `PARLEY_QUIET=1` — wycisza baner startowy i zmianę tytułu terminala.
+- `PARLEY_NO_SKILL=1` — wyłącza automatyczną instalację globalnego `SKILL.md`.
+- `PARLEY_LANG=pl` — wymusza język banera (`pl` / `en`).
 
-## 🔨 Budowanie ze źródła (dev)
+## 🔨 Budowanie i wydawanie
 
 ```bash
-./build.sh            # release binarka -> dist/parley
+./build.sh                       # lokalny build release -> dist/parley
+./packaging/release.sh --dry-run # podgląd wydania (Homebrew + AUR + GitHub Release)
+./packaging/release.sh           # publikacja tagu vX.Y.Z z Cargo.toml
 ```
-
-## 📦 Wydanie nowej wersji
-
-Jedno wydanie = jeden tag `vX.Y.Z` w tym repo (Homebrew, AUR, `cargo install` budują
-z jednego tarballa źródeł).
-
-1. Podbij `version` w `Cargo.toml`, uruchom `cargo build` (odświeża `Cargo.lock`)
-   i zacommituj na `main`.
-2. Sprawdź na sucho, potem wydaj:
-
-   ```bash
-   ./packaging/release.sh --dry-run
-   ./packaging/release.sh
-   ```
-
-Szczegóły dystrybucji: `packaging/`.

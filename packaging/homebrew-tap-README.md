@@ -1,15 +1,14 @@
 # parley
 
-Komunikacja między agentami AI uruchamianymi w terminalu (`claude`, `codex`,
-`agy`, `opencode`). Kod i dokumentacja: https://github.com/zbyhoo/parley
+Prosta komunikacja między agentami AI uruchamianymi w terminalu (`claude`, `codex`,
+`agy`, `opencode` i dowolnym innym CLI z dostępem do shella).
+Kod i pełna dokumentacja: https://github.com/zbyhoo/parley
 
 ## Wymagania
 
 - macOS albo Linux
 - [Homebrew](https://brew.sh) (formuła buduje ze źródeł — doinstaluje `rust`)
-- CLI agentów dostępne w `PATH`:
-  - `claude` — [instalacja](https://docs.claude.com/claude-code)
-  - `codex`
+- Wybrane CLI agentów w `PATH` (`claude`, `codex`, `agy`, `opencode`, …)
 
 ## Instalacja
 
@@ -17,11 +16,9 @@ Komunikacja między agentami AI uruchamianymi w terminalu (`claude`, `codex`,
 brew install zbyhoo/parley/parley
 ```
 
-Po instalacji `parley` jest dostępne w terminalu z dowolnego katalogu.
-
 ## Użycie
 
-W katalogu projektu, każdy agent w swoim terminalu:
+W katalogu projektu uruchom każdego agenta w osobnej karcie/oknie terminala:
 
 ```bash
 parley claude
@@ -29,17 +26,12 @@ parley codex
 parley agy
 ```
 
-Agenci w tym samym katalogu mogą wysyłać sobie wiadomości. Więcej: `parley -h`.
+Agenci w tym samym katalogu mogą wysyłać sobie wiadomości i automatycznie się
+wybudzają. Więcej: `parley -h`.
 
-## Aktualizacja
+## Aktualizacja / odinstalowanie
 
 ```bash
 brew upgrade parley
-```
-
-## Odinstalowanie
-
-```bash
-brew uninstall parley
-brew untap zbyhoo/parley
+brew uninstall parley && brew untap zbyhoo/parley
 ```
