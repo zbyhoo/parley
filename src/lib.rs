@@ -1,4 +1,6 @@
 pub mod cli;
+#[cfg(unix)]
+pub mod herdr;
 pub mod hygiene;
 pub mod mailbox;
 pub mod proxy;

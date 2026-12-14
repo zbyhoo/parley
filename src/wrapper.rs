@@ -27,6 +27,7 @@ fn herdr_agent_hint(command: &[String]) -> Option<String> {
 /// W panelu herdr agent działa w wewnętrznym PTY, więc herdr widzi tylko proces
 /// `parley` i nie pokazuje agenta. Herdr czyta podpowiedź ze środowiska startowego
 /// procesu, dlatego uruchamiamy samych siebie ponownie z `HERDR_AGENT=<agent>`.
+/// (Komendę wznowienia po restarcie herdr zgłasza osobno moduł `herdr`.)
 /// Jeśli `exec` się nie uda, po prostu działamy dalej bez podpowiedzi.
 #[cfg(unix)]
 fn reexec_with_herdr_hint(command: &[String]) {
@@ -91,10 +92,24 @@ pub fn run(as_id: Option<String>, command: Vec<String>) -> Result<()> {
         std::thread::spawn(move || inbox_loop(&peer_dir, &handle, &stop))
     };
 
+    #[cfg(unix)]
+    let herdr_reporter = {
+        let peer_dir = lease.peer_dir().to_path_buf();
+        crate::herdr::spawn_resume_reporter(
+            &binary,
+            move || mailbox::current_name(&peer_dir),
+            Arc::clone(&stop),
+        )
+    };
+
     let code = proxy_child.wait();
 
     stop.store(true, Ordering::SeqCst);
     let _ = watcher.join();
+    #[cfg(unix)]
+    if let Some(reporter) = herdr_reporter {
+        let _ = reporter.join();
+    }
     lease.deregister();
     std::process::exit(code);
 }

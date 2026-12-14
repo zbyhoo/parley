@@ -93,6 +93,11 @@ impl Drop for PeerLease {
     }
 }
 
+/// Aktualna nazwa peera z katalogu `peer_dir` (zmienia się po `parley rename`).
+pub fn current_name(peer_dir: &Path) -> Option<String> {
+    read_meta(peer_dir).ok().map(|m| m.name)
+}
+
 pub fn self_token_from_env() -> Option<String> {
     std::env::var(ENV_SELF).ok().filter(|s| !s.is_empty())
 }

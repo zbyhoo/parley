@@ -16,8 +16,9 @@ modyfikacji flag agentów.**
 
 ## 🤖 Wspierani agenci
 
-`parley` nie ma kodu specyficznego dla konkretnego CLI — uruchamia czystą binarkę
-agenta w przezroczystym PTY, a agenci rozmawiają zwykłymi komendami shella.
+`parley` uruchamia czystą binarkę agenta w przezroczystym PTY, a agenci rozmawiają
+zwykłymi komendami shella. Jedyny kod zależny od konkretnego CLI to tabela komend
+wznowienia sesji dla integracji z herdr (`src/herdr.rs`).
 
 ### Przetestowani agenci
 
@@ -94,7 +95,7 @@ terminala w projekcie:
 
 - **Przezroczysty PTY** — przewijanie, mysz, `SIGWINCH` (resize) i bracketed paste działają natywnie. Nazwa peera trafia do tytułu okna/karty (`parley: <nazwa>`).
 - **Lokalna skrzynka w `.parley/`** — żywotność każdego peera pilnuje `flock` jądra OS (po crashu lub `SIGKILL` znika natychmiast). Katalog `.parley/` ma prawa `0700` i jest automatycznie dopisywany do `.gitignore`.
-- **Herdr** — w panelu [herdr](https://herdr.dev) `parley` sam ustawia sobie `HERDR_AGENT=<agent>`, więc agent jest widoczny na liście agentów i w workspace (własna wartość `HERDR_AGENT` ma pierwszeństwo).
+- **Herdr** — w panelu [herdr](https://herdr.dev) agent jest widoczny na liście agentów i w workspace (`parley` sam ustawia sobie `HERDR_AGENT=<agent>`; własna wartość ma pierwszeństwo). Po restarcie serwera herdr sesja wraca razem z `parley`: wrapper zgłasza herdr komendę wznowienia `parley --as <nazwa> <agent> …` i aktualizuje ją po zmianie sesji lub nazwy. Wymaga oficjalnej integracji herdr dla danego agenta; dodatkowe argumenty z pierwszego uruchomienia nie są przenoszone.
 - **Log sesji** — wszystkie wiadomości trafiają do `.parley/timeline.jsonl` (`0600`).
 
 Opcjonalne zmienne:
