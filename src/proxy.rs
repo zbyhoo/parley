@@ -137,6 +137,8 @@ impl Proxy {
         let mut cmd = CommandBuilder::new(program);
         cmd.args(args);
         cmd.cwd(cwd);
+        // Podpowiedź dla herdr dotyczy tylko procesu wrappera, nie agenta i jego dzieci.
+        cmd.env_remove("HERDR_AGENT");
         for (k, v) in env {
             cmd.env(k, v);
         }

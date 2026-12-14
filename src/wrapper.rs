@@ -14,7 +14,41 @@ use crate::proxy::{Proxy, ProxyHandle};
 
 const INBOX_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Zmienna, którą herdr czyta ze środowiska procesu na pierwszym planie panelu,
+/// gdy wrapper zasłania prawdziwego agenta (https://herdr.dev — „sandbox wrappers").
+const ENV_HERDR_AGENT: &str = "HERDR_AGENT";
+
+/// Nazwa agenta dla herdr: nazwa binarki bez ścieżki (`/usr/bin/claude` → `claude`).
+fn herdr_agent_hint(command: &[String]) -> Option<String> {
+    let name = Path::new(command.first()?).file_name()?.to_str()?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// W panelu herdr agent działa w wewnętrznym PTY, więc herdr widzi tylko proces
+/// `parley` i nie pokazuje agenta. Herdr czyta podpowiedź ze środowiska startowego
+/// procesu, dlatego uruchamiamy samych siebie ponownie z `HERDR_AGENT=<agent>`.
+/// Jeśli `exec` się nie uda, po prostu działamy dalej bez podpowiedzi.
+#[cfg(unix)]
+fn reexec_with_herdr_hint(command: &[String]) {
+    use std::os::unix::process::CommandExt;
+    if std::env::var_os("HERDR_ENV").is_none() || std::env::var_os(ENV_HERDR_AGENT).is_some() {
+        return;
+    }
+    let (Some(agent), Ok(exe)) = (herdr_agent_hint(command), std::env::current_exe()) else {
+        return;
+    };
+    let mut args = std::env::args_os();
+    let arg0 = args.next().unwrap_or_else(|| "parley".into());
+    let _ = std::process::Command::new(exe)
+        .arg0(arg0)
+        .args(args)
+        .env(ENV_HERDR_AGENT, agent)
+        .exec();
+}
+
 pub fn run(as_id: Option<String>, command: Vec<String>) -> Result<()> {
+    #[cfg(unix)]
+    reexec_with_herdr_hint(&command);
     let cwd = std::env::current_dir()?;
     let state_dir = mailbox::wrapper_state_dir(&cwd);
     if let Err(e) = crate::hygiene::ensure_gitignore(&cwd) {
@@ -155,6 +189,14 @@ mod tests {
         assert!(en.contains("Its name is: codex-2"));
         assert!(en.contains("parley --as <name> codex resume"));
         assert_eq!(banner("a", &cmd, ""), banner("a", &cmd, "de_DE"));
+    }
+
+    #[test]
+    fn herdr_hint_is_the_agent_binary_name() {
+        let hint = |c: &str| herdr_agent_hint(&[c.to_string(), "resume".to_string()]);
+        assert_eq!(hint("claude").as_deref(), Some("claude"));
+        assert_eq!(hint("/usr/local/bin/codex").as_deref(), Some("codex"));
+        assert_eq!(herdr_agent_hint(&[]), None);
     }
 
     #[test]

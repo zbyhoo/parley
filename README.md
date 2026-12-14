@@ -94,6 +94,7 @@ terminala w projekcie:
 
 - **Przezroczysty PTY** — przewijanie, mysz, `SIGWINCH` (resize) i bracketed paste działają natywnie. Nazwa peera trafia do tytułu okna/karty (`parley: <nazwa>`).
 - **Lokalna skrzynka w `.parley/`** — żywotność każdego peera pilnuje `flock` jądra OS (po crashu lub `SIGKILL` znika natychmiast). Katalog `.parley/` ma prawa `0700` i jest automatycznie dopisywany do `.gitignore`.
+- **Herdr** — w panelu [herdr](https://herdr.dev) `parley` sam ustawia sobie `HERDR_AGENT=<agent>`, więc agent jest widoczny na liście agentów i w workspace (własna wartość `HERDR_AGENT` ma pierwszeństwo).
 - **Log sesji** — wszystkie wiadomości trafiają do `.parley/timeline.jsonl` (`0600`).
 
 Opcjonalne zmienne:
