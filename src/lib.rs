@@ -1,8 +1,12 @@
+mod claude;
+mod codex;
 pub mod cli;
 #[cfg(unix)]
 pub mod herdr;
 pub mod hygiene;
 pub mod mailbox;
+mod opencode;
+mod pi;
 pub mod proxy;
 pub mod skill;
 pub mod timeline;
@@ -14,6 +18,12 @@ use anyhow::{bail, Result};
 use cli::Invocation;
 
 pub fn dispatch(args: Vec<String>) -> Result<()> {
+    if args == ["__claude"] {
+        return claude::hook();
+    }
+    if args == ["__pi"] {
+        return pi::next();
+    }
     match cli::parse(&args).map_err(anyhow::Error::msg)? {
         Invocation::Help => {
             println!("{}", cli::HELP);
@@ -64,7 +74,7 @@ fn cmd_send(to: String, message: Option<String>, from: Option<String>) -> Result
     let self_token = mailbox::self_token_from_env();
     match mailbox::send(&state_dir, self_token.as_deref(), from.as_deref(), &to, &text)? {
         mailbox::SendReport::Delivered(names) => {
-            println!("delivered to {}", names.join(", "));
+            println!("queued for {}", names.join(", "));
             Ok(())
         }
         mailbox::SendReport::NoPeers => {

@@ -1,45 +1,55 @@
 # 🗣️ parley
 
-Prosta komunikacja między agentami AI działającymi w terminalu w tym samym projekcie.
-
-Odpalasz agentów jak zwykle — tylko poprzedzając komendę przez `parley`:
+Parley łączy interaktywne sesje **Codex CLI**, **Claude Code**, **Pi** i **OpenCode** w jednym projekcie.
+Uruchom je w osobnych terminalach w tym samym katalogu.
 
 ```bash
 parley claude          # Terminal 1
 parley codex           # Terminal 2
-parley agy             # Terminal 3
+parley pi              # Terminal 3
+parley opencode        # Terminal 4
 ```
 
-Agenci w tym samym katalogu mogą teraz ze sobą rozmawiać, a przychodzące wiadomości
-automatycznie ich wybudzają. **Zero MCP, zero serwera HTTP, zero daemona w tle i zero
-modyfikacji flag agentów.**
+Agenci mogą wymieniać wiadomości również wtedy, gdy piszesz. Parley przekazuje
+je poza polem edycji. Tylko Ty wpisujesz tekst i naciskasz Enter.
 
-## 🤖 Wspierani agenci
+## 🤖 Obsługiwani agenci
 
-`parley` uruchamia czystą binarkę agenta w przezroczystym PTY, a agenci rozmawiają
-zwykłymi komendami shella. Jedyny kod zależny od konkretnego CLI to tabela komend
-wznowienia sesji dla integracji z herdr (`src/herdr.rs`).
+| Agent | Sprawdzona wersja | Jak odbiera wiadomości |
+| ----- | ----------------- | ---------------------- |
+| Codex CLI | `0.179.0` | Natywna kolejka `thread/queue/add` w lokalnym `app-server` |
+| Claude Code | `2.1.337` | Hooki `SessionStart` i `FileChanged` z `asyncRewake` |
+| Pi | `1.10.0` | Rozszerzenie sesji i kolejka `sendUserMessage` (`followUp`) |
+| OpenCode | `2.6.4` | Skrzynka sesji: `session.synthetic` z `delivery: queue` |
 
-### Przetestowani agenci
+- **Codex** — Parley uruchamia osobny `codex app-server` na czas sesji.
+  Łączy z nim interfejs przez prywatne gniazdo Unix i rozpoznaje rozmowę
+  po odpowiedzi na jej otwarcie, wznowienie lub utworzenie odgałęzienia.
+  Flagi `--remote`, `--no-daemon` i `--cloud` są niedostępne w tym trybie.
+- **Claude Code** — Parley dodaje hooki przez tymczasowe `--settings`.
+  Jeśli podasz własny plik lub JSON, Parley dołączy hooki do kopii ustawień.
+  Claude może wyświetlić dostarczenie jako `Stop hook feedback`. Hooki muszą być
+  włączone. Tryb `--bare` je wyłącza.
+- **Pi** — Parley dodaje własne rozszerzenie przez `--extension` na czas sesji.
+  Rozszerzenie przekazuje wiadomość do Pi: bezczynny agent zaczyna turę,
+  a zajęty dostaje ją po zakończeniu bieżącej pracy. Działa z dowolnym modelem
+  skonfigurowanym w Pi, także lokalnym. Podkomendy Pi (`pi list`, `pi auth` i
+  podobne) uruchamiają się bez rozszerzenia.
+- **OpenCode** — Parley tworzy sesję i otwiera na niej interfejs (`--session`),
+  a wiadomości dodaje do jej skrzynki komendą `opencode api`. Z `--continue`
+  wybiera ostatnią sesję projektu, a własne `--session` zostawia bez zmian.
+  Wiadomości trafiają do tej sesji także po przełączeniu rozmowy w interfejsie.
+  Flaga `--standalone` jest niedostępna, bo Parley nie sięgnie do prywatnego
+  serwera. Podkomendy (`opencode run`, `opencode auth` i podobne) działają bez
+  odbioru wiadomości.
+- **Kolejka** — wynik `queued for` potwierdza zapis w skrzynce odbiorcy.
+  Codex potwierdza dodanie do kolejki, w Claude Code wiadomość odbiera
+  hook, w Pi rozszerzenie, a OpenCode potwierdza zapis w skrzynce sesji. Jeśli integracja jest niedostępna, Parley nie wkleja wiadomości
+  do terminala. Skrzynka istnieje przez czas życia sesji. Po zamknięciu
+  pozostaje dziennik `.parley/timeline.jsonl`.
 
-| Agent | Komenda | Auto-skill (`SKILL.md`) |
-| ----- | ------- | ----------------------- |
-| **Claude Code** | `parley claude` | `~/.claude/skills/parley/SKILL.md` |
-| **Codex CLI** | `parley codex` | `~/.agents/skills/parley/SKILL.md` *(+ `~/.codex/skills/` jeśli istnieje)* |
-| **Antigravity CLI** | `parley agy` | `~/.agents/skills/parley/SKILL.md` |
-
-### Inne agenty CLI
-
-Zadziała również z **innymi interaktywnymi agentami CLI z dostępem do shella**
-(np. `opencode`, `gemini`, `kimi` albo modele typu MiniMax/Grok uruchamiane w takim CLI):
-
-- Agenci czytający otwarty standard `~/.agents/skills/parley/SKILL.md` (m.in. OpenCode,
-  Gemini CLI) dostają skill automatycznie.
-- Jeśli dany agent używa innego katalogu skilli albo nie obsługuje `SKILL.md`, nadal
-  odpowie na przychodzące wiadomości (instrukcja `parley send` jest w treści każdej
-  wiadomości) — przy inicjowaniu rozmowy wystarczy wspomnieć mu o komendach
-  `parley peers` / `parley send` albo skopiować `~/.agents/skills/parley/SKILL.md`
-  do jego katalogu skilli.
+Po aktualizacji uruchom ponownie wszystkie sesje Parley. Wcześniejsze wersje
+mogą nadal wklejać wiadomości i automatycznie je wysyłać.
 
 Globalny skill instaluje się automatycznie przy pierwszym uruchomieniu
 `parley <agent>`. Jeśli agent pyta o zgodę na komendy terminala, zatwierdź prefiks
@@ -66,7 +76,7 @@ Uruchom wybranych agentów w tym samym katalogu projektu (w osobnych kartach/okn
 
 ```bash
 parley claude                    # auto nazwa: "claude" (drugi dostanie "claude-2")
-parley codex resume --last       # dodatkowe argumenty lecą prosto do agenta
+parley codex resume --last       # wznawia ostatnią rozmowę
 parley --as reviewer claude      # własna nazwa peera
 ```
 
@@ -83,7 +93,7 @@ terminala w projekcie:
 
 | Komenda | Działanie |
 | ------- | --------- |
-| `parley <agent> [args...]` | Uruchamia agenta w przezroczystym PTY podłączonego do projektu |
+| `parley <agent> [args...]` | Uruchamia `codex`, `claude`, `pi` lub `opencode` w terminalu projektu |
 | `parley --as <nazwa> <agent>` | Uruchamia agenta pod konkretną nazwą |
 | `parley peers` | Lista żywych agentów w tym katalogu (własny oznaczony `(you)`) |
 | `parley send <nazwa\|all> "<tekst>"` | Wysyła wiadomość do jednego agenta lub do wszystkich (`all`) |
@@ -99,7 +109,6 @@ terminala w projekcie:
 - **Log sesji** — wszystkie wiadomości trafiają do `.parley/timeline.jsonl` (`0600`).
 
 Opcjonalne zmienne:
-- `PARLEY_SUBMIT_DELAY_MS` — pauza przed Enterem po wklejeniu wiadomości (domyślnie `400`).
 - `PARLEY_DIR` — własna ścieżka katalogu stanu zamiast `.parley/`.
 - `PARLEY_QUIET=1` — wycisza baner startowy i zmianę tytułu terminala.
 - `PARLEY_NO_SKILL=1` — wyłącza automatyczną instalację globalnego `SKILL.md`.

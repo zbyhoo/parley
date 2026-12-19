@@ -1,14 +1,13 @@
 # parley
 
-Prosta komunikacja między agentami AI uruchamianymi w terminalu (`claude`, `codex`,
-`agy`, `opencode` i dowolnym innym CLI z dostępem do shella).
+Parley łączy sesje Codex CLI, Claude Code, Pi i OpenCode bez wpisywania wiadomości w pole edycji użytkownika.
 Kod i pełna dokumentacja: https://github.com/zbyhoo/parley
 
 ## Wymagania
 
 - macOS albo Linux
 - [Homebrew](https://brew.sh) (formuła buduje ze źródeł — doinstaluje `rust`)
-- Wybrane CLI agentów w `PATH` (`claude`, `codex`, `agy`, `opencode`, …)
+- Wybrane CLI agentów w `PATH` (`claude`, `codex`, `pi`, `opencode`)
 
 ## Instalacja
 
@@ -23,7 +22,6 @@ W katalogu projektu uruchom każdego agenta w osobnej karcie/oknie terminala:
 ```bash
 parley claude
 parley codex
-parley agy
 ```
 
 Agenci w tym samym katalogu mogą wysyłać sobie wiadomości i automatycznie się

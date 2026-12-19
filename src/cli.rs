@@ -19,10 +19,10 @@ pub enum Invocation {
 }
 
 pub const HELP: &str = "\
-parley — peer messaging between AI agent CLIs started from your terminal
+parley — peer messaging between Codex CLI, Claude Code, Pi and OpenCode
 
 USAGE:
-    parley <agent> [args...]        Run an agent CLI connected to its peers
+    parley <agent> [args...]        Run codex, claude, pi or opencode with its peers
     parley --as <id> <agent>...     Connect with an explicit peer name
     parley peers                    List currently connected peers
     parley send <to|all> <msg...>   Send a message (omit <msg> or pass '-' to read stdin)
@@ -34,10 +34,10 @@ USAGE:
 EXAMPLES:
     parley claude                   Wrap claude (auto peer name: \"claude\")
     parley codex resume --last      Wrap codex with extra args
-    parley --as reviewer agy        Wrap agy with custom peer name \"reviewer\"
+    parley --as reviewer claude     Wrap claude with custom peer name \"reviewer\"
     parley send codex \"check tests\" Send a message from an agent or another shell
 
-Use '--' to stop parley flag parsing, e.g.  parley -- send --flag";
+Use '--' to stop parley flag parsing, e.g.  parley -- codex --help";
 
 pub fn parse(args: &[String]) -> Result<Invocation, String> {
     if args.is_empty() {

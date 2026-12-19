@@ -24,12 +24,9 @@ const SOCKET_TIMEOUT: Duration = Duration::from_millis(500);
 /// (herdr wznowi go wtedy po swojemu).
 pub fn resume_args(agent: &str, id: &str) -> Option<Vec<String>> {
     let args: &[&str] = match agent {
-        "claude" | "cursor-agent" | "grok" | "devin" | "droid" | "qodercli" | "qwen" | "hermes" => {
-            &["--resume", id]
-        }
+        "claude" => &["--resume", id],
         "codex" => &["resume", id],
-        "agy" => &["--conversation", id],
-        "opencode" | "kimi" | "kilo" | "pi" => &["--session", id],
+        "pi" | "opencode" => &["--session", id],
         _ => return None,
     };
     Some(args.iter().map(|s| s.to_string()).collect())
@@ -139,7 +136,8 @@ mod tests {
         let argv = |agent| resume_argv("reviewer", agent, "abc-1").map(|v| v.join(" "));
         assert_eq!(argv("claude").as_deref(), Some("parley --as reviewer claude --resume abc-1"));
         assert_eq!(argv("codex").as_deref(), Some("parley --as reviewer codex resume abc-1"));
-        assert_eq!(argv("agy").as_deref(), Some("parley --as reviewer agy --conversation abc-1"));
+        assert_eq!(argv("pi").as_deref(), Some("parley --as reviewer pi --session abc-1"));
+        assert_eq!(argv("agy"), None);
         assert_eq!(argv("sh"), None);
     }
 

@@ -26,7 +26,7 @@ SRC_REPO="${PARLEY_SRC_REPO:-zbyhoo/parley}"
 TAP_REPO="${PARLEY_TAP_REPO:-zbyhoo/homebrew-parley}"
 AUR_PKG="${PARLEY_AUR_PKG:-parley-ai}"
 AUR_REMOTE="ssh://aur@aur.archlinux.org/${AUR_PKG}.git"
-DESC="Peer messaging between AI agent CLIs started from your terminal"
+DESC="Peer messaging between Codex CLI, Claude Code, Pi and OpenCode"
 
 DRY=0; DO_BREW=1; DO_AUR=1
 for arg in "$@"; do

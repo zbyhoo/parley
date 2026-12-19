@@ -102,6 +102,17 @@ pub fn self_token_from_env() -> Option<String> {
     std::env::var(ENV_SELF).ok().filter(|s| !s.is_empty())
 }
 
+/// Katalog peera wskazanego przez środowisko sesji (dla wewnętrznych komend integracji).
+pub(crate) fn self_peer_dir() -> Result<PathBuf> {
+    let token = self_token_from_env().context("missing Parley peer")?;
+    anyhow::ensure!(
+        token.starts_with("p-") && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
+        "invalid token"
+    );
+    let dir = std::env::var_os(ENV_DIR).context("missing Parley directory")?;
+    Ok(Path::new(&dir).join("peers").join(token))
+}
+
 /// Katalog stanu dla wrappera: `PARLEY_DIR` jeśli ustawione, inaczej `<canonical cwd>/.parley`.
 pub fn wrapper_state_dir(cwd: &Path) -> PathBuf {
     if let Ok(v) = std::env::var(ENV_DIR)
@@ -280,6 +291,7 @@ pub fn send(
         },
     };
 
+    validate_name(&from).map_err(anyhow::Error::msg)?;
     let live = list_peers(state_dir)?;
     let targets: Vec<PeerInfo> = if to == "all" {
         live.iter()
@@ -322,8 +334,8 @@ pub fn send(
     }
 }
 
-/// Odbiera wszystkie oczekujące wiadomości z `peer_dir/inbox/` w ścisłej kolejności FIFO.
-pub fn drain_inbox(peer_dir: &Path) -> Vec<IncomingMsg> {
+/// Kolejka należy do konkretnej sesji. Usuwamy plik dopiero po przekazaniu wiadomości.
+pub(crate) fn pending(peer_dir: &Path) -> Vec<PathBuf> {
     let inbox = peer_dir.join("inbox");
     let Ok(rd) = fs::read_dir(&inbox) else {
         return Vec::new();
@@ -340,17 +352,22 @@ pub fn drain_inbox(peer_dir: &Path) -> Vec<IncomingMsg> {
         .collect();
     paths.sort();
 
-    let mut out = Vec::new();
-    for path in paths {
-        let raw = fs::read_to_string(&path).ok();
-        let _ = fs::remove_file(&path);
-        if let Some(raw) = raw
-            && let Ok(msg) = serde_json::from_str::<IncomingMsg>(&raw)
-        {
-            out.push(msg);
-        }
-    }
-    out
+    paths
+}
+
+pub(crate) fn read_message(path: &Path) -> Result<IncomingMsg> {
+    let msg: IncomingMsg = serde_json::from_slice(&fs::read(path)?)?;
+    validate_name(&msg.from).map_err(anyhow::Error::msg)?;
+    Ok(msg)
+}
+
+#[cfg(test)]
+fn drain_inbox(peer_dir: &Path) -> Vec<IncomingMsg> {
+    pending(peer_dir).into_iter().map(|path| {
+        let msg = read_message(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        msg
+    }).collect()
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -584,10 +601,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let a = register(dir.path(), "claude", None).unwrap();
         let b = register(dir.path(), "codex", None).unwrap();
-        let c = register(dir.path(), "agy", None).unwrap();
+        let c = register(dir.path(), "claude", None).unwrap();
 
         let rep = send(dir.path(), Some(a.token()), None, "all", "hello everyone").unwrap();
-        assert_eq!(rep, SendReport::Delivered(vec!["agy".into(), "codex".into()]));
+        assert_eq!(rep, SendReport::Delivered(vec!["claude-2".into(), "codex".into()]));
 
         assert!(drain_inbox(a.peer_dir()).is_empty());
         assert_eq!(drain_inbox(b.peer_dir())[0].text, "hello everyone");

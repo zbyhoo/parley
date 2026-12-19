@@ -1,18 +1,14 @@
-//! Orkiestracja wrappera PTY: instalacja skilla → rejestracja w skrzynce →
-//! spawn czystego agenta → nasłuch inboxu → wstrzyknięcie wiadomości → wyrejestrowanie.
+//! Cykl życia sesji Parley. Wiadomości i klawiatura mają oddzielne kanały.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 
 use crate::mailbox::{self, ENV_DIR, ENV_SELF};
-use crate::proxy::{Proxy, ProxyHandle};
-
-const INBOX_POLL_INTERVAL: Duration = Duration::from_millis(50);
+use crate::proxy::Proxy;
 
 /// Zmienna, którą herdr czyta ze środowiska procesu na pierwszym planie panelu,
 /// gdy wrapper zasłania prawdziwego agenta (https://herdr.dev — „sandbox wrappers").
@@ -47,11 +43,15 @@ fn reexec_with_herdr_hint(command: &[String]) {
         .exec();
 }
 
-pub fn run(as_id: Option<String>, command: Vec<String>) -> Result<()> {
+pub fn run(as_id: Option<String>, mut command: Vec<String>) -> Result<()> {
+    let agent = herdr_agent_hint(&command).context("empty command")?;
+    anyhow::ensure!(matches!(agent.as_str(), "codex" | "claude" | "pi" | "opencode"),
+        "unsupported agent '{agent}'. Use parley codex, claude, pi or opencode");
+
     #[cfg(unix)]
     reexec_with_herdr_hint(&command);
     let cwd = std::env::current_dir()?;
-    let state_dir = mailbox::wrapper_state_dir(&cwd);
+    let state_dir = cwd.join(mailbox::wrapper_state_dir(&cwd));
     if let Err(e) = crate::hygiene::ensure_gitignore(&cwd) {
         eprintln!("[parley] warning: failed to update .gitignore: {e}");
     }
@@ -70,8 +70,6 @@ pub fn run(as_id: Option<String>, command: Vec<String>) -> Result<()> {
         set_terminal_title(&id);
     }
 
-    // Przekazujemy agentowi wyłącznie zmienne środowiskowe sesji (+ katalog binarki parley
-    // w PATH, gdyby parley nie było w systemowym PATH). Zero flag i zero per-agentowych obejść.
     let mut env: Vec<(String, String)> = vec![
         (ENV_DIR.into(), state_dir.to_string_lossy().into_owned()),
         (ENV_SELF.into(), lease.token().to_string()),
@@ -82,14 +80,36 @@ pub fn run(as_id: Option<String>, command: Vec<String>) -> Result<()> {
         env.push(("PATH".into(), path_val));
     }
 
-    let (handle, proxy_child) = Proxy::spawn(&command, &cwd, &env)?;
+    let (mut server, mut settings, mut opencode) = (None, None, None);
+    match agent.as_str() {
+        "opencode" => {
+            opencode = crate::opencode::Session::prepare(&mut command, lease.token())?;
+            if let Some(session) = &opencode {
+                session.create(&cwd)?;
+            }
+        }
+        "codex" => server = Some(crate::codex::Server::prepare(&mut command, &env)?),
+        "claude" => settings = Some(crate::claude::prepare(&mut command, lease.peer_dir())?),
+        _ => crate::pi::prepare(&mut command, lease.peer_dir())?,
+    }
+    let proxy_child = Proxy::spawn(&command, &cwd, &env)?;
 
     let stop = Arc::new(AtomicBool::new(false));
     let watcher = {
         let peer_dir = lease.peer_dir().to_path_buf();
-        let handle = handle.clone();
         let stop = Arc::clone(&stop);
-        std::thread::spawn(move || inbox_loop(&peer_dir, &handle, &stop))
+        std::thread::spawn(move || {
+            let result = match (server, opencode) {
+                (Some(server), _) => server.run(&peer_dir, &stop),
+                (_, Some(session)) => session.run(&peer_dir, &stop),
+                _ if agent == "claude" => crate::claude::run(&peer_dir, &stop),
+                // Pi's extension polls the inbox from inside Pi.
+                _ => Ok(()),
+            };
+            if let Err(e) = result && !stop.load(Ordering::Relaxed) {
+                eprintln!("[parley] native delivery stopped: {e:#}");
+            }
+        })
     };
 
     #[cfg(unix)]
@@ -110,24 +130,9 @@ pub fn run(as_id: Option<String>, command: Vec<String>) -> Result<()> {
     if let Some(reporter) = herdr_reporter {
         let _ = reporter.join();
     }
+    drop(settings);
     lease.deregister();
     std::process::exit(code);
-}
-
-fn inbox_loop(peer_dir: &Path, handle: &ProxyHandle, stop: &AtomicBool) {
-    while !stop.load(Ordering::SeqCst) {
-        let msgs = mailbox::drain_inbox(peer_dir);
-        if msgs.is_empty() {
-            std::thread::sleep(INBOX_POLL_INTERVAL);
-            continue;
-        }
-        for msg in msgs {
-            if stop.load(Ordering::SeqCst) {
-                return;
-            }
-            handle.inject(&incoming_text(&msg.from, &msg.text));
-        }
-    }
 }
 
 fn set_terminal_title(id: &str) {
@@ -184,6 +189,7 @@ fn banner(id: &str, command: &[String], lang: &str) -> String {
 }
 
 pub fn incoming_text(from: &str, text: &str) -> String {
+    let text: String = text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
     format!(
         "[parley message from {from}]: {text}  \
          ({from} cannot see your chat output; to reply to {from}, run the shell command: parley send {from} \"<your reply>\")"

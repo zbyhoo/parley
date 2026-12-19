@@ -1,5 +1,5 @@
 //! Instalacja globalnego skilla `parley` (`SKILL.md`) dla agentów CLI:
-//! - `~/.agents/skills/parley/SKILL.md` (standard Agent Skills: `agy`, `codex`, `opencode`)
+//! - `~/.agents/skills/parley/SKILL.md` (standard Agent Skills: `codex`, `pi`, `opencode`)
 //! - `~/.claude/skills/parley/SKILL.md` (`claude`)
 //! - `~/.codex/skills/parley/SKILL.md` (starsze wersje `codex`, tylko jeśli katalog już istnieje)
 
@@ -14,7 +14,7 @@ description: Communicate with other AI agent CLIs running in the same project di
 
 # Parley — Peer Agent Messaging
 
-When launched via `parley <agent>`, you can exchange messages with other live agent CLIs in the same project directory using standard shell commands.
+When launched via `parley <agent>` (`codex`, `claude`, `pi` or `opencode`), you can exchange messages with other live agent CLIs in the same project directory using standard shell commands.
 
 ## Critical Rule
 

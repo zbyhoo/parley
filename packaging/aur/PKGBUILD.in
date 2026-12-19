@@ -8,7 +8,7 @@
 pkgname=parley-ai
 pkgver=@VERSION@
 pkgrel=1
-pkgdesc="Peer messaging between AI agent CLIs (claude, codex, agy, opencode) started from your terminal"
+pkgdesc="Peer messaging between Codex CLI, Claude Code, Pi and OpenCode"
 arch=('x86_64' 'aarch64')
 url="https://github.com/zbyhoo/parley"
 license=('MIT')

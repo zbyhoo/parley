@@ -1,5 +1,11 @@
 //! Testy end-to-end prawdziwej binarki `parley` (PTY + plikowa skrzynka + CLI).
 
+use serde_json::{Value, json};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::process::Child;
+use tungstenite::Message;
+
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -10,7 +16,7 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_parley")
 }
 
-fn wait_until<F: Fn() -> bool>(timeout: Duration, cond: F) -> bool {
+fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut cond: F) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
         if cond() {
@@ -31,205 +37,320 @@ fn run_parley(dir: &Path, args: &[&str]) -> std::process::Output {
         .expect("run parley")
 }
 
-#[test]
-fn two_wrapped_agents_exchange_messages_and_rename() {
-    let dir = tempfile::tempdir().unwrap();
-    let bob_out = dir.path().join("bob_received.txt");
-    let alice_peers = dir.path().join("alice_peers.txt");
-
-    // Bob czeka na jedną linię z PTY (wstrzykniętą przez wrapper parley) i zapisuje ją do pliku.
-    let bob_script = format!(
-        "IFS= read -r line; printf '%s\\n' \"$line\" > '{}'",
-        bob_out.display()
-    );
-    let mut bob = Command::new(bin())
-        .args(["--as", "bob", "sh", "-c", &bob_script])
-        .current_dir(dir.path())
-        .env("HOME", dir.path())
-        .env("PARLEY_QUIET", "1")
-        .env_remove("HERDR_ENV")
-        .env("PARLEY_SUBMIT_DELAY_MS", "20")
-        .env_remove("PARLEY_DIR")
-        .env_remove("PARLEY_SELF")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn bob");
-
-    // Poczekaj aż bob zarejestruje się w .parley/peers
-    assert!(
-        wait_until(Duration::from_secs(3), || {
-            let out = run_parley(dir.path(), &["peers"]);
-            String::from_utf8_lossy(&out.stdout).contains("bob (sh)")
-        }),
-        "bob did not appear in `parley peers`"
-    );
-
-    // Alice uruchamia w środku swoje komendy CLI: peers → rename → send do boba.
-    let alice_script = format!(
-        "parley peers > '{}' && parley rename reviewer && parley send bob 'hello from reviewer'",
-        alice_peers.display()
-    );
-    let alice_status = Command::new(bin())
-        .args(["--as", "alice", "sh", "-c", &alice_script])
-        .current_dir(dir.path())
-        .env("HOME", dir.path())
+fn agent(dir: &Path, binary: &str, name: &str, script: &str) -> Command {
+    let path = dir.join(binary);
+    fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cmd = Command::new(bin());
+    cmd.args(["--as", name])
+        .arg(path)
+        .current_dir(dir)
+        .env("HOME", dir)
         .env("PARLEY_QUIET", "1")
         .env_remove("HERDR_ENV")
         .env_remove("PARLEY_DIR")
         .env_remove("PARLEY_SELF")
         .env_remove("PARLEY_NO_SKILL")
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("run alice");
-    assert!(alice_status.success(), "alice exited with {alice_status}");
+        .stderr(Stdio::inherit());
+    cmd
+}
 
-    // Wrapper automatycznie zainstalował globalny skill w $HOME
-    assert!(dir.path().join(".agents/skills/parley/SKILL.md").exists());
-    assert!(dir.path().join(".claude/skills/parley/SKILL.md").exists());
-
-    // Bob powinien dostać wstrzykniętą wiadomość na PTY i zakończyć się
+fn read_file(dir: &Path, file: &str) -> String {
+    let path = dir.join(file);
     assert!(
-        wait_until(Duration::from_secs(5), || bob_out.exists()),
-        "bob did not receive injected message"
+        wait_until(Duration::from_secs(4), || fs::metadata(&path)
+            .is_ok_and(|m| m.len() > 0)),
+        "missing {file}"
     );
-    let bob_status = bob.wait().expect("wait bob");
-    assert!(bob_status.success(), "bob exited with {bob_status}");
+    fs::read_to_string(path).unwrap()
+}
 
-    let peers_text = fs::read_to_string(&alice_peers).unwrap();
-    assert!(peers_text.contains("alice (sh) (you)"), "peers: {peers_text}");
-    assert!(peers_text.contains("bob (sh)"), "peers: {peers_text}");
-
-    let received = fs::read_to_string(&bob_out).unwrap();
+fn finish_draft(mut peer: Child, dir: &Path) {
     assert!(
-        received.contains("[parley message from reviewer]"),
-        "expected renamed sender, got: {received:?}"
+        !dir.join("input").exists(),
+        "Parley submitted an unfinished draft"
     );
-    assert!(received.contains("parley send reviewer"), "got: {received:?}");
-    assert!(received.contains("hello from reviewer"), "got: {received:?}");
-
-    // Po zakończeniu obu agentów lista peerów jest natychmiast pusta
-    let after = run_parley(dir.path(), &["peers"]);
+    peer.stdin
+        .take()
+        .unwrap()
+        .write_all(b" finished\n")
+        .unwrap();
+    assert_eq!(read_file(dir, "input"), "draft finished");
+    assert!(wait_until(Duration::from_secs(3), || peer
+        .try_wait()
+        .unwrap()
+        .is_some()));
+    assert!(peer.wait().unwrap().success());
+    let after = run_parley(dir, &["peers"]);
     assert!(String::from_utf8_lossy(&after.stdout).contains("no peers connected"));
-
-    // Timeline zapisał wiadomość
-    let tl = fs::read_to_string(dir.path().join(".parley/timeline.jsonl")).unwrap();
-    assert!(tl.contains("\"from\":\"reviewer\""));
-    assert!(tl.contains("\"to\":\"bob\""));
 }
 
 #[test]
-fn sigkill_releases_flock_so_peer_name_is_reclaimed_immediately() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut victim = Command::new(bin())
-        .args(["--as", "codex", "sh", "-c", "sleep 30"])
-        .current_dir(dir.path())
-        .env("HOME", dir.path())
-        .env("PARLEY_QUIET", "1")
-        .env_remove("HERDR_ENV")
-        .env_remove("PARLEY_DIR")
-        .env_remove("PARLEY_SELF")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn victim");
-
-    assert!(wait_until(Duration::from_secs(3), || {
-        let out = run_parley(dir.path(), &["peers"]);
-        String::from_utf8_lossy(&out.stdout).contains("codex (sh)")
-    }));
-
-    // Kolizja gdy żyje
-    let dup = Command::new(bin())
-        .args(["--as", "codex", "sh", "-c", "true"])
-        .current_dir(dir.path())
-        .env("HOME", dir.path())
-        .env("PARLEY_QUIET", "1")
-        .env_remove("HERDR_ENV")
-        .env_remove("PARLEY_DIR")
-        .env_remove("PARLEY_SELF")
-        .output()
-        .expect("spawn dup");
-    assert!(!dup.status.success(), "duplicate --as should fail while live");
-    assert!(String::from_utf8_lossy(&dup.stderr).contains("already in use"));
-
-    // Brutalne SIGKILL bez cleanupu
-    victim.kill().expect("kill victim");
-    let _ = victim.wait();
-
-    // Natychmiastowe odzyskanie nazwy (bez 60s TTL!)
-    let after = run_parley(dir.path(), &["peers"]);
-    assert!(String::from_utf8_lossy(&after.stdout).contains("no peers connected"));
-
-    let reclaimed = Command::new(bin())
-        .args(["--as", "codex", "sh", "-c", "true"])
-        .current_dir(dir.path())
-        .env("HOME", dir.path())
-        .env("PARLEY_QUIET", "1")
-        .env_remove("HERDR_ENV")
-        .env_remove("PARLEY_DIR")
-        .env_remove("PARLEY_SELF")
-        .status()
-        .expect("spawn reclaimed");
-    assert!(reclaimed.success(), "should immediately reclaim name after SIGKILL");
+fn codex_remote_receives_renamed_claude_message_without_touching_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    // Simulate the app-server over stdio. This test plays the TUI using its private socket.
+    let mut bob = agent(
+        dir,
+        "codex",
+        "bob",
+        r#"
+if [ "$1" = app-server ]; then
+    IFS= read -r line
+    echo '{"id":7,"result":{"thread":{"id":"bob-thread"}}}'
+    IFS= read -r line
+    printf '%s' "$line" > received
+    IFS= read -r line
+else
+    test "$1" = --remote || exit 1
+    printf '%s' "$2" > endpoint
+    IFS= read -r line
+    printf '%s' "$line" > input
+fi
+"#,
+    )
+    .spawn()
+    .unwrap();
+    let endpoint = read_file(dir, "endpoint");
+    let path = Path::new(endpoint.strip_prefix("unix://").unwrap());
+    assert_eq!(
+        fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    let socket = UnixStream::connect(path).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let (mut client, _) = tungstenite::client("ws://localhost", socket).unwrap();
+    bob.stdin.as_mut().unwrap().write_all(b"draft").unwrap();
+    let alice = agent(
+        dir,
+        "claude",
+        "alice",
+        r#"
+        parley peers > peers && parley rename reviewer && parley send bob "hello from reviewer"
+    "#,
+    )
+    .status()
+    .unwrap();
+    assert!(alice.success());
+    let peers = read_file(dir, "peers");
+    assert!(peers.contains("alice (claude) (you)"));
+    assert!(peers.contains("bob (codex)"));
+    assert!(dir.join(".agents/skills/parley/SKILL.md").exists());
+    assert!(dir.join(".claude/skills/parley/SKILL.md").exists());
+    client
+        .send(Message::text(
+            json!({"method":"thread/resume","id":7,"params":{}}).to_string(),
+        ))
+        .unwrap();
+    let reply: Value = serde_json::from_str(client.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(reply["id"], 7);
+    let received: Value = serde_json::from_str(&read_file(dir, "received")).unwrap();
+    assert_eq!(received["method"], "thread/queue/add");
+    assert_eq!(received["params"]["threadId"], "bob-thread");
+    let text = received["params"]["input"][0]["text"].as_str().unwrap();
+    assert!(text.contains("[parley message from reviewer]: hello from reviewer"));
+    assert!(text.contains("parley send reviewer"));
+    finish_draft(bob, dir);
+    let tl = read_file(dir, ".parley/timeline.jsonl");
+    assert!(tl.contains(r#""from":"reviewer""#));
+    assert!(tl.contains(r#""to":"bob""#));
 }
 
 #[test]
-fn send_via_stdin_delivers_from_external_shell() {
-    let dir = tempfile::tempdir().unwrap();
-    let out_file = dir.path().join("received.txt");
-    let script = format!("IFS= read -r line; printf '%s\\n' \"$line\" > '{}'", out_file.display());
-
-    let mut peer = Command::new(bin())
-        .args(["--as", "claude", "sh", "-c", &script])
-        .current_dir(dir.path())
-        .env("HOME", dir.path())
-        .env("PARLEY_QUIET", "1")
-        .env_remove("HERDR_ENV")
-        .env("PARLEY_SUBMIT_DELAY_MS", "20")
-        .env_remove("PARLEY_DIR")
-        .env_remove("PARLEY_SELF")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn peer");
-
-    assert!(wait_until(Duration::from_secs(3), || {
-        let out = run_parley(dir.path(), &["peers"]);
-        String::from_utf8_lossy(&out.stdout).contains("claude (sh)")
-    }));
-
-    // Wysłanie ze zwykłego shella przez stdin z flagą --from
+fn claude_hook_delivers_multiline_stdin_without_touching_draft() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut peer=agent(dir,"claude","claude",r#"
+        test "$1" = --settings || exit 1
+        signal="$PARLEY_DIR/peers/$PARLEY_SELF/parley.signal"
+        echo '{"hook_event_name":"SessionStart"}' | parley __claude > start
+        while [ ! -s "$signal" ]; do sleep 0.05; done
+        printf '{"hook_event_name":"FileChanged","file_path":"%s"}' "$signal" | parley __claude 2> received
+        test "$?" = 2 || exit 1
+        IFS= read -r line
+        printf '%s' "$line" > input
+    "#).spawn().unwrap();
+    let start: Value = serde_json::from_str(&read_file(dir, "start")).unwrap();
+    assert!(
+        start["hookSpecificOutput"]["watchPaths"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("/parley.signal")
+    );
+    peer.stdin.as_mut().unwrap().write_all(b"draft").unwrap();
     let mut sender = Command::new(bin())
         .args(["send", "--from", "ci", "claude"])
-        .current_dir(dir.path())
+        .current_dir(dir)
         .env_remove("PARLEY_DIR")
         .env_remove("PARLEY_SELF")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn sender");
+        .unwrap();
+    let msg = "line1 \"quoted\"\nline2 `tick`";
     sender
         .stdin
         .take()
         .unwrap()
-        .write_all(b"line1 \"quoted\"\nline2 `tick`\n")
+        .write_all(msg.as_bytes())
         .unwrap();
-    let send_out = sender.wait_with_output().unwrap();
-    assert!(send_out.status.success(), "stderr: {}", String::from_utf8_lossy(&send_out.stderr));
-    assert!(String::from_utf8_lossy(&send_out.stdout).contains("delivered to claude"));
+    let out = sender.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("queued for claude"));
+    let got = read_file(dir, "received");
+    assert!(got.contains("from ci") && got.contains(msg));
+    finish_draft(peer, dir);
+}
 
-    assert!(wait_until(Duration::from_secs(5), || out_file.exists()));
-    let _ = peer.wait();
+#[test]
+fn pi_extension_reads_queue_and_acknowledges_after_delivery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    // The script plays Pi: it checks the generated extension and asks for the next message twice.
+    let mut peer = agent(
+        dir,
+        "pi",
+        "pi",
+        r#"
+        test "$1" = --extension || exit 1
+        grep -q "$PARLEY_DIR/peers/$PARLEY_SELF/inbox" "$2" || exit 1
+        parley __pi > empty
+        while [ -z "$(ls "$PARLEY_DIR/peers/$PARLEY_SELF/inbox")" ]; do sleep 0.05; done
+        parley __pi > first
+        parley __pi > again
+        IFS= read -r line
+        printf '%s' "$line" > input
+    "#,
+    )
+    .spawn()
+    .unwrap();
+    assert_eq!(read_file(dir, "empty").trim(), "null");
+    peer.stdin.as_mut().unwrap().write_all(b"draft").unwrap();
+    let out = run_parley(dir, &["send", "--from", "ci", "pi", "hello pi"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("queued for pi"));
+    let first: Value = serde_json::from_str(&read_file(dir, "first")).unwrap();
+    assert!(
+        first["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[parley message from ci]: hello pi")
+    );
+    assert!(Path::new(first["path"].as_str().unwrap()).is_file());
+    let again: Value = serde_json::from_str(&read_file(dir, "again")).unwrap();
+    assert_eq!(again, first);
+    finish_draft(peer, dir);
+}
 
-    let got = fs::read_to_string(&out_file).unwrap();
-    assert!(got.contains("from ci"), "got: {got:?}");
-    assert!(got.contains("line1 \"quoted\""), "got: {got:?}");
-    assert!(got.contains("line2 `tick`"), "got: {got:?}");
+#[test]
+fn opencode_session_inbox_receives_message_and_retries_until_accepted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    // The script plays both the TUI and `opencode api`. The first request fails like a
+    // session that does not exist yet.
+    let peer = agent(
+        dir,
+        "opencode",
+        "oc",
+        r#"
+if [ "$1" = api ] && [ "$2" = session.create ]; then
+    printf '%s' "$4" > created
+    id=$(printf '%s' "$4" | sed 's/.*"id":"\([^"]*\)".*/\1/')
+    echo "{\"data\":{\"id\":\"$id\"}}"
+elif [ "$1" = api ]; then
+    echo call >> calls
+    if [ "$(wc -l < calls)" -lt 2 ]; then
+        echo '{"_tag":"SessionNotFoundError"}'
+        exit 0
+    fi
+    printf '%s %s' "$2" "$4" > request
+    printf '%s' "$6" > body
+    id=$(printf '%s' "$6" | sed 's/.*"id":"\([^"]*\)".*/\1/')
+    echo "{\"data\":{\"id\":\"$id\"}}"
+else
+    test "$1" = --session || exit 1
+    printf '%s' "$2" > session
+    IFS= read -r line
+    printf '%s' "$line" > input
+fi
+"#,
+    )
+    .spawn()
+    .unwrap();
+    let session = read_file(dir, "session");
+    assert!(session.starts_with("ses_parley-p-"));
+    let mut peer = peer;
+    peer.stdin.as_mut().unwrap().write_all(b"draft").unwrap();
+    let out = run_parley(dir, &["send", "--from", "ci", "oc", "hello opencode"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("queued for oc"));
+    // The retry after the refused request takes three seconds.
+    assert!(wait_until(Duration::from_secs(10), || dir.join("body").exists()));
+    let body: Value = serde_json::from_str(&read_file(dir, "body")).unwrap();
+    assert_eq!(
+        read_file(dir, "request"),
+        format!("session.synthetic sessionID={session}")
+    );
+    let created: Value = serde_json::from_str(&read_file(dir, "created")).unwrap();
+    assert_eq!(created["id"], session);
+    assert!(Path::new(created["location"]["directory"].as_str().unwrap()).is_absolute());
+    assert_eq!(body["delivery"], "queue");
+    assert!(body["id"].as_str().unwrap().starts_with("msg_parley-"));
+    assert!(
+        body["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[parley message from ci]: hello opencode")
+    );
+    let inbox_is_empty = || {
+        fs::read_dir(dir.join(".parley/peers")).unwrap().all(|peer| {
+            fs::read_dir(peer.unwrap().path().join("inbox"))
+                .unwrap()
+                .next()
+                .is_none()
+        })
+    };
+    assert!(wait_until(Duration::from_secs(3), inbox_is_empty));
+    assert_eq!(read_file(dir, "calls").lines().count(), 2);
+    finish_draft(peer, dir);
+}
+
+#[test]
+fn unsupported_agents_fail_before_registration() {
+    let tmp = tempfile::tempdir().unwrap();
+    for agent in ["agy", "sh", "/usr/bin/other"] {
+        let out = run_parley(tmp.path(), &["--as", "codex", agent]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported agent"));
+    }
+    assert!(!tmp.path().join(".parley").exists());
+}
+
+#[test]
+fn sigkill_releases_flock_so_peer_name_is_reclaimed_immediately() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut victim = agent(dir, "claude", "tester", "read line").spawn().unwrap();
+    assert!(wait_until(Duration::from_secs(3), || {
+        String::from_utf8_lossy(&run_parley(dir, &["peers"]).stdout).contains("tester (claude)")
+    }));
+    let dup = run_parley(dir, &["--as", "tester", "claude"]);
+    assert!(!dup.status.success());
+    assert!(String::from_utf8_lossy(&dup.stderr).contains("already in use"));
+    victim.kill().unwrap();
+    victim.wait().unwrap();
+    let after = run_parley(dir, &["peers"]);
+    assert!(String::from_utf8_lossy(&after.stdout).contains("no peers connected"));
+    assert!(
+        agent(dir, "claude", "tester", "true")
+            .status()
+            .unwrap()
+            .success()
+    );
 }
