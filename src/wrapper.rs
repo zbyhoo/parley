@@ -64,8 +64,12 @@ pub fn run(as_id: Option<String>, mut command: Vec<String>) -> Result<()> {
     let id = lease.initial_name().to_string();
 
     let quiet = std::env::var_os("PARLEY_QUIET").is_some();
+    let lang = detect_lang();
+    let resumable = !command.iter().skip(1).take_while(|a| *a != "--").any(|a| {
+        matches!(a.as_str(), "--help" | "-h" | "--version" | "-V" | "--print" | "-p"
+            | "--no-session-persistence" | "--no-session")
+    });
     if !quiet {
-        let lang = detect_lang();
         eprintln!("{}", banner(&id, &command, &lang));
         set_terminal_title(&id);
     }
@@ -96,13 +100,14 @@ pub fn run(as_id: Option<String>, mut command: Vec<String>) -> Result<()> {
 
     let stop = Arc::new(AtomicBool::new(false));
     let watcher = {
+        let is_claude = agent == "claude";
         let peer_dir = lease.peer_dir().to_path_buf();
         let stop = Arc::clone(&stop);
         std::thread::spawn(move || {
             let result = match (server, opencode) {
                 (Some(server), _) => server.run(&peer_dir, &stop),
                 (_, Some(session)) => session.run(&peer_dir, &stop),
-                _ if agent == "claude" => crate::claude::run(&peer_dir, &stop),
+                _ if is_claude => crate::claude::run(&peer_dir, &stop),
                 // Pi's extension polls the inbox from inside Pi.
                 _ => Ok(()),
             };
@@ -122,17 +127,66 @@ pub fn run(as_id: Option<String>, mut command: Vec<String>) -> Result<()> {
         )
     };
 
+    let recorder = resumable.then(|| {
+        crate::resume::watch(&state_dir, lease.peer_dir(), &agent, Arc::clone(&stop))
+    });
     let code = proxy_child.wait();
 
     stop.store(true, Ordering::SeqCst);
+    if let Some(recorder) = recorder {
+        recorder.thread().unpark();
+        let _ = recorder.join();
+    }
     let _ = watcher.join();
     #[cfg(unix)]
     if let Some(reporter) = herdr_reporter {
         let _ = reporter.join();
     }
     drop(settings);
+    if resumable
+        && let Some(session) = mailbox::session_id(lease.peer_dir())
+        && let Some(name) = mailbox::current_name(lease.peer_dir())
+        && let Some(hint) = resume_hint(&agent, &name, &session, &lang)
+    {
+        let saved = crate::resume::save(&state_dir, &name, &agent, &session);
+        if !quiet {
+            eprintln!("\n{hint}");
+            match saved {
+                Ok(n) if n > 1 => {
+                    let label = if lang.to_lowercase().starts_with("pl") {
+                        "Wznów wszystkie sesje projektu"
+                    } else {
+                        "Resume all project sessions"
+                    };
+                    eprintln!("\n[parley] {label}\nparley resume");
+                }
+                Err(e) => eprintln!("[parley] could not save session: {e:#}"),
+                _ => {}
+            }
+        }
+    }
     lease.deregister();
     std::process::exit(code);
+}
+
+fn resume_hint(agent: &str, name: &str, session: &str, lang: &str) -> Option<String> {
+    // Only print arguments that are safe to paste as a single shell command.
+    mailbox::validate_name(name).ok()?;
+    if !crate::resume::valid_id(session) {
+        return None;
+    }
+    let args = crate::herdr::resume_args(agent, session)?.join(" ");
+    let prefix = if name == agent {
+        "parley".into()
+    } else {
+        format!("parley --as {name}")
+    };
+    let label = if lang.to_lowercase().starts_with("pl") {
+        "[parley] Wznów tę sesję przez Parley"
+    } else {
+        "[parley] Resume this session with Parley"
+    };
+    Some(format!("{label}\n{prefix} {agent} {args}"))
 }
 
 fn set_terminal_title(id: &str) {
@@ -199,6 +253,26 @@ pub fn incoming_text(from: &str, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_hint_uses_the_agent_syntax_and_current_name() {
+        let hint = |agent, name| resume_hint(agent, name, "abc-123", "en").unwrap();
+        assert_eq!(
+            hint("claude", "claude"),
+            "[parley] Resume this session with Parley\nparley claude --resume abc-123"
+        );
+        assert!(hint("codex", "codex-2").ends_with("\nparley --as codex-2 codex resume abc-123"));
+        assert!(hint("pi", "pi").ends_with("\nparley pi --session abc-123"));
+        assert!(hint("opencode", "oc").ends_with("\nparley --as oc opencode --session abc-123"));
+    }
+
+    #[test]
+    fn resume_hint_rejects_unsafe_shell_arguments() {
+        for id in ["", "--help", "x y", "id;ls", "$(cmd)", "id\n", "a\x1b[0m"] {
+            assert!(resume_hint("claude", "claude", id, "en").is_none());
+        }
+        assert!(resume_hint("claude", "$name", "abc", "pl").is_none());
+    }
 
     #[test]
     fn banner_names_peer_and_rename_command_in_user_language() {

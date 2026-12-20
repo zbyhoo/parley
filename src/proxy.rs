@@ -3,6 +3,8 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
@@ -29,12 +31,16 @@ pub struct ProxyChild {
     /// Shared with the SIGWINCH thread so it can resize the PTY on terminal resize.
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     orig_termios: Option<libc::termios>,
+    output_done: mpsc::Receiver<()>,
 }
 
 impl ProxyChild {
     /// Wait for the child process to exit, restore terminal, return exit code.
     pub fn wait(mut self) -> i32 {
         let code = self.child.wait().map(|s| s.exit_code() as i32).unwrap_or(1);
+        // Flush the agent's own farewell before the wrapper prints its hint.
+        // A descendant can keep the PTY open even after the agent has exited.
+        let _ = self.output_done.recv_timeout(Duration::from_millis(200));
         if let Some(orig) = self.orig_termios.take() {
             restore_raw(&orig);
         }
@@ -98,6 +104,7 @@ impl Proxy {
         };
         let mut writer = master_arc.lock().unwrap().take_writer()
             .map_err(|e| anyhow::anyhow!("writer: {e}"))?;
+        let (done, output_done) = mpsc::channel();
         std::thread::spawn(move || {
             let mut output = std::io::stdout();
             let mut buf = [0; 8192];
@@ -106,6 +113,7 @@ impl Proxy {
                     break;
                 }
             }
+            let _ = done.send(());
         });
 
         let orig_termios = enter_raw();
@@ -149,7 +157,7 @@ impl Proxy {
             });
         }
 
-        let child_part = ProxyChild { child, master: master_arc, orig_termios };
+        let child_part = ProxyChild { child, master: master_arc, orig_termios, output_done };
         Ok(child_part)
     }
 }

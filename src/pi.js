@@ -1,6 +1,7 @@
 // Parley session extension for Pi. Generated per peer; do not edit.
 import { execFile } from "node:child_process";
-import { readdirSync, unlinkSync } from "node:fs";
+import { readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 const PARLEY = __PARLEY__;
 const INBOX = __INBOX__;
@@ -36,11 +37,19 @@ export default function (pi) {
 		});
 	};
 
-	pi.on("session_start", () => {
+	pi.on("session_start", (_event, ctx) => {
 		alive = true;
 		clearInterval(timer);
 		timer = setInterval(poll, 150);
 		timer.unref?.();
+		try {
+			const file = ctx.sessionManager.getSessionFile();
+			const id = file ? ctx.sessionManager.getSessionId() : "";
+			writeFileSync(join(INBOX, "..", "resume-id"), id, { mode: 0o600 });
+			writeFileSync(join(INBOX, "..", "resume-transcript"), file ?? "", { mode: 0o600 });
+		} catch {
+			// Session recovery is optional. Keep polling even if storage is unavailable.
+		}
 	});
 	pi.on("session_shutdown", () => {
 		alive = false;

@@ -81,6 +81,50 @@ parley codex resume --last       # wznawia ostatnią rozmowę
 parley --as reviewer claude      # własna nazwa peera
 ```
 
+Przy wyjściu Parley wyświetla komendę wznowienia, jeśli zna identyfikator
+rozmowy. Uruchom ją w tym samym katalogu. Parley uwzględnia ostatnią nazwę
+agenta, także po `parley rename`.
+
+```bash
+parley claude --resume <id>
+parley --as reviewer codex resume <id>
+```
+
+### Wznawianie wszystkich agentów
+
+W katalogu projektu uruchom jedną komendę, żeby otworzyć ostatnią zapisaną
+rozmowę każdej nazwy agenta w osobnej karcie.
+
+```bash
+parley resume             # otwiera brakujące sesje
+parley resume --dry-run   # pokazuje wykryte środowisko i komendy bez otwierania kart
+```
+
+Parley pomija działających agentów. Jeśli używasz np. `claude`, `claude-2`
+i `reviewer`, każda z tych nazw ma własny wpis. Kolejna rozmowa pod tą samą
+nazwą zastępuje poprzedni wpis. Lista może obejmować agentów z różnych dni.
+
+| Środowisko | Gdzie otwierają się karty |
+| --- | --- |
+| Herdr | W bieżącym workspace |
+| Rex | W sesji zawierającej bieżący panel, potwierdzonej przez `rex whoami` |
+| Ghostty na macOS | W aktywnym oknie, a gdy go nie ma, w nowym oknie |
+
+W innym terminalu Parley wypisze komendy do ręcznego uruchomienia.
+W Herdr i Rex wymagane jest odpowiednie CLI w `PATH`. Ghostty używa
+AppleScript i macOS może poprosić o zgodę na sterowanie aplikacją.
+
+Parley zapisuje nazwę, rodzaj agenta i identyfikator rozmowy w
+`.parley/sessions.json` w trakcie pracy i przy wyjściu. Starsze wersje
+nie tworzyły tej listy. Po aktualizacji wznów starszą rozmowę raz przez
+`parley <agent> …`, żeby dodać ją do listy.
+
+Wznowienie tworzy nową skrzynkę Parley. Oczekujące wiadomości i dodatkowe
+opcje uruchomienia nie są odtwarzane. Jeśli rozmowa wymaga np. `--server`
+w OpenCode, skorzystaj z podglądu i dopisz opcję ręcznie.
+
+### Rozmowa z agentami
+
 Potem po prostu pisz do agentów normalnie, np.:
 - *„pokaż listę agentów”*
 - *„wyślij do codex: sprawdź zmiany w auth.rs”*
@@ -97,6 +141,7 @@ terminala w projekcie:
 | `parley <agent> [args...]` | Uruchamia `codex`, `claude`, `pi` lub `opencode` w terminalu projektu |
 | `parley --as <nazwa> <agent>` | Uruchamia agenta pod konkretną nazwą |
 | `parley peers` | Lista żywych agentów w tym katalogu (własny oznaczony `(you)`) |
+| `parley resume [--dry-run]` | Wznawia zapisane rozmowy projektu lub wyświetla podgląd |
 | `parley send <nazwa\|all> "<tekst>"` | Wysyła wiadomość do jednego agenta lub do wszystkich (`all`) |
 | `parley send <nazwa> <<'EOF'` | Wysyła wieloliniową wiadomość ze `stdin` |
 | `parley rename <nowa_nazwa>` | Zmienia nazwę bieżącego agenta w locie (`1–32` znaki `A-Za-z0-9._-`) |
@@ -111,7 +156,7 @@ terminala w projekcie:
 
 Opcjonalne zmienne:
 - `PARLEY_DIR` — własna ścieżka katalogu stanu zamiast `.parley/`.
-- `PARLEY_QUIET=1` — wycisza baner startowy i zmianę tytułu terminala.
+- `PARLEY_QUIET=1` — wyłącza baner startowy, zmianę tytułu terminala i podpowiedź przy wyjściu.
 - `PARLEY_NO_SKILL=1` — wyłącza automatyczną instalację globalnego `SKILL.md`.
 - `PARLEY_LANG=pl` — wymusza język banera (`pl` / `en`).
 

@@ -8,6 +8,7 @@ pub mod mailbox;
 mod opencode;
 mod pi;
 pub mod proxy;
+mod resume;
 pub mod skill;
 pub mod timeline;
 pub mod wrapper;
@@ -34,6 +35,7 @@ pub fn dispatch(args: Vec<String>) -> Result<()> {
             Ok(())
         }
         Invocation::Peers => cmd_peers(),
+        Invocation::Resume { dry_run } => resume::run(dry_run),
         Invocation::Send { to, message, from } => cmd_send(to, message, from),
         Invocation::Rename { name } => cmd_rename(name),
         Invocation::InstallSkill => cmd_install_skill(),

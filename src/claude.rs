@@ -115,6 +115,14 @@ pub fn hook() -> Result<()> {
     let signal = peer.join(SIGNAL);
     match event["hook_event_name"].as_str() {
         Some(name @ ("SessionStart" | "CwdChanged")) => {
+            if name == "SessionStart"
+                && let Some(id) = event["session_id"].as_str()
+            {
+                mailbox::remember_session(&peer, id);
+                // Claude allocates an ID before it saves the first message.
+                let path = event["transcript_path"].as_str().unwrap_or_default();
+                let _ = fs::write(peer.join("resume-transcript"), path);
+            }
             println!(
                 "{}",
                 json!({"hookSpecificOutput":{"hookEventName":name,"watchPaths":[signal]}})

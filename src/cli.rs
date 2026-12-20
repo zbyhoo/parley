@@ -8,6 +8,8 @@ pub enum Invocation {
     Version,
     /// `parley peers` → lista żywych peerów w tym katalogu.
     Peers,
+    /// Ostatnia zapisana rozmowa każdego agenta w tym projekcie.
+    Resume { dry_run: bool },
     /// `parley send [--from <id>] <to|all> [wiadomość...]` (brak treści lub `-` → stdin).
     Send { to: String, message: Option<String>, from: Option<String> },
     /// `parley rename <nazwa>` → zmiana własnej nazwy w locie.
@@ -25,6 +27,7 @@ USAGE:
     parley <agent> [args...]        Run codex, claude, pi or opencode with its peers
     parley --as <id> <agent>...     Connect with an explicit peer name
     parley peers                    List currently connected peers
+    parley resume [--dry-run]       Reopen saved project sessions or preview the commands
     parley send <to|all> <msg...>   Send a message (omit <msg> or pass '-' to read stdin)
     parley rename <name>            Rename the current peer while running
     parley install-skill            Install/update the global parley SKILL.md
@@ -65,6 +68,13 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                 return Ok(Invocation::Peers);
             }
             "send" if i == 0 => return parse_send(&args[1..]),
+            "resume" if i == 0 => {
+                return match &args[1..] {
+                    [] => Ok(Invocation::Resume { dry_run: false }),
+                    [flag] if flag == "--dry-run" => Ok(Invocation::Resume { dry_run: true }),
+                    _ => Err("usage: parley resume [--dry-run]".into()),
+                };
+            }
             "rename" if i == 0 => {
                 if args.len() != 2 {
                     return Err("usage: parley rename <name>".into());

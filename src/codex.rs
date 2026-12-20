@@ -142,7 +142,7 @@ fn relay(
         for _ in 0..128 {
             match replies.try_recv() {
                 Ok(line) => {
-                    if !session.consume(&line) {
+                    if !session.consume(peer, &line) {
                         ws.send(Message::text(line))?;
                     }
                 }
@@ -180,7 +180,7 @@ impl Session {
     }
 
     // Only swallow replies to Parley's queue requests, never TUI messages.
-    fn consume(&mut self, line: &str) -> bool {
+    fn consume(&mut self, peer: &Path, line: &str) -> bool {
         if self.opening.is_none() && self.pending.is_none() {
             return false;
         }
@@ -198,6 +198,7 @@ impl Session {
                 && let Some(id) = thread["id"].as_str()
             {
                 self.thread = Some(id.to_owned());
+                mailbox::remember_session(peer, id);
             }
         }
         if let Some((id, path)) = &self.pending
@@ -270,10 +271,13 @@ mod tests {
         let mut s = Session::default();
         assert!(s.next(peer).is_none());
         s.observe(&json!({"method":"thread/start","id":1}));
-        assert!(!s.consume(r#"{"method":"thread/started","params":{"thread":{"id":"other"}}}"#));
-        assert!(!s.consume(r#"{"id":2,"result":{"thread":{"id":"wrong"}}}"#));
+        assert!(!s.consume(
+            peer,
+            r#"{"method":"thread/started","params":{"thread":{"id":"other"}}}"#
+        ));
+        assert!(!s.consume(peer, r#"{"id":2,"result":{"thread":{"id":"wrong"}}}"#));
         assert!(s.next(peer).is_none());
-        assert!(!s.consume(r#"{"id":1,"result":{"thread":{"id":"correct"}}}"#));
+        assert!(!s.consume(peer, r#"{"id":1,"result":{"thread":{"id":"correct"}}}"#));
         let req = s.next(peer).unwrap();
         assert_eq!(req["params"]["threadId"], "correct");
         assert!(
@@ -283,19 +287,23 @@ mod tests {
                 .contains("first")
         );
         assert!(s.next(peer).is_none());
-        assert!(s.consume(&json!({"id":req["id"],"error":{"code":-32001}}).to_string()));
+        assert!(s.consume(
+            peer,
+            &json!({"id":req["id"],"error":{"code":-32001}}).to_string()
+        ));
         assert_eq!(mailbox::pending(peer).len(), 2);
         assert!(s.next(peer).is_none());
         s.retry_at = None;
         assert_eq!(s.next(peer).unwrap(), req);
         let ack = json!({"id":req["id"],"result":{"queuedSubmission":{"id":"ok"}}});
-        assert!(s.consume(&ack.to_string()));
+        assert!(s.consume(peer, &ack.to_string()));
         assert_eq!(mailbox::pending(peer).len(), 1);
         s.observe(&json!({"method":"thread/resume","id":3}));
         assert!(s.next(peer).is_none());
-        s.consume(r#"{"id":3,"result":{"thread":{"id":"resumed"}}}"#);
+        s.consume(peer, r#"{"id":3,"result":{"thread":{"id":"resumed"}}}"#);
         s.observe(&json!({"method":"thread/start","id":4,"params":{"ephemeral":true}}));
-        s.consume(r#"{"id":4,"result":{"thread":{"id":"title"}}}"#);
+        s.consume(peer, r#"{"id":4,"result":{"thread":{"id":"title"}}}"#);
         assert_eq!(s.next(peer).unwrap()["params"]["threadId"], "resumed");
+        assert_eq!(mailbox::session_id(peer).as_deref(), Some("resumed"));
     }
 }

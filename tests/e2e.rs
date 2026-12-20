@@ -165,6 +165,71 @@ fi
 }
 
 #[test]
+fn claude_exit_preserves_native_output_and_shows_the_latest_session_and_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = agent(
+        tmp.path(),
+        "claude",
+        "first",
+        r#"
+        echo '{"hook_event_name":"SessionStart","session_id":"old"}' | parley __claude >/dev/null
+        parley rename reviewer >/dev/null
+        echo '{"hook_event_name":"SessionStart","session_id":"new-123"}' | parley __claude >/dev/null
+        printf 'Resume this session with:\nclaude --resume new-123\n'
+        "#,
+    );
+    cmd.env_remove("PARLEY_QUIET")
+        .env("PARLEY_LANG", "pl")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = cmd.output().unwrap();
+    assert!(out.status.success());
+    // macOS may echo an EOF marker when Command::output closes stdin.
+    let native = "Resume this session with:\nclaude --resume new-123\n";
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .replace('\r', "")
+            .ends_with(native)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.ends_with(
+        "[parley] Wznów tę sesję przez Parley\nparley --as reviewer claude --resume new-123\n"
+    ));
+
+    let quiet = cmd.env("PARLEY_QUIET", "1").output().unwrap();
+    assert!(quiet.status.success());
+    assert!(quiet.stderr.is_empty());
+    assert!(
+        String::from_utf8_lossy(&quiet.stdout)
+            .replace('\r', "")
+            .ends_with(native)
+    );
+}
+
+#[test]
+fn claude_exit_omits_unsaved_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = agent(
+        tmp.path(),
+        "claude",
+        "claude",
+        r#"
+        printf '{"hook_event_name":"SessionStart","session_id":"abc","transcript_path":"%s/chat.jsonl"}' "$PWD" | parley __claude >/dev/null
+        if [ -n "$SAVE_CHAT" ]; then echo '{}' > chat.jsonl; fi
+        "#,
+    );
+    cmd.env_remove("PARLEY_QUIET")
+        .env_remove("SAVE_CHAT")
+        .stderr(Stdio::piped());
+    let empty = cmd.output().unwrap();
+    assert!(empty.status.success());
+    assert!(!String::from_utf8_lossy(&empty.stderr).contains("--resume"));
+    let saved = cmd.env("SAVE_CHAT", "1").output().unwrap();
+    assert!(saved.status.success());
+    assert!(String::from_utf8_lossy(&saved.stderr).ends_with("parley claude --resume abc\n"));
+}
+
+#[test]
 fn claude_hook_delivers_multiline_stdin_without_touching_draft() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -328,6 +393,13 @@ fi
     assert!(wait_until(Duration::from_secs(3), inbox_is_empty));
     assert_eq!(read_file(dir, "calls").lines().count(), 2);
     finish_draft(peer, dir);
+
+    let preview = run_parley(dir, &["resume", "--dry-run"]);
+    assert!(preview.status.success());
+    assert_eq!(
+        String::from_utf8(preview.stdout).unwrap(),
+        format!("parley --as oc opencode --session {session}\n")
+    );
 }
 
 #[test]
@@ -362,4 +434,166 @@ fn sigkill_releases_flock_so_peer_name_is_reclaimed_immediately() {
             .unwrap()
             .success()
     );
+}
+
+#[test]
+fn resume_previews_saved_sessions_and_opens_only_missing_peers_in_herdr() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("team's project");
+    fs::create_dir(&dir).unwrap();
+    let dir = dir.as_path();
+    let empty = run_parley(dir, &["resume", "--dry-run"]);
+    assert!(empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stdout).contains("No saved"));
+    for (name, id) in [("reviewer", "r-1"), ("claude", "c-2")] {
+        let mut cmd = agent(
+            dir,
+            "claude",
+            name,
+            r#"
+            printf '{"hook_event_name":"SessionStart","session_id":"%s"}' "$TEST_ID" | parley __claude >/dev/null
+        "#,
+        );
+        assert!(cmd.env("TEST_ID", id).status().unwrap().success());
+    }
+    let subdir = dir.join("sub");
+    fs::create_dir(&subdir).unwrap();
+    let preview = run_parley(&subdir, &["resume", "--dry-run"]);
+    assert!(preview.status.success());
+    assert_eq!(
+        String::from_utf8(preview.stdout).unwrap(),
+        "parley --as claude claude --resume c-2\nparley --as reviewer claude --resume r-1\n"
+    );
+    let mut live = agent(dir, "claude", "reviewer", "read line")
+        .spawn()
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(3), || {
+        String::from_utf8_lossy(&run_parley(dir, &["peers"]).stdout).contains("reviewer")
+    }));
+
+    let herdr = dir.join("herdr");
+    fs::write(
+        &herdr,
+        r#"#!/bin/sh
+[ "$1 $2" = "tab list" ] && exit 0
+echo "$*" >> calls
+if [ "$1 $2" = "tab create" ]; then
+    echo '{"result":{"root_pane":{"pane_id":"new-pane"}}}'
+elif [ "$1 $2 $3" = "pane run new-pane" ]; then
+    echo "$4" > launch
+else
+    exit 1
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&herdr, fs::Permissions::from_mode(0o700)).unwrap();
+    let resume = || {
+        Command::new(bin())
+            .arg("resume")
+            .current_dir(&subdir)
+            .env_remove("PARLEY_DIR")
+            .env_remove("PARLEY_SELF")
+            .env("HERDR_ENV", "1")
+            .env("HERDR_WORKSPACE_ID", "workspace-1")
+            .env("PATH", dir)
+            .output()
+            .unwrap()
+    };
+    let result = resume();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let calls = read_file(&subdir, "calls");
+    assert_eq!(calls.lines().count(), 2);
+    assert!(calls.contains("--workspace workspace-1 --cwd"));
+    assert!(calls.contains("team's project --label=claude --no-focus"));
+    let launch = read_file(&subdir, "launch");
+    assert!(launch.ends_with("--as claude claude --resume c-2\n"));
+    assert!(!calls.contains("reviewer"));
+    live.stdin.take().unwrap().write_all(b"exit\n").unwrap();
+    assert!(live.wait().unwrap().success());
+
+    // The entire plan must be validated before any tab opens.
+    fs::write(
+        dir.join(".parley/sessions.json"),
+        r#"[{"name":"a","agent":"pi","id":"abc"},{"name":"b","agent":"claude","id":"x;ls"}]"#,
+    )
+    .unwrap();
+    assert!(!resume().status.success());
+    assert_eq!(read_file(&subdir, "calls"), calls);
+    assert!(!run_parley(dir, &["resume", "--invalid"]).status.success());
+}
+
+#[test]
+fn resume_recovers_after_kill_and_checks_rex_before_launching() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut victim = agent(
+        dir,
+        "claude",
+        "worker",
+        r#"
+        echo '{"hook_event_name":"SessionStart","session_id":"abc"}' | parley __claude >/dev/null
+        read line
+    "#,
+    )
+    .spawn()
+    .unwrap();
+    let saved = read_file(dir, ".parley/sessions.json");
+    assert!(saved.contains("abc"));
+    victim.kill().unwrap();
+    victim.wait().unwrap();
+
+    let rex = dir.join("rex");
+    fs::write(
+        &rex,
+        r#"#!/bin/sh
+if [ "$1" = whoami ]; then
+    echo '{"block_id":"block:test","session_id":"session:test"}'
+elif [ "$1 $2" = "window new" ]; then
+    printf '%s\n' "$@" >> launched
+else
+    exit 1
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&rex, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cmd = Command::new(bin());
+    cmd.arg("resume")
+        .current_dir(dir)
+        .env("PATH", dir)
+        .env_remove("PARLEY_DIR")
+        .env_remove("PARLEY_SELF")
+        .env_remove("HERDR_ENV")
+        .env_remove("REX_BLOCK")
+        .env("TERM_PROGRAM", "unknown");
+    let unsupported = cmd.output().unwrap();
+    assert!(!unsupported.status.success());
+    assert!(
+        String::from_utf8_lossy(&unsupported.stdout)
+            .contains("parley --as worker claude --resume abc")
+    );
+    assert!(String::from_utf8_lossy(&unsupported.stderr).contains("Unsupported terminal"));
+
+    // Never open a tab in an outer terminal when Rex cannot confirm its pane.
+    let stale = cmd
+        .env("TERM_PROGRAM", "ghostty")
+        .env("REX_BLOCK", "block:gone")
+        .output()
+        .unwrap();
+    assert!(!stale.status.success());
+    assert!(!dir.join("launched").exists());
+    let result = cmd.env("REX_BLOCK", "block:test").output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let launch = read_file(dir, "launched");
+    assert!(launch.contains("-s\nsession:test\n"));
+    assert!(launch.ends_with("--as\nworker\nclaude\n--resume\nabc\n"));
 }

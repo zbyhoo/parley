@@ -98,6 +98,21 @@ pub fn current_name(peer_dir: &Path) -> Option<String> {
     read_meta(peer_dir).ok().map(|m| m.name)
 }
 
+// Shared by the native integrations and the wrapper until the peer exits.
+// The exit hint is optional and must never break message delivery.
+pub(crate) fn remember_session(peer_dir: &Path, id: &str) {
+    let _ = write_file_0600(&peer_dir.join("resume-id"), id.as_bytes());
+}
+
+pub(crate) fn session_id(peer_dir: &Path) -> Option<String> {
+    if let Ok(path) = fs::read_to_string(peer_dir.join("resume-transcript"))
+        && !path.is_empty() && !Path::new(&path).is_file()
+    {
+        return None;
+    }
+    fs::read_to_string(peer_dir.join("resume-id")).ok()
+}
+
 pub fn self_token_from_env() -> Option<String> {
     std::env::var(ENV_SELF).ok().filter(|s| !s.is_empty())
 }
@@ -479,12 +494,12 @@ fn write_file_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
     f.flush()
 }
 
-struct RegistryLock {
+pub(crate) struct RegistryLock {
     _file: File,
 }
 
 impl RegistryLock {
-    fn acquire(state_dir: &Path) -> io::Result<Self> {
+    pub(crate) fn acquire(state_dir: &Path) -> io::Result<Self> {
         create_dir_0700(state_dir)?;
         let file = open_0600_rw(&state_dir.join("registry.lock"))?;
         flock_exclusive_blocking(&file)?;

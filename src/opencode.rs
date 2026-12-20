@@ -88,6 +88,7 @@ impl Session {
     }
 
     pub fn run(self, peer: &Path, stop: &AtomicBool) -> Result<()> {
+        mailbox::remember_session(peer, &self.id);
         let mut retry_at = Instant::now();
         while !stop.load(Ordering::Relaxed) {
             if Instant::now() >= retry_at
