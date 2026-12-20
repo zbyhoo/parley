@@ -172,13 +172,22 @@ fn claude_hook_delivers_multiline_stdin_without_touching_draft() {
         test "$1" = --settings || exit 1
         signal="$PARLEY_DIR/peers/$PARLEY_SELF/parley.signal"
         echo '{"hook_event_name":"SessionStart"}' | parley __claude > start
+        mkdir subdir && cd subdir || exit 1
+        printf '{"hook_event_name":"CwdChanged","new_cwd":"%s"}' "$PWD" | parley __claude > ../changed
         while [ ! -s "$signal" ]; do sleep 0.05; done
-        printf '{"hook_event_name":"FileChanged","file_path":"%s"}' "$signal" | parley __claude 2> received
+        printf '{"hook_event_name":"FileChanged","file_path":"%s"}' "$signal" | parley __claude 2> ../received
         test "$?" = 2 || exit 1
         IFS= read -r line
-        printf '%s' "$line" > input
+        printf '%s' "$line" > ../input
     "#).spawn().unwrap();
     let start: Value = serde_json::from_str(&read_file(dir, "start")).unwrap();
+    let changed: Value = serde_json::from_str(&read_file(dir, "changed")).unwrap();
+    assert_eq!(start["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    assert_eq!(changed["hookSpecificOutput"]["hookEventName"], "CwdChanged");
+    assert_eq!(
+        changed["hookSpecificOutput"]["watchPaths"],
+        start["hookSpecificOutput"]["watchPaths"]
+    );
     assert!(
         start["hookSpecificOutput"]["watchPaths"][0]
             .as_str()

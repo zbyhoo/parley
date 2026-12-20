@@ -61,6 +61,8 @@ pub fn prepare(args: &mut Vec<String>, peer: &Path) -> Result<tempfile::NamedTem
         .context("invalid Claude hooks")?;
     for (name, hook) in [
         ("SessionStart", json!({"type":"command","command":cmd})),
+        // Claude resets dynamic file watches when its working directory changes.
+        ("CwdChanged", json!({"type":"command","command":cmd})),
         (
             "FileChanged",
             json!({"type":"command","command":cmd,"asyncRewake":true}),
@@ -112,10 +114,10 @@ pub fn hook() -> Result<()> {
     let peer = mailbox::self_peer_dir()?;
     let signal = peer.join(SIGNAL);
     match event["hook_event_name"].as_str() {
-        Some("SessionStart") => {
+        Some(name @ ("SessionStart" | "CwdChanged")) => {
             println!(
                 "{}",
-                json!({"hookSpecificOutput":{"hookEventName":"SessionStart","watchPaths":[signal]}})
+                json!({"hookSpecificOutput":{"hookEventName":name,"watchPaths":[signal]}})
             );
         }
         Some("FileChanged") if event["file_path"].as_str().map(Path::new) == Some(&signal) => {
@@ -149,7 +151,13 @@ mod tests {
     fn merges_session_settings_and_preserves_existing_hooks() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("my-settings.json");
-        let original = json!({"env":{"EXAMPLE":"private-value"},"hooks":{"FileChanged":[{"matcher":"foo","hooks":[]}]}});
+        let original = json!({
+            "env":{"EXAMPLE":"private-value"},
+            "hooks":{
+                "FileChanged":[{"matcher":"foo","hooks":[]}],
+                "CwdChanged":[{"hooks":[{"type":"command","command":"pwd"}]}]
+            }
+        });
         fs::write(&path, original.to_string()).unwrap();
         let mut args = vec![
             "claude".into(),
@@ -163,6 +171,11 @@ mod tests {
         assert!(!args.join(" ").contains("private-value"));
         let settings: Value = serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
         assert_eq!(settings["env"], original["env"]);
+        let hooks = &settings["hooks"];
+        assert_eq!(hooks["CwdChanged"][0], original["hooks"]["CwdChanged"][0]);
+        let start = &hooks["SessionStart"][0]["hooks"][0];
+        assert!(start["command"].as_str().unwrap().ends_with(" __claude"));
+        assert_eq!(&hooks["CwdChanged"][1]["hooks"][0], start);
         assert_eq!(
             settings["hooks"]["FileChanged"][0],
             original["hooks"]["FileChanged"][0]

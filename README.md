@@ -18,7 +18,7 @@ je poza polem edycji. Tylko Ty wpisujesz tekst i naciskasz Enter.
 | Agent | Sprawdzona wersja | Jak odbiera wiadomości |
 | ----- | ----------------- | ---------------------- |
 | Codex CLI | `0.179.0` | Natywna kolejka `thread/queue/add` w lokalnym `app-server` |
-| Claude Code | `2.1.337` | Hooki `SessionStart` i `FileChanged` z `asyncRewake` |
+| Claude Code | `2.1.353` | Hooki `SessionStart`, `CwdChanged` i `FileChanged` z `asyncRewake` |
 | Pi | `1.10.0` | Rozszerzenie sesji i kolejka `sendUserMessage` (`followUp`) |
 | OpenCode | `2.6.4` | Skrzynka sesji: `session.synthetic` z `delivery: queue` |
 
@@ -27,6 +27,7 @@ je poza polem edycji. Tylko Ty wpisujesz tekst i naciskasz Enter.
   po odpowiedzi na jej otwarcie, wznowienie lub utworzenie odgałęzienia.
   Flagi `--remote`, `--no-daemon` i `--cloud` są niedostępne w tym trybie.
 - **Claude Code** — Parley dodaje hooki przez tymczasowe `--settings`.
+  Po zmianie katalogu roboczego ponownie ustawia obserwację pliku sygnału tej samej sesji.
   Jeśli podasz własny plik lub JSON, Parley dołączy hooki do kopii ustawień.
   Claude może wyświetlić dostarczenie jako `Stop hook feedback`. Hooki muszą być
   włączone. Tryb `--bare` je wyłącza.
