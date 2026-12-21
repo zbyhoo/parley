@@ -31,6 +31,7 @@ fn run_parley(dir: &Path, args: &[&str]) -> std::process::Output {
     Command::new(bin())
         .args(args)
         .current_dir(dir)
+        .env("HOME", dir) // Even a rejected duplicate launch can refresh global skills.
         .env_remove("PARLEY_DIR")
         .env_remove("PARLEY_SELF")
         .output()
