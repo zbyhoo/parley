@@ -117,15 +117,20 @@ pub fn self_token_from_env() -> Option<String> {
     std::env::var(ENV_SELF).ok().filter(|s| !s.is_empty())
 }
 
-/// Katalog peera wskazanego przez środowisko sesji (dla wewnętrznych komend integracji).
-pub(crate) fn self_peer_dir() -> Result<PathBuf> {
-    let token = self_token_from_env().context("missing Parley peer")?;
+/// Sesja zawsze wskazuje własny katalog. Nie szukaj zastępczej sesji po cwd.
+pub(crate) fn session_from_env() -> Result<(PathBuf, String)> {
+    let token = self_token_from_env().context("no Parley session (start with parley <agent>)")?;
     anyhow::ensure!(
         token.starts_with("p-") && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
         "invalid token"
     );
-    let dir = std::env::var_os(ENV_DIR).context("missing Parley directory")?;
-    Ok(Path::new(&dir).join("peers").join(token))
+    let dir = std::env::var_os(ENV_DIR).filter(|s| !s.is_empty()).context("missing PARLEY_DIR")?;
+    Ok((PathBuf::from(dir), token))
+}
+
+pub(crate) fn self_peer_dir() -> Result<PathBuf> {
+    let (dir, token) = session_from_env()?;
+    Ok(dir.join("peers").join(token))
 }
 
 /// Katalog stanu dla wrappera: `PARLEY_DIR` jeśli ustawione, inaczej `<canonical cwd>/.parley`.
@@ -138,7 +143,7 @@ pub fn wrapper_state_dir(cwd: &Path) -> PathBuf {
     canonical_dir(cwd).join(".parley")
 }
 
-/// Katalog stanu dla komend CLI (`peers`, `send`, `rename`):
+/// Katalog stanu dla komend projektu (`peers --project`, `send --from`, `resume`):
 /// 1. `PARLEY_DIR` ze środowiska (zawsze ustawiane przez wrapper),
 /// 2. najbliższy katalog nadrzędny posiadający `.parley/peers`,
 /// 3. fallback `<canonical cwd>/.parley`.
@@ -265,12 +270,18 @@ pub fn list_peers(state_dir: &Path) -> Result<Vec<PeerInfo>> {
     scan_live_peers(&peers_dir)
 }
 
+pub(crate) fn require_live<'a>(peers: &'a [PeerInfo], token: &str) -> Result<&'a PeerInfo> {
+    peers.iter().find(|p| p.token == token).context("Parley session is no longer active")
+}
+
 /// Zmienia nazwę peera `self_token` i zwraca `(stara_nazwa, nowa_nazwa)`.
 pub fn rename(state_dir: &Path, self_token: &str, new_name: &str) -> Result<(String, String)> {
     validate_name(new_name).map_err(anyhow::Error::msg)?;
     let peers_dir = state_dir.join("peers");
     let _guard = RegistryLock::acquire(state_dir)?;
 
+    let live = scan_live_peers(&peers_dir)?;
+    require_live(&live, self_token)?;
     let peer_dir = peers_dir.join(self_token);
     let mut meta = read_meta(&peer_dir)
         .with_context(|| format!("peer session '{self_token}' is not registered"))?;
@@ -279,7 +290,6 @@ pub fn rename(state_dir: &Path, self_token: &str, new_name: &str) -> Result<(Str
         return Ok((old, new_name.to_string()));
     }
 
-    let live = scan_live_peers(&peers_dir)?;
     if live.iter().any(|p| p.token != self_token && p.name == new_name) {
         bail!("the name '{new_name}' is already in use");
     }
@@ -298,16 +308,14 @@ pub fn send(
     text: &str,
 ) -> Result<SendReport> {
     let peers_dir = state_dir.join("peers");
-    let from = match from_override {
-        Some(f) if !f.is_empty() => f.to_string(),
-        _ => match self_token.and_then(|tok| read_meta(&peers_dir.join(tok)).ok()) {
-            Some(m) => m.name,
-            None => "user".to_string(),
-        },
-    };
-
-    validate_name(&from).map_err(anyhow::Error::msg)?;
     let live = list_peers(state_dir)?;
+    let from = match (self_token, from_override) {
+        (Some(token), None) => require_live(&live, token)?.name.clone(),
+        (None, Some(name)) => name.to_string(),
+        (None, None) => bail!("missing Parley sender"),
+        (Some(_), Some(_)) => bail!("--from is only available outside a Parley session"),
+    };
+    validate_name(&from).map_err(anyhow::Error::msg)?;
     let targets: Vec<PeerInfo> = if to == "all" {
         live.iter()
             .filter(|p| self_token != Some(p.token.as_str()))

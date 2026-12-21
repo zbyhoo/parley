@@ -6,8 +6,8 @@ pub enum Invocation {
     Help,
     /// `parley -V|--version`.
     Version,
-    /// `parley peers` → lista żywych peerów w tym katalogu.
-    Peers,
+    /// `parley peers --project` pozwala na ręczny podgląd spoza sesji.
+    Peers { project: bool },
     /// Ostatnia zapisana rozmowa każdego agenta w tym projekcie.
     Resume { dry_run: bool },
     /// `parley send [--from <id>] <to|all> [wiadomość...]` (brak treści lub `-` → stdin).
@@ -26,9 +26,11 @@ parley — peer messaging between Codex CLI, Claude Code, Pi and OpenCode
 USAGE:
     parley <agent> [args...]        Run codex, claude, pi or opencode with its peers
     parley --as <id> <agent>...     Connect with an explicit peer name
-    parley peers                    List currently connected peers
+    parley peers                    List peers from an active Parley session
+    parley peers --project          List peers explicitly from another shell
     parley resume [--dry-run]       Reopen saved project sessions or preview the commands
-    parley send <to|all> <msg...>   Send a message (omit <msg> or pass '-' to read stdin)
+    parley send <to|all> <msg...>   Send as the current peer (omit <msg> or use '-' for stdin)
+    parley send --from <id> <to|all> <msg...>   Send explicitly from another shell
     parley rename <name>            Rename the current peer while running
     parley install-skill            Install/update the global parley SKILL.md
     parley -h, --help               Show this help
@@ -38,7 +40,8 @@ EXAMPLES:
     parley claude                   Wrap claude (auto peer name: \"claude\")
     parley codex resume --last      Wrap codex with extra args
     parley --as reviewer claude     Wrap claude with custom peer name \"reviewer\"
-    parley send codex \"check tests\" Send a message from an agent or another shell
+    parley send codex \"check tests\" Send a message from a connected agent
+    parley send --from user codex \"check tests\"   Send manually
 
 Use '--' to stop parley flag parsing, e.g.  parley -- codex --help";
 
@@ -62,10 +65,11 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                 i += 2;
             }
             "peers" if i == 0 => {
-                if args.len() > 1 {
-                    return Err("`parley peers` takes no arguments".into());
-                }
-                return Ok(Invocation::Peers);
+                return match &args[1..] {
+                    [] => Ok(Invocation::Peers { project: false }),
+                    [flag] if flag == "--project" => Ok(Invocation::Peers { project: true }),
+                    _ => Err("usage: parley peers [--project]".into()),
+                };
             }
             "send" if i == 0 => return parse_send(&args[1..]),
             "resume" if i == 0 => {
@@ -165,7 +169,8 @@ mod tests {
 
     #[test]
     fn peers_rename_and_install_skill() {
-        assert_eq!(p(&["peers"]), Ok(Invocation::Peers));
+        assert_eq!(p(&["peers"]), Ok(Invocation::Peers { project: false }));
+        assert_eq!(p(&["peers", "--project"]), Ok(Invocation::Peers { project: true }));
         assert!(p(&["peers", "extra"]).is_err());
         assert_eq!(p(&["rename", "reviewer"]), Ok(Invocation::Rename { name: "reviewer".into() }));
         assert!(p(&["rename"]).is_err());

@@ -83,8 +83,83 @@ fn finish_draft(mut peer: Child, dir: &Path) {
         .unwrap()
         .is_some()));
     assert!(peer.wait().unwrap().success());
-    let after = run_parley(dir, &["peers"]);
+    let after = run_parley(dir, &["peers", "--project"]);
     assert!(String::from_utf8_lossy(&after.stdout).contains("no peers connected"));
+}
+
+#[test]
+fn peer_commands_require_a_live_session_or_explicit_external_action() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join(".parley");
+    let peer = parley::mailbox::register(&state, "claude", None).unwrap();
+    let subdir = tmp.path().join("subdir");
+    fs::create_dir(&subdir).unwrap();
+
+    for args in [
+        &["peers"][..],
+        &["send", "claude", "unexpected"],
+        &["send", "all", "unexpected"],
+        &["rename", "unexpected"],
+    ] {
+        let out = run_parley(&subdir, args);
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("no Parley session"));
+        for (dir, token) in [
+            (Some(&state), None),
+            (None, Some(peer.token())),
+            (Some(&state), Some("p-stale")),
+        ] {
+            let mut cmd = Command::new(bin());
+            cmd.current_dir(&subdir).args(args).env_remove("PARLEY_DIR").env_remove("PARLEY_SELF");
+            if let Some(dir) = dir {
+                cmd.env("PARLEY_DIR", dir);
+            }
+            if let Some(token) = token {
+                cmd.env("PARLEY_SELF", token);
+            }
+            let out = cmd.output().unwrap();
+            assert!(!out.status.success());
+            assert!(out.stdout.is_empty());
+        }
+    }
+    assert!(!run_parley(&subdir, &["send", "--from", "", "all", "unexpected"]).status.success());
+    assert!(!state.join("timeline.jsonl").exists());
+    assert!(fs::read_dir(peer.peer_dir().join("inbox")).unwrap().next().is_none());
+    let peers = run_parley(&subdir, &["peers", "--project"]);
+    assert_eq!(String::from_utf8(peers.stdout).unwrap(), "claude (claude)\n");
+    let sent = run_parley(&subdir, &["send", "--from", "user", "claude", "manual"]);
+    assert!(sent.status.success());
+    assert!(read_file(&state, "timeline.jsonl").contains(r#""from":"user""#));
+}
+
+#[test]
+fn wrapper_and_install_skill_upgrade_all_existing_skill_copies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    fs::create_dir_all(home.join(".codex/skills")).unwrap();
+    let paths = parley::skill::target_paths(home);
+    assert_eq!(paths.len(), 3);
+    for automatic in [true, false] {
+        for path in &paths {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "old version").unwrap();
+        }
+        let mut cmd = if automatic {
+            agent(home, "claude", "test", "grep -q PARLEY_SELF ~/.claude/skills/parley/SKILL.md")
+        } else {
+            let mut cmd = Command::new(bin());
+            cmd.arg("install-skill").env("HOME", home).env("PARLEY_NO_SKILL", "1");
+            cmd
+        };
+        assert!(cmd.output().unwrap().status.success());
+        for path in &paths {
+            let content = fs::read_to_string(path).unwrap();
+            assert_eq!(content, parley::skill::SKILL_MD);
+            assert!(content.contains("PARLEY_SELF") && content.contains("PARLEY_DIR"));
+            assert!(!content.contains("--from"));
+        }
+    }
 }
 
 #[test]
@@ -419,14 +494,14 @@ fn sigkill_releases_flock_so_peer_name_is_reclaimed_immediately() {
     let dir = tmp.path();
     let mut victim = agent(dir, "claude", "tester", "read line").spawn().unwrap();
     assert!(wait_until(Duration::from_secs(3), || {
-        String::from_utf8_lossy(&run_parley(dir, &["peers"]).stdout).contains("tester (claude)")
+        String::from_utf8_lossy(&run_parley(dir, &["peers", "--project"]).stdout).contains("tester (claude)")
     }));
     let dup = run_parley(dir, &["--as", "tester", "claude"]);
     assert!(!dup.status.success());
     assert!(String::from_utf8_lossy(&dup.stderr).contains("already in use"));
     victim.kill().unwrap();
     victim.wait().unwrap();
-    let after = run_parley(dir, &["peers"]);
+    let after = run_parley(dir, &["peers", "--project"]);
     assert!(String::from_utf8_lossy(&after.stdout).contains("no peers connected"));
     assert!(
         agent(dir, "claude", "tester", "true")
@@ -468,7 +543,7 @@ fn resume_previews_saved_sessions_and_opens_only_missing_peers_in_herdr() {
         .spawn()
         .unwrap();
     assert!(wait_until(Duration::from_secs(3), || {
-        String::from_utf8_lossy(&run_parley(dir, &["peers"]).stdout).contains("reviewer")
+        String::from_utf8_lossy(&run_parley(dir, &["peers", "--project"]).stdout).contains("reviewer")
     }));
 
     let herdr = dir.join("herdr");

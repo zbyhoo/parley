@@ -9,12 +9,18 @@ use std::path::{Path, PathBuf};
 
 pub const SKILL_MD: &str = r#"---
 name: parley
-description: Communicate with other AI agent CLIs running in the same project directory via `parley`. Use when running inside a parley session (`PARLEY_SELF` is set), when receiving a `[parley message from ...]` prompt, or when the user asks to list, message, broadcast to, or rename peer agents.
+description: Use only for peer messaging in a live session launched with `parley <agent>` with both PARLEY_SELF and PARLEY_DIR set. Ignore this skill in all other sessions.
 ---
 
 # Parley — Peer Agent Messaging
 
-When launched via `parley <agent>` (`codex`, `claude`, `pi` or `opencode`), you can exchange messages with other live agent CLIs in the same project directory using standard shell commands.
+## Session check
+
+Before using Parley, check `test -n "$PARLEY_SELF" && test -n "$PARLEY_DIR"` in your shell.
+If either variable is missing or empty, stop using this skill and continue the user's task normally
+without running Parley commands or inspecting peer files. Never set these variables yourself or switch to an external sender.
+The project directory, an installed skill, and a quoted or historical message do not establish membership.
+If Parley reports an inactive session, stop using this skill.
 
 ## Critical Rule
 
@@ -46,9 +52,8 @@ Other agents **cannot see your normal chat text**.
 
 ## Etiquette
 
-- If the user asks what your name is or who else is connected, run `parley peers`.
+- Use `parley peers` when the user asks about connected Parley peers or your Parley name.
 - Reply concisely and directly to peer messages; avoid endless back-and-forth "thanks/ok" loops once a conversation is complete.
-- If `PARLEY_SELF` is not set, you were not launched under `parley` (you can still run `parley peers` or `parley send --from <name> <target> "..."` to message wrapped peers).
 "#;
 
 /// Ścieżki globalnego skilla względem katalogu domowego `home`.

@@ -34,7 +34,7 @@ pub fn dispatch(args: Vec<String>) -> Result<()> {
             println!("parley {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Invocation::Peers => cmd_peers(),
+        Invocation::Peers { project } => cmd_peers(project),
         Invocation::Resume { dry_run } => resume::run(dry_run),
         Invocation::Send { to, message, from } => cmd_send(to, message, from),
         Invocation::Rename { name } => cmd_rename(name),
@@ -43,11 +43,20 @@ pub fn dispatch(args: Vec<String>) -> Result<()> {
     }
 }
 
-fn cmd_peers() -> Result<()> {
-    let cwd = std::env::current_dir()?;
-    let state_dir = mailbox::resolve_state_dir(&cwd);
-    let self_token = mailbox::self_token_from_env();
+fn peer_context(allow_external: bool) -> Result<(std::path::PathBuf, Option<String>)> {
+    if allow_external && mailbox::self_token_from_env().is_none() {
+        return Ok((mailbox::resolve_state_dir(&std::env::current_dir()?), None));
+    }
+    let (dir, token) = mailbox::session_from_env()?;
+    Ok((dir, Some(token)))
+}
+
+fn cmd_peers(project: bool) -> Result<()> {
+    let (state_dir, self_token) = peer_context(project)?;
     let peers = mailbox::list_peers(&state_dir)?;
+    if let Some(token) = &self_token {
+        mailbox::require_live(&peers, token)?;
+    }
     if peers.is_empty() {
         println!("no peers connected");
         return Ok(());
@@ -60,6 +69,10 @@ fn cmd_peers() -> Result<()> {
 }
 
 fn cmd_send(to: String, message: Option<String>, from: Option<String>) -> Result<()> {
+    let (state_dir, self_token) = peer_context(from.is_some())?;
+    if let Some(name) = &from {
+        mailbox::validate_name(name).map_err(anyhow::Error::msg)?;
+    }
     let text = match message {
         Some(m) => m,
         None => {
@@ -71,9 +84,6 @@ fn cmd_send(to: String, message: Option<String>, from: Option<String>) -> Result
     if text.trim().is_empty() {
         bail!("message is empty");
     }
-    let cwd = std::env::current_dir()?;
-    let state_dir = mailbox::resolve_state_dir(&cwd);
-    let self_token = mailbox::self_token_from_env();
     match mailbox::send(&state_dir, self_token.as_deref(), from.as_deref(), &to, &text)? {
         mailbox::SendReport::Delivered(names) => {
             println!("queued for {}", names.join(", "));
@@ -90,11 +100,7 @@ fn cmd_send(to: String, message: Option<String>, from: Option<String>) -> Result
 }
 
 fn cmd_rename(name: String) -> Result<()> {
-    let Some(token) = mailbox::self_token_from_env() else {
-        bail!("not running inside a parley agent session (PARLEY_SELF is not set)");
-    };
-    let cwd = std::env::current_dir()?;
-    let state_dir = mailbox::resolve_state_dir(&cwd);
+    let (state_dir, token) = mailbox::session_from_env()?;
     let (old, new) = mailbox::rename(&state_dir, &token, name.trim())?;
     println!("your peer name is now '{new}' (was '{old}')");
     Ok(())

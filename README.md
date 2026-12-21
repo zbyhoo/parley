@@ -13,6 +13,24 @@ parley opencode        # Terminal 4
 Agenci mogą wymieniać wiadomości również wtedy, gdy piszesz. Parley przekazuje
 je poza polem edycji. Tylko Ty wpisujesz tekst i naciskasz Enter.
 
+Do rozmowy dołączają tylko agenci uruchomieni przez `parley <agent>`.
+Zwykły `codex` lub `claude` w tym samym katalogu pracuje osobno.
+Skill sprawdza `PARLEY_SELF` i `PARLEY_DIR`, a CLI sprawdza aktywną rejestrację agenta.
+Nie ustawiaj `PARLEY_SELF` w konfiguracji powłoki.
+
+Jeśli w jednym projekcie prowadzisz kilka rozmów przez Parley, ustaw osobny
+`PARLEY_DIR` dla każdej grupy. W osobnych terminalach z katalogu projektu uruchom np.
+
+```bash
+PARLEY_DIR=.parley/auth parley codex
+PARLEY_DIR=.parley/auth parley claude
+PARLEY_DIR=.parley/frontend parley codex
+PARLEY_DIR=.parley/frontend parley claude
+```
+
+Każda grupa ma osobną listę agentów, historię i zapisane sesje. Podaj ten sam
+`PARLEY_DIR` przy ręcznych komendach i wznawianiu, np. `PARLEY_DIR=.parley/auth parley resume`.
+
 ## 🤖 Obsługiwani agenci
 
 | Agent | Sprawdzona wersja | Jak odbiera wiadomości |
@@ -52,9 +70,12 @@ je poza polem edycji. Tylko Ty wpisujesz tekst i naciskasz Enter.
 Po aktualizacji uruchom ponownie wszystkie sesje Parley. Wcześniejsze wersje
 mogą nadal wklejać wiadomości i automatycznie je wysyłać.
 
-Globalny skill instaluje się automatycznie przy pierwszym uruchomieniu
-`parley <agent>`. Jeśli agent pyta o zgodę na komendy terminala, zatwierdź prefiks
-`parley` — kolejne wiadomości pójdą automatycznie.
+Instalacja binarki nie zmienia globalnego skilla. Przy każdym uruchomieniu
+`parley <agent>` Parley instaluje lub aktualizuje skill przed startem agenta,
+chyba że ustawiono `PARLEY_NO_SKILL`. Po zmianie wersji możesz od razu
+uruchomić `parley install-skill`. Komenda odświeża `skills/parley/SKILL.md`
+w `~/.agents`, `~/.claude` i, jeśli istnieje katalog `~/.codex/skills`, także w `~/.codex`.
+Uruchom ponownie agentów, którzy wczytali poprzednią wersję skilla.
 
 ## 📦 Instalacja
 
@@ -133,16 +154,20 @@ Potem po prostu pisz do agentów normalnie, np.:
 
 ### Komendy CLI
 
-Tych samych komend używają agenci i możesz je wywoływać ręcznie z dowolnego
-terminala w projekcie:
+W aktywnej sesji agent używa `peers`, `send` i `rename`. Z osobnego terminala
+lub skryptu możesz jawnie sprawdzić listę przez `parley peers --project`
+i wysłać wiadomość przez `parley send --from user codex "sprawdź testy"`.
+Te opcje pozwalają na ręczny dostęp procesom tego samego użytkownika.
 
 | Komenda | Działanie |
 | ------- | --------- |
 | `parley <agent> [args...]` | Uruchamia `codex`, `claude`, `pi` lub `opencode` w terminalu projektu |
 | `parley --as <nazwa> <agent>` | Uruchamia agenta pod konkretną nazwą |
 | `parley peers` | Lista żywych agentów w tym katalogu (własny oznaczony `(you)`) |
+| `parley peers --project` | Ręczny podgląd listy agentów spoza sesji |
 | `parley resume [--dry-run]` | Wznawia zapisane rozmowy projektu lub wyświetla podgląd |
 | `parley send <nazwa\|all> "<tekst>"` | Wysyła wiadomość do jednego agenta lub do wszystkich (`all`) |
+| `parley send --from <nadawca> <nazwa\|all> "<tekst>"` | Wysyła wiadomość spoza sesji z podaną nazwą nadawcy |
 | `parley send <nazwa> <<'EOF'` | Wysyła wieloliniową wiadomość ze `stdin` |
 | `parley rename <nowa_nazwa>` | Zmienia nazwę bieżącego agenta w locie (`1–32` znaki `A-Za-z0-9._-`) |
 | `parley install-skill` | Ręcznie instaluje/aktualizuje globalny `SKILL.md` |

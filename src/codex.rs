@@ -266,7 +266,7 @@ mod tests {
         let lease = mailbox::register(d.path(), "codex", None).unwrap();
         let peer = lease.peer_dir();
         for text in ["first", "second"] {
-            mailbox::send(d.path(), None, None, "codex", text).unwrap();
+            mailbox::send(d.path(), None, Some("user"), "codex", text).unwrap();
         }
         let mut s = Session::default();
         assert!(s.next(peer).is_none());
