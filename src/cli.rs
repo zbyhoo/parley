@@ -6,6 +6,9 @@ pub enum Invocation {
     Help,
     /// `parley -V|--version`.
     Version,
+    /// Sesja koordynatora i jej lokalne procesy potomne.
+    Team(Vec<String>),
+    Monitor(Vec<String>),
     /// `parley peers --project` pozwala na ręczny podgląd spoza sesji.
     Peers { project: bool },
     /// Ostatnia zapisana rozmowa każdego agenta w tym projekcie.
@@ -26,6 +29,11 @@ parley — peer messaging between Codex CLI, Claude Code, Pi and OpenCode
 USAGE:
     parley <agent> [args...]        Run codex, claude, pi or opencode with its peers
     parley --as <id> <agent>...     Connect with an explicit peer name
+    parley team codex               Start Codex with dynamic Pi, Codex, Claude and Antigravity workers
+    parley monitor [--once]         Watch the project’s agent tree and live activity
+    parley team sessions            List saved teams for this project
+    parley team resume [thread-id]  Resume the Codex chat and its team
+    parley team demo                Run two Pi workers on a sample task
     parley peers                    List peers from an active Parley session
     parley peers --project          List peers explicitly from another shell
     parley resume [--dry-run]       Reopen saved project sessions or preview the commands
@@ -71,6 +79,8 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                     _ => Err("usage: parley peers [--project]".into()),
                 };
             }
+            "monitor" if i == 0 => return Ok(Invocation::Monitor(args[1..].to_vec())),
+            "team" if i == 0 => return Ok(Invocation::Team(args[1..].to_vec())),
             "send" if i == 0 => return parse_send(&args[1..]),
             "resume" if i == 0 => {
                 return match &args[1..] {

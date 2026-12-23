@@ -1,0 +1,343 @@
+//! Read incremental JSONL without moving the child's shared file offset.
+//! Keep only public tool activity and the final answer. Never forward the
+//! transcript, reasoning blocks, prompts, or tool results to the coordinator.
+use super::monitor::Activity;
+use anyhow::Result;
+use serde_json::Value;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+
+#[derive(Default)]
+pub(super) struct Stream {
+    meter: super::usage::Meter,
+    offset: u64,
+    partial: Vec<u8>,
+    oversized: bool,
+    pub session: Option<String>,
+    pub answer: String,
+    pub error: String,
+}
+
+fn tool(activity: &mut Activity, name: &str, args: &Value) {
+    let path = args["file_path"]
+        .as_str()
+        .or(args["path"].as_str())
+        .unwrap_or("");
+    let pattern = args["pattern"].as_str().unwrap_or("");
+    let what = match name.to_lowercase().as_str() {
+        "read" => format!("czyta {path}"),
+        "write" | "write_file" => format!("zapisuje {path}"),
+        "edit" | "replace_file_content" => format!("edytuje {path}"),
+        "ls" => format!("przegląda {path}"),
+        "find" | "glob" => format!("szuka plików {pattern} {path}"),
+        "grep" => format!("szuka „{pattern}” {path}"),
+        _ => format!("wywołuje {name}"),
+    };
+    activity.tools += 1;
+    activity.note(&what);
+}
+
+impl Stream {
+    pub fn read(&mut self, file: &File, finished: bool, a: &mut Activity) -> Result<()> {
+        let mut buf = [0; 16384];
+        let mut budget = if finished { usize::MAX } else { 1024 * 1024 };
+        while budget > 0 {
+            let count = file.read_at(&mut buf, self.offset)?;
+            if count == 0 {
+                break;
+            }
+            self.offset += count as u64;
+            budget -= count;
+            for part in buf[..count].split_inclusive(|&byte| byte == b'\n') {
+                if self.partial.len() + part.len() > 4 * 1024 * 1024 {
+                    self.oversized = true;
+                }
+                if !self.oversized {
+                    self.partial.extend_from_slice(part);
+                }
+                if part.ends_with(b"\n") {
+                    self.consume(a);
+                }
+            }
+        }
+        if finished && !self.partial.is_empty() {
+            self.consume(a);
+        }
+        Ok(())
+    }
+
+    fn consume(&mut self, a: &mut Activity) {
+        if !self.oversized
+            && let Ok(v) = serde_json::from_slice::<Value>(&self.partial)
+        {
+            self.event(&v, a);
+        }
+        self.partial.clear();
+        self.oversized = false;
+    }
+
+    fn event(&mut self, v: &Value, a: &mut Activity) {
+        if let Some(usage) = self.meter.event(v)
+            && a.usage != Some(usage)
+        {
+            a.usage = Some(usage);
+            a.dirty = true;
+        }
+        // Session identifiers come from the CLI envelope, never from assistant text.
+        let id = match v["type"].as_str() {
+            Some("thread.started") => v["thread_id"].as_str(),
+            Some("session") => v["id"].as_str(),
+            Some("system" | "result") => v["session_id"].as_str(),
+            _ => match v["event"].as_str() {
+                Some("init") => v["conversation_id"]
+                    .as_str()
+                    .or(v["init"]["conversation_id"].as_str()),
+                Some("result") => v["result"]["conversation_id"].as_str(),
+                _ => None,
+            },
+        };
+        if let Some(id) = id {
+            self.session = Some(id.to_owned());
+        }
+        // Antigravity emits an event envelope. Never relay intermediate steps.
+        match v["event"].as_str() {
+            Some("init") => {
+                a.model = v["init"]["model"].as_str().map(str::to_owned);
+                a.effort = v["init"]["effort"].as_str().map(str::to_owned);
+                a.note("czeka na model");
+            }
+            Some("step_update") => {
+                let step = &v["step_update"];
+                match step["step_type"].as_str() {
+                    Some("agent_response") => a.note("pisze odpowiedź"),
+                    Some("user_input") => a.note("czeka na model"),
+                    Some("checkpoint") => a.note("kończy krok"),
+                    Some("tool") => {
+                        let name = step["tool_name"].as_str().unwrap_or("narzędzie");
+                        if step["state"] == "DONE" {
+                            a.note(&format!("zakończył {name}"));
+                        } else {
+                            tool(a, name, &step["tool_info"]["parameters"]);
+                        }
+                    }
+                    _ => a.note("analizuje"),
+                }
+            }
+            Some("result") => {
+                let result = &v["result"];
+                if result["status"] == "SUCCESS" {
+                    self.answer = result["response"].as_str().unwrap_or_default().into();
+                } else {
+                    self.error = result["error"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Antigravity task failed")
+                        .into();
+                }
+            }
+            _ => {}
+        }
+        let msg = &v["message"];
+        let kind = v["type"].as_str().unwrap_or_default();
+        match kind {
+            // codex exec --json. Retain the last public answer only.
+            "thread.started" => a.note("uruchamia sesję"),
+            "turn.started" | "turn_start" | "agent_start" => a.note("czeka na model"),
+            "item.started" | "item.updated" | "item.completed" => {
+                let item = &v["item"];
+                let done = kind == "item.completed";
+                match item["type"].as_str() {
+                    Some("agent_message") => {
+                        if done && let Some(text) = item["text"].as_str() {
+                            self.answer = text.to_owned();
+                        }
+                        a.note("pisze odpowiedź");
+                    }
+                    Some("reasoning") => a.note("analizuje"),
+                    Some("command_execution" | "mcp_tool_call" | "web_search" | "file_change") => {
+                        if kind == "item.started" {
+                            a.tools += 1;
+                        }
+                        let what = match item["type"].as_str() {
+                            Some("command_execution") => {
+                                let cmd = item["command"].as_str().unwrap_or_default();
+                                // Keep arguments and stdout out of the monitor.
+                                let name = cmd
+                                    .split_once(" -lc ")
+                                    .map_or(cmd, |(_, s)| s)
+                                    .trim_start_matches(['\'', '"'])
+                                    .split_whitespace()
+                                    .next()
+                                    .unwrap_or("polecenie");
+                                format!("terminal · {name}")
+                            }
+                            Some("mcp_tool_call") => {
+                                format!("MCP · {}", item["tool"].as_str().unwrap_or("narzędzie"))
+                            }
+                            Some("web_search") => "wyszukuje w sieci".into(),
+                            _ => "operacja na pliku".into(),
+                        };
+                        if done {
+                            a.note(&format!("zakończył · {what}"));
+                        } else {
+                            a.note(&what);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "error" => {
+                self.error = v["message"].as_str().unwrap_or("Codex error").into();
+                a.note("błąd połączenia");
+            }
+            "turn.failed" => {
+                self.error = v["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Codex task failed")
+                    .into()
+            }
+            "turn.completed" => self.error.clear(),
+            "model_change" => {
+                if let Some(model) = v["modelId"].as_str() {
+                    a.model = Some(model.into());
+                    a.note("czeka na model");
+                }
+            }
+            "thinking_level_change" => {
+                if let Some(level) = v["thinkingLevel"].as_str() {
+                    a.effort = Some(level.to_owned());
+                    a.note("czeka na model");
+                }
+            }
+            "message_start" if msg["role"] == "assistant" => {
+                if let Some(model) = msg["model"].as_str() {
+                    a.model = Some(model.to_owned());
+                    a.note("czeka na model");
+                }
+            }
+            "message_update" => match v["assistantMessageEvent"]["type"].as_str() {
+                Some("text_start" | "text_delta") => a.note("pisze odpowiedź"),
+                Some("toolcall_start" | "toolcall_delta") => a.note("przygotowuje narzędzie"),
+                Some("thinking_start" | "thinking_delta") => a.note("analizuje"),
+                _ => {}
+            },
+            "tool_execution_start" => tool(a, v["toolName"].as_str().unwrap_or("?"), &v["args"]),
+            "tool_execution_end" => a.note(if v["isError"] == true {
+                "błąd narzędzia"
+            } else {
+                "zakończył narzędzie"
+            }),
+            "auto_retry_start" => a.note("ponawia połączenie"),
+            "message_end" if msg["role"] == "assistant" => {
+                self.error = msg["errorMessage"].as_str().unwrap_or_default().into();
+                self.answer = msg["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|b| b["type"] == "text")
+                    .filter_map(|b| b["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+            // Claude Code --output-format stream-json --verbose.
+            "system" if v["subtype"] == "init" => {
+                a.effort = v["effort"].as_str().map(str::to_owned);
+                if let Some(model) = v["model"].as_str() {
+                    a.model = Some(model.into());
+                }
+                a.note("czeka na model");
+            }
+            "stream_event" => {
+                let ev = &v["event"];
+                match ev["delta"]["type"]
+                    .as_str()
+                    .or(ev["content_block"]["type"].as_str())
+                {
+                    Some("text" | "text_delta") => a.note("pisze odpowiedź"),
+                    Some("tool_use" | "input_json_delta") => a.note("przygotowuje narzędzie"),
+                    Some("thinking" | "thinking_delta") => a.note("analizuje"),
+                    _ => {}
+                }
+            }
+            "assistant" => {
+                for b in msg["content"].as_array().into_iter().flatten() {
+                    if b["type"] == "tool_use" {
+                        tool(a, b["name"].as_str().unwrap_or("?"), &b["input"]);
+                    }
+                }
+            }
+            "user"
+                if msg["content"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|b| b["type"] == "tool_result")) =>
+            {
+                a.note("czeka na model")
+            }
+            "result" => {
+                let text = v["result"].as_str().unwrap_or_default();
+                if v["is_error"] == true {
+                    self.error = if text.is_empty() {
+                        v["subtype"].as_str().unwrap_or("Claude Code error")
+                    } else {
+                        text
+                    }
+                    .into();
+                } else {
+                    self.answer = text.into();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn reads_complete_lines_without_disturbing_writer_or_exposing_private_blocks() {
+        let mut f = tempfile::tempfile().unwrap();
+        let mut s = Stream::default();
+        let mut a = Activity::new("review");
+        write!(
+            f,
+            r#"{{"type":"tool_execution_start","toolName":"read","args":"#
+        )
+        .unwrap();
+        s.read(&f, false, &mut a).unwrap();
+        assert_eq!(a.tools, 0);
+        writeln!(f, r#"{{"path":"lib.rs"}}}}"#).unwrap();
+        s.read(&f, false, &mut a).unwrap();
+        assert_eq!(a.tools, 1);
+        writeln!(f,r#"{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"thinking","thinking":"private"}},{{"type":"text","text":"wyjście"}}]}}}}"#).unwrap();
+        s.read(&f, true, &mut a).unwrap();
+        assert_eq!(s.answer, "wyjście");
+        let text = serde_json::to_string(&a).unwrap();
+        assert!(text.contains("czyta lib.rs"));
+        assert!(!text.contains("private") && !text.contains("wyjście"));
+    }
+
+    #[test]
+    fn claude_tool_and_final_result_are_separate() {
+        let mut s = Stream::default();
+        let mut a = Activity::new("review");
+        s.event(
+            &serde_json::json!({"type":"system","subtype":"init","model":"sonnet"}),
+            &mut a,
+        );
+        s.event(&serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Grep","input":{"pattern":"TODO","path":"src/"}}]}}),&mut a);
+        s.event(
+            &serde_json::json!({"type":"result","is_error":false,"result":"found"}),
+            &mut a,
+        );
+        assert_eq!(s.answer, "found");
+        assert_eq!(a.model.as_deref(), Some("sonnet"));
+        assert!(
+            serde_json::to_string(&a)
+                .unwrap()
+                .contains("szuka „TODO” src/")
+        );
+    }
+}

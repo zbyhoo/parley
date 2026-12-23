@@ -10,6 +10,7 @@ mod pi;
 pub mod proxy;
 mod resume;
 pub mod skill;
+mod team;
 pub mod timeline;
 pub mod wrapper;
 
@@ -35,6 +36,8 @@ pub fn dispatch(args: Vec<String>) -> Result<()> {
             Ok(())
         }
         Invocation::Peers { project } => cmd_peers(project),
+        Invocation::Monitor(args) => team::monitor::run(&args),
+        Invocation::Team(args) => team::run(&args),
         Invocation::Resume { dry_run } => resume::run(dry_run),
         Invocation::Send { to, message, from } => cmd_send(to, message, from),
         Invocation::Rename { name } => cmd_rename(name),

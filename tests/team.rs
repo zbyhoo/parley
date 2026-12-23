@@ -1,0 +1,1137 @@
+//! Exercise the real stdio endpoint without a login or model calls.
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::{fs, path::Path};
+
+fn command(dir: &Path) -> Command {
+    let pi = dir.join("pi");
+    fs::write(
+        &pi,
+        r#"#!/bin/sh
+input=$(cat)
+case "$0" in
+  *claude) echo '{"type":"system","subtype":"init","session_id":"claude-native"}' ;;
+  *) echo '{"type":"session","id":"pi-native"}' ;;
+esac
+case "$input" in
+  *block*) exec sleep 15 ;;
+  *error*) echo "test failure" >&2; exit 2 ;;
+  *watch*) echo '{"type":"message_end","message":{"role":"assistant","usage":{"input":321,"output":45,"cacheRead":20}}}'; echo '{"type":"tool_execution_start","toolName":"read","args":{"path":"src/team.rs"}}'; exec sleep 15 ;;
+  *) printf '%s\n' "$@" > "$0.args"
+     printf '%s' "$input" > "$0.in"
+     echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}' ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&pi, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::copy(&pi, dir.join("claude")).unwrap();
+    let codex = dir.join("codex");
+    fs::write(&codex,r#"#!/bin/sh
+printf '%s\n' "$@" > "$0.args"
+cat > "$0.in"
+echo '{"type":"thread.started","thread_id":"test"}'
+echo '{"type":"turn.started"}'
+echo '{"type":"item.started","item":{"type":"command_execution","command":"/bin/zsh -lc rg secret"}}'
+if grep -q watch "$0.in"; then exec sleep 15; fi
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"codex ok"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1000,"output_tokens":123,"cached_input_tokens":200}}'
+"#).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let agy = dir.join("agy");
+    fs::write(
+        &agy,
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "$0.args"
+pwd > "$0.cwd"
+cat > "$0.in"
+echo '{"event":"init","conversation_id":"agy-native","init":{"model":"gemini-4-neon-high"}}'
+echo '{"event":"step_update","step_update":{"text":"hidden"}}'
+if grep -q FAIL_TASK "$0.in"; then
+  echo '{"event":"result","result":{"status":"ERROR","error":"model unavailable"}}'
+else
+  echo '{"event":"result","result":{"status":"SUCCESS","response":"agy ok"}}'
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        dir.join("settings.json"),
+        r#"{"defaultProvider":"lmstudio","defaultModel":"sample/local"}"#,
+    )
+    .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_parley"));
+    cmd.arg("team")
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("PI_CODING_AGENT_DIR", dir)
+        .env("PATH", format!("{}:/bin:/usr/bin", dir.display()));
+    cmd
+}
+
+struct Client {
+    child: Child,
+    out: BufReader<ChildStdout>,
+}
+
+impl Client {
+    fn new(dir: &Path) -> Self {
+        let mut cmd = command(dir);
+        cmd.arg("serve");
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        Self { child, out }
+    }
+    fn send(&mut self, id: u32, method: &str, params: Value) {
+        writeln!(
+            self.child.stdin.as_mut().unwrap(),
+            "{}",
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+        )
+        .unwrap();
+    }
+    fn read(&mut self) -> Value {
+        let mut line = String::new();
+        self.out.read_line(&mut line).unwrap();
+        let r: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(r["jsonrpc"], "2.0");
+        r
+    }
+    fn call(&mut self, name: &str, args: Value) -> Value {
+        self.send(1, "tools/call", json!({"name":name,"arguments":args}));
+        let r = self.read();
+        let result = &r["result"];
+        assert_eq!(result["isError"], false, "{r}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+}
+impl Drop for Client {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+#[test]
+fn each_role_requires_a_backend_even_with_a_configured_pi_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Client::new(dir.path());
+    c.send(1, "tools/list", json!({}));
+    let tools = c.read();
+    let spawn = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "spawn")
+        .unwrap();
+    let profile = &spawn["inputSchema"]["properties"]["agents"]["items"];
+    assert!(
+        profile["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("backend"))
+    );
+    assert!(profile["properties"]["backend"].get("default").is_none());
+    assert!(!spawn.to_string().contains("sample/local"));
+
+    c.reject(
+        "spawn",
+        json!({"agents":[
+            {"name":"client","backend":"codex","task":"check"},
+            {"name":"reviewer","role":"Review","task":"check"}
+        ]}),
+    );
+    assert_eq!(c.call("list", json!({}))["agents"], json!([]));
+    c.reject("spawn_agent", json!({"name":"unspecified","task":"check"}));
+    let jobs = c.call(
+        "spawn",
+        json!({"agents":[
+            {"name":"client","backend":"codex"},
+            {"name":"reviewer","backend":"claude"},
+            {"name":"local","backend":"pi"}
+        ]}),
+    );
+    assert_eq!(jobs[0]["backend"], "codex");
+    assert_eq!(jobs[1]["backend"], "claude");
+    assert!(jobs[0]["model"].is_null() && jobs[1]["model"].is_null());
+    assert_eq!(jobs[2]["model"], "sample/local");
+    c.reject("update", json!({"name":"client","backend":null}));
+    assert_eq!(
+        c.call("update", json!({"name":"client","effort":"high"}))["backend"],
+        "codex"
+    );
+}
+
+#[test]
+fn parallel_wait_stop_and_collect() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = Client::new(d.path());
+    c.send(1, "initialize", json!({"protocolVersion":"2025-06-18"}));
+    assert_eq!(c.read()["result"]["protocolVersion"], "2025-06-18");
+    c.send(2, "tools/list", json!({}));
+    assert_eq!(c.read()["result"]["tools"].as_array().unwrap().len(), 8);
+    for name in ["one", "two"] {
+        let job = c.call(
+            "spawn_agent",
+            json!({"backend":"pi","name":name,"task":"block"}),
+        );
+        assert_eq!(job["model"], "sample/local");
+    }
+    let jobs = c.call("list_agents", json!({}));
+    assert_eq!(jobs.as_array().unwrap().len(), 2);
+    assert!(
+        jobs.as_array()
+            .unwrap()
+            .iter()
+            .all(|j| j["status"] == "running")
+    );
+    c.send(
+        3,
+        "tools/call",
+        json!({"name":"wait_agent","arguments":{"name":"one"}}),
+    );
+    assert_eq!(
+        c.call("stop_agent", json!({"name":"one"}))["status"],
+        "stopped"
+    );
+    let waited = c.read();
+    assert_eq!(waited["id"], 3);
+    assert!(waited.to_string().contains("stopped"));
+    let job = c.call(
+        "spawn_agent",
+        json!({"backend":"pi","name":"review","task":"$(touch unexpected)","effort":"high"}),
+    );
+    assert_eq!(job["backend"], "pi");
+    let result = c.call("wait_agent", json!({"name":"review"}));
+    assert_eq!(result["status"], "done");
+    assert_eq!(result["result"], "ok");
+    let args = fs::read_to_string(d.path().join("pi.args")).unwrap();
+    assert!(args.contains("--provider\nlmstudio\n--model\nsample/local\n--thinking\nhigh"));
+    assert!(
+        fs::read_to_string(d.path().join("pi.in"))
+            .unwrap()
+            .contains("$(touch unexpected)")
+    );
+    assert!(!d.path().join("unexpected").exists());
+    // EOF also stops the second worker.
+}
+
+#[test]
+fn rejects_unapproved_programs_and_reports_failed_jobs() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = Client::new(d.path());
+    for backend in ["sh", "anything", "/bin/sh"] {
+        c.send(
+            1,
+            "tools/call",
+            json!({"name":"spawn_agent","arguments":{"backend":backend,"name":"bad","task":"x"}}),
+        );
+        assert_eq!(c.read()["result"]["isError"], true);
+    }
+    c.call(
+        "spawn_agent",
+        json!({"backend":"pi","name":"one","task":"error"}),
+    );
+    let result = c.call("wait_agent", json!({"name":"one"}));
+    assert_eq!(result["status"], "failed");
+    assert!(result["result"].as_str().unwrap().contains("test failure"));
+    c.send(
+        1,
+        "tools/call",
+        json!({"name":"spawn_agent","arguments":{"backend":"pi","name":"one","task":"again"}}),
+    );
+    assert_eq!(c.read()["result"]["isError"], true);
+}
+
+#[test]
+fn claude_uses_the_requested_settings_and_demo_runs_without_codex() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = Client::new(d.path());
+    c.call(
+        "spawn_agent",
+        json!({"name":"review","task":"read","backend":"claude","model":"sonnet","effort":"high"}),
+    );
+    let result = c.call("wait_agent", json!({"name":"review"}));
+    assert_eq!(result["result"], "ok");
+    let args = fs::read_to_string(d.path().join("claude.args")).unwrap();
+    assert!(args.contains("Read,Grep,Glob\n--model\nsonnet\n--effort\nhigh"));
+    let demo = command(d.path()).arg("demo").output().unwrap();
+    assert!(demo.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&demo.stdout)
+            .matches("done")
+            .count(),
+        2
+    );
+}
+
+fn snapshot(dir: &Path) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_parley"))
+        .args(["monitor", "--once"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn live_tree_is_scoped_to_project_and_shows_changes_before_completion() {
+    let d = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let mut c = Client::new(d.path());
+    c.call(
+        "spawn_agent",
+        json!({"backend":"pi","name":"mapa","task":"watch \u{1b}[2J"}),
+    );
+    c.call(
+        "spawn_agent",
+        json!({"backend":"pi","name":"testy","task":"block"}),
+    );
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    let watch = |pattern: &str| loop {
+        let text = snapshot(d.path());
+        if text.contains(pattern) {
+            break text;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "missing {pattern}: {text}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    };
+    let tree = watch("czyta src/team.rs");
+    assert!(tree.contains("Codex · MCP"));
+    assert!(
+        tree.contains("386 tok.") && tree.contains("wejście 341 (cache 20)"),
+        "{tree}"
+    );
+    let progress = c.call("list", json!({}));
+    assert_eq!(progress["agents"][0]["status"], "running");
+    assert_eq!(progress["agents"][0]["usage"]["total"], 386);
+    assert_eq!(progress["usage"]["total"], 386);
+    assert!(progress["agents"][1]["usage"].is_null());
+    assert!(tree.contains("├─ ● mapa") && tree.contains("└─ ● testy"));
+    assert!(!tree.contains('\x1b'));
+    assert!(!snapshot(other.path()).contains("mapa"));
+    c.call("stop_agent", json!({"name":"mapa"}));
+    assert!(watch("zatrzymany").contains("386 tok."));
+    drop(c);
+    assert!(!snapshot(d.path()).contains("mapa"));
+}
+
+#[test]
+fn dynamic_agent_roles_are_idle_until_assigned_and_reusable() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    let list = c.call("spawn_agents",json!({"agents":[
+        {"name":"mapa","role":"Architekt API","backend":"codex","model":"test-gpt","effort":"xhigh"},
+        {"name":"przeplyw","role":"Analiza logiki","backend":"claude","model":"claude-opus-5-6","effort":"high"},
+        {"name":"ux","role":"Projektant UX","backend":"agy","model":"neon","effort":"medium"},
+        {"name":"lokalny","role":"Korekta","backend":"pi","effort":"off"}
+    ]}));
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["status"] == "idle" && v["pid"].is_null())
+    );
+    assert_eq!(list[2]["model"], "gemini-4-neon-medium");
+    assert!(!d.join("codex.args").exists());
+    let mut other = Client::new(d);
+    assert_eq!(other.call("list_agents", json!({})), json!([]));
+    let tree = snapshot(d);
+    for value in [
+        "CLI",
+        "MODEL",
+        "EFFORT",
+        "ROLA",
+        "CZYNNOŚĆ",
+        "Architekt API",
+        "codex",
+        "test-gpt",
+        "xhigh",
+        "claude-opus-5-6",
+        "gemini-4-neon-medium",
+        "Korekta",
+        "czeka na zadanie",
+    ] {
+        assert!(tree.contains(value), "{value}: {tree}");
+    }
+    let job = c.call("assign_task", json!({"name":"mapa","task":"watch"}));
+    assert_eq!(job["status"], "running");
+    assert!(job["pid"].is_u64() && job["spawn_ms"].is_u64());
+    c.send(
+        2,
+        "tools/call",
+        json!({"name":"assign_task","arguments":{"name":"mapa","task":"busy"}}),
+    );
+    assert_eq!(c.read()["result"]["isError"], true);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let view = snapshot(d);
+        if view.contains("terminal · rg") {
+            assert!(!view.contains("secret"));
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "{view}");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    assert_eq!(
+        c.call("list_agents", json!({}))[0]["activity"],
+        "terminal · rg"
+    );
+    c.call("stop_agent", json!({"name":"mapa"}));
+    for task in ["przejrzyj API", "opisz interfejs"] {
+        c.call("assign_task", json!({"name":"mapa","task":task}));
+        let result = c.call("wait_agent", json!({"name":"mapa"}));
+        assert_eq!(result["result"], "codex ok");
+        assert_eq!(result["role"], "Architekt API");
+        let input = fs::read_to_string(d.join("codex.in")).unwrap();
+        assert!(input.contains(task) && input.contains("Architekt API"));
+    }
+    let args = fs::read_to_string(d.join("codex.args")).unwrap();
+    assert!(args.contains(
+        "exec\n--json\n--disable\nmulti_agent\n--disable\nmulti_agent_v2\n--sandbox\nread-only"
+    ));
+    assert!(args.contains("--model\ntest-gpt\n--effort\nxhigh\nresume\ntest\n-"));
+}
+
+#[test]
+fn mixed_batch_starts_immediately_and_only_shares_requested_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    for args in [
+        vec!["init", "-q"],
+        vec![
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "init",
+            "--allow-empty",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(d)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    fs::write(d.join("change"), "SHARED_PATCH").unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(d)
+            .args(["add", "change"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut c = Client::new(d);
+    let jobs = c.call("spawn_agents",json!({"agents":[
+        {"name":"x","backend":"agy","role":"Styl","model":"neon","task":"check","include_diff":true},
+        {"name":"y","backend":"claude","role":"Testy","model":"sonnet","task":"check"},
+        {"name":"z","backend":"codex","role":"Interfejs","task":"check","include_diff":true}
+    ]}));
+    assert!(
+        jobs.as_array()
+            .unwrap()
+            .iter()
+            .all(|j| j["status"] == "running")
+    );
+    for (name, result) in [("x", "agy ok"), ("y", "ok"), ("z", "codex ok")] {
+        assert_eq!(c.call("wait_agent", json!({"name":name}))["result"], result);
+    }
+    let args = fs::read_to_string(d.join("agy.args")).unwrap();
+    assert!(args.contains("--model\ngemini-4-neon-high"));
+    assert!(args.contains("--sandbox") && args.contains("write_file(*)"));
+    for cli in ["codex", "claude", "agy"] {
+        let prompt = fs::read_to_string(d.join(format!("{cli}.in"))).unwrap();
+        assert_eq!(prompt.contains("SHARED_PATCH"), cli != "claude");
+    }
+    assert!(!snapshot(d).contains("SHARED_PATCH"));
+    assert!(!snapshot(d).contains("hidden"));
+    c.call("assign_task", json!({"name":"x","task":"FAIL_TASK"}));
+    let result = c.call("wait_agent", json!({"name":"x"}));
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["result"], "model unavailable");
+}
+
+#[test]
+fn validates_batch_before_launch_and_rejects_stale_presets() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    for bad in [
+        json!({"backend":"pi","name":"b","effort":"bogus"}),
+        json!({"name":"b","backend":"agy","model":"neon","effort":"max"}),
+        json!({"name":"b","backend":"codex","model":"--help"}),
+        json!({"backend":"pi","name":"b","role":"a\nb"}),
+        json!({"backend":"pi","name":"a"}),
+    ] {
+        c.send(
+            1,
+            "tools/call",
+            json!({"name":"spawn_agents","arguments":{"agents":[{"backend":"pi","name":"a","task":"block"},bad]}}),
+        );
+        assert_eq!(c.read()["result"]["isError"], true);
+        assert_eq!(c.call("list_agents", json!({})), json!([]));
+    }
+    c.send(
+        2,
+        "tools/call",
+        json!({"name":"start_review","arguments":{"role":"both"}}),
+    );
+    assert_eq!(c.read()["result"]["isError"], true);
+    for args in [
+        vec!["review"],
+        vec!["team", "review"],
+        vec!["team", "codex", "--review"],
+    ] {
+        assert!(
+            !Command::new(env!("CARGO_BIN_EXE_parley"))
+                .current_dir(d)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+}
+
+#[test]
+fn missing_cli_is_visible_alongside_successful_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Client::new(dir.path());
+    fs::remove_file(dir.path().join("agy")).unwrap();
+    let jobs = c.call(
+        "spawn_agents",
+        json!({"agents":[
+            {"name":"mapa","backend":"agy","task":"check"},
+            {"name":"kod","backend":"pi","task":"check"}
+        ]}),
+    );
+    assert_eq!(jobs[0]["status"], "failed");
+    assert_eq!(
+        c.call("wait_agent", json!({"name":"kod"}))["status"],
+        "done"
+    );
+    let tree = snapshot(dir.path());
+    assert!(
+        tree.contains("mapa") && tree.contains("błąd") && tree.contains("gotowe"),
+        "{tree}"
+    );
+}
+
+impl Client {
+    fn reject(&mut self, tool: &str, args: Value) {
+        self.send(7, "tools/call", json!({"name":tool,"arguments":args}));
+        let value = self.read();
+        assert_eq!(value["result"]["isError"], true, "{value}");
+    }
+}
+
+// A text-only CLI fixture with no dependency on login, network or a shell
+// interpreting messages. It implements the same turn protocol as a model.
+fn fixture(d: &Path) -> Client {
+    let config = d.join(".config/parley");
+    fs::create_dir_all(&config).unwrap();
+    let script = d.join("fixture");
+    fs::write(&script,r#"#!/bin/sh
+input=$(cat)
+name=$(printf '%s\n' "$input" | head -1 | cut -d' ' -f3 | tr -d .)
+printf '%s\n' "$input" > "$name.last"
+printf '%s\n' "$@" > "$name.flags"
+case "$input" in
+  *"The user confirmed this specific question"*) echo continued;;
+  *"Current task from coordinator:
+question"*) echo '{"parley":1,"confirm":"Use option A?"}';;
+  *"Child results"*leaf-report*) echo "merged leaf-report";;
+  *"Current task from coordinator:
+delegate"*) echo '{"parley":1,"spawn":[{"name":"branch","role":"Specialist","task":"split"}]}';;
+  *"Current task from chief:
+split"*) echo '{"parley":1,"spawn":[{"name":"leaf","role":"Researcher","task":"think"}]}';;
+  *"Current task from branch:
+think"*) echo leaf-report;;
+  *"Current task from coordinator:
+notify"*) echo '{"parley":1,"answer":"sent","send":[{"to":"receiver","message":"note-to-reader"}]}';;
+  *"Current task from coordinator:
+forbidden"*) echo '{"parley":1,"send":[{"to":"wrong","message":"unauthorized"}]}';;
+  *"Current task from coordinator:
+hold"*) exec sleep 15;;
+  *) echo "response-$name";;
+esac
+"#).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(config.join("adapters.json"),json!({"fixture":{"command":script,"args":["read","{model}","{effort}"],"write_args":["edit","{model}","{effort}"],"models":["first","second"],"efforts":["slow","fast"]}}).to_string()).unwrap();
+    Client::new(d)
+}
+
+fn profile(name: &str) -> Value {
+    json!({"name":name,"backend":"fixture","model":"first","effort":"slow"})
+}
+
+#[test]
+fn memory_settings_restart_and_private_templates() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    let catalog = c.call("models", json!({}));
+    assert_eq!(catalog["fixture"]["models"], json!(["first", "second"]));
+    assert_eq!(catalog["fixture"]["installed"], true);
+    let mut a = profile("writer");
+    a["task"] = json!("first-secret");
+    c.call("spawn", json!({"agents":[a]}));
+    assert_eq!(
+        c.call("wait", json!({"name":"writer"}))["result"],
+        "response-writer"
+    );
+    c.call("update",json!({"name":"writer","permissions":"workspace-write","role":"Author","model":"second","effort":"fast"}));
+    c.call("send", json!({"name":"writer","message":"next"}));
+    c.call("wait", json!({"name":"writer"}));
+    let input = fs::read_to_string(d.join("writer.last")).unwrap();
+    assert!(
+        input.contains("first-secret")
+            && input.contains("response-writer")
+            && input.contains("Author")
+    );
+    assert_eq!(
+        fs::read_to_string(d.join("writer.flags")).unwrap(),
+        "edit\nsecond\nfast\n"
+    );
+    c.call("update", json!({"name":"writer","persistent":false}));
+    let job = c.call("send", json!({"name":"writer","message":"hold"}));
+    let pending = c.call("update", json!({"name":"writer","effort":"slow"}));
+    assert_eq!(pending["next"]["effort"], "slow");
+    assert_eq!(pending["effort"], "fast");
+    let restarted = c.call(
+        "update",
+        json!({"name":"writer","model":"first","restart":true}),
+    );
+    assert_ne!(restarted["pid"], job["pid"]);
+    assert_eq!(restarted["effort"], "slow");
+    assert_eq!(restarted["model"], "first");
+    c.call("stop", json!({"name":"writer"}));
+    c.call("send", json!({"name":"writer","message":"final"}));
+    c.call("wait", json!({"name":"writer"}));
+    assert!(
+        !fs::read_to_string(d.join("writer.last"))
+            .unwrap()
+            .contains("first-secret")
+    );
+    c.call("update", json!({"save_template":"group"}));
+    c.reject("update", json!({"save_template":"group"}));
+    c.reject("update", json!({"save_template":"../bad"}));
+    let file = fs::read_to_string(d.join(".config/parley/teams/group.json")).unwrap();
+    for secret in ["first-secret", "response-writer", "final", "hold"] {
+        assert!(!file.contains(secret));
+    }
+    drop(c);
+    let mut c = fixture(d);
+    let agents = c.call("spawn", json!({"template":"group"}));
+    assert_eq!(agents[0]["status"], "idle");
+    assert_eq!(agents[0]["role"], "Author");
+    assert_eq!(agents[0]["permissions"], "workspace-write");
+}
+
+#[test]
+fn nested_delegation_works_with_one_slot_and_removal_clears_the_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.call("update", json!({"max_parallel":1,"max_depth":3}));
+    let mut a = profile("chief");
+    a["delegate"] = json!(true);
+    a["task"] = json!("delegate");
+    c.call("spawn", json!({"agents":[a]}));
+    let result = c.call("wait", json!({"name":"chief"}));
+    assert_eq!(result["result"], "merged leaf-report", "{result}");
+    let tree = snapshot(d);
+    assert!(
+        tree.contains("└─ ✓ chief")
+            && tree.contains("   └─ ✓ branch")
+            && tree.contains("     └─ ✓ leaf"),
+        "{tree}"
+    );
+    c.reject("update", json!({"max_depth":2}));
+    c.reject("update", json!({"name":"chief","parent":"leaf"}));
+    c.reject("remove", json!({"name":"chief"}));
+    assert_eq!(
+        c.call("remove", json!({"name":"chief","recursive":true}))["removed"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(!snapshot(d).contains("chief"));
+}
+
+#[test]
+fn peer_delivery_is_scoped_and_limited_and_queued_work_survives() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.call("update", json!({"max_parallel":1}));
+    let mut sender = profile("sender");
+    sender["peers"] = json!(["receiver"]);
+    sender["task"] = json!("notify");
+    c.call(
+        "spawn",
+        json!({"agents":[sender,profile("receiver"),profile("wrong")]}),
+    );
+    assert_eq!(c.call("wait", json!({"name":"sender"}))["result"], "sent");
+    assert_eq!(
+        c.call("wait", json!({"name":"receiver"}))["result"],
+        "response-receiver"
+    );
+    let recipient = fs::read_to_string(d.join("receiver.last")).unwrap();
+    assert!(recipient.contains("from sender") && recipient.contains("note-to-reader"));
+    assert!(!snapshot(d).contains("note-to-reader"));
+    c.call("send", json!({"name":"sender","message":"forbidden"}));
+    assert_eq!(c.call("wait", json!({"name":"sender"}))["status"], "failed");
+    assert!(!d.join("wrong.last").exists());
+    c.call("send", json!({"name":"sender","message":"hold"}));
+    let queued = c.call("send", json!({"name":"receiver","message":"one"}));
+    assert_eq!(queued["status"], "queued");
+    assert_eq!(
+        c.call("send", json!({"name":"receiver","message":"two"}))["queued"],
+        2
+    );
+    c.call("stop", json!({"name":"sender"}));
+    assert_eq!(c.call("wait", json!({"name":"receiver"}))["status"], "done");
+    let input = fs::read_to_string(d.join("receiver.last")).unwrap();
+    assert!(input.contains("one") && input.contains("two"), "{input}");
+}
+
+#[test]
+fn permissions_map_to_cli_flags_and_default_to_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    for (backend, read, write) in [
+        ("pi", "read,grep,find,ls\n", "read,grep,find,ls,edit,write"),
+        (
+            "codex",
+            "--sandbox\nread-only",
+            "--sandbox\nworkspace-write",
+        ),
+        ("agy", "--mode\nplan", "--mode\naccept-edits"),
+        (
+            "claude",
+            "dontAsk\n--tools\nRead,Grep,Glob",
+            "acceptEdits\n--tools\nRead,Grep,Glob,Edit,Write",
+        ),
+    ] {
+        let job = c.call(
+            "spawn",
+            json!({"agents":[{"name":backend,"backend":backend,"task":"check"}]}),
+        );
+        assert_eq!(job[0]["permissions"], "read-only");
+        c.call("wait", json!({"name":backend}));
+        let flags = || fs::read_to_string(d.join(format!("{backend}.args"))).unwrap();
+        assert!(flags().contains(read));
+        c.call(
+            "update",
+            json!({"name":backend,"permissions":"workspace-write"}),
+        );
+        c.call("send", json!({"name":backend,"message":"edit"}));
+        c.call("wait", json!({"name":backend}));
+        assert!(flags().contains(write), "{backend}");
+        assert!(!flags().contains("dangerously"));
+    }
+}
+
+#[test]
+fn depth_and_outgoing_permissions_are_checked_before_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.call("update", json!({"max_depth":1}));
+    let mut a = profile("chief");
+    a["delegate"] = json!(true);
+    a["task"] = json!("delegate");
+    let mut b = profile("receiver");
+    b["permissions"] = json!("workspace-write");
+    a["peers"] = json!(["receiver"]);
+    c.call("spawn", json!({"agents":[a,b]}));
+    assert_eq!(c.call("wait", json!({"name":"chief"}))["status"], "failed");
+    assert!(!d.join("branch.last").exists());
+    c.call("send", json!({"name":"chief","message":"notify"}));
+    assert_eq!(c.call("wait", json!({"name":"chief"}))["status"], "failed");
+    assert!(!d.join("receiver.last").exists());
+    c.reject("update", json!({"name":"chief","parent":"receiver"}));
+    c.reject("update", json!({"max_parallel":0}));
+    c.reject("update", json!({"name":"chief","backend":"/bin/sh"}));
+    c.reject(
+        "spawn",
+        json!({"agents":[{"name":"rogue","backend":"fixture","command":"/bin/sh"}]}),
+    );
+}
+
+impl Client {
+    fn enable_forms(&mut self) {
+        self.send(
+            10,
+            "initialize",
+            json!({"protocolVersion":"2025-11-25","capabilities":{"elicitation":{"form":{}}}}),
+        );
+        assert_eq!(self.read()["id"], 10);
+    }
+
+    fn form(&mut self, name: &str) -> Value {
+        self.send(
+            11,
+            "tools/call",
+            json!({"name":"wait","arguments":{"name":name}}),
+        );
+        let form = self.read();
+        assert_eq!(form["method"], "elicitation/create", "{form}");
+        assert_eq!(
+            form["params"]["requestedSchema"]["properties"]["confirm"]["default"],
+            false
+        );
+        form
+    }
+
+    fn answer(&mut self, form: &Value, action: &str, confirm: bool) -> Value {
+        writeln!(self.child.stdin.as_mut().unwrap(),"{}",json!({"jsonrpc":"2.0","id":form["id"],"result":{"action":action,"content":{"confirm":confirm}}})).unwrap();
+        let reply = self.read();
+        assert_eq!(reply["id"], 11);
+        reply["result"].clone()
+    }
+}
+
+#[test]
+fn confirmation_is_one_turn_only_and_unrelated_agents_can_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.enable_forms();
+    c.call("update", json!({"max_parallel":1}));
+    let mut a = profile("editor");
+    a["permissions"] = json!("ask");
+    a["task"] = json!("write sample");
+    let jobs = c.call("spawn", json!({"agents":[a,profile("reader")]}));
+    assert_eq!(jobs[0]["status"], "needs_confirmation");
+    assert!(snapshot(d).contains("czeka na Ciebie"));
+    let form = c.form("editor");
+    assert!(
+        form["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("write sample")
+    );
+    c.call("send", json!({"name":"reader","message":"go"}));
+    assert_eq!(c.call("wait", json!({"name":"reader"}))["status"], "done");
+    assert!(!d.join("editor.last").exists());
+    assert_eq!(c.answer(&form, "accept", true)["isError"], false);
+    assert_eq!(c.call("wait", json!({"name":"editor"}))["status"], "done");
+    fs::remove_file(d.join("editor.last")).unwrap();
+    for (action, choice) in [("accept", false), ("decline", true), ("cancel", false)] {
+        assert_eq!(
+            c.call("send", json!({"name":"editor","message":"again"}))["status"],
+            "needs_confirmation"
+        );
+        let form = c.form("editor");
+        c.answer(&form, action, choice);
+        assert_eq!(
+            c.call("wait", json!({"name":"editor"}))["status"],
+            "stopped"
+        );
+        assert!(!d.join("editor.last").exists());
+    }
+}
+
+#[test]
+fn worker_can_ask_in_the_middle_of_a_task_and_cannot_self_approve() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = fixture(dir.path());
+    let mut a = profile("reader");
+    a["task"] = json!("question");
+    c.call("spawn", json!({"agents":[a]}));
+    let state = c.call("wait", json!({"name":"reader"}));
+    assert_eq!(state["status"], "needs_confirmation");
+    assert_eq!(state["approval"]["question"], "Use option A?");
+    c.reject(
+        "update",
+        json!({"name":"reader","permissions":"workspace-write"}),
+    );
+    c.reject("approve", json!({"name":"reader","confirm":true}));
+    c.enable_forms();
+    let form = c.form("reader");
+    assert_eq!(c.answer(&form, "accept", true)["isError"], false);
+    let status = c.call("wait", json!({"name":"reader"}));
+    assert_eq!(status["permissions"], "read-only");
+    assert_eq!(status["result"], "continued");
+    c.call("send", json!({"name":"reader","message":"question"}));
+}
+
+impl Client {
+    fn bind(&mut self, thread: &str) -> Value {
+        self.send(
+            98,
+            "tools/call",
+            json!({"_meta":{"threadId":thread},"name":"list","arguments":{}}),
+        );
+        let reply = self.read();
+        let result = &reply["result"];
+        assert_eq!(result["isError"], false, "{reply}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+    fn reject_thread(&mut self, thread: &str) {
+        self.send(
+            99,
+            "tools/call",
+            json!({"_meta":{"threadId":thread},"name":"list","arguments":{}}),
+        );
+        assert_eq!(self.read()["result"]["isError"], true);
+    }
+}
+
+#[test]
+fn team_restores_actual_cli_threads_and_links_without_replaying_prompts() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    c.bind("coordinator-A");
+    c.call("update", json!({"max_depth":5,"max_parallel":2}));
+    c.call("spawn",json!({"agents":[
+        {"name":"a","backend":"codex","task":"context-alpha","role":"Planner","delegate":true,"peers":["b"]},
+        {"name":"b","backend":"pi","task":"context-beta","parent":"a"},
+        {"name":"c","backend":"claude","task":"context-gamma","model":"sonnet","effort":"high"},
+        {"name":"d","backend":"agy","task":"context-delta","model":"neon"}
+    ]}));
+    let roles = [
+        ("a", "codex", "resume", "test", "--ephemeral"),
+        ("b", "pi", "--session", "pi-native", "--no-session"),
+        (
+            "c",
+            "claude",
+            "--resume",
+            "claude-native",
+            "--no-session-persistence",
+        ),
+        ("d", "agy", "--conversation", "agy-native", "--continue"),
+    ];
+    for (name, cli, flag, id, ephemeral) in roles {
+        let r = c.call("wait", json!({"name":name}));
+        assert_eq!(r["status"], "done", "{r}");
+        assert_eq!(r["session_id"], id);
+        let args = fs::read_to_string(d.join(format!("{cli}.args"))).unwrap();
+        assert!(!args.lines().any(|a| a == flag || a == ephemeral), "{args}");
+    }
+    let file = d.join(".local/state/parley/teams/coordinator-A.json");
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o077, 0);
+    assert!(!fs::read_to_string(&file).unwrap().contains("Recent turns"));
+    c.reject_thread("coordinator-B");
+    let mut other = Client::new(d);
+    other.reject_thread("coordinator-A");
+    other.reject_thread("../invalid");
+    assert_eq!(other.bind("coordinator-B")["agents"], json!([]));
+    drop(other);
+    drop(c);
+    let list = command(d).arg("sessions").output().unwrap();
+    assert!(String::from_utf8_lossy(&list.stdout).contains("coordinator-A"));
+    let mut c = Client::new(d);
+    let restored = c.bind("coordinator-A");
+    assert_eq!(restored["settings"]["max_depth"], 5);
+    assert_eq!(restored["settings"]["max_parallel"], 2);
+    assert_eq!(restored["agents"][1]["parent"], "a");
+    assert_eq!(restored["agents"][0]["peers"], json!(["b"]));
+    assert_eq!(restored["agents"][2]["model"], "sonnet");
+    assert_eq!(c.call("wait", json!({"name":"a"}))["result"], "codex ok");
+    for (name, cli, flag, id, _) in roles {
+        c.call("send", json!({"name":name,"message":"next question"}));
+        let r = c.call("wait", json!({"name":name}));
+        assert_eq!(r["session_id"], id);
+        let args = fs::read_to_string(d.join(format!("{cli}.args"))).unwrap();
+        assert!(args.contains(&format!("{flag}\n{id}\n")), "{args}");
+        let input = fs::read_to_string(d.join(format!("{cli}.in"))).unwrap();
+        assert!(
+            input.contains("next question")
+                && !input.contains("context-")
+                && !input.contains("Recent turns"),
+            "{input}"
+        );
+    }
+    c.call("update", json!({"name":"a","clear_memory":true}));
+    assert!(c.call("list", json!({}))["agents"][0]["session_id"].is_null());
+    c.call("update", json!({"name":"c","backend":"codex"}));
+    assert!(c.call("list", json!({}))["agents"][2]["session_id"].is_null());
+    drop(c);
+    let mut c = Client::new(d);
+    assert!(c.bind("coordinator-A")["agents"][0]["session_id"].is_null());
+}
+
+#[test]
+fn restored_queue_stays_paused_and_write_grant_does_not_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.bind("interrupted");
+    c.enable_forms();
+    let mut a = profile("editor");
+    a["permissions"] = json!("ask");
+    a["task"] = json!("hold");
+    c.call("spawn", json!({"agents":[a]}));
+    let form = c.form("editor");
+    c.answer(&form, "accept", true);
+    c.call("send", json!({"name":"editor","message":"queued job"}));
+    drop(c);
+    let mut c = fixture(d);
+    let state = c.bind("interrupted");
+    assert_eq!(state["agents"][0]["status"], "paused");
+    assert_eq!(state["agents"][0]["queued"], 2);
+    assert!(state["agents"][0]["pid"].is_null());
+    assert!(snapshot(d).contains("wstrzymano"));
+    let resumed = c.call("send", json!({"name":"editor","resume_pending":true}));
+    assert_eq!(resumed["status"], "needs_confirmation");
+    drop(c);
+    let mut c = fixture(d);
+    assert_eq!(
+        c.bind("interrupted")["agents"][0]["status"],
+        "needs_confirmation"
+    );
+    c.call("stop", json!({"name":"editor"}));
+    c.call("remove", json!({"name":"editor"}));
+    drop(c);
+    let mut c = fixture(d);
+    assert_eq!(c.bind("interrupted")["agents"], json!([]));
+}
+
+#[test]
+fn standalone_adapter_history_outlives_six_turns_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = fixture(dir.path());
+    c.bind("custom");
+    c.call("spawn", json!({"agents":[profile("helper")]}));
+    for n in 0..8 {
+        c.call(
+            "send",
+            json!({"name":"helper","message":format!("remember-{n}-{}","x".repeat(4700))}),
+        );
+        assert_eq!(c.call("wait", json!({"name":"helper"}))["status"], "done");
+    }
+    drop(c);
+    let mut c = fixture(dir.path());
+    c.bind("custom");
+    c.call("send", json!({"name":"helper","message":"last"}));
+    c.call("wait", json!({"name":"helper"}));
+    let prompt = fs::read_to_string(dir.path().join("helper.last")).unwrap();
+    assert!(prompt.contains("remember-0-") && prompt.len() > 32768);
+}
+
+#[test]
+fn team_resume_launches_the_exact_saved_coordinator_only_in_its_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    c.bind("saved-thread");
+    c.call("spawn", json!({"agents":[{"name":"lab","backend":"pi"}]}));
+    drop(c);
+    let mut resume = command(d);
+    fs::write(d.join("codex"), "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+    let result = resume.arg("resume").output().unwrap();
+    assert!(result.status.success(), "{:?}", result.stderr);
+    let args = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        args.contains(r#"["team","serve","--session","saved-thread"]"#),
+        "{args}"
+    );
+    assert!(args.ends_with("resume\nsaved-thread\n"), "{args}");
+    assert!(!args.contains("--last"));
+    let other = tempfile::tempdir().unwrap();
+    let result = command(d)
+        .current_dir(other.path())
+        .args(["resume", "saved-thread"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("wrong project"));
+}
+
+#[test]
+fn nonpersistent_role_restores_only_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    c.bind("opt-out");
+    c.call("spawn",json!({"agents":[{"name":"temporary","backend":"codex","persistent":false,"task":"private test input"}]}));
+    assert_eq!(
+        c.call("wait", json!({"name":"temporary"}))["status"],
+        "done"
+    );
+    assert!(
+        fs::read_to_string(d.join("codex.args"))
+            .unwrap()
+            .contains("--ephemeral")
+    );
+    drop(c);
+    let saved = fs::read_to_string(d.join(".local/state/parley/teams/opt-out.json")).unwrap();
+    assert!(!saved.contains("private test input") && !saved.contains("codex ok"));
+    let mut c = Client::new(d);
+    let state = c.bind("opt-out");
+    assert_eq!(state["agents"][0]["status"], "idle");
+    assert!(state["agents"][0]["session_id"].is_null());
+}
+
+#[test]
+fn usage_survives_followups_removal_and_restore_without_saving_ephemeral_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    c.bind("cost-test");
+    c.call(
+        "spawn",
+        json!({"agents":[
+            {"name":"first","backend":"codex","task":"one"},
+            {"name":"temp","backend":"codex","task":"private task","persistent":false}
+        ]}),
+    );
+    for name in ["first", "temp"] {
+        let r = c.call("wait", json!({"name":name}));
+        assert_eq!(
+            r["usage"],
+            json!({"total":1123,"input":1000,"output":123,"cached":200})
+        );
+        assert_eq!(r["turn_usage"], r["usage"]);
+    }
+    assert!(snapshot(d).contains("2246 tok."));
+    drop(c);
+    let mut c = Client::new(d);
+    let restored = c.bind("cost-test");
+    assert_eq!(restored["usage"]["total"], 2246);
+    assert_eq!(restored["agents"][1]["status"], "idle");
+    assert!(restored["agents"][1]["turn_usage"].is_null());
+    c.call("send", json!({"name":"first","message":"two"}));
+    let r = c.call("wait", json!({"name":"first"}));
+    assert_eq!(r["turn_usage"]["total"], 1123);
+    assert_eq!(r["usage"]["total"], 2246);
+    c.call("remove", json!({"name":"first"}));
+    assert!(snapshot(d).contains("3369 tok."));
+    drop(c);
+    let mut c = Client::new(d);
+    let restored = c.bind("cost-test");
+    assert_eq!(restored["usage"]["total"], 3369);
+    assert_eq!(restored["agents"][0]["usage"]["total"], 1123);
+    assert!(snapshot(d).contains("3369 tok."));
+    assert!(
+        !fs::read_to_string(d.join(".local/state/parley/teams/cost-test.json"))
+            .unwrap()
+            .contains("private task")
+    );
+}
