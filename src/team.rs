@@ -1,7 +1,8 @@
 //! A session-scoped team. Only the coordinator has a terminal. The stdio MCP
-//! server owns all workers, independently of the interactive peer mailboxes.
+//! server owns all workers for exactly one coordinator.
 mod agent;
 mod config;
+mod launcher;
 mod manager;
 mod mcp;
 pub(crate) mod monitor;
@@ -16,92 +17,22 @@ use manager::{Job, Team};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{Read, Seek};
-use std::os::unix::process::CommandExt;
-use std::process::{Child, Command};
+use std::process::Child;
 use std::time::{Duration, Instant};
 
-const HELP: &str = "parley team codex [-- <codex args...>]
-parley team sessions             List saved teams in the current directory
-parley team resume [thread-id]  Resume a saved Codex chat and team (latest by default)
-parley team demo [pi-model]
-parley monitor [--once]          Watch teams in the current project
-parley team serve               MCP stdio endpoint
+pub(super) use launcher::run;
 
-Ask Codex to add agents with a role, CLI, model, effort and optional task.
-Team MCP: spawn, send, list, wait, update, stop, remove, models.
-Default read-only. Opt into workspace-write, peers and delegation per role.
-Optional CLI adapters in ~/.config/parley/adapters.json. Templates in ~/.config/parley/teams/.
-Codex chooses a CLI per role. No default backend. Pi uses LM Studio.
-Selecting codex, claude or agy can send tasks and
-project data to OpenAI, Anthropic or Google. Defaults: 4 concurrent jobs, depth 3, 5 min per turn.";
-
-pub(super) fn run(args: &[String]) -> Result<()> {
-    let Some((action, rest)) = args.split_first() else {
-        println!("{HELP}");
-        return Ok(());
-    };
-    if matches!(action.as_str(), "help" | "--help" | "-h") {
-        println!("{HELP}");
-        return Ok(());
-    }
-    if action == "demo" && rest.len() <= 1 {
-        return demo(rest.first().cloned());
-    }
-    if action == "monitor" {
-        return monitor::run(rest);
-    }
-    match action.as_str() {
-        "sessions" if rest.is_empty() => session::list(),
-        "serve" if rest.is_empty() || rest.len() == 2 && rest[0] == "--session" => {
-            let mut team = Team::new("Codex · MCP")?;
-            if let Some(id) = rest.get(1) {
-                team.bind(id, true)?;
-            }
-            mcp::serve(team)
-        }
-        "codex" | "resume" => {
-            let mut args = vec!["team", "serve"];
-            let mut cli = vec![];
-            let id;
-            if action == "resume" {
-                ensure!(rest.len() <= 1, "usage: parley team resume [thread-id]");
-                id = session::select(rest.first().map(String::as_str))?;
-                args.extend(["--session", &id]);
-                cli.extend(["resume", &id]);
-            } else {
-                ensure!(rest.is_empty() || rest[0] == "--", "{HELP}");
-                cli.extend(rest.iter().skip(1).map(String::as_str));
-            }
-            // JSON string literals and arrays here are also valid TOML. Never
-            // write to ~/.codex or persist the server for unrelated sessions.
-            let config = format!(
-                "mcp_servers.parley_team={{command={},args={},cwd={},env_vars=[\"PATH\",\"PI_CODING_AGENT_DIR\",\"CODEX_HOME\"],required=true}}",
-                json!(std::env::current_exe()?),
-                json!(args),
-                json!(std::env::current_dir()?)
-            );
-            if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
-                eprintln!(
-                    "[parley] Pi (LM Studio) · codex → OpenAI · claude → Anthropic · agy → Google"
-                );
-            }
-            let error = Command::new("codex")
-                // Keep delegation on the observable MCP path for this session.
-                .args([
-                    "--no-daemon",
-                    "--disable",
-                    "multi_agent",
-                    "--disable",
-                    "multi_agent_v2",
-                    "-c",
-                    &config,
-                ])
-                .args(cli)
-                .exec();
-            Err(error).context("starting Codex")
-        }
-        _ => bail!("{HELP}"),
-    }
+fn validate_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 32
+            && name != "all"
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
+        "invalid name (use 1–32 ASCII letters, digits, dot, underscore or hyphen)"
+    );
+    Ok(())
 }
 
 struct Worker {

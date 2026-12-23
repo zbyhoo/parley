@@ -94,7 +94,7 @@ impl Task {
         self.permissions != Permissions::ReadOnly
     }
     pub fn validate(&mut self, reg: &Registry) -> Result<()> {
-        crate::mailbox::validate_name(&self.name).map_err(anyhow::Error::msg)?;
+        super::validate_name(&self.name)?;
         let role = self.role.get_or_insert_with(|| self.name.clone());
         ensure!(
             !role.trim().is_empty()

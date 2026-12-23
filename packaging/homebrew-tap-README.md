@@ -1,13 +1,13 @@
 # parley
 
-Parley łączy sesje Codex CLI, Claude Code, Pi i OpenCode bez wpisywania wiadomości w pole edycji użytkownika.
+Parley pozwala zarządzać zespołem agentów z jednej rozmowy w terminalu.
 Kod i pełna dokumentacja: https://github.com/zbyhoo/parley
 
 ## Wymagania
 
 - macOS albo Linux
 - [Homebrew](https://brew.sh) (formuła buduje ze źródeł — doinstaluje `rust`)
-- Wybrane CLI agentów w `PATH` (`claude`, `codex`, `pi`, `opencode`)
+- Wybrane CLI agentów w `PATH` (`claude`, `codex`, `pi`, `agy`)
 
 ## Instalacja
 
@@ -17,15 +17,9 @@ brew install zbyhoo/parley/parley
 
 ## Użycie
 
-W katalogu projektu uruchom każdego agenta w osobnej karcie/oknie terminala:
-
-```bash
-parley claude
-parley codex
-```
-
-Agenci w tym samym katalogu mogą wysyłać sobie wiadomości i automatycznie się
-wybudzają. Więcej: `parley -h`.
+W katalogu projektu uruchom `parley`, aby wybrać koordynatora. Możesz też
+od razu wybrać `parley codex`, `parley claude` lub `parley pi`. W drugim
+panelu otwórz `parley monitor`. Listę wykrytych modeli pokaże `parley models`.
 
 ## Aktualizacja / odinstalowanie
 

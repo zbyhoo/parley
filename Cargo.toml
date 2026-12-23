@@ -1,8 +1,8 @@
 [package]
 name = "parley"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
-description = "Peer messaging between Codex CLI, Claude Code, Pi and OpenCode"
+description = "Terminal agent teams with Codex, Claude Code, Pi and Antigravity"
 license = "MIT"
 repository = "https://github.com/zbyhoo/parley"
 
@@ -13,8 +13,6 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.102"
 libc = "0.2"
-portable-pty = "0.9.0"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = "1.0.150"
 tempfile = "3.27.0"
-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }

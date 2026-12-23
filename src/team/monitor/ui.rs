@@ -327,7 +327,7 @@ fn details(j: &Entry, w: usize, h: usize, t: u64) -> Lines {
     }
     if let Some(question) = j.info["approval"]["question"].as_str() {
         lines.push((BOLD, format!(" ? {question}")));
-        lines.push((NORMAL, " Odpowiedz w głównym czacie Codexa.".into()));
+        lines.push((NORMAL, " Odpowiedz w czacie koordynatora.".into()));
     }
     let access = if j.field("permissions") == "ask" {
         "edycja za zgodą"
@@ -496,7 +496,7 @@ impl View {
             } else {
                 "parley"
             };
-            lines.push((BOLD, format!(" {example} team codex")));
+            lines.push((BOLD, format!(" {example}")));
         } else {
             let room = if self.expanded && current.is_some() {
                 focus_height

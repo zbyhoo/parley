@@ -1,4 +1,4 @@
-//! Local snapshots keyed by the coordinator's actual Codex thread, never just
+//! Local snapshots keyed by the coordinator's session, never just
 //! the working directory. Native conversation contents stay with each CLI.
 use super::{Job, Usage};
 use anyhow::{Context, Result, ensure};
@@ -39,10 +39,16 @@ pub struct Snapshot {
     version: u8,
     cwd: PathBuf,
     id: String,
+    #[serde(default = "default_coordinator")]
+    pub coordinator: String,
     pub parallel: usize,
     pub depth: usize,
     pub jobs: Vec<Job>,
     pub archived_usage: Option<Usage>,
+}
+
+fn default_coordinator() -> String {
+    "codex".into()
 }
 
 pub struct Store {
@@ -54,7 +60,7 @@ pub struct Store {
 
 impl Store {
     pub fn open(id: &str, existing: bool) -> Result<(Self, Option<Snapshot>)> {
-        ensure!(valid_id(id), "invalid Codex thread ID");
+        ensure!(valid_id(id), "invalid coordinator session ID");
         let dir = directory()?;
         let path = dir.join(format!("{id}.json"));
         let lock = OpenOptions::new()
@@ -92,6 +98,7 @@ impl Store {
 
     pub fn save(
         &self,
+        coordinator: &str,
         jobs: &[Job],
         parallel: usize,
         depth: usize,
@@ -110,7 +117,7 @@ impl Store {
                 }
             })
             .collect::<Vec<_>>();
-        let data = json!({"version":1,"id":self.id,"cwd":self.cwd,"parallel":parallel,"depth":depth,"jobs":records,"archived_usage":archived_usage});
+        let data = json!({"version":1,"coordinator":coordinator,"id":self.id,"cwd":self.cwd,"parallel":parallel,"depth":depth,"jobs":records,"archived_usage":archived_usage});
         serde_json::to_writer(&mut file, &data)?;
         file.flush()?;
         file.persist(&self.path)?;
@@ -118,7 +125,7 @@ impl Store {
     }
 }
 
-pub fn select(id: Option<&str>) -> Result<String> {
+pub fn select(id: Option<&str>) -> Result<(String, String)> {
     let id = match id {
         Some(id) => id.to_owned(),
         None => {
@@ -129,8 +136,8 @@ pub fn select(id: Option<&str>) -> Result<String> {
                 .0
         }
     };
-    Store::open(&id, true)?;
-    Ok(id)
+    let (_, state) = Store::open(&id, true)?;
+    Ok((id, state.context("missing session")?.coordinator))
 }
 
 fn sessions() -> Result<Vec<(String, String)>> {
@@ -158,7 +165,11 @@ fn sessions() -> Result<Vec<(String, String)>> {
                 .map(|j| j.profile.name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            list.push((entry.metadata()?.modified()?, state.id, roles));
+            list.push((
+                entry.metadata()?.modified()?,
+                state.id,
+                format!("{}  {roles}", state.coordinator),
+            ));
         }
     }
     list.sort_by_key(|item| std::cmp::Reverse(item.0));

@@ -1,13 +1,50 @@
-# 🗣️ parley
+# Parley
 
-## Jeden czat z Codexem i dynamiczny zespół
+Jeden czat z koordynatorem i drzewo podagentów. Uruchom `parley` w katalogu
+projektu. Wybierz numer albo nazwę CLI i zatwierdź Enterem. `q` zamyka menu.
+Możesz też od razu uruchomić wybranego koordynatora.
+
+```bash
+parley codex
+parley claude
+parley pi
+```
+
+Każde polecenie uruchamia jedną rozmowę z własnym serwerem MCP. Kolejne
+argumenty trafiają do CLI, np. `parley claude --model sonnet`. Codex dostaje
+konfigurację na czas procesu, Claude Code parametry MCP i ID rozmowy, a Pi
+tymczasowe rozszerzenie z `registerMcpServer`. Wymagane są wersje CLI
+obsługujące te funkcje. Parley nie zmienia globalnych ustawień ani plików
+konfiguracyjnych w projekcie. Antigravity i adaptery tekstowe pełnią rolę
+podagentów. Stary tryb osobnych terminali został usunięty.
+
+### Dostępność CLI i modeli
+
+`parley` sprawdza prawo wykonania w `PATH` i odczytuje lokalne katalogi.
+Menu nie uruchamia modeli i nie wykonuje zapytań sieciowych. Przy przekierowaniu
+wejścia albo wyjścia lista jest wypisywana bez czekania na wybór.
+
+```bash
+parley models             # CLI, role i znane identyfikatory
+parley models --json      # także źródła, effort i informacja o instalacji
+parley models --refresh   # dodatkowo uruchamia agy models z limitem 5 sekund
+```
+
+Źródłami są `models_cache.json` Codexa, ostatni dostępny katalog
+`cache/model-catalog` Claude Code, ustawienia LM Studio w Pi i `adapters.json`.
+Udane odświeżenie zapisuje identyfikatory Antigravity w
+`~/.config/parley/agy-models.json`. Katalogi mogą być nieaktualne.
+Obecność programu nie potwierdza logowania, dostępu do danego modelu ani
+uruchomienia LM Studio. Brak danych nie blokuje podania ID ręcznie.
+
+## Pierwsze zadanie
 
 Po `./build.sh` otwórz dwa panele w katalogu projektu. W innym repozytorium
 użyj pełnej ścieżki do binarki.
 
 ```bash
 ./dist/parley monitor       # panel 1
-./dist/parley team codex    # panel 2
+./dist/parley codex    # panel 2
 ```
 
 W czacie możesz dodawać agentów w dowolnym momencie. Przykład pierwszej wiadomości
@@ -23,27 +60,26 @@ Monitor pokaże role oczekujące na zadania. Następna wiadomość może brzmie�
 > Zbierz wnioski w jednej odpowiedzi.
 
 Można też od razu podać role i zadania w jednej wiadomości. W trybie
-`team codex` Parley wyłącza wbudowaną delegację Codexa na czas sesji,
-żeby subagenci trafiali do drzewa przez MCP. Działa to niezależnie od
-interaktywnych sesji `parley peers` i nie zapisuje ustawień globalnych.
-Zwykły proces Codexa spoza zespołu nie otrzymuje tego serwera MCP.
+`parley codex` Parley wyłącza wbudowaną delegację Codexa na czas sesji,
+żeby podagenci trafiali do drzewa przez MCP. W monitorze widać tylko role
+utworzone przez Parley.
 
 ### Wznowienie całego zespołu
 
 W tym samym katalogu projektu możesz wrócić do ostatniej zapisanej rozmowy
-lub wybrać konkretny zespół po identyfikatorze wątku Codexa.
+lub wybrać konkretny zespół po identyfikatorze sesji.
 
 ```bash
-./dist/parley team sessions          # zapisane zespoły z tego katalogu
-./dist/parley team resume            # ostatnio zapisany zespół
-./dist/parley team resume <id>       # wybrany wątek koordynatora i jego zespół
+./dist/parley sessions          # zapisane zespoły z tego katalogu
+./dist/parley resume            # ostatnio zapisany zespół
+./dist/parley resume <id>       # wybrany wątek koordynatora i jego zespół
 ```
 
-`team codex` rozpoczyna nową rozmowę. Zapis zespołu powstaje automatycznie
-przy zmianie stanu przez MCP. Parley wiąże go z identyfikatorem wątku
-koordynatora przekazanym w `_meta.threadId`. Samo otwarcie tego samego katalogu
-nie podłącza cudzej sesji. Zapis może otworzyć tylko jeden proces na raz.
-Zwykłe `parley resume` służy do przywracania oddzielnych sesji interaktywnych.
+Zapis zespołu powstaje przy zmianie stanu przez MCP. Parley zapamiętuje CLI
+koordynatora i identyfikator jego rozmowy. `parley resume` wybiera właściwe CLI.
+Samo otwarcie tego samego katalogu nie podłącza cudzej sesji. Zapis może
+otworzyć tylko jeden proces na raz. Wcześniejsze polecenia `parley team codex`,
+`parley team resume` i `parley team sessions` nadal działają jako aliasy.
 
 Wrócą profile, drzewo, uprawnienia, limity, ostatnie wyniki, kolejki i odniesienia
 do rozmów każdego agenta. Zaraz po wznowieniu można otworzyć monitor.
@@ -55,7 +91,7 @@ nie są przenoszone, a pytania wymagają ponownego potwierdzenia.
 Stan Parley trafia do prywatnego katalogu `~/.local/state/parley/teams/`.
 Pliki mogą zawierać wyniki, fragmenty zadań, treść kolejki i dołączone zmiany.
 Pełne rozmowy wbudowanych agentów przechowują odpowiednie CLI. Do wznowienia
-potrzebujesz zachowanych sesji tych CLI i głównej rozmowy Codexa.
+potrzebujesz zachowanych sesji tych CLI i rozmowy koordynatora.
 Starsze zespoły bez takiego zapisu można odtworzyć z szablonu tylko jako role.
 
 ### Praca w zespole
@@ -83,16 +119,16 @@ katalogu roboczym. Przy równoległej edycji rozdziel pliki między agentów.
 | `update` | Zmienia parametry wybranej roli, limity zespołu albo zapisuje szablon. |
 | `stop` | Przerywa pracę i czyści kolejkę. `recursive` obejmuje potomków. |
 | `remove` | Zatrzymuje i usuwa rolę z pamięcią. Przy usuwaniu gałęzi podaj `recursive: true`. |
-| `models` | Odczytuje ustawienia Pi, lokalny katalog Codexa, przykładowe ID Claude i Antigravity oraz możliwości adapterów. Nie sprawdza abonamentu. |
+| `models` | Zwraca ten sam lokalny katalog co `parley models --json`. |
 
 Parley nie ma domyślnego CLI. Gdy zostawiasz wybór koordynatorowi, dobiera
 on CLI, model i effort osobno dla każdej roli, z uwzględnieniem Twoich
 ograniczeń. W wywołaniu `spawn` każda nowa rola wymaga pola `backend`.
 Wbudowane opcje to `agy`, `claude`, `codex` i `pi` (lokalne LM Studio).
 Pi używa `defaultModel`, jeśli `defaultProvider` to `lmstudio`. W przeciwnym
-razie podaj model. Lokalną próbę uruchomisz przez `./dist/parley team demo [model]`.
+razie podaj model. Lokalną próbę uruchomisz przez `./dist/parley demo [model]`.
 Treść zadania i odczytanych plików może trafić do dostawcy wybranego CLI.
-Główny Codex otrzymuje także wyniki Pi. Opcja `include_diff: true` w `spawn`
+Koordynator otrzymuje także wyniki Pi. Opcja `include_diff: true` w `spawn`
 lub `send` dołącza do zadania `git diff HEAD` bez plików nieśledzonych (128 KiB UTF-8).
 
 ### Uprawnienia i pytania do użytkownika
@@ -191,8 +227,8 @@ agenta, najnowsze zdarzenie jest u góry. Monitor używa palety terminala.
 Kolumna `TOKENY` pokazuje zużycie agenta od utworzenia roli. W szczegółach widać
 wejście, odczyt z cache (już wliczony w wejście), wyjście i sumę bieżącej lub ostatniej
 tury. Nagłówek sumuje raporty podagentów, także usuniętych. Obejmuje tylko dane
-przekazane przez CLI. Pomija głównego Codexa i adaptery tekstowe. Znak `—` oznacza
-brak raportu. Liczniki zostają po `team resume`, również dla ról bez pamięci.
+przekazane przez CLI. Pomija koordynatora i adaptery tekstowe. Znak `—` oznacza
+brak raportu. Liczniki zostają po `parley resume`, również dla ról bez pamięci.
 
 Parley odświeża liczby po otrzymaniu raportu. Claude i Antigravity mogą zgłaszać
 wyniki częściowe, Pi raportuje wiadomości, a `codex exec` podaje zużycie po turze.
@@ -208,85 +244,6 @@ błędu. Po normalnym wyjściu proces usuwa plik. Otwarty monitor zachowuje
 ostatni widok do pojawienia się nowej sesji. Po awarii osierocone pliki
 usuwa kolejne uruchomienie monitora w tym katalogu.
 
-## Sesje interaktywne
-
-Parley łączy interaktywne sesje **Codex CLI**, **Claude Code**, **Pi** i **OpenCode** w jednym projekcie.
-Uruchom je w osobnych terminalach w tym samym katalogu.
-
-```bash
-parley claude          # Terminal 1
-parley codex           # Terminal 2
-parley pi              # Terminal 3
-parley opencode        # Terminal 4
-```
-
-Agenci mogą wymieniać wiadomości również wtedy, gdy piszesz. Parley przekazuje
-je poza polem edycji. Tylko Ty wpisujesz tekst i naciskasz Enter.
-
-Do rozmowy dołączają tylko agenci uruchomieni przez `parley <agent>`.
-Zwykły `codex` lub `claude` w tym samym katalogu pracuje osobno.
-Skill sprawdza `PARLEY_SELF` i `PARLEY_DIR`, a CLI sprawdza aktywną rejestrację agenta.
-Nie ustawiaj `PARLEY_SELF` w konfiguracji powłoki.
-
-Jeśli w jednym projekcie prowadzisz kilka rozmów przez Parley, ustaw osobny
-`PARLEY_DIR` dla każdej grupy. W osobnych terminalach z katalogu projektu uruchom np.
-
-```bash
-PARLEY_DIR=.parley/auth parley codex
-PARLEY_DIR=.parley/auth parley claude
-PARLEY_DIR=.parley/frontend parley codex
-PARLEY_DIR=.parley/frontend parley claude
-```
-
-Każda grupa ma osobną listę agentów, historię i zapisane sesje. Podaj ten sam
-`PARLEY_DIR` przy ręcznych komendach i wznawianiu, np. `PARLEY_DIR=.parley/auth parley resume`.
-
-## 🤖 Obsługiwani agenci
-
-| Agent | Sprawdzona wersja | Jak odbiera wiadomości |
-| ----- | ----------------- | ---------------------- |
-| Codex CLI | `0.179.0` | Natywna kolejka `thread/queue/add` w lokalnym `app-server` |
-| Claude Code | `2.1.353` | Hooki `SessionStart`, `CwdChanged` i `FileChanged` z `asyncRewake` |
-| Pi | `1.10.0` | Rozszerzenie sesji i kolejka `sendUserMessage` (`followUp`) |
-| OpenCode | `2.6.4` | Skrzynka sesji: `session.synthetic` z `delivery: queue` |
-
-- **Codex** — Parley uruchamia osobny `codex app-server` na czas sesji.
-  Łączy z nim interfejs przez prywatne gniazdo Unix i rozpoznaje rozmowę
-  po odpowiedzi na jej otwarcie, wznowienie lub utworzenie odgałęzienia.
-  Flagi `--remote`, `--no-daemon` i `--cloud` są niedostępne w tym trybie.
-- **Claude Code** — Parley dodaje hooki przez tymczasowe `--settings`.
-  Po zmianie katalogu roboczego ponownie ustawia obserwację pliku sygnału tej samej sesji.
-  Jeśli podasz własny plik lub JSON, Parley dołączy hooki do kopii ustawień.
-  Claude może wyświetlić dostarczenie jako `Stop hook feedback`. Hooki muszą być
-  włączone. Tryb `--bare` je wyłącza.
-- **Pi** — Parley dodaje własne rozszerzenie przez `--extension` na czas sesji.
-  Rozszerzenie przekazuje wiadomość do Pi: bezczynny agent zaczyna turę,
-  a zajęty dostaje ją po zakończeniu bieżącej pracy. Działa z dowolnym modelem
-  skonfigurowanym w Pi, także lokalnym. Podkomendy Pi (`pi list`, `pi auth` i
-  podobne) uruchamiają się bez rozszerzenia.
-- **OpenCode** — Parley tworzy sesję i otwiera na niej interfejs (`--session`),
-  a wiadomości dodaje do jej skrzynki komendą `opencode api`. Z `--continue`
-  wybiera ostatnią sesję projektu, a własne `--session` zostawia bez zmian.
-  Wiadomości trafiają do tej sesji także po przełączeniu rozmowy w interfejsie.
-  Flaga `--standalone` jest niedostępna, bo Parley nie sięgnie do prywatnego
-  serwera. Podkomendy (`opencode run`, `opencode auth` i podobne) działają bez
-  odbioru wiadomości.
-- **Kolejka** — wynik `queued for` potwierdza zapis w skrzynce odbiorcy.
-  Codex potwierdza dodanie do kolejki, w Claude Code wiadomość odbiera
-  hook, w Pi rozszerzenie, a OpenCode potwierdza zapis w skrzynce sesji. Jeśli integracja jest niedostępna, Parley nie wkleja wiadomości
-  do terminala. Skrzynka istnieje przez czas życia sesji. Po zamknięciu
-  pozostaje dziennik `.parley/timeline.jsonl`.
-
-Po aktualizacji uruchom ponownie wszystkie sesje Parley. Wcześniejsze wersje
-mogą nadal wklejać wiadomości i automatycznie je wysyłać.
-
-Instalacja binarki nie zmienia globalnego skilla. Przy każdym uruchomieniu
-`parley <agent>` Parley instaluje lub aktualizuje skill przed startem agenta,
-chyba że ustawiono `PARLEY_NO_SKILL`. Po zmianie wersji możesz od razu
-uruchomić `parley install-skill`. Komenda odświeża `skills/parley/SKILL.md`
-w `~/.agents`, `~/.claude` i, jeśli istnieje katalog `~/.codex/skills`, także w `~/.codex`.
-Uruchom ponownie agentów, którzy wczytali poprzednią wersję skilla.
-
 ## 📦 Instalacja
 
 Wymagania: **macOS** lub **Linux** oraz wybrane CLI agentów w `PATH`.
@@ -301,99 +258,6 @@ yay -S parley-ai
 # Cargo (dowolny system z Rustem)
 cargo install --git https://github.com/zbyhoo/parley --bin parley --locked
 ```
-
-## 🚀 Użycie
-
-Uruchom wybranych agentów w tym samym katalogu projektu (w osobnych kartach/oknach):
-
-```bash
-parley claude                    # auto nazwa: "claude" (drugi dostanie "claude-2")
-parley codex resume --last       # wznawia ostatnią rozmowę
-parley --as reviewer claude      # własna nazwa peera
-```
-
-Przy wyjściu Parley wyświetla komendę wznowienia, jeśli zna identyfikator
-rozmowy. Uruchom ją w tym samym katalogu. Parley uwzględnia ostatnią nazwę
-agenta, także po `parley rename`.
-
-```bash
-parley claude --resume <id>
-parley --as reviewer codex resume <id>
-```
-
-### Wznawianie wszystkich agentów
-
-W katalogu projektu uruchom jedną komendę, żeby otworzyć ostatnią zapisaną
-rozmowę każdej nazwy agenta w osobnej karcie.
-
-```bash
-parley resume             # otwiera brakujące sesje
-parley resume --dry-run   # pokazuje wykryte środowisko i komendy bez otwierania kart
-```
-
-Parley pomija działających agentów. Jeśli używasz np. `claude`, `claude-2`
-i `reviewer`, każda z tych nazw ma własny wpis. Kolejna rozmowa pod tą samą
-nazwą zastępuje poprzedni wpis. Lista może obejmować agentów z różnych dni.
-
-| Środowisko | Gdzie otwierają się karty |
-| --- | --- |
-| Herdr | W bieżącym workspace |
-| Rex | W sesji zawierającej bieżący panel, potwierdzonej przez `rex whoami` |
-| Ghostty na macOS | W aktywnym oknie, a gdy go nie ma, w nowym oknie |
-
-W innym terminalu Parley wypisze komendy do ręcznego uruchomienia.
-W Herdr i Rex wymagane jest odpowiednie CLI w `PATH`. Ghostty używa
-AppleScript i macOS może poprosić o zgodę na sterowanie aplikacją.
-
-Parley zapisuje nazwę, rodzaj agenta i identyfikator rozmowy w
-`.parley/sessions.json` w trakcie pracy i przy wyjściu. Starsze wersje
-nie tworzyły tej listy. Po aktualizacji wznów starszą rozmowę raz przez
-`parley <agent> …`, żeby dodać ją do listy.
-
-Wznowienie tworzy nową skrzynkę Parley. Oczekujące wiadomości i dodatkowe
-opcje uruchomienia nie są odtwarzane. Jeśli rozmowa wymaga np. `--server`
-w OpenCode, skorzystaj z podglądu i dopisz opcję ręcznie.
-
-### Rozmowa z agentami
-
-Potem po prostu pisz do agentów normalnie, np.:
-- *„pokaż listę agentów”*
-- *„wyślij do codex: sprawdź zmiany w auth.rs”*
-- *„wyślij do wszystkich: kończę migrację bazy”*
-- *„zmień swoją nazwę na reviewer”*
-
-### Komendy CLI
-
-W aktywnej sesji agent używa `peers`, `send` i `rename`. Z osobnego terminala
-lub skryptu możesz jawnie sprawdzić listę przez `parley peers --project`
-i wysłać wiadomość przez `parley send --from user codex "sprawdź testy"`.
-Te opcje pozwalają na ręczny dostęp procesom tego samego użytkownika.
-
-| Komenda | Działanie |
-| ------- | --------- |
-| `parley <agent> [args...]` | Uruchamia `codex`, `claude`, `pi` lub `opencode` w terminalu projektu |
-| `parley --as <nazwa> <agent>` | Uruchamia agenta pod konkretną nazwą |
-| `parley peers` | Lista żywych agentów w tym katalogu (własny oznaczony `(you)`) |
-| `parley peers --project` | Ręczny podgląd listy agentów spoza sesji |
-| `parley resume [--dry-run]` | Wznawia zapisane rozmowy projektu lub wyświetla podgląd |
-| `parley send <nazwa\|all> "<tekst>"` | Wysyła wiadomość do jednego agenta lub do wszystkich (`all`) |
-| `parley send --from <nadawca> <nazwa\|all> "<tekst>"` | Wysyła wiadomość spoza sesji z podaną nazwą nadawcy |
-| `parley send <nazwa> <<'EOF'` | Wysyła wieloliniową wiadomość ze `stdin` |
-| `parley rename <nowa_nazwa>` | Zmienia nazwę bieżącego agenta w locie (`1–32` znaki `A-Za-z0-9._-`) |
-| `parley install-skill` | Ręcznie instaluje/aktualizuje globalny `SKILL.md` |
-
-## ⚙️ Jak to działa i zmienne środowiskowe
-
-- **Przezroczysty PTY** — przewijanie, mysz, `SIGWINCH` (resize) i bracketed paste działają natywnie. Nazwa peera trafia do tytułu okna/karty (`parley: <nazwa>`).
-- **Lokalna skrzynka w `.parley/`** — żywotność każdego peera pilnuje `flock` jądra OS (po crashu lub `SIGKILL` znika natychmiast). Katalog `.parley/` ma prawa `0700` i jest automatycznie dopisywany do `.gitignore`.
-- **Herdr** — w panelu [herdr](https://herdr.dev) agent jest widoczny na liście agentów i w workspace (`parley` sam ustawia sobie `HERDR_AGENT=<agent>`; własna wartość ma pierwszeństwo). Po restarcie serwera herdr sesja wraca razem z `parley`: wrapper zgłasza herdr komendę wznowienia `parley --as <nazwa> <agent> …` i aktualizuje ją po zmianie sesji lub nazwy. Wymaga oficjalnej integracji herdr dla danego agenta; dodatkowe argumenty z pierwszego uruchomienia nie są przenoszone.
-- **Log sesji** — wszystkie wiadomości trafiają do `.parley/timeline.jsonl` (`0600`).
-
-Opcjonalne zmienne:
-- `PARLEY_DIR` — własna ścieżka katalogu stanu zamiast `.parley/`.
-- `PARLEY_QUIET=1` — wyłącza baner startowy, zmianę tytułu terminala i podpowiedź przy wyjściu.
-- `PARLEY_NO_SKILL=1` — wyłącza automatyczną instalację globalnego `SKILL.md`.
-- `PARLEY_LANG=pl` — wymusza język banera (`pl` / `en`).
 
 ## 🔨 Budowanie i wydawanie
 

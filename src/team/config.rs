@@ -1,5 +1,5 @@
 //! Optional user-owned adapters and role templates. Neither MCP nor a project
-//! can supply an executable or arguments. No CLI is started to list models.
+//! can supply an executable or arguments. Startup uses local catalogs only.
 use super::{Task, agent::pi_default};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -76,7 +76,7 @@ pub fn adapters() -> Result<Registry> {
     let map: Registry =
         serde_json::from_reader(File::open(&file)?).context("invalid adapters.json")?;
     for (name, adapter) in &map {
-        crate::mailbox::validate_name(name).map_err(anyhow::Error::msg)?;
+        super::validate_name(name)?;
         ensure!(
             !BUILTINS.contains(&name.as_str())
                 && name != "antigravity"
@@ -87,17 +87,33 @@ pub fn adapters() -> Result<Registry> {
     Ok(map)
 }
 
+fn executable(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    path.is_file()
+        && std::ffi::CString::new(path.as_os_str().as_bytes())
+            .is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::X_OK) } == 0)
+}
+
+pub fn installed(name: &str, reg: &Registry) -> bool {
+    if let Some(adapter) = reg.get(name) {
+        return executable(&adapter.command);
+    }
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .any(|p| executable(&p.join(name)))
+}
+
 pub fn backends(reg: &Registry) -> Vec<&str> {
     let mut names: Vec<_> = BUILTINS
         .into_iter()
         .chain(reg.keys().map(String::as_str))
+        .filter(|n| installed(n, reg))
         .collect();
     names.sort_unstable();
     names
 }
 
 fn template(name: &str) -> Result<PathBuf> {
-    crate::mailbox::validate_name(name).map_err(anyhow::Error::msg)?;
+    super::validate_name(name)?;
     Ok(dir()?.join("teams").join(format!("{name}.json")))
 }
 
@@ -162,6 +178,9 @@ pub fn models(reg: &Registry) -> Result<Value> {
         .into_iter()
         .flatten()
         .filter_map(|m| {
+            if m["visibility"] == "hide" {
+                return None;
+            }
             let id = m["slug"].as_str()?;
             let levels = m["supported_reasoning_levels"]
                 .as_array()
@@ -173,26 +192,114 @@ pub fn models(reg: &Registry) -> Result<Value> {
         })
         .collect::<Vec<_>>();
     let pi = cache(pi_dir.join("models.json"));
-    let local = pi["providers"]["lmstudio"]["models"]
+    let mut local = pi["providers"]["lmstudio"]["models"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|v| v["id"].as_str())
         .collect::<Vec<_>>();
+    let default = pi_default();
+    if let Some(id) = default.as_deref()
+        && !local.contains(&id)
+    {
+        local.push(id);
+    }
+    let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".claude"));
+    let mut catalogs = fs::read_dir(claude_dir.join("cache/model-catalog"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+        .collect::<Vec<_>>();
+    catalogs.sort_by_key(|e| std::cmp::Reverse(e.metadata().and_then(|m| m.modified()).ok()));
+    let claude = catalogs
+        .into_iter()
+        .find_map(|e| {
+            let doc = cache(e.path());
+            let models = doc["catalog"]["config"]["models"].as_array()?;
+            let ids = models
+                .iter()
+                .filter_map(|m| m["id"].as_str())
+                .collect::<Vec<_>>();
+            (!ids.is_empty()).then(|| json!(ids))
+        })
+        .unwrap_or_else(|| json!([]));
+    let agy = cache(dir()?.join("agy-models.json"));
     let mut out = json!({
-        "pi":{"configured_model":pi_default(),"models":local,"source":"lmstudio settings","efforts":["off","minimal","low","medium","high","xhigh","max"]},
-        "codex":{"models":codex,"source":"local Codex cache"},
-        "claude":{"models":["opus","sonnet","haiku","claude-opus-5-6"],"source":"examples, accepts CLI model IDs","efforts":["low","medium","high","xhigh","max"]},
-        "agy":{"models":["neon","gemini-4-neon-low","gemini-4-neon-medium","gemini-4-neon-high","gemini-4-neon-xhigh"],"source":"Neon examples, accepts CLI model IDs","efforts":["none","low","medium","high","xhigh","max"]}
+        "pi":{"configured_model":default,"models":local,"source":"LM Studio · Pi","efforts":["off","minimal","low","medium","high","xhigh","max"]},
+        "codex":{"models":codex,"source":"cache Codex"},
+        "claude":{"models":claude,"source":"cache Claude Code","efforts":["low","medium","high","xhigh","max"]},
+        "agy":{"models":agy.as_array().cloned().unwrap_or_default(),"source":"agy models","efforts":["none","low","medium","high","xhigh","max"]}
     });
-    let paths = std::env::var_os("PATH").unwrap_or_default();
     for backend in BUILTINS {
-        out[backend]["installed"] =
-            json!(std::env::split_paths(&paths).any(|p| p.join(backend).is_file()));
+        out[backend]["installed"] = json!(installed(backend, reg));
+        out[backend]["coordinator"] = json!(super::launcher::HOSTS.contains(&backend));
         out[backend]["write"] = json!(true);
     }
     for (name, a) in reg {
-        out[name] = json!({"models":a.models,"efforts":a.efforts,"installed":a.command.is_file(),"write":a.write_args.is_some(),"source":"adapters.json"});
+        out[name] = json!({"models":a.models,"efforts":a.efforts,"installed":installed(name,reg),"coordinator":false,"write":a.write_args.is_some(),"source":"adapters.json"});
     }
     Ok(out)
+}
+
+// Only an explicit refresh may start a CLI. Keep the last good cache on failure.
+pub fn refresh_agy(reg: &Registry) -> Result<()> {
+    use std::io::{Read, Seek};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    if !installed("agy", reg) {
+        return Ok(());
+    }
+    let mut file = tempfile::tempfile()?;
+    let mut child = Command::new("agy")
+        .arg("models")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(file.try_clone()?)
+        .spawn()?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "agy models failed ({status})");
+            break;
+        }
+        if start.elapsed() >= Duration::from_secs(5) {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("agy models timed out");
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    file.rewind()?;
+    let mut text = String::new();
+    file.take(256 * 1024).read_to_string(&mut text)?;
+    let mut models = Vec::new();
+    for line in text.lines() {
+        let Some(id) = line
+            .split_whitespace()
+            .map(|s| s.trim_matches(['(', ')', ',', '*', '|', '[', ']']))
+            .find(|s| {
+                s.contains('-')
+                    && !s.starts_with('-')
+                    && s.len() <= 200
+                    && s.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"/._-:".contains(&c))
+            })
+        else {
+            continue;
+        };
+        if !models.contains(&id) {
+            models.push(id);
+        }
+    }
+    ensure!(!models.is_empty(), "no model IDs in agy models output");
+    let base = dir()?;
+    fs::create_dir_all(&base)?;
+    let tmp = tempfile::NamedTempFile::new_in(&base)?;
+    serde_json::to_writer(tmp.as_file(), &models)?;
+    tmp.persist(base.join("agy-models.json"))?;
+    Ok(())
 }

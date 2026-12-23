@@ -205,6 +205,7 @@ impl Job {
 }
 
 pub(super) struct Team {
+    pub coordinator: String,
     pub jobs: Vec<Job>,
     pub registry: config::Registry,
     pub background: bool,
@@ -218,6 +219,7 @@ pub(super) struct Team {
 impl Team {
     pub fn new(root: &'static str) -> Result<Self> {
         Ok(Self {
+            coordinator: "codex".into(),
             jobs: vec![],
             registry: config::adapters()?,
             background: true,
@@ -401,6 +403,11 @@ impl Team {
         ensure!(!tasks.is_empty(), "missing agents");
         for p in &mut tasks {
             p.validate(&self.registry)?;
+            ensure!(
+                p.task.is_some() || config::installed(&p.backend, &self.registry),
+                "CLI {} unavailable",
+                p.backend
+            );
         }
         self.validate_tree(&tasks, None, self.depth)?;
         let patch = if tasks.iter().any(|t| t.include_diff) {
@@ -453,7 +460,7 @@ impl Team {
     }
 
     pub fn settings(&self) -> Value {
-        json!({"thread_id":self.store.as_ref().map(|s|&s.id),"max_parallel":self.parallel,"max_depth":self.depth,"templates":config::templates()})
+        json!({"coordinator":self.coordinator,"thread_id":self.store.as_ref().map(|s|&s.id),"max_parallel":self.parallel,"max_depth":self.depth,"templates":config::templates()})
     }
 
     pub fn update(&mut self, args: &Value) -> Result<Value> {
@@ -520,6 +527,11 @@ impl Team {
         }
         let mut p: Task = serde_json::from_value(values)?;
         p.validate(&self.registry)?;
+        ensure!(
+            p.backend == j.profile.backend || config::installed(&p.backend, &self.registry),
+            "CLI {} unavailable",
+            p.backend
+        );
         self.validate_tree(std::slice::from_ref(&p), Some(i), self.depth)?;
         let j = &mut self.jobs[i];
         ensure!(
@@ -824,12 +836,19 @@ impl Team {
 impl Team {
     pub fn bind(&mut self, thread: &str, existing: bool) -> Result<()> {
         if let Some(store) = &self.store {
-            ensure!(store.id == thread, "team belongs to another Codex thread");
+            ensure!(
+                store.id == thread,
+                "team belongs to another coordinator session"
+            );
             return Ok(());
         }
         ensure!(self.jobs.is_empty(), "cannot attach an unrelated team");
         let (store, state) = session::Store::open(thread, existing)?;
         if let Some(mut state) = state {
+            ensure!(
+                state.coordinator == self.coordinator,
+                "wrong coordinator for this session"
+            );
             ensure!(
                 (1..=64).contains(&state.parallel) && (1..=16).contains(&state.depth),
                 "invalid saved limits"
@@ -896,7 +915,13 @@ impl Team {
     pub fn checkpoint(&self) -> Result<()> {
         if let Some(store) = &self.store {
             store
-                .save(&self.jobs, self.parallel, self.depth, self.archived_usage)
+                .save(
+                    &self.coordinator,
+                    &self.jobs,
+                    self.parallel,
+                    self.depth,
+                    self.archived_usage,
+                )
                 .context("cannot save Parley team")?;
         }
         Ok(())
