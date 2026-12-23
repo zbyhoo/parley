@@ -206,6 +206,7 @@ impl Job {
 
 pub(super) struct Team {
     pub coordinator: String,
+    pub id: String,
     pub jobs: Vec<Job>,
     pub registry: config::Registry,
     pub background: bool,
@@ -220,6 +221,7 @@ impl Team {
     pub fn new(root: &'static str) -> Result<Self> {
         Ok(Self {
             coordinator: "codex".into(),
+            id: super::launcher::short_id()?,
             jobs: vec![],
             registry: config::adapters()?,
             background: true,
@@ -243,7 +245,7 @@ impl Team {
     pub fn publish(&mut self) {
         let usage = self.usage();
         if let Some(p) = &mut self.publisher
-            && let Err(e) = p.update(&mut self.jobs, usage)
+            && let Err(e) = p.update(&mut self.jobs, usage, &self.id)
         {
             eprintln!("parley monitor: {e}");
             self.publisher = None;
@@ -460,7 +462,7 @@ impl Team {
     }
 
     pub fn settings(&self) -> Value {
-        json!({"coordinator":self.coordinator,"thread_id":self.store.as_ref().map(|s|&s.id),"max_parallel":self.parallel,"max_depth":self.depth,"templates":config::templates()})
+        json!({"id":self.id,"coordinator":self.coordinator,"thread_id":self.store.as_ref().map(|s|&s.id),"max_parallel":self.parallel,"max_depth":self.depth,"templates":config::templates()})
     }
 
     pub fn update(&mut self, args: &Value) -> Result<Value> {
@@ -902,6 +904,10 @@ impl Team {
                 });
                 ensure!(!missing, "invalid saved dependency");
             }
+            if let Some(id) = state.parley_id {
+                ensure!(session::valid_id(&id), "invalid saved Parley ID");
+                self.id = id;
+            }
             self.archived_usage = state.archived_usage;
             self.parallel = state.parallel;
             self.depth = state.depth;
@@ -917,6 +923,7 @@ impl Team {
             store
                 .save(
                     &self.coordinator,
+                    &self.id,
                     &self.jobs,
                     self.parallel,
                     self.depth,

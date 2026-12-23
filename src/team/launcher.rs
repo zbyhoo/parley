@@ -1,6 +1,6 @@
 //! Start just one interactive coordinator. Its MCP server is scoped to this
-//! invocation. No project files, global CLI settings or other terminals change.
-use super::{Team, config, demo, mcp, monitor, session};
+//! invocation. The optional sibling monitor receives the same Parley ID.
+use super::{Team, config, demo, mcp, monitor, pane, session};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::io::{self, IsTerminal, Read, Write};
@@ -17,7 +17,9 @@ const HELP: &str = "parley  ·  jeden czat i zespół agentów
   parley pi [argumenty]          Pi z obsługą MCP
   parley models [--json]         Lokalne katalogi CLI i modeli
   parley models --refresh        Odśwież katalog przez agy models
-  parley monitor [--once]        Drzewo, aktywność i tokeny
+  parley monitor [id|--all]      Wybierz zespół lub pokaż wszystkie
+  parley monitor --once [id]     Jednorazowy podgląd
+  parley codex --no-monitor      Bez automatycznego panelu w Rex i Herdr
   parley sessions                Zapisane zespoły w tym katalogu
   parley resume [id]             Wznów zespół i czat koordynatora
   parley demo [model]            Przykładowe zadanie dla dwóch agentów Pi
@@ -36,7 +38,7 @@ fn ids(entry: &Value) -> Vec<&str> {
         .collect()
 }
 
-fn menu() -> Result<()> {
+fn menu(auto: bool) -> Result<()> {
     let reg = config::adapters()?;
     let data = config::models(&reg)?;
     let choices: Vec<_> = HOSTS
@@ -78,7 +80,7 @@ fn menu() -> Result<()> {
         if let Some(host) = choices.iter().enumerate().find_map(|(i, h)| {
             (line.trim() == (i + 1).to_string() || line.trim() == *h).then_some(*h)
         }) {
-            return launch(host, &[], None);
+            return launch(host, &[], None, auto);
         }
     }
 }
@@ -137,8 +139,18 @@ fn models(args: &[String]) -> Result<()> {
 }
 
 pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
+    let mut args = args.to_vec();
+    let mut auto = true;
+    if let Some(i) = args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .position(|a| a == "--no-monitor")
+    {
+        args.remove(i);
+        auto = false;
+    }
     let Some((action, rest)) = args.split_first() else {
-        return menu();
+        return menu(auto);
     };
     match action.as_str() {
         "help" | "--help" | "-h" => {
@@ -150,10 +162,17 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
         "sessions" if rest.is_empty() => session::list(),
         "demo" if rest.len() <= 1 => demo(rest.first().cloned()),
         "resume" if rest.len() <= 1 => {
-            let (id, host) = session::select(rest.first().map(String::as_str))?;
-            launch(&host, &[], Some(&id))
+            let saved = session::select(rest.first().map(String::as_str))?;
+            launch(&saved.coordinator, &[], Some(&saved), auto)
         }
         "serve" if alias => {
+            let (rest, run_id) = match rest {
+                [args @ .., flag, id] if flag == "--id" => {
+                    ensure!(session::valid_id(id), "invalid Parley ID");
+                    (args, Some(id.clone()))
+                }
+                _ => (rest, None),
+            };
             let (host, id, existing) = match rest {
                 [] => ("codex", None, false),
                 [flag, id] if flag == "--session" => ("codex", Some(id), true),
@@ -170,6 +189,9 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
                 _ => "Codex · MCP",
             })?;
             team.coordinator = host.into();
+            if let Some(id) = run_id {
+                team.id = id;
+            }
             if let Some(id) = id {
                 team.bind(id, existing)?;
             }
@@ -181,7 +203,7 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
                 !alias || rest.is_empty() || separator,
                 "parley team {host} -- [arguments]"
             );
-            launch(host, &rest[usize::from(separator)..], None)
+            launch(host, &rest[usize::from(separator)..], None, auto)
         }
         "agy" | "antigravity" => bail!(
             "Antigravity jest dostępne jako podagent. Uruchom parley, aby wybrać koordynatora."
@@ -208,7 +230,19 @@ fn uuid() -> Result<String> {
     ))
 }
 
-fn launch(host: &str, cli: &[String], resume: Option<&str>) -> Result<()> {
+pub(super) fn short_id() -> Result<String> {
+    Ok(uuid()?.replace('-', "")[..12].to_owned())
+}
+
+fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: bool) -> Result<()> {
+    let resume = saved.map(|s| s.id.as_str());
+    let run_id = match saved.and_then(|s| s.parley_id.as_deref()) {
+        Some(id) => {
+            ensure!(session::valid_id(id), "invalid Parley ID");
+            id.to_owned()
+        }
+        None => short_id()?,
+    };
     ensure!(HOSTS.contains(&host), "unknown coordinator");
     ensure!(
         config::installed(host, &config::Registry::new()),
@@ -217,15 +251,26 @@ fn launch(host: &str, cli: &[String], resume: Option<&str>) -> Result<()> {
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(host);
     cmd.env_remove("PARLEY_DIR").env_remove("PARLEY_SELF");
-    if io::stderr().is_terminal() {
-        eprintln!("[parley] Koordynator · {host}   /   podagenci w tym katalogu · parley monitor");
-    }
+    let open_monitor = || {
+        if io::stderr().is_terminal() {
+            eprintln!("[parley] {host} · {run_id}   /   parley monitor {run_id}");
+        }
+        if auto {
+            pane::automatic(host, cli, &exe, &run_id);
+        }
+    };
     match host {
         "codex" => {
+            ensure!(
+                !cli.iter()
+                    .any(|a| matches!(a.as_str(), "resume" | "--last")),
+                "Wznów zespół przez parley resume [id]"
+            );
             let mut args = vec!["team", "serve"];
             if let Some(id) = resume {
                 args.extend(["--session", id]);
             }
+            args.extend(["--id", &run_id]);
             let config = format!(
                 "mcp_servers.parley_team={{command={},args={},cwd={},env_vars=[\"PATH\",\"PI_CODING_AGENT_DIR\",\"CODEX_HOME\",\"CLAUDE_CONFIG_DIR\"],required=true}}",
                 json!(exe),
@@ -259,7 +304,7 @@ fn launch(host: &str, cli: &[String], resume: Option<&str>) -> Result<()> {
                 Some(id) => id.to_owned(),
                 None => uuid()?,
             };
-            let config = json!({"mcpServers":{"parley_team":{"command":exe,"args":["team","serve","--coordinator","claude",id]}}});
+            let config = json!({"mcpServers":{"parley_team":{"command":exe,"args":["team","serve","--coordinator","claude",id,"--id",run_id]}}});
             cmd.arg("--mcp-config")
                 .arg(config.to_string())
                 .arg(if resume.is_some() {
@@ -281,18 +326,20 @@ fn launch(host: &str, cli: &[String], resume: Option<&str>) -> Result<()> {
                 .tempfile()?;
             writeln!(
                 extension,
-                "export default function(pi) {{\n  pi.on('session_start', (_, ctx) => {{\n    pi.registerMcpServer('parley_team', {{command: {}, args: ['team','serve','--coordinator','pi',ctx.sessionManager.getSessionId()], exposure: 'direct'}});\n  }});\n}}",
+                "export default function(pi) {{\n  pi.on('session_start', (_, ctx) => {{\n    pi.registerMcpServer('parley_team', {{command: {}, args: ['team','serve','--coordinator','pi',ctx.sessionManager.getSessionId(),'--id','{run_id}'], exposure: 'direct'}});\n  }});\n}}",
                 json!(exe)
             )?;
             cmd.arg("--extension").arg(extension.path());
             if let Some(id) = resume {
                 cmd.args(["--session", id]);
             }
+            open_monitor();
             let result = cmd.args(cli).status().context("starting Pi")?;
             ensure!(result.success(), "pi: {result}");
             return Ok(());
         }
         _ => unreachable!(),
     }
+    open_monitor();
     Err(cmd.args(cli).exec()).with_context(|| format!("starting {host}"))
 }

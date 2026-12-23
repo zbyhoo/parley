@@ -38,7 +38,8 @@ fn directory() -> Result<PathBuf> {
 pub struct Snapshot {
     version: u8,
     cwd: PathBuf,
-    id: String,
+    pub id: String,
+    pub parley_id: Option<String>,
     #[serde(default = "default_coordinator")]
     pub coordinator: String,
     pub parallel: usize,
@@ -99,6 +100,7 @@ impl Store {
     pub fn save(
         &self,
         coordinator: &str,
+        parley_id: &str,
         jobs: &[Job],
         parallel: usize,
         depth: usize,
@@ -117,7 +119,7 @@ impl Store {
                 }
             })
             .collect::<Vec<_>>();
-        let data = json!({"version":1,"coordinator":coordinator,"id":self.id,"cwd":self.cwd,"parallel":parallel,"depth":depth,"jobs":records,"archived_usage":archived_usage});
+        let data = json!({"version":1,"parley_id":parley_id,"coordinator":coordinator,"id":self.id,"cwd":self.cwd,"parallel":parallel,"depth":depth,"jobs":records,"archived_usage":archived_usage});
         serde_json::to_writer(&mut file, &data)?;
         file.flush()?;
         file.persist(&self.path)?;
@@ -125,22 +127,51 @@ impl Store {
     }
 }
 
-pub fn select(id: Option<&str>) -> Result<(String, String)> {
-    let id = match id {
-        Some(id) => id.to_owned(),
+pub struct Resume {
+    pub id: String,
+    pub parley_id: Option<String>,
+    pub coordinator: String,
+}
+
+pub fn select(id: Option<&str>) -> Result<Resume> {
+    let native = match id {
+        Some(id) if valid_id(id) && directory()?.join(format!("{id}.json")).try_exists()? => {
+            id.to_owned()
+        }
+        Some(id) => {
+            let mut matching = sessions()?
+                .into_iter()
+                .filter(|s| s.short.as_deref() == Some(id));
+            let hit = matching
+                .next()
+                .context("unknown session in this directory")?;
+            ensure!(matching.next().is_none(), "ambiguous session ID");
+            hit.native
+        }
         None => {
             sessions()?
                 .into_iter()
                 .next()
                 .context("no saved team in this directory")?
-                .0
+                .native
         }
     };
-    let (_, state) = Store::open(&id, true)?;
-    Ok((id, state.context("missing session")?.coordinator))
+    let (_, state) = Store::open(&native, true)?;
+    let saved = state.context("missing session")?;
+    Ok(Resume {
+        id: native,
+        parley_id: saved.parley_id,
+        coordinator: saved.coordinator,
+    })
 }
 
-fn sessions() -> Result<Vec<(String, String)>> {
+struct Summary {
+    native: String,
+    short: Option<String>,
+    roles: String,
+}
+
+fn sessions() -> Result<Vec<Summary>> {
     let cwd = std::env::current_dir()?.canonicalize()?;
     let mut list = vec![];
     for entry in fs::read_dir(directory()?)? {
@@ -167,13 +198,16 @@ fn sessions() -> Result<Vec<(String, String)>> {
                 .join(", ");
             list.push((
                 entry.metadata()?.modified()?,
-                state.id,
-                format!("{}  {roles}", state.coordinator),
+                Summary {
+                    native: state.id,
+                    short: state.parley_id,
+                    roles: format!("{}  {roles}", state.coordinator),
+                },
             ));
         }
     }
     list.sort_by_key(|item| std::cmp::Reverse(item.0));
-    Ok(list.into_iter().map(|(_, id, roles)| (id, roles)).collect())
+    Ok(list.into_iter().map(|(_, item)| item).collect())
 }
 
 pub fn list() -> Result<()> {
@@ -181,8 +215,11 @@ pub fn list() -> Result<()> {
     if list.is_empty() {
         println!("Brak zapisanych zespołów w tym katalogu.");
     }
-    for (id, roles) in list {
-        println!("{id}  {roles}");
+    for s in list {
+        if let Some(id) = s.short {
+            print!("{id}  ");
+        }
+        println!("{}  {}", s.native, s.roles);
     }
     Ok(())
 }

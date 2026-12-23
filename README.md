@@ -10,7 +10,20 @@ parley claude
 parley pi
 ```
 
-Każde polecenie uruchamia jedną rozmowę z własnym serwerem MCP. Kolejne
+Każdy start tworzy nową sesję z własnym krótkim ID i serwerem MCP. W Rex i Herdr
+Parley otwiera po prawej monitor tej sesji, zostawiając fokus w czacie. Dotyczy
+to także wyboru z menu i `parley resume`. Automatyczny monitor kończy pracę
+razem z koordynatorem. Możesz zamknąć sam monitor klawiszem `q`.
+
+```bash
+parley codex --no-monitor
+parley claude --no-monitor --model sonnet
+parley --no-monitor          # wybór koordynatora bez otwierania panelu
+```
+
+W innych terminalach i przy przekierowanym wejściu lub wyjściu Parley
+pomija podział. Gdy nie uda się otworzyć panelu, czat nadal się uruchomi.
+Opcję `--no-monitor` podaj przed separatorem `--`. Kolejne
 argumenty trafiają do CLI, np. `parley claude --model sonnet`. Codex dostaje
 konfigurację na czas procesu, Claude Code parametry MCP i ID rozmowy, a Pi
 tymczasowe rozszerzenie z `registerMcpServer`. Wymagane są wersje CLI
@@ -39,12 +52,12 @@ uruchomienia LM Studio. Brak danych nie blokuje podania ID ręcznie.
 
 ## Pierwsze zadanie
 
-Po `./build.sh` otwórz dwa panele w katalogu projektu. W innym repozytorium
-użyj pełnej ścieżki do binarki.
+Po `./build.sh` uruchom koordynatora w katalogu projektu.
+W innym repozytorium użyj pełnej ścieżki do binarki.
 
 ```bash
-./dist/parley monitor       # panel 1
-./dist/parley codex    # panel 2
+./dist/parley codex
+./dist/parley monitor       # ręcznie w drugim panelu, jeśli potrzeba
 ```
 
 W czacie możesz dodawać agentów w dowolnym momencie. Przykład pierwszej wiadomości
@@ -67,7 +80,8 @@ utworzone przez Parley.
 ### Wznowienie całego zespołu
 
 W tym samym katalogu projektu możesz wrócić do ostatniej zapisanej rozmowy
-lub wybrać konkretny zespół po identyfikatorze sesji.
+lub wybrać konkretny zespół po krótkim ID Parley albo pełnym ID rozmowy CLI.
+Wznowienie zachowuje krótkie ID zespołu.
 
 ```bash
 ./dist/parley sessions          # zapisane zespoły z tego katalogu
@@ -213,6 +227,19 @@ Parley weryfikuje relacje i limity przed przekazaniem pracy.
 
 ### Monitor
 
+Monitor otwarty przez Parley czeka wyłącznie na ID przekazane przez koordynatora.
+Ręcznie uruchomione `parley monitor` wybiera jedyną aktywną sesję, a przy
+kilku wyświetla listę z ID, CLI i rolami. Wybierz strzałkami i Enterem.
+Monitor pozostaje przy wybranym zespole, nawet gdy inny rozpocznie pracę.
+
+```bash
+parley monitor 5b3e8b01f62a     # konkretne ID Parley
+parley monitor --all            # wszystkie sesje w tym katalogu
+parley monitor --once           # migawka wszystkich bez pytania
+parley monitor --once 5b3e8b01f62a
+```
+
+Przekierowane wyjście działa tak samo jak `--once`.
 Każdy korzeń oznacza osobny serwer zespołu w tym katalogu. Monitor jest
 tylko do odczytu. Pokazuje nazwę, CLI, model, effort, rolę, czas i ostatnią
 czynność zgłoszoną przez CLI. Jeśli CLI nie podało modelu lub effortu,

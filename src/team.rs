@@ -6,6 +6,7 @@ mod launcher;
 mod manager;
 mod mcp;
 pub(crate) mod monitor;
+mod pane;
 mod session;
 mod stream;
 mod usage;

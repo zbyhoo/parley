@@ -114,9 +114,20 @@ fn direct_coordinators_get_process_local_mcp_and_preserve_arguments() {
                 assert_eq!(args[0], "--mcp-config");
                 assert_eq!(args[2], "--session-id");
                 assert_eq!(args[3].len(), 36);
+                let mcp = &m["mcpServers"]["parley_team"]["args"];
+                let short = mcp[6].as_str().unwrap();
+                assert_eq!(short.len(), 12);
                 assert_eq!(
-                    m["mcpServers"]["parley_team"]["args"],
-                    json!(["team", "serve", "--coordinator", "claude", args[3]])
+                    mcp,
+                    &json!([
+                        "team",
+                        "serve",
+                        "--coordinator",
+                        "claude",
+                        args[3],
+                        "--id",
+                        short
+                    ])
                 );
             }
             _ => {
@@ -171,4 +182,123 @@ fn saved_team_selects_the_same_coordinator_and_rejects_another() {
                 .success()
         );
     }
+}
+
+// Use real terminal descriptors and isolated stand-ins for the two terminal
+// CLIs. No test can split a pane in the user's desktop.
+fn interactive(d: &Path, args: &[&str], env: &[(&str, &str)]) {
+    use std::os::fd::FromRawFd;
+    let (mut master, mut slave) = (-1, -1);
+    unsafe {
+        assert_eq!(
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            0
+        );
+    }
+    let _master = unsafe { fs::File::from_raw_fd(master) };
+    let slave = unsafe { fs::File::from_raw_fd(slave) };
+    let result = parley(d)
+        .args(args)
+        .envs(env.iter().copied())
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave)
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn rex_pins_each_new_monitor_to_its_coordinator_and_can_be_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let env = [("REX_BLOCK", "block-original")];
+    cli(d, "rex", r#"printf '%s\n' "$@" > rex.args"#);
+    cli(d, "codex", r#"printf '%s\n' "$@" > cli.args"#);
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        interactive(d, &["codex"], &env);
+        let args = fs::read_to_string(d.join("rex.args")).unwrap();
+        assert!(args.contains("split\n-s\nblock-original\n-b\nblock-original\n"));
+        assert!(args.contains("--focus=false\n") && args.contains("--shell=none\n"));
+        assert!(args.contains(d.canonicalize().unwrap().to_str().unwrap()));
+        let id = args
+            .split("\nmonitor\n")
+            .nth(1)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap();
+        assert_eq!(id.len(), 12);
+        let config = fs::read_to_string(d.join("cli.args")).unwrap();
+        assert!(config.contains(&format!(r#""--id","{id}""#)));
+        ids.push(id.to_owned());
+        fs::remove_file(d.join("rex.args")).unwrap();
+    }
+    assert_ne!(ids[0], ids[1]);
+    for args in [
+        vec!["codex", "--no-monitor"],
+        vec!["--no-monitor", "codex"],
+        vec!["codex", "--help"],
+        vec!["codex", "exec", "test"],
+    ] {
+        interactive(d, &args, &env);
+        assert!(!d.join("rex.args").exists());
+        assert!(
+            !fs::read_to_string(d.join("cli.args"))
+                .unwrap()
+                .contains("--no-monitor")
+        );
+    }
+    assert!(
+        !parley(d)
+            .args(["codex", "resume", "--last"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn herdr_only_runs_in_the_new_pane_and_never_uses_the_focus() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    cli(
+        d,
+        "herdr",
+        r#"printf '%s\n' "$@" >> panes
+if [ "$2" = split ]; then echo '{"result":{"pane":{"pane_id":"new-pane"}}}'; fi"#,
+    );
+    cli(d, "claude", r#"printf '%s\n' "$@" > cli.args"#);
+    let env = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "source")];
+    interactive(d, &["claude", "test prompt"], &env);
+    let panes = fs::read_to_string(d.join("panes")).unwrap();
+    let args = fs::read_to_string(d.join("cli.args")).unwrap();
+    let config: Value = serde_json::from_str(args.lines().nth(1).unwrap()).unwrap();
+    let id = config["mcpServers"]["parley_team"]["args"][6]
+        .as_str()
+        .unwrap();
+    assert!(panes.contains("split\n--pane\nsource\n--direction\nright\n--no-focus\n"));
+    assert!(panes.contains("pane\nrun\nnew-pane\nexec '"));
+    assert!(panes.contains(&format!(" monitor {id} --owner ")));
+    assert!(!panes.contains("test prompt"));
+    cli(
+        d,
+        "herdr",
+        r#"printf '%s\n' "$@" >> bad
+echo '{"result":{"pane":{"pane_id":"source"}}}'"#,
+    );
+    interactive(d, &["claude"], &env);
+    assert!(!fs::read_to_string(d.join("bad")).unwrap().contains("run\n"));
 }

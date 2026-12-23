@@ -1040,7 +1040,8 @@ fn team_resume_launches_the_exact_saved_coordinator_only_in_its_project() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let mut c = Client::new(d);
-    c.bind("saved-thread");
+    let saved = c.bind("saved-thread");
+    let short = saved["settings"]["id"].as_str().unwrap();
     c.call("spawn", json!({"agents":[{"name":"lab","backend":"pi"}]}));
     drop(c);
     let mut resume = command(d);
@@ -1049,11 +1050,22 @@ fn team_resume_launches_the_exact_saved_coordinator_only_in_its_project() {
     assert!(result.status.success(), "{:?}", result.stderr);
     let args = String::from_utf8(result.stdout).unwrap();
     assert!(
-        args.contains(r#"["team","serve","--session","saved-thread"]"#),
+        args.contains(&format!(
+            r#"["team","serve","--session","saved-thread","--id","{short}"]"#
+        )),
         "{args}"
     );
     assert!(args.ends_with("resume\nsaved-thread\n"), "{args}");
     assert!(!args.contains("--last"));
+    let from_short = Command::new(env!("CARGO_BIN_EXE_parley"))
+        .current_dir(d)
+        .env("HOME", d)
+        .env("PATH", d)
+        .args(["resume", short])
+        .output()
+        .unwrap();
+    assert!(from_short.status.success());
+    assert_eq!(String::from_utf8(from_short.stdout).unwrap(), args);
     let other = tempfile::tempdir().unwrap();
     let result = command(d)
         .current_dir(other.path())
@@ -1134,4 +1146,46 @@ fn usage_survives_followups_removal_and_restore_without_saving_ephemeral_history
             .unwrap()
             .contains("private task")
     );
+}
+
+#[test]
+fn same_directory_and_role_have_distinct_monitors_that_survive_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut first = Client::new(d);
+    let mut second = Client::new(d);
+    let a = first.bind("session-one")["settings"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let b = second.bind("session-two")["settings"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(a, b);
+    let one = |id: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_parley"))
+            .current_dir(d)
+            .args(["monitor", id, "--once"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(one(&a).contains(&a) && !one(&a).contains(&b));
+    for (client, role) in [(&mut first, "Alpha"), (&mut second, "Bravo")] {
+        client.call(
+            "spawn",
+            json!({"agents":[{"name":"review","role":role,"backend":"codex"}]}),
+        );
+    }
+    let all = snapshot(d);
+    assert!(all.contains("Alpha") && all.contains("Bravo"));
+    assert!(one(&a).contains("Alpha") && !one(&a).contains("Bravo"));
+    assert!(one(&b).contains("Bravo") && !one(&b).contains("Alpha"));
+    drop(first);
+    assert!(!one(&a).contains("Bravo") && !one(&a).contains("Alpha"));
+    let mut resumed = Client::new(d);
+    assert_eq!(resumed.bind("session-one")["settings"]["id"], a);
+    assert!(one(&a).contains("Alpha") && !one(&a).contains("Bravo"));
 }

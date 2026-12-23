@@ -18,8 +18,9 @@ brew install zbyhoo/parley/parley
 ## Użycie
 
 W katalogu projektu uruchom `parley`, aby wybrać koordynatora. Możesz też
-od razu wybrać `parley codex`, `parley claude` lub `parley pi`. W drugim
-panelu otwórz `parley monitor`. Listę wykrytych modeli pokaże `parley models`.
+od razu wybrać `parley codex`, `parley claude` lub `parley pi`. Rex i Herdr otworzą
+monitor automatycznie, chyba że podasz `--no-monitor`. W innych terminalach
+uruchom `parley monitor` w drugim panelu. Listę wykrytych modeli pokaże `parley models`.
 
 ## Aktualizacja / odinstalowanie
 

@@ -1,6 +1,6 @@
 //! Terminal defaults and ANSI attributes only. The monitor never writes to the
 //! agent's input. --once and redirected output use the same tree as the TUI.
-use super::{Entry, Snapshot, Usage, label, now, read};
+use super::{Entry, Scope, Snapshot, Usage, label, now, read};
 use anyhow::Result;
 use std::io::{self, IsTerminal, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -278,7 +278,7 @@ fn root(s: &Snapshot, closed: bool) -> String {
     format!(
         " {}  #{}   {} tok.  ·  {status}",
         s.root,
-        s.pid,
+        s.id,
         tokens(s.usage)
     )
 }
@@ -589,15 +589,50 @@ impl Drop for Terminal {
     }
 }
 
-pub(super) fn run(once: bool) -> Result<()> {
+fn chooser(boards: &[Snapshot], selected: usize, h: usize) -> Lines {
+    let mut lines = vec![
+        (BOLD, " PARLEY   /   Wybierz sesję".into()),
+        (DIM, " ↑↓ wybór   Enter otwórz   q wyjście".into()),
+    ];
+    let room = h.saturating_sub(2).max(1);
+    let offset = (selected + 1).saturating_sub(room);
+    for (i, s) in boards.iter().enumerate().skip(offset).take(room) {
+        let roles = s
+            .agents
+            .iter()
+            .map(|j| j.field("name"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let name = s.root.trim_end_matches(" · MCP");
+        let text = format!(
+            " {}  {}  {name}  ·  {}",
+            if i == selected { "›" } else { " " },
+            s.id,
+            if roles.is_empty() {
+                "czeka na zadania"
+            } else {
+                &roles
+            }
+        );
+        lines.push((if i == selected { SELECT } else { NORMAL }, text));
+    }
+    lines.resize(h, (NORMAL, String::new()));
+    lines
+}
+
+pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()> {
     // wcwidth uses LC_CTYPE for non-ASCII characters, including box drawing.
     unsafe {
         libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
     }
     if once || !io::stdout().is_terminal() || !io::stdin().is_terminal() {
-        let boards = read()?;
+        let mut boards = read()?;
+        scope.filter(&mut boards);
         if boards.is_empty() {
-            println!("Brak aktywnych zespołów w tym katalogu.");
+            match &scope {
+                Scope::Id(id) => println!("Brak aktywnej sesji {id} w tym katalogu."),
+                _ => println!("Brak aktywnych zespołów w tym katalogu."),
+            }
         }
         for s in &boards {
             println!("{}", label(&root(s, false), 200));
@@ -639,8 +674,21 @@ pub(super) fn run(once: bool) -> Result<()> {
     };
     let mut prev = Vec::new();
     let mut size = (0, 0);
+    let mut pick = 0;
     while !STOP.load(Ordering::Relaxed) {
-        view.sync(read()?);
+        if let Some(pid) = owner
+            && unsafe { libc::kill(pid, 0) } != 0
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            break;
+        }
+        let mut boards = read()?;
+        if matches!(scope, Scope::Pick) && boards.len() == 1 {
+            scope = Scope::Id(boards[0].id.clone());
+        }
+        scope.filter(&mut boards);
+        let choosing = matches!(scope, Scope::Pick) && boards.len() > 1;
+        pick = pick.min(boards.len().saturating_sub(1));
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
         unsafe {
             libc::ioctl(1, libc::TIOCGWINSZ, &mut ws);
@@ -652,7 +700,21 @@ pub(super) fn run(once: bool) -> Result<()> {
             size = (w, h);
             write!(out, "\x1b[2J")?;
         }
-        let rows = view.draw(w, h, now());
+        let rows = if choosing {
+            chooser(&boards, pick, h)
+        } else {
+            view.sync(std::mem::take(&mut boards));
+            let mut rows = view.draw(w, h, now());
+            if let Scope::Id(id) = &scope
+                && view.boards.is_empty()
+                && rows.len() > 4
+            {
+                rows[2] = (BOLD, format!(" Czekam na sesję {id}"));
+                rows[3] = (NORMAL, String::new());
+                rows[4] = (NORMAL, String::new());
+            }
+            rows
+        };
         for (i, (attr, text)) in rows.iter().enumerate() {
             if prev.get(i) != Some(&rows[i]) {
                 let clean = text.replace(char::is_control, " ");
@@ -680,6 +742,19 @@ pub(super) fn run(once: bool) -> Result<()> {
             }
             let count: usize = view.boards.iter().map(|b| b.agents.len()).sum();
             for c in &buf[..n] {
+                if choosing {
+                    match c {
+                        b'q' | b'Q' | 3 | 4 => return Ok(()),
+                        10 | 13 => {
+                            scope = Scope::Id(boards[pick].id.clone());
+                            break;
+                        }
+                        b'j' | b'B' | 9 => pick = (pick + 1).min(boards.len() - 1),
+                        b'k' | b'A' => pick = pick.saturating_sub(1),
+                        _ => {}
+                    }
+                    continue;
+                }
                 match c {
                     b'q' | b'Q' | 3 | 4 => return Ok(()),
                     10 | 13 => view.expanded = !view.expanded,

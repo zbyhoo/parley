@@ -131,6 +131,8 @@ struct Entry {
 
 #[derive(Deserialize)]
 struct Snapshot {
+    #[serde(default)]
+    id: String,
     usage: Option<Usage>,
     pid: u32,
     root: String,
@@ -164,6 +166,7 @@ pub(super) struct Publisher {
     root: &'static str,
     start: u64,
     last_count: Option<usize>,
+    last_id: String,
 }
 
 impl Publisher {
@@ -174,11 +177,15 @@ impl Publisher {
             root,
             start: now(),
             last_count: None,
+            last_id: String::new(),
         })
     }
 
-    pub fn update(&mut self, jobs: &mut [Job], usage: Option<Usage>) -> Result<()> {
-        if self.last_count == Some(jobs.len()) && !jobs.iter().any(|j| j.activity.dirty) {
+    pub fn update(&mut self, jobs: &mut [Job], usage: Option<Usage>, id: &str) -> Result<()> {
+        if self.last_id == id
+            && self.last_count == Some(jobs.len())
+            && !jobs.iter().any(|j| j.activity.dirty)
+        {
             return Ok(());
         }
         let mut agents = vec![];
@@ -187,12 +194,13 @@ impl Publisher {
         serde_json::to_writer(
             &mut file,
             &serde_json::json!({
-                "usage":usage,"pid":std::process::id(),"root":self.root,"start":self.start,"agents":agents
+                "id":id,"usage":usage,"pid":std::process::id(),"root":self.root,"start":self.start,"agents":agents
             }),
         )?;
         file.flush()?;
         file.persist(&self.path)?;
         self.last_count = Some(jobs.len());
+        id.clone_into(&mut self.last_id);
         for j in jobs {
             j.activity.dirty = false;
         }
@@ -228,8 +236,12 @@ fn read() -> Result<Vec<Snapshot>> {
             continue;
         }
         if let Ok(bytes) = fs::read(&path)
-            && let Ok(board) = serde_json::from_slice::<Snapshot>(&bytes)
+            && let Ok(mut board) = serde_json::from_slice::<Snapshot>(&bytes)
+            && board.pid == pid as u32
         {
+            if board.id.is_empty() {
+                board.id = pid.to_string();
+            }
             all.push(board);
         }
     }
@@ -237,10 +249,45 @@ fn read() -> Result<Vec<Snapshot>> {
     Ok(all)
 }
 
+enum Scope {
+    Pick,
+    All,
+    Id(String),
+}
+
+impl Scope {
+    fn filter(&self, boards: &mut Vec<Snapshot>) {
+        if let Scope::Id(id) = self {
+            boards.retain(|s| &s.id == id);
+        }
+    }
+}
+
 pub(crate) fn run(args: &[String]) -> Result<()> {
+    let mut scope = Scope::Pick;
+    let mut once = false;
+    let mut owner = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--once" if !once => once = true,
+            "--all" if matches!(scope, Scope::Pick) => scope = Scope::All,
+            "--owner" if owner.is_none() => {
+                owner = args
+                    .next()
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .filter(|p| *p > 0);
+                ensure!(owner.is_some(), "invalid owner");
+            }
+            id if matches!(scope, Scope::Pick) && super::session::valid_id(id) => {
+                scope = Scope::Id(id.to_owned())
+            }
+            _ => anyhow::bail!("usage: parley monitor [id|--all] [--once]"),
+        }
+    }
     ensure!(
-        args.is_empty() || args == ["--once"],
-        "usage: parley monitor [--once]"
+        owner.is_none() || matches!(scope, Scope::Id(_)),
+        "missing monitor ID"
     );
-    ui::run(!args.is_empty())
+    ui::run(once, scope, owner)
 }
