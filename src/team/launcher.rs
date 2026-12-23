@@ -1,6 +1,6 @@
 //! Start just one interactive coordinator. Its MCP server is scoped to this
 //! invocation. The optional sibling monitor receives the same Parley ID.
-use super::{Team, config, demo, mcp, monitor, pane, session};
+use super::{Team, config, demo, journal, mcp, monitor, pane, session};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::io::{self, IsTerminal, Read, Write};
@@ -20,6 +20,9 @@ const HELP: &str = "parley  ·  jeden czat i zespół agentów
   parley monitor [id|--all]      Wybierz zespół lub pokaż wszystkie
   parley monitor --once [id]     Jednorazowy podgląd
   parley codex --no-monitor      Bez automatycznego panelu w Rex i Herdr
+  parley logs [id]               Historia zespołu (domyślnie ostatni log)
+  parley logs [id] --agent NAME  Historia agenta, opcjonalnie --json
+  parley logs [id] --path        Ścieżka do pliku JSONL
   parley sessions                Zapisane zespoły w tym katalogu
   parley resume [id]             Wznów zespół i czat koordynatora
   parley demo [model]            Przykładowe zadanie dla dwóch agentów Pi
@@ -159,6 +162,7 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
         }
         "monitor" => monitor::run(rest),
         "models" => models(rest),
+        "logs" => journal::show(rest),
         "sessions" if rest.is_empty() => session::list(),
         "demo" if rest.len() <= 1 => demo(rest.first().cloned()),
         "resume" if rest.len() <= 1 => {
@@ -272,7 +276,7 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
             }
             args.extend(["--id", &run_id]);
             let config = format!(
-                "mcp_servers.parley_team={{command={},args={},cwd={},env_vars=[\"PATH\",\"PI_CODING_AGENT_DIR\",\"CODEX_HOME\",\"CLAUDE_CONFIG_DIR\"],required=true}}",
+                "mcp_servers.parley_team={{command={},args={},cwd={},env_vars=[\"PATH\",\"PI_CODING_AGENT_DIR\",\"CODEX_HOME\",\"CLAUDE_CONFIG_DIR\",\"PARLEY_LOG\"],required=true}}",
                 json!(exe),
                 json!(args),
                 json!(std::env::current_dir()?)

@@ -2,6 +2,7 @@
 //! server owns all workers for exactly one coordinator.
 mod agent;
 mod config;
+mod journal;
 mod launcher;
 mod manager;
 mod mcp;
@@ -121,6 +122,7 @@ impl Job {
             }
         }
         if let Some(exit) = exit {
+            self.info["exit_code"] = json!(exit.code());
             if exit.success()
                 && !w.plain
                 && self.profile.persistent
@@ -173,6 +175,7 @@ impl Job {
 fn demo(model: Option<String>) -> Result<()> {
     let mut team = Team::new("Demo · Pi")?;
     team.background = false;
+    team.coordinator = "demo".into();
     for (name, task) in [
         (
             "review",

@@ -19,9 +19,13 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 fn directory() -> Result<PathBuf> {
+    private_dir("teams")
+}
+
+pub(super) fn private_dir(subdir: &str) -> Result<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME").context("missing HOME")?);
     ensure!(home.is_absolute(), "HOME must be absolute");
-    let dir = home.join(".local/state/parley/teams");
+    let dir = home.join(".local/state/parley").join(subdir);
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -29,7 +33,7 @@ fn directory() -> Result<PathBuf> {
     let meta = fs::symlink_metadata(&dir)?;
     ensure!(
         meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
-        "unsafe Parley sessions directory"
+        "unsafe Parley state directory"
     );
     Ok(dir)
 }

@@ -102,8 +102,7 @@ impl Stream {
         // Antigravity emits an event envelope. Never relay intermediate steps.
         match v["event"].as_str() {
             Some("init") => {
-                a.model = v["init"]["model"].as_str().map(str::to_owned);
-                a.effort = v["init"]["effort"].as_str().map(str::to_owned);
+                a.report(v["init"]["model"].as_str(), v["init"]["effort"].as_str());
                 a.note("czeka na model");
             }
             Some("step_update") => {
@@ -199,19 +198,19 @@ impl Stream {
             "turn.completed" => self.error.clear(),
             "model_change" => {
                 if let Some(model) = v["modelId"].as_str() {
-                    a.model = Some(model.into());
+                    a.report(Some(model), None);
                     a.note("czeka na model");
                 }
             }
             "thinking_level_change" => {
                 if let Some(level) = v["thinkingLevel"].as_str() {
-                    a.effort = Some(level.to_owned());
+                    a.report(None, Some(level));
                     a.note("czeka na model");
                 }
             }
             "message_start" if msg["role"] == "assistant" => {
                 if let Some(model) = msg["model"].as_str() {
-                    a.model = Some(model.to_owned());
+                    a.report(Some(model), None);
                     a.note("czeka na model");
                 }
             }
@@ -229,6 +228,7 @@ impl Stream {
             }),
             "auto_retry_start" => a.note("ponawia połączenie"),
             "message_end" if msg["role"] == "assistant" => {
+                a.report(msg["model"].as_str(), None);
                 self.error = msg["errorMessage"].as_str().unwrap_or_default().into();
                 self.answer = msg["content"]
                     .as_array()
@@ -241,10 +241,7 @@ impl Stream {
             }
             // Claude Code --output-format stream-json --verbose.
             "system" if v["subtype"] == "init" => {
-                a.effort = v["effort"].as_str().map(str::to_owned);
-                if let Some(model) = v["model"].as_str() {
-                    a.model = Some(model.into());
-                }
+                a.report(v["model"].as_str(), v["effort"].as_str());
                 a.note("czeka na model");
             }
             "stream_event" => {
@@ -260,6 +257,7 @@ impl Stream {
                 }
             }
             "assistant" => {
+                a.report(msg["model"].as_str(), None);
                 for b in msg["content"].as_array().into_iter().flatten() {
                     if b["type"] == "tool_use" {
                         tool(a, b["name"].as_str().unwrap_or("?"), &b["input"]);

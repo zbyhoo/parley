@@ -1,6 +1,6 @@
 //! Session state and scheduling. Only the MCP loop mutates a team. Each CLI
 //! gets a bounded prompt on stdin and returns one public answer per turn.
-use super::{Task, Usage, Worker, agent, config, monitor, session};
+use super::{Task, Usage, Worker, agent, config, journal::Journal, monitor, session};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -76,7 +76,7 @@ impl Job {
         Usage::combine(self.prior_usage, self.activity.usage)
     }
 
-    fn set_profile(&mut self, profile: Task) {
+    fn set_profile(&mut self, profile: Task, journal: &mut Journal) {
         if !profile.persistent || self.profile.backend != profile.backend {
             self.session_id = None;
             self.memory.clear();
@@ -88,7 +88,10 @@ impl Job {
                 turn.approved = false;
             }
         }
-        self.profile = profile;
+        let previous = std::mem::replace(&mut self.profile, profile);
+        self.activity.model = None;
+        self.activity.effort = None;
+        journal.change("agent_updated", self, &previous, &self.profile);
         self.info
             .as_object_mut()
             .unwrap()
@@ -213,6 +216,7 @@ pub(super) struct Team {
     pub store: Option<session::Store>,
     archived_usage: Option<Usage>,
     publisher: Option<monitor::Publisher>,
+    journal: Journal,
     parallel: usize,
     depth: usize,
 }
@@ -227,6 +231,7 @@ impl Team {
             background: true,
             store: None,
             archived_usage: None,
+            journal: Journal::default(),
             publisher: monitor::Publisher::new(root)
                 .map_err(|e| eprintln!("parley monitor: {e}"))
                 .ok(),
@@ -240,6 +245,15 @@ impl Team {
             .iter()
             .map(Job::usage)
             .fold(self.archived_usage, Usage::combine)
+    }
+
+    fn start_log(&mut self, resumed: bool) {
+        self.journal.start(
+            &self.id,
+            &self.coordinator,
+            self.store.as_ref().map(|s| s.id.as_str()),
+            resumed,
+        );
     }
 
     pub fn publish(&mut self) {
@@ -262,15 +276,31 @@ impl Team {
     pub fn poll(&mut self) -> Result<()> {
         let mut changed = false;
         for j in &mut self.jobs {
-            let active = j.running.is_some();
+            let Some(worker) = &j.running else { continue };
+            let started = worker.started;
             let previous = j.session_id.clone();
             let usage = j.activity.usage;
             if let Err(e) = j.poll() {
                 j.finish("failed", format!("{e:#}"));
             }
-            changed |= usage != j.activity.usage
-                || previous != j.session_id
-                || (active && j.running.is_none());
+            if previous != j.session_id {
+                self.journal.event("session_attached", Some(j), json!({}));
+            }
+            for (model, effort) in std::mem::take(&mut j.activity.reports) {
+                self.journal.event(
+                    "model_reported",
+                    Some(j),
+                    json!({"reported_model":model,"reported_effort":effort}),
+                );
+            }
+            if j.running.is_none() {
+                self.journal.ended(
+                    j,
+                    j.info["status"].as_str().unwrap_or("failed"),
+                    started.elapsed().as_millis(),
+                );
+            }
+            changed |= usage != j.activity.usage || previous != j.session_id || j.running.is_none();
         }
         self.schedule();
         if changed {
@@ -302,6 +332,15 @@ impl Team {
             .unwrap()
             .remove("approval")
             .unwrap();
+        self.journal.event(
+            if accept {
+                "approval_granted"
+            } else {
+                "approval_denied"
+            },
+            Some(job),
+            json!({}),
+        );
         if accept {
             let mut turn = job.current.take().unwrap();
             if job.profile.permissions != agent::Permissions::Ask || turn.approved {
@@ -346,7 +385,14 @@ impl Team {
                 break;
             };
             let can_delegate = self.jobs[i].profile.delegate && self.level(i) < self.depth;
-            self.jobs[i].start(&self.registry, self.background, can_delegate);
+            let job = &mut self.jobs[i];
+            job.start(&self.registry, self.background, can_delegate);
+            let event = match job.info["status"].as_str() {
+                Some("running") => "turn_started",
+                Some("needs_confirmation") => "approval_requested",
+                _ => "launch_failed",
+            };
+            self.journal.event(event,Some(job),json!({"from":job.current.as_ref().map(|t|&t.from),"spawn_ms":job.info["spawn_ms"]}));
         }
     }
 
@@ -417,6 +463,7 @@ impl Team {
         } else {
             None
         };
+        self.start_log(false);
         let start = self.jobs.len();
         for mut p in tasks {
             let text = p.task.take();
@@ -430,6 +477,7 @@ impl Team {
                 }
                 j.enqueue(turn);
             }
+            self.journal.agent("agent_created", &j);
             self.jobs.push(j);
         }
         Ok(start)
@@ -457,6 +505,11 @@ impl Team {
             None
         };
         j.enqueue(Turn::new(text, patch));
+        self.journal.event(
+            "task_queued",
+            Some(j),
+            json!({"from":"coordinator","queued":j.inbox.len()}),
+        );
         self.schedule();
         Ok(self.jobs[i].status())
     }
@@ -496,6 +549,12 @@ impl Team {
                 "max_parallel 1–64, max_depth 1–16"
             );
             self.validate_tree(&[], None, depth)?;
+            self.start_log(false);
+            self.journal.event(
+                "limits_changed",
+                None,
+                json!({"max_parallel":parallel,"max_depth":depth}),
+            );
             self.parallel = parallel;
             self.depth = depth;
             self.schedule();
@@ -559,11 +618,22 @@ impl Team {
                 "stop before changing links"
             );
         }
+        if restart && let Some(w) = &j.running {
+            self.journal
+                .ended(j, "restarted", w.started.elapsed().as_millis());
+        }
         if args["clear_memory"] == true {
+            self.journal.event("memory_cleared", Some(j), json!({}));
             j.session_id = None;
             j.memory.clear();
         }
         if j.current.is_some() && !restart {
+            self.journal.change(
+                "update_scheduled",
+                j,
+                j.next.as_ref().unwrap_or(&j.profile),
+                &p,
+            );
             j.info["next"] = json!(p);
             j.next = Some(p);
         } else {
@@ -575,11 +645,7 @@ impl Team {
                 j.info["queued"] = json!(j.inbox.len());
             }
             j.next = None;
-            j.set_profile(p);
-            if !restart {
-                j.activity.model = None;
-                j.activity.effort = None;
-            }
+            j.set_profile(p, &mut self.journal);
         }
         j.activity.dirty = true;
         self.schedule();
@@ -611,6 +677,10 @@ impl Team {
         }
         for j in &mut self.jobs {
             if names.contains(&j.profile.name) {
+                if let Some(w) = &j.running {
+                    self.journal
+                        .ended(j, "stopped", w.started.elapsed().as_millis());
+                }
                 if j.current.is_none() {
                     j.current = j.inbox.pop_front();
                 }
@@ -622,6 +692,7 @@ impl Team {
                 j.info["queued"] = json!(0);
                 if j.current.is_some() || j.info["status"] == "queued" {
                     j.finish("stopped", String::new());
+                    self.journal.event("agent_stopped", Some(j), json!({}));
                 }
             }
         }
@@ -636,12 +707,19 @@ impl Team {
             self.jobs.retain(|j| {
                 let removed = names.contains(&j.profile.name);
                 if removed {
+                    self.journal
+                        .event("agent_removed", Some(j), json!({"usage":j.usage()}));
                     self.archived_usage = Usage::combine(self.archived_usage, j.usage());
                 }
                 !removed
             });
             for j in &mut self.jobs {
+                let previous = j.profile.clone();
                 j.profile.peers.retain(|n| !names.contains(n));
+                if previous.peers != j.profile.peers {
+                    self.journal
+                        .change("agent_updated", j, &previous, &j.profile);
+                }
                 j.info["peers"] = json!(j.profile.peers);
                 if let Some(p) = &mut j.next {
                     p.peers.retain(|n| !names.contains(n));
@@ -740,6 +818,8 @@ impl Team {
         }
         turn.budget.set(turn.budget.get() - n);
         for (msg, target) in actions.send.into_iter().zip(recipients) {
+            self.journal
+                .event("message_sent", Some(&self.jobs[i]), json!({"to":msg.to}));
             self.jobs[target].enqueue(Turn {
                 text: msg.message,
                 from: p.name.clone(),
@@ -781,14 +861,25 @@ impl Team {
                     turn.budget.set(turn.budget.get() - 1);
                     self.jobs[i].current = Some(turn);
                     self.jobs[i].ask(question);
+                    self.journal
+                        .event("approval_requested", Some(&self.jobs[i]), json!({}));
                     return;
                 }
             } else if let Err(e) = self.route(i, &turn, actions) {
                 self.jobs[i].finish("failed", format!("Parley: {e:#}"));
             }
+            if self.jobs[i].info["status"] == "failed" {
+                self.journal
+                    .event("action_rejected", Some(&self.jobs[i]), json!({}));
+            }
         }
         let j = &mut self.jobs[i];
         if !j.waiting.is_empty() {
+            self.journal.event(
+                "waiting_for_children",
+                Some(j),
+                json!({"children":j.waiting}),
+            );
             j.current = Some(turn);
             return;
         }
@@ -801,9 +892,7 @@ impl Team {
             j.activity.note("w kolejce");
         }
         if let Some(p) = j.next.take() {
-            j.set_profile(p);
-            j.activity.model = None;
-            j.activity.effort = None;
+            j.set_profile(p, &mut self.journal);
         }
         let Some(parent) = j.profile.parent.clone() else {
             return;
@@ -846,6 +935,7 @@ impl Team {
         }
         ensure!(self.jobs.is_empty(), "cannot attach an unrelated team");
         let (store, state) = session::Store::open(thread, existing)?;
+        let resumed = state.is_some();
         if let Some(mut state) = state {
             ensure!(
                 state.coordinator == self.coordinator,
@@ -914,6 +1004,10 @@ impl Team {
             self.jobs = state.jobs;
         }
         self.store = Some(store);
+        self.start_log(resumed);
+        for j in &self.jobs {
+            self.journal.agent("agent_restored", j);
+        }
         self.publish();
         Ok(())
     }
@@ -939,9 +1033,23 @@ impl Team {
         let job = &mut self.jobs[i];
         ensure!(job.paused, "no suspended task for this agent");
         job.paused = false;
+        self.journal.event("task_resumed", Some(job), json!({}));
         job.info["status"] = json!("queued");
         job.activity.note("w kolejce");
         self.schedule();
         Ok(self.jobs[i].status())
+    }
+}
+
+impl Drop for Team {
+    fn drop(&mut self) {
+        for j in &self.jobs {
+            if let Some(w) = &j.running {
+                self.journal
+                    .ended(j, "interrupted", w.started.elapsed().as_millis());
+            }
+        }
+        self.journal
+            .event("team_closed", None, json!({"usage":self.usage()}));
     }
 }

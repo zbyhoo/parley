@@ -225,6 +225,44 @@ Wiadomość to np. `{"parley":1,"send":[{"to":"jan","message":"Porównaj API"}],
 Delegowanie ma postać `{"parley":1,"spawn":[{"name":"tests","role":"Tester","task":"Sprawdź testy"}]}`.
 Parley weryfikuje relacje i limity przed przekazaniem pracy.
 
+### Dziennik agentów
+
+Serwer Parley automatycznie zapisuje zdarzenia zespołu w osobnym pliku JSONL.
+Działa też z `--no-monitor`. Wznowienie przez `parley resume` dopisuje kolejne
+zdarzenia do tego samego pliku. ID w poniższych przykładach to krótkie ID
+Parley widoczne w monitorze i w `parley sessions`.
+
+```bash
+parley logs                              # ostatnio aktualizowany log tego projektu
+parley logs 5b3e8b01f62a                  # pełna historia jednej sesji
+parley logs 5b3e8b01f62a --agent review   # tylko agent review
+parley logs 5b3e8b01f62a --json           # po jednym obiekcie JSON na zdarzenie
+parley logs 5b3e8b01f62a --path           # ścieżka do pliku
+tail -f "$(parley logs 5b3e8b01f62a --path)"
+```
+
+Dziennik rozróżnia utworzenie i odtworzenie agenta, decyzje o zgodach,
+wysłanie wiadomości, zatrzymanie i usunięcie. `update_scheduled` oznacza
+planowaną zmianę profilu, a `agent_updated` jej zastosowanie. Pole `changes`
+zawiera poprzednią i nową wartość. `model` i `effort` opisują profil.
+`reported_model` i `reported_effort` pojawiają się, jeśli CLI podało te dane.
+`coordinator_session_id` oraz `agent_session_id` identyfikują powiązane rozmowy,
+gdy są dostępne. `ts_ms` to czas Unix w milisekundach. Do porównania tur służą
+zdarzenia `turn_finished` z czasem, statusem, liczbą narzędzi, kodem wyjścia
+i zużyciem tokenów, jeśli CLI je zwróciło. Przykład analizy z `jq`
+
+```bash
+parley logs --json | jq -r 'select(.event=="turn_finished") |
+  [.agent, .backend, (.reported_model // .model), .status, .duration_ms, .usage.total] | @tsv'
+```
+
+Pliki pozostają w `~/.local/state/parley/logs/<klucz-projektu>/<id>.jsonl`
+(katalogi `0700`, plik `0600`) do ręcznego usunięcia. Zawierają nazwy, opisy ról
+i identyfikatory sesji. Zanim udostępnisz log, sprawdź te pola. Do dziennika
+nie trafiają treści zadań, wiadomości, pytań, odpowiedzi, diffy, argumenty
+narzędzi ani teksty błędów. `PARLEY_LOG=0 parley codex` wyłącza zapis dziennika
+dla tego uruchomienia. Zapis stanu do wznawiania i historia CLI działają osobno.
+
 ### Monitor
 
 Monitor otwarty przez Parley czeka wyłącznie na ID przekazane przez koordynatora.

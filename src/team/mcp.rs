@@ -3,6 +3,7 @@ use super::{Task, Team, config};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -164,7 +165,19 @@ fn form(id: &str, request: &Value) -> Result<()> {
     Ok(())
 }
 
+// Some MCP hosts terminate the server before closing its stdin. Leave the
+// event loop so normal teardown can record unfinished turns and stop workers.
+static TERMINATING: AtomicBool = AtomicBool::new(false);
+extern "C" fn terminate(_: libc::c_int) {
+    TERMINATING.store(true, Ordering::Relaxed);
+}
+
 pub(super) fn serve(mut team: Team) -> Result<()> {
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        unsafe {
+            libc::signal(signal, terminate as *const () as libc::sighandler_t);
+        }
+    }
     let (tx, rx) = mpsc::sync_channel(16);
     std::thread::spawn(move || {
         for line in io::stdin().lock().lines().map_while(Result::ok) {
@@ -178,6 +191,9 @@ pub(super) fn serve(mut team: Team) -> Result<()> {
     let mut form_id = 0u64;
     let mut supports_form = false;
     loop {
+        if TERMINATING.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         team.poll()?;
         let mut i = 0;
         while i < waits.len() {

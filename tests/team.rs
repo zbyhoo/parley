@@ -1189,3 +1189,267 @@ fn same_directory_and_role_have_distinct_monitors_that_survive_resume() {
     assert_eq!(resumed.bind("session-one")["settings"]["id"], a);
     assert!(one(&a).contains("Alpha") && !one(&a).contains("Bravo"));
 }
+
+fn logs(d: &Path, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_parley"))
+        .current_dir(d)
+        .env("HOME", d)
+        .arg("logs")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn journal_is_scoped_append_only_and_contains_metadata_without_task_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    let id = c.bind("native-coordinator")["settings"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.call("spawn",json!({"agents":[
+        {"name":"review","role":"Reviewer","backend":"codex","model":"test-a","effort":"high","task":"SECRET_PROMPT"},
+        {"name":"design","parent":"review","backend":"agy","model":"neon","task":"FAIL_TASK"}
+    ]}));
+    assert_eq!(c.call("wait", json!({"name":"review"}))["status"], "done");
+    assert_eq!(c.call("wait", json!({"name":"design"}))["status"], "failed");
+    c.call(
+        "update",
+        json!({"name":"review","role":"QA","effort":"medium","model":"test-b"}),
+    );
+    let before = logs(d, &[&id, "--json"]);
+    snapshot(d);
+    snapshot(d);
+    c.call("list", json!({}));
+    assert_eq!(before, logs(d, &["--json"]));
+    let path = logs(d, &["--path"]);
+    assert!(path.trim().ends_with(&format!("/{id}.jsonl")));
+    assert_eq!(
+        fs::metadata(path.trim()).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(Path::new(path.trim()).parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    drop(c);
+    let mut c = Client::new(d);
+    assert_eq!(c.bind("native-coordinator")["settings"]["id"], id);
+    c.call("remove", json!({"name":"review","recursive":true}));
+    drop(c);
+    let mut other = Client::new(d);
+    other.bind("another-coordinator");
+    other.call(
+        "spawn",
+        json!({"agents":[{"name":"unrelated","backend":"codex"}]}),
+    );
+    drop(other);
+    let after = logs(d, &[&id, "--json"]);
+    assert!(after.starts_with(&before));
+    assert_eq!(after, fs::read_to_string(path.trim()).unwrap());
+    for secret in [
+        "SECRET_PROMPT",
+        "codex ok",
+        "rg secret",
+        "FAIL_TASK",
+        "model unavailable",
+        "unrelated",
+        "another-coordinator",
+    ] {
+        assert!(!after.contains(secret), "{secret}");
+    }
+    let rows = after
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert!(rows.iter().all(|v| v["team_id"] == id
+        && v["coordinator_session_id"] == "native-coordinator"
+        && v["ts_ms"].is_u64()));
+    assert_eq!(
+        rows.iter()
+            .filter(|v| v["event"] == "agent_created")
+            .count(),
+        2
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|v| v["event"] == "agent_restored")
+            .count(),
+        2
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|v| v["event"] == "agent_removed")
+            .count(),
+        2
+    );
+    assert_eq!(
+        rows.iter().filter(|v| v["event"] == "team_resumed").count(),
+        1
+    );
+    let finished = rows
+        .iter()
+        .find(|v| v["event"] == "turn_finished" && v["agent"] == "review")
+        .unwrap();
+    assert_eq!(finished["agent_session_id"], "test");
+    assert_eq!(finished["tools"], 1);
+    assert!(finished["duration_ms"].is_number());
+    assert_eq!(finished["usage"]["total"], 1123);
+    let updated = rows.iter().find(|v| v["event"] == "agent_updated").unwrap();
+    assert_eq!(
+        updated["changes"]["model"],
+        json!({"from":"test-a","to":"test-b"})
+    );
+    assert_eq!(updated["changes"]["role"]["to"], "QA");
+    assert!(
+        rows.iter()
+            .any(|v| v["reported_model"] == "gemini-4-neon-high" && v["event"] == "model_reported")
+    );
+    let filtered = logs(d, &[&id, "--agent", "review", "--json"]);
+    assert!(
+        filtered
+            .lines()
+            .all(|s| serde_json::from_str::<Value>(s).unwrap()["agent"] == "review")
+    );
+    let human = logs(d, &[&id, "--agent", "review"]);
+    assert!(
+        human.contains("agent_created")
+            && human.contains("test-a")
+            && human.contains("tokens=1123")
+    );
+    let other = tempfile::tempdir().unwrap();
+    for (cwd, key) in [(other.path(), id.as_str()), (d, "../invalid")] {
+        assert!(
+            !Command::new(env!("CARGO_BIN_EXE_parley"))
+                .current_dir(cwd)
+                .env("HOME", d)
+                .args(["logs", key])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+}
+
+#[test]
+fn journal_captures_changes_in_one_read_and_never_approval_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    c.enable_forms();
+    c.bind("coordinator");
+    fs::write(d.join("pi"),r#"#!/bin/sh
+echo '{"type":"session","id":"pi-session"}'
+echo '{"type":"model_change","modelId":"first"}'
+echo '{"type":"model_change","modelId":"second"}'
+echo '{"type":"model_change","modelId":"second"}'
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"HIDDEN_OUTPUT"}]}}'
+"#).unwrap();
+    c.call("spawn",json!({"agents":[{"name":"pi-agent","backend":"pi","model":"chosen","permissions":"ask","task":"HIDDEN_REQUEST"}]}));
+    let form = c.form("pi-agent");
+    c.answer(&form, "accept", true);
+    assert_eq!(c.call("wait", json!({"name":"pi-agent"}))["status"], "done");
+    c.call(
+        "send",
+        json!({"name":"pi-agent","message":"HIDDEN_FOLLOWUP"}),
+    );
+    let form = c.form("pi-agent");
+    c.answer(&form, "decline", false);
+    drop(c);
+    let text = logs(d, &["--json"]);
+    assert!(!text.contains("HIDDEN") && !text.contains("Zezwolić"));
+    assert!(text.contains("approval_granted") && text.contains("approval_denied"));
+    let models: Vec<_> = text
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap())
+        .filter(|v| v["event"] == "model_reported")
+        .map(|v| {
+            assert_eq!(v["model"], "chosen");
+            v["reported_model"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(models, ["first", "second"]);
+}
+
+#[test]
+fn logging_is_optional_and_failure_does_not_stop_a_team() {
+    for disabled in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let mut cmd = command(d);
+        let path = d.join(".local/state/parley/logs");
+        if disabled {
+            cmd.env("PARLEY_LOG", "0");
+        } else {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "keep").unwrap();
+        }
+        let mut child = cmd
+            .arg("serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let mut c = Client { child, out };
+        c.bind("test");
+        c.call(
+            "spawn",
+            json!({"agents":[{"name":"agent","backend":"codex","task":"test"}]}),
+        );
+        assert_eq!(c.call("wait", json!({"name":"agent"}))["status"], "done");
+        drop(c);
+        if disabled {
+            assert!(!path.exists());
+        } else {
+            assert_eq!(fs::read_to_string(path).unwrap(), "keep");
+        }
+    }
+}
+
+#[test]
+fn terminating_server_records_interrupted_turn_and_session_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    c.bind("interruption");
+    c.call(
+        "spawn",
+        json!({"agents":[{"name":"busy","backend":"pi","task":"block"}]}),
+    );
+    assert_eq!(unsafe { libc::kill(c.child.id() as i32, libc::SIGTERM) }, 0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while c.child.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "MCP server did not stop"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    drop(c);
+    let rows = logs(d, &["--json"])
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.last().unwrap()["event"], "team_closed");
+    assert!(
+        rows.iter()
+            .any(|r| r["event"] == "turn_finished" && r["status"] == "interrupted")
+    );
+    let mut c = Client::new(d);
+    assert_eq!(c.bind("interruption")["agents"][0]["status"], "paused");
+}

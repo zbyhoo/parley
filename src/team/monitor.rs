@@ -46,6 +46,9 @@ pub(super) struct Activity {
     pub tools: u32,
     pub model: Option<String>,
     pub effort: Option<String>,
+    // A single JSONL read can include several model switches.
+    #[serde(skip)]
+    pub reports: Vec<(Option<String>, Option<String>)>,
     #[serde(skip)]
     pub(super) dirty: bool,
 }
@@ -73,7 +76,25 @@ impl Activity {
             usage: None,
             model: None,
             effort: None,
+            reports: Vec::new(),
             dirty: true,
+        }
+    }
+
+    pub fn report(&mut self, model: Option<&str>, effort: Option<&str>) {
+        let mut changed = false;
+        for (field, raw) in [(&mut self.model, model), (&mut self.effort, effort)] {
+            if let Some(raw) = raw {
+                let value = label(raw, 200);
+                if !value.is_empty() && field.as_ref() != Some(&value) {
+                    *field = Some(value);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.dirty = true;
+            self.reports.push((self.model.clone(), self.effort.clone()));
         }
     }
 
@@ -103,12 +124,16 @@ impl Activity {
     }
 }
 
+pub(super) fn project_key() -> Result<String> {
+    let mut hash = DefaultHasher::new();
+    std::env::current_dir()?.canonicalize()?.hash(&mut hash);
+    Ok(format!("{:016x}", hash.finish()))
+}
+
 fn directory() -> Result<PathBuf> {
     // TMPDIR may be different in Codex and Rex. Refuse symlinks or shared dirs.
     let uid = unsafe { libc::geteuid() };
-    let mut hash = DefaultHasher::new();
-    std::env::current_dir()?.canonicalize()?.hash(&mut hash);
-    let path = PathBuf::from(format!("/tmp/parley-team-{uid}-{:016x}", hash.finish()));
+    let path = PathBuf::from(format!("/tmp/parley-team-{uid}-{}", project_key()?));
     if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&path)
         && e.kind() != std::io::ErrorKind::AlreadyExists
     {
