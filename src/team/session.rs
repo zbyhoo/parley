@@ -123,6 +123,7 @@ impl Store {
                 } else {
                     let mut role = Job::new(j.profile.clone());
                     role.prior_usage = j.usage();
+                    role.info["work_ms"] = j.info["work_ms"].clone();
                     json!(role)
                 }
             })

@@ -1,7 +1,12 @@
 //! Terminal defaults and ANSI attributes only. The monitor never writes to the
 //! agent's input. --once and redirected output use the same tree as the TUI.
+mod charts;
+mod dashboard;
+mod details;
+mod line;
 use super::{Entry, Scope, Snapshot, Usage, label, now, read};
 use anyhow::Result;
+use line::{ACCENT, ERROR, Line, OK, WARN, len, panel};
 use std::io::{self, IsTerminal, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -58,7 +63,7 @@ fn clock(sec: u64) -> String {
     }
 }
 
-fn tokens(usage: Option<Usage>) -> String {
+pub(super) fn tokens(usage: Option<Usage>) -> String {
     let Some(usage) = usage else {
         return "—".into();
     };
@@ -120,11 +125,36 @@ impl Entry {
     pub(super) fn running(&self) -> bool {
         self.field("status") == "running"
     }
-    fn age(&self, t: u64) -> u64 {
-        self.activity
-            .end
-            .unwrap_or(t)
-            .saturating_sub(self.activity.start)
+    fn turn_time(&self, t: u64) -> String {
+        let a = &self.activity;
+        if self.running() {
+            return clock(t.saturating_sub(a.start));
+        }
+        if let Some(ms) = self.info["duration_ms"].as_u64() {
+            return clock(ms / 1000);
+        }
+        a.end
+            .map(|end| clock(end.saturating_sub(a.start)))
+            .unwrap_or_else(|| "—".into())
+    }
+
+    pub(super) fn work_time(&self, t: u64) -> String {
+        let Some(ms) = self.info["work_ms"].as_u64() else {
+            // An older server may provide only the most recent turn.
+            let turn = self.turn_time(t);
+            return if turn == "—" {
+                turn
+            } else {
+                format!("~{turn}")
+            };
+        };
+        if self.running() {
+            clock((ms / 1000).saturating_add(t.saturating_sub(self.activity.start)))
+        } else if ms == 0 && self.activity.end.is_none() {
+            "—".into()
+        } else {
+            clock(ms / 1000)
+        }
     }
     pub(super) fn model(&self) -> &str {
         self.activity
@@ -162,19 +192,21 @@ impl Entry {
     fn role(&self) -> &str {
         self.info["role"].as_str().unwrap_or(self.field("name"))
     }
-    fn rows(&self, w: usize, last: bool, t: u64, closed: bool) -> Lines {
-        let last = self.info["last"].as_bool().unwrap_or(last);
-        let indent = self.info["indent"].as_str().unwrap_or_default();
-        let indent = if indent.chars().count() > w.saturating_sub(38).min(16) {
-            "… "
-        } else {
-            indent
-        };
-        let branch = if last { "└─" } else { "├─" };
-        let stem = if last { "  " } else { "│ " };
-        let (style, mark, what) = match self.field("status") {
+    fn state(&self, closed: bool) -> (u8, &'static str, &str) {
+        match self.field("status") {
             "running" | "waiting" | "queued" if closed => (DIM, "–", "brak połączenia"),
-            "running" => (BOLD, "●", self.activity.current()),
+            "running" => {
+                let action = match self.activity.current() {
+                    "wywołuje read_file" => "czyta plik",
+                    "wywołuje edit_file" => "edytuje plik",
+                    "wywołuje write_file" => "zapisuje plik",
+                    "zakończył read_file" => "odczyt zakończony",
+                    "zakończył edit_file" => "edycja zakończona",
+                    "zakończył write_file" => "zapis zakończony",
+                    other => other,
+                };
+                (BOLD, "●", action)
+            }
             "needs_confirmation" => (BOLD, "?", "czeka na Ciebie"),
             "waiting" => (BOLD, "◌", self.activity.current()),
             "paused" => (BOLD, "Ⅱ", "wstrzymano po wznowieniu"),
@@ -184,75 +216,33 @@ impl Entry {
             "stopped" => (DIM, "■", "zatrzymany"),
             "timeout" => (BOLD, "!", "limit czasu"),
             _ => (BOLD, "!", "błąd"),
-        };
-        let tail = match (self.field("status"), what) {
-            ("failed", _) => format!("{what} · {}", self.activity.current()),
-            (_, "czeka na model") => {
-                let recent = self
-                    .activity
-                    .events
-                    .iter()
-                    .rev()
-                    .map(|(_, e)| e.as_str())
-                    .find(|e| {
-                        ["czyta ", "szuka ", "przegląda ", "terminal · "]
-                            .iter()
-                            .any(|s| e.starts_with(s))
-                    });
-                recent.map_or_else(|| what.into(), |last| format!("{what} · ostatnio {last}"))
-            }
-            _ => what.into(),
-        };
-        let name = self.field("name");
-        let cli = self.field("backend");
-        let role = self.role();
-        let model = self.model();
-        let effort = self.effort();
-        let elapsed = if self.field("status") == "idle" {
-            "  —  ".into()
+        }
+    }
+    fn snapshot_row(&self, last: bool, t: u64) -> String {
+        let last = self.info["last"].as_bool().unwrap_or(last);
+        let indent = self.info["indent"].as_str().unwrap_or_default();
+        let branch = if last { "└─" } else { "├─" };
+        let (_, mark, what) = self.state(false);
+        let tail = if self.field("status") == "failed" {
+            format!("{what} · {}", self.activity.current())
         } else {
-            clock(self.age(t))
+            what.into()
         };
+        let elapsed = self.work_time(t);
         let prefix = format!(" {indent}{branch} {mark} ");
         let used = tokens(self.usage);
-        if w >= 112 {
-            return vec![(
-                style,
-                format!(
-                    "{}{used:>7}  {elapsed}  {tail}",
-                    columns(w, &prefix, name, cli, model, effort, role)
-                ),
-            )];
-        }
-        let name = fit(name, (w / 5).clamp(8, 18));
-        if w >= 74 {
-            let role = fit(role, (w / 4).clamp(16, 28));
-            return vec![
-                (style, format!("{prefix}{name}  {role}  {elapsed}  {tail}")),
-                (
-                    NORMAL,
-                    format!(
-                        " {stem}   {}  {}  effort {effort}  {used} tok.",
-                        fit(cli, 8),
-                        fit(model, (w - 49).min(42))
-                    ),
-                ),
-            ];
-        }
-        vec![
-            (style, format!("{prefix}{name}  {role}")),
-            (
-                NORMAL,
-                format!(
-                    " {indent}{stem}   {cli} · {} · {effort}",
-                    fit(model, w.saturating_sub(12 + cli.len() + effort.len()))
-                ),
-            ),
-            (
-                NORMAL,
-                format!(" {indent}{stem}   {elapsed}  {used} tok.  {tail}"),
-            ),
-        ]
+        format!(
+            "{}{used:>7}  {elapsed}  {tail}",
+            columns(
+                168,
+                &prefix,
+                self.field("name"),
+                self.field("backend"),
+                self.model(),
+                self.effort(),
+                self.role()
+            )
+        )
     }
 }
 
@@ -312,149 +302,6 @@ fn root(s: &Snapshot, closed: bool) -> String {
     )
 }
 
-fn details(j: &Entry, w: usize, h: usize, t: u64) -> Lines {
-    let a = &j.activity;
-    let mut lines = vec![];
-    lines.push((BOLD, format!(" {}  ·  {}", j.field("name"), j.role())));
-    let meta = format!(
-        " CLI {}   model {}   effort {}",
-        j.field("backend"),
-        j.model(),
-        j.effort()
-    );
-    if meta.chars().count() > w {
-        lines.push((
-            NORMAL,
-            format!(" CLI {}   effort {}", j.field("backend"), j.effort()),
-        ));
-        lines.push((NORMAL, format!(" Model {}", j.model())));
-    } else {
-        lines.push((NORMAL, meta));
-    }
-    if let Some(phase) = j.phase() {
-        lines.push((BOLD, format!(" {phase} · bez podpowiedzi z pamięci")));
-    }
-    if let Some(u) = j.usage {
-        let turn = tokens(a.usage);
-        let full = j.token_line(u);
-        if full.chars().count() <= w {
-            lines.push((NORMAL, full));
-        } else {
-            lines.push((NORMAL, format!(" Tokeny {}  ·  tura {turn}", u.total)));
-            lines.push((
-                NORMAL,
-                format!(" ↓ {}  ↑ {}  cache {}", u.input, u.output, u.cached),
-            ));
-        }
-    }
-    if let Some(selected) = j.info["model"].as_str()
-        && selected != j.model()
-    {
-        lines.push((NORMAL, format!(" Wybrany model {selected}")));
-    }
-    if let Some(selected) = j.info["effort"].as_str()
-        && selected != j.effort()
-    {
-        lines.push((NORMAL, format!(" Wybrany effort {selected}")));
-    }
-    if let Some(question) = j.info["approval"]["question"].as_str() {
-        lines.push((BOLD, format!(" ? {question}")));
-        lines.push((NORMAL, " Odpowiedz w czacie koordynatora.".into()));
-    }
-    let access = if j.field("permissions") == "ask" {
-        "edycja za zgodą"
-    } else if j.field("permissions") == "workspace-write" {
-        "edycja"
-    } else {
-        "odczyt"
-    };
-    let memory = if j.info["persistent"] == true {
-        "wł."
-    } else {
-        "wył."
-    };
-    let queued = j.info["queued"].as_u64().unwrap_or(0);
-    lines.push((
-        NORMAL,
-        format!(" {access} · pamięć {memory} · w kolejce {queued}"),
-    ));
-    if let Some(next) = j.info["next"].as_object() {
-        let value = |k: &str| next.get(k).and_then(|v| v.as_str()).unwrap_or("domyślny");
-        lines.push((
-            NORMAL,
-            format!(
-                " Od następnej tury   {} · {} · {}",
-                value("model"),
-                value("effort"),
-                value("permissions")
-            ),
-        ));
-    }
-    if j.field("status") == "idle" {
-        lines.push((NORMAL, " Czeka na zadanie od koordynatora.".into()));
-        lines.truncate(h);
-        return lines;
-    }
-    let mut row = String::from(" Zadanie   ");
-    let mut used = row.len();
-    let max = lines.len() + (h / 3).clamp(1, 5) - 1;
-    for word in a.task.split_whitespace() {
-        let len = word.chars().map(width).sum::<usize>();
-        if used + len > w && used > 11 {
-            if lines.len() >= max {
-                row.push('…');
-                break;
-            }
-            lines.push((NORMAL, row.trim_end().to_owned()));
-            row = "           ".into();
-            used = 11;
-        }
-        row.push_str(word);
-        row.push(' ');
-        used += len + 1;
-    }
-    lines.push((NORMAL, row.trim_end().to_owned()));
-    if j.running() {
-        lines.push((
-            NORMAL,
-            format!(
-                " Ostatni sygnał {} s temu  ·  narzędzia {}",
-                t.saturating_sub(a.last),
-                a.tools
-            ),
-        ));
-    } else {
-        lines.push((
-            NORMAL,
-            format!(" Czas {}  ·  narzędzia {}", clock(j.age(t)), a.tools),
-        ));
-    }
-    let mut heading = String::from("─ Historia od startu ");
-    if let (Some(pid), Some(ms)) = (j.info["pid"].as_u64(), j.info["spawn_ms"].as_u64()) {
-        let elapsed = if ms == 0 { "<1".into() } else { ms.to_string() };
-        heading.push_str(&format!("· PID {pid} · start {elapsed} ms "));
-    }
-    heading.push_str(&"─".repeat(w.saturating_sub(heading.chars().count())));
-    lines.push((DIM, heading));
-    for (i, (time, what)) in a.events.iter().rev().enumerate() {
-        let at = clock(time.saturating_sub(a.start));
-        let mut line = format!(" +{at}   ");
-        let mut used = line.len();
-        for ch in what.chars() {
-            if used + width(ch) > w {
-                lines.push((NORMAL, line));
-                line = "          ".into();
-                used = 10;
-            }
-            line.push(ch);
-            used += width(ch);
-        }
-        lines.push((if i == 0 { BOLD } else { NORMAL }, line));
-    }
-    lines.truncate(h);
-    lines
-}
-
 #[derive(Default)]
 struct View {
     selected: usize,
@@ -463,6 +310,9 @@ struct View {
     closed: bool,
     project: String,
     expanded: bool,
+    models: bool,
+    by_turn: bool,
+    message: Option<String>,
     closed_at: u64,
 }
 
@@ -487,95 +337,129 @@ impl View {
         self.boards = boards;
     }
 
-    fn draw(&mut self, w: usize, h: usize, t: u64) -> Lines {
-        if w < 38 || h < 10 {
-            return vec![(BOLD, " Parley · min. 38 × 10 · q wyjście".into())];
-        }
-        let t = if self.closed { self.closed_at } else { t };
-        let mut lines = vec![
-            (BOLD, format!(" PARLEY   /   {}", self.project)),
-            (DIM, "─".repeat(w)),
-        ];
-        let mut tree = vec![];
-        let mut current = None;
-        let mut continuations = Vec::new();
-        let mut focus = 0;
-        let mut focus_height = 1;
-        let mut index = 0;
-        for board in &self.boards {
-            tree.push((BOLD, root(board, self.closed)));
-            if w >= 112 && !board.agents.is_empty() {
-                tree.push((DIM, header(w)));
+    fn chrome(&self, w: usize, tab: usize) -> Vec<Line> {
+        let mut top = Line::new(SELECT, " PARLEY ");
+        let agents = self.boards.iter().flat_map(|b| &b.agents);
+        let count = agents.clone().count();
+        let mut stats = Line::default();
+        if self.closed {
+            stats.put(WARN, "sesja zakończona");
+        } else if let Some(j) = agents
+            .clone()
+            .find(|j| j.field("status") == "needs_confirmation")
+        {
+            stats.put(
+                WARN,
+                format!(
+                    "? {} · zgoda",
+                    fit(j.field("name"), (w / 3).min(20)).trim_end()
+                ),
+            );
+        } else if count > 0 {
+            let busy = agents.clone().filter(|j| j.running()).count();
+            let failed = agents
+                .clone()
+                .filter(|j| matches!(j.field("status"), "failed" | "timeout"))
+                .count();
+            let done = agents.filter(|j| j.field("status") == "done").count();
+            if busy > 0 {
+                stats.put(ACCENT, format!("● {busy}/{count}"));
+            } else if done > 0 {
+                stats.put(OK, format!("✓ {done}/{count}"));
+            } else if failed == 0 {
+                stats.put(DIM, format!("○ {count}"));
             }
-            for (i, j) in board.agents.iter().enumerate() {
-                let mut rows = j.rows(w, i + 1 == board.agents.len(), t, self.closed);
-                if index == self.selected {
-                    focus = tree.len();
-                    focus_height = rows.len();
-                    rows[0].0 = SELECT;
-                    current = Some(j);
+            if failed > 0 {
+                stats.put(ERROR, format!("  ! {failed}"));
+            }
+            if let Some(u) = self
+                .boards
+                .iter()
+                .fold(None, |a, b| Usage::combine(a, b.usage))
+            {
+                let total = format!("   {} tok.", tokens(Some(u)));
+                if stats.cells + len(&total) + 22 <= w {
+                    stats.put(BOLD, total);
                 }
-                continuations.extend(tree.len() + 1..tree.len() + rows.len());
-                tree.extend(rows);
-                index += 1;
             }
         }
-        if tree.is_empty() {
-            lines.push((BOLD, " Czekam na zespół w tym katalogu.".into()));
-            lines.push((NORMAL, " W drugim panelu uruchom".into()));
-            let example = if std::path::Path::new("./dist/parley").is_file() {
-                "./dist/parley"
-            } else {
-                "parley"
-            };
-            lines.push((BOLD, format!(" {example}")));
+        top.put(
+            BOLD,
+            format!(
+                "  {}",
+                fit(&self.project, w.saturating_sub(stats.cells + 12))
+            ),
+        );
+        top.append(stats);
+        let mut tabs = Line::new(NORMAL, " ");
+        let names = if w >= 64 {
+            ["Zespół", "Projekt", "Zdarzenia", "Zużycie", "Historia"]
+        } else if w >= 48 {
+            ["Zespół", "Projekt", "Log", "Tokeny", "Pamięć"]
         } else {
-            let room = if self.expanded && current.is_some() {
-                focus_height
-            } else {
-                (h - 4)
-                    .div_ceil(2)
-                    .max(h.saturating_sub(9).min(16))
-                    .min(tree.len())
-            };
-            // Align scrolling to complete worker entries, including the metadata
-            // and activity lines in narrow terminal panes.
-            let boundary = |row: usize| row == tree.len() || !continuations.contains(&row);
-            let min_offset = (focus + focus_height).saturating_sub(room);
-            self.offset = self
-                .offset
-                .min(focus)
-                .max(min_offset)
-                .min(tree.len() - room);
-            while self.offset > min_offset && !boundary(self.offset) {
-                self.offset -= 1;
-            }
-            while !boundary(self.offset) {
-                self.offset += 1;
-            }
-            let mut end = (self.offset + room).min(tree.len());
-            while !boundary(end) {
-                end -= 1;
-            }
-            lines.extend(tree.drain(self.offset..end));
-            if let Some(j) = current {
-                lines.push((DIM, "─".repeat(w)));
-                lines.extend(details(j, w, h - lines.len() - 1, t));
+            ["Zesp", "Prj", "Log", "Tok", "Hist"]
+        };
+        for (i, name) in names.iter().enumerate() {
+            let style = if tab == i { ACCENT } else { DIM };
+            tabs.put(style, format!("{} ", i + 1));
+            tabs.put(if tab == i { SELECT } else { NORMAL }, *name);
+            if i < 4 {
+                tabs.put(NORMAL, if w >= 64 { "    " } else { "  " });
             }
         }
-        lines.resize(h - 1, (NORMAL, String::new()));
-        let pos = if index == 0 {
-            String::new()
-        } else {
-            format!("   {}/{}", self.selected + 1, index)
-        };
-        let toggle = if self.expanded {
-            "drzewo"
-        } else {
-            "szczegóły"
-        };
-        lines.push((NORMAL, format!(" ↑↓ agent  ↵ {toggle}  q wyjście{pos}")));
-        lines
+        vec![top, tabs]
+    }
+
+    fn draw(&mut self, w: usize, h: usize, t: u64, pages: &mut super::pages::Pages) -> Vec<Line> {
+        if w < 38 || h < 10 {
+            return vec![Line::new(BOLD, " Parley · min. 38 × 10 · q wyjście")];
+        }
+        let mut rows = self.chrome(w, pages.tab as usize);
+        if pages.tab != 0 {
+            let mut other = pages.draw(w - 4, h - 3, &self.boards);
+            let (_, tip) = other.pop().unwrap();
+            let (_, title) = other.remove(0);
+            let body = other
+                .into_iter()
+                .map(|(attr, s)| Line::new(attr, s))
+                .collect();
+            rows.extend(panel(w, h - 3, title.trim(), (NORMAL, ""), body));
+            rows.push(Line::new(DIM, tip));
+            return rows;
+        }
+        rows.extend(self.dashboard(w, h - 3, t));
+        let mut foot = Line::new(NORMAL, " ");
+        let keys = [
+            ("↑↓", "agent"),
+            (
+                "↵",
+                if self.expanded {
+                    "drzewo"
+                } else if w < 48 {
+                    "opis"
+                } else {
+                    "szczegóły"
+                },
+            ),
+            ("m", if self.models { "praca" } else { "modele" }),
+            ("q", if w < 48 { "wyjdź" } else { "wyjście" }),
+        ];
+        for (key, name) in keys {
+            if self.expanded && key == "m" {
+                continue;
+            }
+            foot.put(ACCENT, key);
+            foot.put(DIM, format!(" {name}  "));
+        }
+        let count = self.boards.iter().map(|b| b.agents.len()).sum::<usize>();
+        if count > 0 {
+            let pos = format!("{}/{}", self.selected + 1, count);
+            if w > foot.cells + pos.len() {
+                foot.right(w - 1, NORMAL, &pos);
+            }
+        }
+        rows.push(foot);
+        rows
     }
 }
 
@@ -621,35 +505,50 @@ impl Drop for Terminal {
     }
 }
 
-fn chooser(boards: &[Snapshot], selected: usize, h: usize) -> Lines {
-    let mut lines = vec![
-        (BOLD, " PARLEY   /   Wybierz sesję".into()),
-        (DIM, " ↑↓ wybór   Enter otwórz   q wyjście".into()),
-    ];
-    let room = h.saturating_sub(2).max(1);
+fn chooser(boards: &[Snapshot], selected: usize, w: usize, h: usize) -> Vec<Line> {
+    if w < 38 || h < 10 {
+        return vec![Line::new(BOLD, "Parley · min. 38 × 10")];
+    }
+    let mut rows = vec![Line::new(SELECT, " PARLEY ")];
+    let room = (h - 4) / 2;
     let offset = (selected + 1).saturating_sub(room);
+    let mut body = vec![];
     for (i, s) in boards.iter().enumerate().skip(offset).take(room) {
-        let roles = s
+        let mut row = Line::new(ACCENT, if i == selected { "▸ " } else { "  " });
+        row.put(
+            if i == selected { SELECT } else { BOLD },
+            format!(" {} ", s.id),
+        );
+        row.put(NORMAL, format!("  {}", s.root.trim_end_matches(" · MCP")));
+        row.right(w - 4, DIM, &tokens(s.usage));
+        body.push(row);
+        let agents = s
             .agents
             .iter()
             .map(|j| j.field("name"))
             .collect::<Vec<_>>()
             .join(", ");
-        let name = s.root.trim_end_matches(" · MCP");
-        let text = format!(
-            " {}  {}  {name}  ·  {}",
-            if i == selected { "›" } else { " " },
-            s.id,
-            if roles.is_empty() {
-                "czeka na zadania"
-            } else {
-                &roles
-            }
-        );
-        lines.push((if i == selected { SELECT } else { NORMAL }, text));
+        body.push(Line::new(
+            DIM,
+            format!(
+                "   {}",
+                if agents.is_empty() {
+                    "czeka na zadania"
+                } else {
+                    &agents
+                }
+            ),
+        ));
     }
-    lines.resize(h, (NORMAL, String::new()));
-    lines
+    rows.extend(panel(
+        w,
+        h - 2,
+        "Wybierz sesję",
+        (ACCENT, &format!("{}/{}", selected + 1, boards.len())),
+        body,
+    ));
+    rows.push(Line::new(DIM, " ↑↓ wybór   ↵ otwórz   q wyjście"));
+    rows
 }
 
 pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()> {
@@ -658,10 +557,12 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
         libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
     }
     let mut agy = super::agy::Models::default();
+    let mut history = super::super::journal::WorkLog::default();
     if once || !io::stdout().is_terminal() || !io::stdin().is_terminal() {
         let mut boards = read()?;
         scope.filter(&mut boards);
         agy.fill(&mut boards);
+        super::fill_history(&mut boards, &mut history);
         if boards.is_empty() {
             match &scope {
                 Scope::Id(id) => println!("Brak aktywnej sesji {id} w tym katalogu."),
@@ -680,13 +581,12 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
                 println!("{}", header(168));
             }
             for (i, j) in s.agents.iter().enumerate() {
-                for (_, text) in j.rows(168, i + 1 == s.agents.len(), now(), false) {
-                    println!(
-                        "{}{}",
-                        " ".repeat(text.len() - text.trim_start().len()),
-                        label(&text, 512)
-                    );
-                }
+                let text = j.snapshot_row(i + 1 == s.agents.len(), now());
+                println!(
+                    "{}{}",
+                    " ".repeat(text.len() - text.trim_start().len()),
+                    label(&text, 512)
+                );
                 if let Some(phase) = j.phase() {
                     println!("    {phase} · bez podpowiedzi z pamięci");
                 }
@@ -709,6 +609,10 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
             .into(),
         ..Default::default()
     };
+    let color = std::env::var_os("NO_COLOR").is_none();
+    if let Scope::Id(id) = &scope {
+        view.message = Some(format!("Czekam na sesję {id}"));
+    }
     let mut prev = Vec::new();
     let mut size = (0, 0);
     let mut pick = 0;
@@ -728,6 +632,7 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
             scope.filter(&mut boards);
         }
         agy.fill(&mut boards);
+        super::fill_history(&mut boards, &mut history);
         let choosing = matches!(scope, Scope::Pick) && boards.len() > 1;
         pick = pick.min(boards.len().saturating_sub(1));
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
@@ -741,30 +646,16 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
             size = (w, h);
             write!(out, "\x1b[2J")?;
         }
-        let rows = if choosing {
-            chooser(&boards, pick, h)
+        let mut rows = if choosing {
+            chooser(&boards, pick, w, h)
         } else {
             view.sync(std::mem::take(&mut boards));
-            let mut rows = view.draw(w, h, now());
-            if let Scope::Id(id) = &scope
-                && view.boards.is_empty()
-                && rows.len() > 4
-            {
-                rows[2] = (BOLD, format!(" Czekam na sesję {id}"));
-                rows[3] = (NORMAL, String::new());
-                rows[4] = (NORMAL, String::new());
-            }
-            pages.draw(rows, w, h, &view.boards)
+            view.draw(w, h, now(), &mut pages)
         };
-        for (i, (attr, text)) in rows.iter().enumerate() {
-            if prev.get(i) != Some(&rows[i]) {
-                let clean = text.replace(char::is_control, " ");
-                write!(
-                    out,
-                    "\x1b[{};1H\x1b[0;{attr}m{}\x1b[0m",
-                    i + 1,
-                    fit(&clean, w)
-                )?;
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.resize(w);
+            if prev.get(i) != Some(row) {
+                write!(out, "\x1b[{};1H{}", i + 1, row.render(color))?;
             }
         }
         prev = rows;
@@ -787,6 +678,7 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
                     match c {
                         b'q' | b'Q' | 3 | 4 => return Ok(()),
                         10 | 13 => {
+                            view.message = Some(format!("Czekam na sesję {}", boards[pick].id));
                             scope = Scope::Id(boards[pick].id.clone());
                             break;
                         }
@@ -808,7 +700,9 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
                 }
                 match c {
                     b'q' | b'Q' | 3 | 4 => return Ok(()),
-                    10 | 13 => view.expanded = !view.expanded,
+                    10 | 13 if pages.tab == 0 && count > 0 => view.expanded = !view.expanded,
+                    b'w' if pages.tab == 0 => view.by_turn = !view.by_turn,
+                    b'm' if !view.expanded && pages.tab == 0 => view.models = !view.models,
                     b'j' | b'B' | 9 => {
                         view.selected = (view.selected + 1).min(count.saturating_sub(1))
                     }
@@ -838,7 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn tree_keeps_all_worker_fields_in_small_and_large_panes() {
+    fn tree_and_details_keep_worker_fields_in_small_and_large_panes() {
         let mut a = Activity::new("Zbadaj zmianę");
         a.note("czyta lib.rs");
         let j = Entry {
@@ -850,10 +744,9 @@ mod tests {
             activity: a,
         };
         for w in [38, 48, 65, 74, 80, 110, 112, 132, 200] {
-            let text = j
-                .rows(w, true, now(), false)
+            let text = details::agent(&j, w, 21, now(), false, true, false)
                 .iter()
-                .map(|(_, s)| fit(s, w))
+                .map(Line::plain)
                 .collect::<Vec<_>>()
                 .join("\n");
             for field in [
@@ -868,5 +761,219 @@ mod tests {
                 assert!(text.contains(field), "{w} missing {field}: {text}");
             }
         }
+    }
+
+    fn sample_view() -> View {
+        let agents = (0..8).map(|i| {
+            let mut activity = Activity::new("Sprawdź poprawki symulacji płynów w grze.");
+            activity.note("wywołuje read_file");
+            activity.note("zakończył read_file");
+            activity.note("edytuje Liquid.cs");
+            activity.tools=28;
+            Entry {
+                usage:Some(Usage {total:114000,..Usage::default()}),
+                activity,
+                info: json!({"name":format!("agent-{i}"),"status":"running","role":"Programista","backend":"agy","model":"gemini-4-neon-high","permissions":"workspace-write","persistent":true,"pid":92015,"spawn_ms":0})
+            }
+        }).collect();
+        View {
+            selected: 7,
+            boards: vec![Snapshot {
+                shared: false,
+                id: "abcdef012345".into(),
+                usage: None,
+                pid: 1,
+                root: "Claude Code · MCP".into(),
+                start: now(),
+                agents,
+            }],
+            ..View::default()
+        }
+    }
+
+    fn screen(view: &mut View, w: usize, h: usize) -> String {
+        let rows = view.draw(w, h, now(), &mut super::super::pages::Pages::default());
+        assert_eq!(rows.len(), h);
+        rows.into_iter()
+            .map(|mut row| {
+                row.resize(w);
+                row.plain()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn selected_agent_shows_present_work_without_an_event_feed() {
+        let mut v = sample_view();
+        for (w, h) in [(54, 32), (48, 24), (80, 28), (118, 26), (200, 38)] {
+            let text = screen(&mut v, w, h);
+            assert!(
+                text.contains("▸") && text.contains("agent-0") && text.contains("agent-7"),
+                "{text}"
+            );
+            for expanded in [false, true] {
+                v.expanded = expanded;
+                let text = screen(&mut v, w, h);
+                for field in [
+                    "agent-7",
+                    "edytuje Liquid.cs",
+                    "gemini-4-neon-high",
+                    "high",
+                    "edycja",
+                    "28",
+                    "114k",
+                ] {
+                    assert!(text.contains(field), "{field}: {text}");
+                }
+                for old in ["Historia od startu", "PID 92015", "read_file"] {
+                    assert!(!text.contains(old), "{text}");
+                }
+                assert_eq!(text.contains("agent-0"), !expanded);
+            }
+            v.expanded = false;
+        }
+    }
+
+    #[test]
+    fn charts_stay_with_the_selected_agent_in_both_layouts() {
+        let mut v = sample_view();
+        let a = &mut v.boards[0].agents[7].activity;
+        a.sample(false);
+        for (w, h) in [(38, 24), (54, 32), (120, 27), (160, 40)] {
+            v.by_turn = false;
+            let text = screen(&mut v, w, h);
+            for label in [
+                "Co 5 s",
+                "Wyj. tok/s",
+                "czekam na CLI",
+                "Narzędzia",
+                "w tury",
+                "TOKENY  CZAS",
+            ] {
+                assert!(text.contains(label), "{w} missing {label}: {text}");
+            }
+            if w >= 120 {
+                assert!(text.contains("NARZĘDZIA  TOKENY  CZAS"));
+            }
+            v.by_turn = true;
+            let text = screen(&mut v, w, h);
+            assert!(text.contains("Tury · 1") && text.contains("w czas"));
+        }
+    }
+
+    #[test]
+    fn priority_messages_stay_visible_after_resizing_or_scrolling() {
+        let mut view = sample_view();
+        for (state, msg) in [
+            ("needs_confirmation", "Zezwolić na zapis?"),
+            ("failed", "Brak dostępu do pliku"),
+        ] {
+            let j = &mut view.boards[0].agents[7];
+            j.info["status"] = json!(state);
+            j.info["approval"] = json!({"question":msg});
+            j.activity.note(msg);
+            for (w, h) in [(38, 10), (98, 10), (54, 32), (140, 22), (42, 11)] {
+                let text = screen(&mut view, w, h);
+                assert!(text.contains(msg), "{w}x{h}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn dashboard_stacks_or_splits_and_models_switch_without_moving_selection() {
+        let mut v = sample_view();
+        let vertical = screen(&mut v, 54, 24);
+        assert!(vertical.lines().any(|s| s.starts_with("╭─ agent-7")));
+        let wide = screen(&mut v, 120, 27);
+        assert!(wide.lines().any(|s| s.contains("╮ ╭─ agent-7")));
+        assert!(wide.contains("Tokeny") && wide.contains("Wejście") && wide.contains("Wyjście"));
+        v.models = true;
+        let models = screen(&mut v, 54, 24);
+        assert!(
+            models
+                .lines()
+                .filter(|s| s.contains("gemini-4-neon-high"))
+                .count()
+                >= 8
+        );
+        assert!(
+            models
+                .lines()
+                .any(|s| s.contains("▸") && s.contains("agent-7"))
+        );
+        v.expanded = true;
+        assert!(!screen(&mut v, 120, 27).contains("agent-0"));
+    }
+
+    #[test]
+    fn navigation_panels_and_footers_fit_at_layout_boundaries() {
+        let mut v = sample_view();
+        for w in [38, 44, 46, 48, 54, 61, 64, 80, 104, 105, 125, 200] {
+            for h in [10, 12, 15, 16, 19, 21, 24, 28, 30, 31, 34, 38, 53] {
+                for models in [true, false] {
+                    v.models = models;
+                    let rows = v.draw(w, h, now(), &mut super::super::pages::Pages::default());
+                    assert_eq!(rows.len(), h);
+                    for row in rows {
+                        assert!(row.cells <= w, "{w}x{h}: {}", row.plain());
+                    }
+                }
+            }
+        }
+        let other = sample_view().boards.pop().unwrap();
+        v.boards.push(other);
+        v.selected = 15;
+        assert!(screen(&mut v, 48, 14).contains("agent-7"));
+        assert_eq!(chooser(&v.boards, 1, 48, 15).len(), 15);
+    }
+    #[test]
+    fn spans_only_use_terminal_attributes_and_never_replay_untrusted_escapes() {
+        let mut row = Line::new(ACCENT, "żółć\x1b[2J\n");
+        row.put(OK, "abcdef");
+        row.resize(11);
+        assert_eq!(len(&row.plain()), 11);
+        assert!(!row.render(true).contains("\x1b[2J"));
+        assert!(row.render(true).contains("\x1b[0;36m"));
+        assert!(!row.render(false).contains("\x1b[0;36m"));
+        assert!(!row.render(false).contains("\x1b[0;32m"));
+    }
+
+    #[test]
+    fn totals_stay_on_each_agent_row_even_when_compact_or_switching_models() {
+        let mut v = sample_view();
+        for (i, j) in v.boards[0].agents.iter_mut().enumerate() {
+            j.info["work_ms"] = json!(60000 * (i + 1));
+            j.activity.start = 100;
+            j.usage.as_mut().unwrap().total = (120000 + i * 1000) as u64;
+        }
+        for (w, h) in [(38, 24), (54, 24), (54, 32), (80, 46), (110, 26), (160, 40)] {
+            for models in [false, true] {
+                v.models = models;
+                let rows = v.draw(w, h, 107, &mut super::super::pages::Pages::default());
+                assert!(rows.iter().any(|r| r.plain().contains("TOKENY  CZAS")));
+                let mut column = None;
+                for i in 0..8 {
+                    let line = rows
+                        .iter()
+                        .map(Line::plain)
+                        .find(|s| s.starts_with('│') && s.contains(&format!("agent-{i}")))
+                        .unwrap();
+                    let suffix = format!("{}k  0{}:07", 120 + i, 1 + i);
+                    let pos = line
+                        .find(&suffix)
+                        .unwrap_or_else(|| panic!("{w}x{h}: {line}"));
+                    let cells = len(&line[..pos]);
+                    assert_eq!(*column.get_or_insert(cells), cells);
+                }
+            }
+        }
+        let j = &mut v.boards[0].agents[0];
+        j.info["status"] = json!("waiting");
+        assert_eq!(j.work_time(100000), "01:00");
+        j.info["status"] = json!("done");
+        j.info["duration_ms"] = json!(1234);
+        assert_eq!(j.turn_time(100000), "00:01");
+        assert_eq!(j.work_time(100000), "01:00");
     }
 }

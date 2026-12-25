@@ -64,7 +64,11 @@ impl Stream {
 
     fn consume(&mut self, a: &mut Activity) {
         if let Ok(v) = serde_json::from_slice::<Value>(&self.partial) {
+            let (usage, tools) = (a.usage, a.tools);
             self.event(&v, a);
+            if usage != a.usage || tools != a.tools {
+                a.sample(usage != a.usage);
+            }
         }
         self.partial.clear();
         self.partial.shrink_to(16384);
@@ -326,6 +330,7 @@ mod tests {
         s.read(&f, true, &mut a).unwrap();
         assert_eq!(s.answer, "wyjście");
         let text = serde_json::to_string(&a).unwrap();
+        assert_eq!(serde_json::to_value(&a).unwrap()["samples"][0]["tools"], 1);
         assert!(text.contains("czyta lib.rs"));
         assert!(!text.contains("private") && !text.contains("wyjście"));
     }

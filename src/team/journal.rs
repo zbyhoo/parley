@@ -3,8 +3,9 @@
 use super::{Job, Task, monitor, session};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,6 +32,84 @@ pub(super) fn open(path: &Path, append: bool) -> Result<File> {
         "unsafe Parley log file"
     );
     Ok(file)
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct TurnStats {
+    pub ms: u64,
+    pub total: Option<u64>,
+    pub output: Option<u64>,
+    pub tools: Option<u64>,
+}
+
+#[derive(Default)]
+pub(super) struct Work {
+    pub ms: u64,
+    pub turns: VecDeque<TurnStats>,
+}
+
+// Keep cumulative runtime for legacy sessions and recent points for the charts.
+// Keep an offset so refreshes only parse newly appended complete events.
+#[derive(Default)]
+pub(super) struct WorkLog {
+    teams: HashMap<String, (u64, HashMap<String, Work>)>,
+}
+
+impl WorkLog {
+    pub fn times(&mut self, id: &str) -> Option<&HashMap<String, Work>> {
+        if !session::valid_id(id) || std::env::var("PARLEY_LOG").as_deref() == Ok("0") {
+            return None;
+        }
+        let file = open(&directory().ok()?.join(format!("{id}.jsonl")), false).ok()?;
+        let (offset, times) = self.teams.entry(id.to_owned()).or_default();
+        let size = file.metadata().ok()?.len();
+        if size < *offset {
+            times.clear();
+            *offset = 0;
+        }
+        if size != *offset {
+            let mut reader = BufReader::new(file);
+            reader.seek(SeekFrom::Start(*offset)).ok()?;
+            read_times(reader, offset, times);
+        }
+        Some(times)
+    }
+}
+
+fn read_times(reader: impl BufRead, offset: &mut u64, times: &mut HashMap<String, Work>) {
+    let mut reader = reader;
+    let mut line = String::new();
+    while let Ok(n) = reader.read_line(&mut line) {
+        if !line.ends_with('\n') {
+            break;
+        }
+        *offset += n as u64;
+        if let Ok(row) = serde_json::from_str::<Value>(&line)
+            && let Some(name) = row["agent"].as_str()
+        {
+            match row["event"].as_str() {
+                Some("agent_created") => {
+                    times.insert(name.into(), Work::default());
+                }
+                Some("turn_finished") => {
+                    let work = times.entry(name.into()).or_default();
+                    let ms = row["duration_ms"].as_u64().unwrap_or_default();
+                    work.ms = work.ms.saturating_add(ms);
+                    if work.turns.len() == 120 {
+                        work.turns.pop_front();
+                    }
+                    work.turns.push_back(TurnStats {
+                        ms,
+                        total: row["usage"]["total"].as_u64(),
+                        output: row["usage"]["output"].as_u64(),
+                        tools: row["tools"].as_u64(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        line.clear();
+    }
 }
 
 #[derive(Default)]
@@ -277,4 +356,35 @@ fn format_row(row: &Value) -> String {
         text.push_str(&format!("  session={}", get("coordinator_session_id")));
     }
     text.trim_end().replace(char::is_control, " ")
+}
+
+#[test]
+fn legacy_times_accumulate_completed_turns_until_the_role_is_recreated() {
+    let mut times = HashMap::new();
+    let mut pos = 0;
+    let data = br#"{"event":"turn_finished","agent":"a","duration_ms":2000}
+{"event":"agent_restored","agent":"a"}
+{"event":"turn_finished","agent":"a","duration_ms":3500,"tools":4,"usage":{"total":720,"output":35}}
+{"event":"turn_finished","agent":"b","duration_ms":900}
+"#;
+    read_times(&data[..data.len() - 2], &mut pos, &mut times);
+    assert_eq!(times["a"].ms, 5500);
+    let turns = &times["a"].turns;
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0].total, None);
+    assert_eq!(
+        (turns[1].total, turns[1].output, turns[1].tools),
+        (Some(720), Some(35), Some(4))
+    );
+    assert!(!times.contains_key("b"));
+    read_times(&data[pos as usize..], &mut pos, &mut times);
+    assert_eq!(times["b"].ms, 900);
+    assert_eq!(pos as usize, data.len());
+    read_times(
+        &b"{\"event\":\"agent_created\",\"agent\":\"a\"}\n"[..],
+        &mut pos,
+        &mut times,
+    );
+    assert_eq!(times["a"].ms, 0);
+    assert!(times["a"].turns.is_empty());
 }

@@ -538,16 +538,53 @@ roli bez modelu „auto · przy starcie”. Monitor nie zmienia zapisu sesji.
 
 Zakładka historii korzysta z pamięci Parley. Wąskie panele mają układ wielowierszowy.
 
-Strzałki ↑/↓ lub j/k wybierają agenta. Enter powiększa szczegóły i wraca do drzewa.
-Klawisz q zamyka sam monitor. Do jednorazowego podglądu służy
-`./dist/parley monitor --once`. Czas przy zdarzeniu liczony jest od startu
-agenta, najnowsze zdarzenie jest u góry. Monitor używa palety terminala.
+Na szerokim ekranie drzewo zespołu jest po lewej stronie, a panel wybranego
+agenta po prawej. W wąskim terminalu panele układają się jeden pod drugim.
+Monitor używa kolorów ANSI z Twojego terminala. `NO_COLOR=1 parley monitor`
+zostawia wyłącznie wyróżnienia tekstu. W widoku `--once` pozostaje prosta
+tabela, którą można przekierować do pliku.
 
-Kolumna `TOKENY` pokazuje zużycie agenta od utworzenia roli. W szczegółach widać
-wejście, odczyt z cache (już wliczony w wejście), wyjście i sumę bieżącej lub ostatniej
-tury. Nagłówek sumuje raporty podagentów, także usuniętych. Obejmuje tylko dane
-przekazane przez CLI. Pomija koordynatora i adaptery tekstowe. Znak `—` oznacza
-brak raportu. Liczniki zostają po `parley resume`, również dla ról bez pamięci.
+| Klawisz | Widok zespołu |
+|---|---|
+| ↑/↓ lub j/k | Wybierz agenta oznaczonego znakiem ▸. |
+| m | Przełącz drzewo między aktywnością a modelami i poziomem effort. |
+| w | Przełącz wykresy między odstępami 5 s a kolejnymi turami. |
+| Enter | Rozwiń panel agenta na cały ekran lub wróć do drzewa. |
+| q | Zamknij monitor. Zespół pracuje dalej. |
+
+W obu trybach drzewa kolumny `TOKENY` i `CZAS` pozostają przy nazwie
+każdego agenta. Pokazują łączne zużycie od utworzenia roli i sumę czasu
+działania jej procesów CLI, w tym trwającą turę. Oczekiwanie w kolejce lub
+na zgodę Parley nie zwiększa licznika. `Tura` w szczegółach podaje osobno
+czas bieżącej albo ostatniej tury. Dla starszych serwerów monitor korzysta
+z dziennika sesji. Znak `~` oznacza, że dostępny był tylko czas jednej tury.
+
+Panel agenta pokazuje bieżącą czynność, zadanie i dostęp do edycji.
+Pytania wymagające zgody i błędy są na górze. Do ostatnich operacji
+można wrócić klawiszem 3.
+
+Pod danymi wybranego agenta monitor rysuje trzy wykresy. Od lewej do prawej
+widać kolejne przyrosty liczby tokenów, średnią liczbę tokenów wyjściowych
+na sekundę i liczbę wywołań narzędzi. Każdy wykres ma własną skalę. Po prawej
+są wartości dla całej bieżącej lub ostatniej tury. Na wyższych wykresach
+znak ↑ oznacza maksimum widoczne na wykresie. W szerokim drzewie kolumna
+`NARZĘDZIA` pokazuje też ostatnie 10 słupków każdego agenta.
+
+W widoku czasu jeden słupek obejmuje 5 s, a okno do 5 minut. Raport trafia
+do słupka z chwili odbioru. Tempo to średnia między raportami CLI, od startu
+procesu dla pierwszego raportu. Obejmuje również czas oczekiwania na narzędzia.
+Przerwa bez raportu pozostaje pusta, a kreska oznacza zmierzone zero.
+Klawisz `w` pokazuje osobny słupek dla każdej tury z dziennika sesji
+oraz trwającą turę. Znak × oznacza brak pomiaru. W starszych sesjach
+bez próbek czasowych monitor od razu pokazuje tury. Przy wyłączonym
+dzienniku dostępne są tylko dane ostatniej lub bieżącej tury.
+
+W panelu tokenów ciągły odcinek oznacza wejście, a przerywany wyjście.
+Długości pokazują proporcję obu liczników podanych przez CLI. Odczyty
+z cache są raportowane osobno. Panel mieści się też w rozwiniętym widoku
+na mniejszych ekranach. Nagłówek sumuje raporty podagentów, także usuniętych.
+Pomija koordynatora i adaptery tekstowe. Znak `—` oznacza brak raportu.
+Liczniki zostają po `parley resume`, również dla ról bez pamięci.
 
 Parley odświeża liczby po otrzymaniu raportu. Claude i Antigravity mogą zgłaszać
 wyniki częściowe, Pi raportuje wiadomości, a `codex exec` podaje zużycie po turze.
@@ -558,7 +595,7 @@ ma `usage` i `turn_usage`).
 
 Podczas pracy zespół atomowo aktualizuje plik w prywatnym katalogu
 `/tmp/parley-team-…` (0700). Zawiera on m.in. skrót zadania, nazwy modeli,
-ostatnie 24 zdarzenia, ścieżki, wzorce wyszukiwania i ewentualny komunikat
+ostatnie 24 zdarzenia, próbki liczników, ścieżki, wzorce wyszukiwania i ewentualny komunikat
 błędu. Po normalnym wyjściu proces usuwa plik. Otwarty monitor zachowuje
 ostatni widok do pojawienia się nowej sesji. Po awarii osierocone pliki
 usuwa kolejne uruchomienie monitora w tym katalogu.
