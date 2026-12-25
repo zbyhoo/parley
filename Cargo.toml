@@ -1,6 +1,6 @@
 [package]
 name = "parley"
-version = "0.12.1-dev"
+version = "0.13.0"
 edition = "2024"
 description = "Terminal agent teams with Codex, Claude Code, Pi and Antigravity"
 license = "MIT"
