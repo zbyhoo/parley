@@ -119,6 +119,7 @@ class Parley < Formula
   license "MIT"
 
   depends_on "rust" => :build
+  depends_on "sqlite" if OS.linux?
 
   def install
     system "cargo", "install", "--bin", "parley", *std_cargo_args

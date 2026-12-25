@@ -41,6 +41,8 @@ pub(super) fn private_dir(subdir: &str) -> Result<PathBuf> {
 #[derive(Deserialize)]
 pub struct Snapshot {
     version: u8,
+    #[serde(default)]
+    private: bool,
     cwd: PathBuf,
     pub id: String,
     pub parley_id: Option<String>,
@@ -123,7 +125,7 @@ impl Store {
                 }
             })
             .collect::<Vec<_>>();
-        let data = json!({"version":1,"parley_id":parley_id,"coordinator":coordinator,"id":self.id,"cwd":self.cwd,"parallel":parallel,"depth":depth,"jobs":records,"archived_usage":archived_usage});
+        let data = json!({"version":1,"private":std::env::var("PARLEY_PRIVATE").as_deref()==Ok("1"),"parley_id":parley_id,"coordinator":coordinator,"id":self.id,"cwd":self.cwd,"parallel":parallel,"depth":depth,"jobs":records,"archived_usage":archived_usage});
         serde_json::to_writer(&mut file, &data)?;
         file.flush()?;
         file.persist(&self.path)?;
@@ -132,6 +134,7 @@ impl Store {
 }
 
 pub struct Resume {
+    pub private: bool,
     pub id: String,
     pub parley_id: Option<String>,
     pub coordinator: String,
@@ -163,6 +166,7 @@ pub fn select(id: Option<&str>) -> Result<Resume> {
     let (_, state) = Store::open(&native, true)?;
     let saved = state.context("missing session")?;
     Ok(Resume {
+        private: saved.private,
         id: native,
         parley_id: saved.parley_id,
         coordinator: saved.coordinator,

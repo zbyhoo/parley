@@ -237,6 +237,10 @@ pub fn models(reg: &Registry) -> Result<Value> {
         out[backend]["installed"] = json!(installed(backend, reg));
         out[backend]["coordinator"] = json!(super::launcher::HOSTS.contains(&backend));
         out[backend]["write"] = json!(true);
+        out[backend]["web_search"] = json!(match backend {
+            "pi" | "claude" => "unavailable",
+            _ => "CLI-dependent, unverified",
+        });
     }
     for (name, a) in reg {
         out[name] = json!({"models":a.models,"efforts":a.efforts,"installed":installed(name,reg),"coordinator":false,"write":a.write_args.is_some(),"source":"adapters.json"});
@@ -301,5 +305,99 @@ pub fn refresh_agy(reg: &Registry) -> Result<()> {
     let tmp = tempfile::NamedTempFile::new_in(&base)?;
     serde_json::to_writer(tmp.as_file(), &models)?;
     tmp.persist(base.join("agy-models.json"))?;
+    Ok(())
+}
+
+// Use the same AGY choice for individual agents and complete rosters.
+// Do not change the model of an existing native conversation on restore.
+pub fn select_agy(task: &mut Task) -> Result<()> {
+    if matches!(task.backend.as_str(), "agy" | "antigravity")
+        && task.model.is_none()
+        && !matches!(task.effort.as_deref(), Some("none" | "max"))
+    {
+        let models = cache(dir()?.join("agy-models.json"));
+        let ids = models
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>();
+        task.model = Some(agy_choice(&ids, task.effort.as_deref()).to_owned());
+    }
+    Ok(())
+}
+
+fn agy_choice<'a>(ids: &[&'a str], effort: Option<&str>) -> &'a str {
+    let level = effort.unwrap_or("high");
+    let neon = format!("gemini-4-neon-{level}");
+    ids.iter()
+        .copied()
+        .find(|id| *id == neon)
+        .or_else(|| ids.first().copied())
+        .unwrap_or("neon")
+}
+
+// For a complete roster, pin the model before starting any sessions.
+// Catalog order comes from the user's CLI, not a quality ranking.
+pub fn resolve(task: &mut Task, catalog: &Value) -> Result<()> {
+    let backend = match task.backend.as_str() {
+        "antigravity" => "agy",
+        name => name,
+    };
+    let entry = &catalog[backend];
+    let models = entry["models"].as_array().context("unknown backend")?;
+    let ids = models
+        .iter()
+        .filter_map(|m| m.as_str().or(m["id"].as_str()))
+        .collect::<Vec<_>>();
+    if task.model.is_none() {
+        let id = match backend {
+            "claude" => ids
+                .iter()
+                .copied()
+                .find(|id| id.starts_with("claude-opus-")),
+            "pi" => entry["configured_model"].as_str(),
+            "agy" => Some(agy_choice(&ids, task.effort.as_deref())),
+            _ => None,
+        }
+        .or_else(|| ids.first().copied());
+        task.model = id.map(str::to_owned);
+    }
+    let model = task
+        .model
+        .as_deref()
+        .with_context(|| format!("no model catalog for {backend}, supply an explicit model ID"))?;
+    ensure!(
+        ids.is_empty()
+            || ids.contains(&model)
+            || (backend == "agy" && matches!(model, "neon" | "gemini-4-neon"))
+            || (backend == "claude" && model == "opus-5.6" && ids.contains(&"claude-opus-5-6")),
+        "model {model} is absent from the local {backend} catalog, check models"
+    );
+    if backend == "agy" && model.starts_with("gemini-4-neon-") {
+        // The level is part of the id. Task::validate checks for conflicts.
+        return Ok(());
+    }
+    let supported = models
+        .iter()
+        .find(|v| v["id"] == model)
+        .and_then(|v| v["efforts"].as_array())
+        .filter(|v| !v.is_empty())
+        .or_else(|| entry["efforts"].as_array());
+    if let Some(levels) = supported.filter(|v| !v.is_empty()) {
+        if let Some(level) = task.effort.as_deref() {
+            ensure!(
+                levels.iter().any(|e| e == level),
+                "unsupported effort {level} for {model}"
+            );
+        } else {
+            task.effort = levels
+                .iter()
+                .find(|v| *v == "high")
+                .or_else(|| levels.first())
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+    }
     Ok(())
 }

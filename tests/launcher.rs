@@ -89,6 +89,8 @@ fn catalog_uses_local_sources_and_explicit_refresh_only() {
     assert_eq!(catalog["codex"]["installed"], false);
     assert_eq!(catalog["claude"]["models"], json!(["claude-test"]));
     assert_eq!(catalog["pi"]["models"], json!(["local"]));
+    assert_eq!(catalog["claude"]["web_search"], "unavailable");
+    assert_eq!(catalog["pi"]["web_search"], "unavailable");
     assert_eq!(catalog["agy"]["models"], json!([]));
     let refreshed = run(d, &["models", "--refresh"]);
     assert!(refreshed.contains("gemini-test-high"));

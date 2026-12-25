@@ -280,7 +280,7 @@ impl Task {
                     "download_url(*)",
                 ];
                 if !write {
-                    deny.push("write_file(*)");
+                    deny.extend(["write_file(*)", "edit_file(*)"]);
                 }
                 let settings = json!({"permissions":{"deny":deny}}).to_string();
                 cmd.args([
@@ -376,6 +376,8 @@ impl Task {
         let child = cmd
             .env_remove("PARLEY_DIR")
             .env_remove("PARLEY_SELF")
+            .env_remove("PARLEY_RUN")
+            .env_remove("PARLEY_PROJECT")
             .stdout(out.try_clone()?)
             .stderr(err.try_clone()?)
             .spawn()

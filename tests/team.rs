@@ -176,7 +176,7 @@ fn parallel_wait_stop_and_collect() {
     c.send(1, "initialize", json!({"protocolVersion":"2025-06-18"}));
     assert_eq!(c.read()["result"]["protocolVersion"], "2025-06-18");
     c.send(2, "tools/list", json!({}));
-    assert_eq!(c.read()["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(c.read()["result"]["tools"].as_array().unwrap().len(), 10);
     for name in ["one", "two"] {
         let job = c.call(
             "spawn_agent",
@@ -1452,4 +1452,207 @@ fn terminating_server_records_interrupted_turn_and_session_end() {
     );
     let mut c = Client::new(d);
     assert_eq!(c.bind("interruption")["agents"][0]["status"], "paused");
+}
+
+#[test]
+fn setting_a_roster_validates_all_members_before_replacing_idle_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Client::new(dir.path());
+    c.call(
+        "spawn",
+        json!({"agents":[
+            {"name":"old","backend":"codex","task":"check"},
+            {"name":"other","backend":"claude","task":"block"}
+        ]}),
+    );
+    assert_eq!(c.call("wait", json!({"name":"old"}))["session_id"], "test");
+    let mut request = json!({"replace":["other","old"],"agents":[
+        {"name":"old","role":"Researcher","backend":"codex","model":"test","effort":"high"},
+        {"name":"new","role":"Reviewer","backend":"claude","model":"test2","effort":"high"}
+    ]});
+    c.reject("set_team", request.clone());
+    c.call("stop", json!({"name":"other"}));
+    request["replace"] = json!(["old"]);
+    c.reject("set_team", request.clone());
+    request["replace"] = json!(["old", "other"]);
+    request["agents"][1]["parent"] = json!("missing");
+    c.reject("set_team", request.clone());
+    let before = c.call("list", json!({}));
+    assert_eq!(before["agents"][0]["session_id"], "test");
+    assert_eq!(before["agents"][1]["name"], "other");
+    request["agents"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("parent");
+    let actual = c.call("set_team", request.clone());
+    assert_eq!(actual["removed"], json!(["old", "other"]));
+    assert_eq!(actual["agents"][0]["session_id"], Value::Null);
+    assert_eq!(actual["agents"][1]["name"], "new");
+    assert_eq!(actual["agents"], c.call("list", json!({}))["agents"]);
+    assert_eq!(before["usage"], c.call("list", json!({}))["usage"]);
+    c.reject("set_team", request);
+    assert!(!dir.path().join("claude.in").exists());
+}
+
+#[test]
+fn independent_rounds_wait_for_the_whole_roster_and_survive_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    c.bind("panel");
+    let panel = json!({"replace":[],"shared_role":"Badacz","agents":[
+      {"name":"one","backend":"claude","model":"first","effort":"high"},
+      {"name":"two","backend":"codex","model":"second","effort":"high"}
+    ]});
+    for (key, value) in [
+        ("role", json!("specjalista")),
+        ("permissions", json!("ask")),
+        ("model", json!("first")),
+        ("task", json!("start")),
+        ("peers", json!(["one"])),
+    ] {
+        let mut bad = panel.clone();
+        bad["agents"][1][key] = value;
+        c.reject("set_team", bad);
+    }
+    let prepared = c.call("set_team", panel.clone());
+    assert_eq!(prepared["agents"][0]["round"], "ready");
+    assert_eq!(prepared["agents"][1]["role"], "Badacz");
+    assert!(!d.join("codex.in").exists());
+    c.reject(
+        "spawn",
+        json!({"agents":[{"name":"excess","backend":"pi"}]}),
+    );
+    c.reject("send", json!({"name":"one","message":"narrow the topic"}));
+    let consult = json!({"phase":"consult","brief":"Select direction"});
+    c.reject("round", consult.clone());
+    c.call(
+        "round",
+        json!({"phase":"independent","brief":"Broad topic"}),
+    );
+    for name in ["one", "two"] {
+        assert_eq!(c.call("wait", json!({"name":name}))["status"], "done");
+    }
+    for cli in ["codex", "claude"] {
+        assert!(
+            fs::read_to_string(d.join(format!("{cli}.in")))
+                .unwrap()
+                .ends_with("Broad topic")
+        );
+    }
+    drop(c);
+    let mut c = Client::new(d);
+    assert_eq!(c.bind("panel")["agents"][0]["round"], "independent");
+    c.reject("round", json!({"phase":"independent","brief":"deeper"}));
+    c.call("round", consult);
+    for name in ["one", "two"] {
+        assert_eq!(c.call("wait", json!({"name":name}))["status"], "done");
+    }
+    for cli in ["codex", "claude"] {
+        let prompt = fs::read_to_string(d.join(format!("{cli}.in"))).unwrap();
+        assert!(
+            prompt.contains("codex ok") && prompt.contains(r#""answer":"ok""#),
+            "{prompt}"
+        );
+    }
+    c.call(
+        "round",
+        json!({"phase":"independent","brief":"block on details"}),
+    );
+    c.reject("round", json!({"phase":"consult","brief":"too soon"}));
+    c.call("stop", json!({"name":"one"}));
+    c.reject("round", json!({"phase":"consult","brief":"missing report"}));
+}
+
+#[test]
+fn stop_all_does_not_launch_waiting_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Client::new(dir.path());
+    c.call("update", json!({"max_parallel":1}));
+    c.call(
+        "spawn",
+        json!({"agents":[
+            {"name":"one","backend":"claude","task":"block"},
+            {"name":"two","backend":"codex","task":"pending"}
+        ]}),
+    );
+    let stopped = c.call("stop", json!({"name":"all"}));
+    for agent in stopped["agents"].as_array().unwrap() {
+        assert_eq!(agent["status"], "stopped");
+        assert_eq!(agent["queued"], 0);
+    }
+    assert!(!dir.path().join("codex.args").exists());
+    c.reject("remove", json!({"name":"all"}));
+}
+
+#[test]
+fn roster_resolves_models_from_the_local_catalog_and_respects_explicit_choices() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    fs::create_dir_all(d.join(".claude/cache/model-catalog")).unwrap();
+    fs::create_dir_all(d.join(".codex")).unwrap();
+    fs::write(d.join(".claude/cache/model-catalog/test.json"),json!({"catalog":{"config":{"models":[{"id":"claude-sonnet-5-6"},{"id":"claude-opus-5-6"}]}}}).to_string()).unwrap();
+    fs::write(d.join(".codex/models_cache.json"),json!({"models":[{"slug":"fixture","supported_reasoning_levels":[{"effort":"medium"},{"effort":"high"}]}]}).to_string()).unwrap();
+    let plan = json!({"replace":[],"shared_role":"Badacz","agents":[
+        {"name":"one","backend":"claude"},
+        {"name":"two","backend":"codex"},
+        {"name":"three","backend":"agy"}
+    ]});
+    let mut bad = plan.clone();
+    bad["agents"][1]["effort"] = json!("ultra");
+    c.reject("set_team", bad);
+    let mut bad = plan.clone();
+    bad["agents"][0]["model"] = json!("invented");
+    c.reject("set_team", bad);
+    let team = c.call("set_team", plan);
+    for (i, id) in ["claude-opus-5-6", "fixture", "gemini-4-neon-high"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(team["agents"][i]["model"], *id);
+        assert_eq!(team["agents"][i]["effort"], "high");
+    }
+    let next=c.call("set_team",json!({"replace":["one","two","three"],"agents":[
+        {"name":"expert","role":"Writer","backend":"claude","model":"claude-sonnet-5-6","effort":"medium"}
+    ]}));
+    assert_eq!(next["agents"][0]["model"], "claude-sonnet-5-6");
+    assert_eq!(next["agents"][0]["effort"], "medium");
+}
+
+#[test]
+fn agy_model_is_visible_before_launch_and_reported_model_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    let agent = c.call(
+        "spawn",
+        json!({"agents":[{"name":"research","backend":"agy","effort":"medium"}]}),
+    );
+    assert_eq!(agent[0]["model"], "gemini-4-neon-medium");
+    assert!(snapshot(d).contains("gemini-4-neon-medium"));
+    assert!(!d.join("agy.args").exists());
+    c.call("send", json!({"name":"research","message":"check"}));
+    let report = c.call("wait", json!({"name":"research"}));
+    assert_eq!(report["reported_model"], "gemini-4-neon-high");
+    assert_eq!(report["reported_effort"], "high");
+    assert!(
+        fs::read_to_string(d.join("agy.args"))
+            .unwrap()
+            .contains("--model\ngemini-4-neon-medium")
+    );
+    assert!(snapshot(d).contains("gemini-4-neon-high"));
+    fs::create_dir_all(d.join(".config/parley")).unwrap();
+    fs::write(
+        d.join(".config/parley/agy-models.json"),
+        r#"["other-model"]"#,
+    )
+    .unwrap();
+    c.call(
+        "spawn",
+        json!({"agents":[{"name":"writer","backend":"codex"}]}),
+    );
+    let switched = c.call("update", json!({"name":"writer","backend":"agy"}));
+    assert_eq!(switched["model"], "other-model");
+    assert!(snapshot(d).contains("other-model"));
 }

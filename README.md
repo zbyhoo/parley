@@ -50,6 +50,175 @@ Udane odświeżenie zapisuje identyfikatory Antigravity w
 Obecność programu nie potwierdza logowania, dostępu do danego modelu ani
 uruchomienia LM Studio. Brak danych nie blokuje podania ID ręcznie.
 
+## Pamięć i prywatność w wersji 0.12.0
+
+Pamięć projektu i wyszukiwanie semantyczne działają domyślnie. Od pierwszej sesji Parley zapisuje nowe pytania i odpowiedzi.
+Powiązane fragmenty może przekazać używanym CLI, również zewnętrznym dostawcom.
+Aby pominąć to dla jednej sesji, dodaj `--private`.
+
+```bash
+parley codex --private
+```
+
+Przy pierwszym uruchomieniu Codex może poprosić o zatwierdzenie hooków.
+Otwórz `/hooks` w czacie i sprawdź polecenia z końcówką `team hook codex`.
+Bez zatwierdzenia nie ma zapisu tur koordynatora przez te hooki. Status
+pamięci oraz ostatnie pary pytań i odpowiedzi sprawdzisz przez
+`parley memory status` i `parley memory recent`.
+
+### Projekt i monitor
+
+Klawisze 1–5 przełączają widoki. Kolory pochodzą z terminala.
+
+| Klawisz | Widok |
+|---|---|
+| 1 | Zespół w wybranej sesji, drzewo, aktywność i pytania wymagające zgody |
+| 2 | Zespoły w tym katalogu, ich CLI, modele, effort i ostatnie czynności |
+| 3 | Ostatnie operacje podagentów wybranej sesji, najnowsze na górze |
+| 4 | Statystyki podagentów z dzienników projektu, w tym zużycie względem największej sumy |
+| 5 | Historia projektu. Naciśnij `/`, wpisz tekst i zatwierdź Enterem. Strzałki wybierają wynik, Enter otwiera pełną turę i wraca do listy. |
+
+`parley stats` oraz `parley stats --json` grupują zakończone procesy według
+CLI, modelu i effortu. Używają wartości podanych przez CLI, a jeśli ich brakuje,
+ustawień roli. Liczą czas, wyniki procesów, wywołania narzędzi i raportowane
+tokeny. Liczba zakończonych procesów nie mierzy jakości odpowiedzi. Brak
+dziennika lub raportów ogranicza zakres statystyk.
+
+Koordynatorzy uruchomieni przez Parley w tym samym katalogu mogą korzystać
+z dodatkowych narzędzi MCP.
+
+| Narzędzie | Działanie |
+|---|---|
+| `activity` | Pokazuje ID, statusy i ostatnie zgłoszone pliki. Opcjonalne filtry `file` i `session`. |
+| `message` | Wysyła krótką wiadomość do koordynatora innego aktywnego zespołu. Pola `session` i `message`. |
+| `inbox` | Pokazuje maksymalnie 10 wiadomości. `ack` z numerem wiadomości potwierdza odbiór i usuwa ją ze skrzynki. |
+| `stats` | Statystyki historyczne modeli w tym katalogu. |
+
+Przy starcie tury koordynator może dostać wiadomości z kolejki i informację
+o innych zespołach. Podagenci dostają krótki opis aktywności przy przydziale
+pracy. Widoczność plików zależy od zdarzeń CLI. Edycje przez powłokę mogą
+pozostać niewidoczne. Parley nie blokuje plików ani nie tworzy worktree.
+
+Wiadomości mogą dotrzeć do innego dostawcy. Nie przyznają uprawnień, nie
+uruchamiają tur i nie budzą bezczynnej sesji. Skrzynka przechowuje do 100
+wiadomości po 4096 bajtów. Wpisy starsze niż doba są pomijane i usuwane
+przy kolejnej wysyłce. Inne zespoły nie dostają promptów ani odpowiedzi
+przez `activity`. Monitor użytkownika ma szerszy widok.
+
+`parley codex --private` pomija współdzielenie aktywności, skrzynkę, hooki
+i pamięć projektu. Ten wybór zostaje w zapisie do wznowienia. Lokalny monitor,
+zapis zespołu, natywne historie CLI i dziennik diagnostyczny działają osobno.
+To izolacja w protokole Parley. Procesy działające z prawami tego samego
+użytkownika mogą mieć dostęp do tych samych plików.
+
+### Pamięć projektu
+
+Bez konfiguracji Parley automatycznie zapisuje tury i podpowiada agentom
+kontekst z bieżącego katalogu. Zapisane wcześniej ustawienia mają pierwszeństwo.
+`enable` zastępuje ustawienia projektu i resetuje listę powiązań.
+Istniejące tury pozostają. Opcje poniżej służą do zmiany domyślnego zachowania.
+
+```bash
+parley memory disable                # trwale wyłącz pamięć w tym projekcie
+parley memory enable                 # przywróć ustawienia domyślne
+parley memory enable --local-only    # zapis i odczyt tylko przez użytkownika
+parley memory enable --share-local   # podpowiedzi tylko dla podagentów Pi z LM Studio
+parley memory enable --no-semantic   # tylko wyszukiwanie tekstowe, nadal z podpowiedziami
+```
+
+Udostępnianie pozwala umieszczać fragmenty historii w kolejnych promptach.
+Także w trybie `--share-local` odpowiedź Pi może zawierać te dane i trafić
+do zewnętrznego koordynatora. Jeśli dane nie powinny opuścić komputera,
+używaj zapisu bez udostępniania lub wyłącznie lokalnych modeli.
+
+Zapis obejmuje nowe publiczne pytania i odpowiedzi koordynatora, zadania
+i końcowe odpowiedzi trwałych podagentów oraz wiadomości między zespołami.
+Zadania i odpowiedzi mogą same zawierać kod, sekrety i cytaty z narzędzi.
+Baza nie jest szyfrowana. Parley nie importuje plików historii CLI ani nie
+indeksuje osobno ukrytego rozumowania, pełnych strumieni narzędzi czy diffów.
+Przerwana tura lub brak odpowiedzi w zdarzeniu może oznaczać lukę w historii.
+
+Codex i Claude dostają konfigurację hooków procesu. Pi korzysta z tymczasowego
+rozszerzenia. Odpowiedzi podagentów pochodzą ze strumieni JSON. Dla koordynatora
+w trybie `--share` dostępne są `memory_recent`, `memory_search`, `memory_read`
+i `memory_context`. Po zmianie trybu uruchom ponownie koordynatora, aby
+odświeżyć listę narzędzi. Wyłączenie pamięci od razu blokuje kolejne odczyty MCP.
+
+```bash
+parley memory status
+parley memory recent
+parley memory search "odświeżanie terminala"
+parley memory read 12                 # pełne pytanie i odpowiedź
+parley memory context 12              # również sąsiednie tury tej roli
+parley memory link ../lmtop           # jednostronne połączenie z innym projektem
+parley memory unlink KLUCZ            # klucz zwraca link lub status
+parley memory index                   # uzupełnij brakujące wektory
+parley memory disable                 # zatrzymaj zapis i odczyt
+parley memory forget ID_ZESPOŁU
+parley memory clear --yes             # usuń tury i indeksy tego projektu
+```
+
+Można powiązać do trzech katalogów z włączoną pamięcią. Odczyt przez model
+wymaga udostępniania w obu projektach (domyślny tryb `--share`). Wynik z innego projektu ma identyfikator
+`KLUCZ:ID`. Usunięcie pamięci nie usuwa historii samego CLI, zapisów do
+wznowienia, skrzynki ani danych, które model już otrzymał.
+
+Wyszukiwanie tekstowe SQLite FTS5 działa od pierwszej tury. Przy starcie
+pierwszej sesji Parley pobiera w tle wspólny dla projektów tokenizer i wagi [Potion Multilingual 128M](https://huggingface.co/minishlab/potion-multilingual-128M)
+(około 531 MB, sprawdzane sumy SHA-256). Wymaga `curl` i `shasum` na macOS
+lub `sha256sum` na Linuksie. Po pobraniu Parley automatycznie indeksuje
+także tury zapisane w trakcie pobierania. Pole `model_status` w `parley memory status`
+pokazuje stan modelu. Po błędzie pobierania (`retry_later`) Parley ponowi próbę
+przy kolejnym uruchomieniu sesji lub zapisie tury po upływie 15 minut.
+`parley memory index` pozwala ręcznie ponowić próbę wcześniej. Prototyp
+stosuje uproszczoną tokenizację najdłuższym prefiksem, średnią wektorów
+statycznych i łączy ranking podobieństwa cosinusowego z BM25 przez RRF.
+Wyniki mogą się różnić od oryginalnego tokenizera. Automatyczna podpowiedź
+czeka na wyszukiwanie do 45 ms. Przy przekroczeniu budżetu praca trwa dalej.
+Inspiracja architekturą pamięci pochodzi z [Nimroda](https://github.com/danilofalcao/nimrod).
+Kod Parley jest osobną implementacją w Rust.
+
+Dane projektu znajdują się w `~/.local/state/parley/projects/<klucz>/`
+w prywatnym katalogu. Wspólne pliki modelu są w `~/.local/state/parley/models/`.
+Potrzebna jest systemowa biblioteka SQLite z FTS5 i JSON. Na Linuksie do
+kompilacji zainstaluj również pakiet deweloperski SQLite.
+
+### Praca w tle, powiadomienia i zadania cykliczne
+
+```bash
+parley notify on                      # również off i status
+parley codex --background
+parley resume ID --background
+parley ps
+parley attach ID
+parley detach ID
+parley stop ID
+```
+
+Tryb w tle używa GNU Screen. Odłącz się przez Ctrl+A, potem D albo wydaj
+`detach` w drugim terminalu. Uruchom monitor ręcznie przez `parley monitor ID`.
+`stop` zamyka ekran i przerywa pracę. Zwykła sesja na pierwszym planie
+pozostaje związana z terminalem. Powiadomienia są opcjonalne, korzystają
+z `osascript` na macOS lub `notify-send` na Linuksie i zależą od ustawień systemu.
+
+```bash
+parley schedule add 4h codex MODEL "Przejrzyj zmiany w dokumentacji"
+parley schedule list
+parley schedule start                 # w tle przez GNU Screen
+parley schedule result ID_ZADANIA
+parley schedule remove ID_ZADANIA
+parley schedule stop
+```
+
+Wstaw identyfikator modelu z `parley models`. Alternatywnie uruchom
+`parley schedule run` na pierwszym planie. Jeden proces w katalogu wykonuje
+zadania kolejno. Interwały od 1m do 365d liczone są od dodania i od końca
+poprzedniej próby. Zadanie uruchamia jeden wbudowany CLI w trybie odczytu,
+z limitem pięciu minut. Wymaga działającego komputera, może zużywać
+płatne tokeny i przesyłać dane dostawcy. Ograniczenia narzędzi zależą od CLI.
+Baza harmonogramu zawiera treść zadania i ostatni wynik także przy wyłączonej
+pamięci. Usunięcie wpisu nie zatrzymuje już rozpoczętej tury.
+
 ## Pierwsze zadanie
 
 Po `./build.sh` uruchom koordynatora w katalogu projektu.
@@ -76,6 +245,43 @@ Można też od razu podać role i zadania w jednej wiadomości. W trybie
 `parley codex` Parley wyłącza wbudowaną delegację Codexa na czas sesji,
 żeby podagenci trafiali do drzewa przez MCP. W monitorze widać tylko role
 utworzone przez Parley.
+
+### Niezależne badania i konsultacje
+
+> Przygotuj trzech niezależnych badaczy na Claude Opus, Codex i Antigravity Neon.
+> Na razie tylko utwórz zespół.
+
+> Zbadajcie niezależnie ten sam temat. Po zebraniu wszystkich odpowiedzi
+> wymieńcie raporty, porównajcie wnioski i zaproponujcie kierunek.
+
+Koordynator wybiera narzędzie. Przy tworzeniu całego składu przez `set_team`
+Parley sprawdza listę zastępowanych agentów, dostępność programów i nowe profile.
+Zajęty agent, oczekująca zgoda, przerwane zadanie lub błędny profil blokują wymianę.
+Po udanej zmianie wszyscy czekają na zadanie z pustą sesją, także przy powtórzeniu
+imienia. Historia projektu i sumy tokenów pozostają.
+
+W `set_team` wystarczy wskazać CLI, nazwę agenta i rolę. Gdy pomijasz model,
+Parley preferuje pierwszy Opus z katalogu Claude, pierwszą pozycję katalogu
+Codexa, wariant Neon z odpowiadającym poziomem w Antigravity i skonfigurowany
+model w Pi. W pozostałych przypadkach wybiera pierwszy wpis katalogu.
+Bez katalogu Antigravity używa aliasu Neon, dla pozostałych CLI wymaga
+identyfikatora. Domyślny effort to `high`, jeśli widnieje wśród obsługiwanych,
+w przeciwnym razie pierwsza dostępna wartość lub ustawienie CLI. Jawne
+parametry mają pierwszeństwo. Katalog lokalny nie gwarantuje dostępu na koncie.
+
+Pole `shared_role` włącza tryb niezależnych opinii 2–8 różnych modeli. Mają
+jednakową rolę i uprawnienia do odczytu. Każdy zachowuje własną sesję między
+rundami. Parley zapisuje historię według ustawień projektu, ale pomija automatyczne
+podpowiedzi i informacje o innych zespołach w wiadomościach do tych agentów.
+Koordynator nadal widzi historię. Pliki projektu i ustawienia CLI pozostają dostępne.
+
+Pierwsza runda `independent` wysyła wszystkim wspólny brief. Po sukcesie całej
+grupy `consult` przekazuje wszystkim publiczne wyniki poprzedniej rundy
+(do 32 KiB na osobę). Może to przekazać treść odpowiedzi innym dostawcom.
+Po konsultacji można zlecić szczegółowe badanie tym samym składem i ponownie
+porównać wyniki. Monitor pokazuje fazę w szczegółach agenta. Samo przygotowanie
+składu nie uruchamia żadnej rundy. Dostęp do sieci zależy od CLI. Podagenci
+Claude i Pi mają ograniczony zestaw narzędzi bez wyszukiwania w sieci.
 
 ### Wznowienie całego zespołu
 
@@ -120,18 +326,20 @@ Wystarczy opisać w czacie, kto z kim ma współpracować. Przykład
 > a Oli i Janowi porównanie ich propozycji. Później ustaw Janowi edycję
 > za moją zgodą i zleć mu poprawienie dokumentacji.
 
-Każdy zespół ma osobny proces MCP i pamięć. Praca z kilku terminali w tym
+Każdy zespół ma osobny proces MCP i własny stan do wznowienia. Praca z kilku terminali w tym
 samym katalogu nie łączy zespołów. Wszystkie role pracują jednak w tym samym
 katalogu roboczym. Przy równoległej edycji rozdziel pliki między agentów.
 
 | Narzędzie MCP | Zastosowanie |
 |---|---|
+| `set_team` | Ustawia pełny skład `agents`. Podaj dokładne nazwy dotychczasowych agentów w `replace` lub pustą tablicę dla nowego zespołu. Opcjonalne `shared_role` włącza rundy. |
+| `round` | Wysyła wspólny `brief` w fazie `phase` o wartości `independent` lub `consult`. |
 | `spawn` | Dodaje tablicę `agents` albo ładuje `template`. Bez `task` rola czeka, z zadaniem trafia do kolejki. |
 | `send` | Wysyła `message` do agenta o danym `name`. Zajęty agent otrzyma ją po bieżącej turze. |
 | `list` | Pokazuje drzewo powiązań, stan, kolejki, ustawienia i dostępne szablony. |
 | `wait` | Zwraca ostatni wynik, otwiera pytanie o zgodę lub po 5 s zwraca stan. Ponów dla `running`, `waiting` i `queued`. |
 | `update` | Zmienia parametry wybranej roli, limity zespołu albo zapisuje szablon. |
-| `stop` | Przerywa pracę i czyści kolejkę. `recursive` obejmuje potomków. |
+| `stop` | Przerywa pracę i czyści kolejkę. `recursive` obejmuje potomków. `name: "all"` zatrzymuje cały zespół. |
 | `remove` | Zatrzymuje i usuwa rolę z pamięcią. Przy usuwaniu gałęzi podaj `recursive: true`. |
 | `models` | Zwraca ten sam lokalny katalog co `parley models --json`. |
 
@@ -281,8 +489,18 @@ Przekierowane wyjście działa tak samo jak `--once`.
 Każdy korzeń oznacza osobny serwer zespołu w tym katalogu. Monitor jest
 tylko do odczytu. Pokazuje nazwę, CLI, model, effort, rolę, czas i ostatnią
 czynność zgłoszoną przez CLI. Jeśli CLI nie podało modelu lub effortu,
-widać ustawienie z zadania albo „domyślny”. Monitor nie odczytuje
-rozmowy koordynatora. Wąskie panele mają układ wielowierszowy.
+widać ustawienie z zadania albo „domyślny”.
+
+Dla nowych agentów AGY bez wskazanego modelu `spawn` stosuje tę samą
+preferencję co `set_team` (Neon, a przy innym katalogu pierwszy dostępny
+model). Poziomy `none` i `max` bez podanego modelu pozostają do wyboru CLI.
+Jeżeli CLI zgłosi inny model, jego nazwa ma pierwszeństwo.
+Dla starszych sesji AGY bez zapisanego modelu monitor sprawdza diagnostykę
+startu w `~/.gemini/antigravity-cli/log/` według czasu uruchomienia i PID.
+Przy braku jednoznacznego wyniku pokazuje „niezgłoszony”, a dla bezczynnej
+roli bez modelu „auto · przy starcie”. Monitor nie zmienia zapisu sesji.
+
+Zakładka historii korzysta z pamięci Parley. Wąskie panele mają układ wielowierszowy.
 
 Strzałki ↑/↓ lub j/k wybierają agenta. Enter powiększa szczegóły i wraca do drzewa.
 Klawisz q zamyka sam monitor. Do jednorazowego podglądu służy

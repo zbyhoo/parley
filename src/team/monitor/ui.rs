@@ -5,17 +5,17 @@ use anyhow::Result;
 use std::io::{self, IsTerminal, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const NORMAL: u8 = 0;
-const BOLD: u8 = 1;
-const DIM: u8 = 2;
-const SELECT: u8 = 7;
-type Lines = Vec<(u8, String)>;
+pub(super) const NORMAL: u8 = 0;
+pub(super) const BOLD: u8 = 1;
+pub(super) const DIM: u8 = 2;
+pub(super) const SELECT: u8 = 7;
+pub(super) type Lines = Vec<(u8, String)>;
 
 unsafe extern "C" {
     fn wcwidth(ch: libc::wchar_t) -> libc::c_int;
 }
 
-fn width(c: char) -> usize {
+pub(super) fn width(c: char) -> usize {
     if c.is_ascii() {
         1
     } else {
@@ -27,7 +27,7 @@ fn width(c: char) -> usize {
     }
 }
 
-fn fit(s: &str, n: usize) -> String {
+pub(super) fn fit(s: &str, n: usize) -> String {
     let mut left = n;
     let mut text = String::new();
     for c in s.chars() {
@@ -110,10 +110,10 @@ impl Entry {
         )
     }
 
-    fn field(&self, key: &str) -> &str {
+    pub(super) fn field(&self, key: &str) -> &str {
         self.info[key].as_str().unwrap_or("—")
     }
-    fn running(&self) -> bool {
+    pub(super) fn running(&self) -> bool {
         self.field("status") == "running"
     }
     fn age(&self, t: u64) -> u64 {
@@ -122,19 +122,31 @@ impl Entry {
             .unwrap_or(t)
             .saturating_sub(self.activity.start)
     }
-    fn model(&self) -> &str {
+    pub(super) fn model(&self) -> &str {
         self.activity
             .model
             .as_deref()
             .or(self.info["model"].as_str())
-            .unwrap_or("domyślny")
+            .unwrap_or_else(|| match (self.field("backend"), self.field("status")) {
+                ("agy", "idle") => "auto · przy starcie",
+                ("agy", _) => "niezgłoszony",
+                _ => "domyślny",
+            })
     }
-    fn effort(&self) -> &str {
+    pub(super) fn effort(&self) -> &str {
         self.activity
             .effort
             .as_deref()
             .or(self.info["effort"].as_str())
             .unwrap_or("domyślny")
+    }
+    fn phase(&self) -> Option<&'static str> {
+        match self.info["round"].as_str()? {
+            "independent" => Some("Praca niezależna"),
+            "consult" => Some("Konsultacje"),
+            "ready" => Some("Czeka na wspólny brief"),
+            _ => None,
+        }
     }
     fn role(&self) -> &str {
         self.info["role"].as_str().unwrap_or(self.field("name"))
@@ -275,10 +287,16 @@ fn root(s: &Snapshot, closed: bool) -> String {
         }
         state
     };
+    let live = if closed || !s.shared {
+        String::new()
+    } else {
+        super::pages::live(&s.id)
+    };
     format!(
-        " {}  #{}   {} tok.  ·  {status}",
+        " {}  #{}{}   {} tok.  ·  {status}",
         s.root,
         s.id,
+        live,
         tokens(s.usage)
     )
 }
@@ -301,6 +319,9 @@ fn details(j: &Entry, w: usize, h: usize, t: u64) -> Lines {
         lines.push((NORMAL, format!(" Model {}", j.model())));
     } else {
         lines.push((NORMAL, meta));
+    }
+    if let Some(phase) = j.phase() {
+        lines.push((BOLD, format!(" {phase} · bez podpowiedzi z pamięci")));
     }
     if let Some(u) = j.usage {
         let turn = tokens(a.usage);
@@ -625,9 +646,11 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
     unsafe {
         libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
     }
+    let mut agy = super::agy::Models::default();
     if once || !io::stdout().is_terminal() || !io::stdin().is_terminal() {
         let mut boards = read()?;
         scope.filter(&mut boards);
+        agy.fill(&mut boards);
         if boards.is_empty() {
             match &scope {
                 Scope::Id(id) => println!("Brak aktywnej sesji {id} w tym katalogu."),
@@ -653,6 +676,9 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
                         label(&text, 512)
                     );
                 }
+                if let Some(phase) = j.phase() {
+                    println!("    {phase} · bez podpowiedzi z pamięci");
+                }
                 if let Some(u) = j.usage {
                     println!("    {}", j.token_line(u));
                 }
@@ -675,6 +701,7 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
     let mut prev = Vec::new();
     let mut size = (0, 0);
     let mut pick = 0;
+    let mut pages = super::pages::Pages::default();
     while !STOP.load(Ordering::Relaxed) {
         if let Some(pid) = owner
             && unsafe { libc::kill(pid, 0) } != 0
@@ -686,7 +713,10 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
         if matches!(scope, Scope::Pick) && boards.len() == 1 {
             scope = Scope::Id(boards[0].id.clone());
         }
-        scope.filter(&mut boards);
+        if !pages.project() {
+            scope.filter(&mut boards);
+        }
+        agy.fill(&mut boards);
         let choosing = matches!(scope, Scope::Pick) && boards.len() > 1;
         pick = pick.min(boards.len().saturating_sub(1));
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
@@ -713,7 +743,7 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
                 rows[3] = (NORMAL, String::new());
                 rows[4] = (NORMAL, String::new());
             }
-            rows
+            pages.draw(rows, w, h, &view.boards)
         };
         for (i, (attr, text)) in rows.iter().enumerate() {
             if prev.get(i) != Some(&rows[i]) {
@@ -752,6 +782,16 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
                         b'j' | b'B' | 9 => pick = (pick + 1).min(boards.len() - 1),
                         b'k' | b'A' => pick = pick.saturating_sub(1),
                         _ => {}
+                    }
+                    continue;
+                }
+                let project_before = pages.project();
+                if pages.key(*c) {
+                    if project_before != pages.project() {
+                        view.boards.clear();
+                        view.closed = false;
+                        view.selected = 0;
+                        view.offset = 0;
                     }
                     continue;
                 }

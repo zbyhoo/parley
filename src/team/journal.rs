@@ -9,12 +9,12 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn directory() -> Result<PathBuf> {
+pub(super) fn directory() -> Result<PathBuf> {
     session::private_dir("logs")?;
     session::private_dir(&format!("logs/{}", monitor::project_key()?))
 }
 
-fn open(path: &Path, append: bool) -> Result<File> {
+pub(super) fn open(path: &Path, append: bool) -> Result<File> {
     let file = OpenOptions::new()
         .read(!append)
         .append(append)
@@ -69,6 +69,16 @@ impl Journal {
     }
 
     pub fn event(&mut self, kind: &str, job: Option<&Job>, extra: Value) {
+        if matches!(
+            kind,
+            "turn_finished" | "approval_requested" | "launch_failed"
+        ) {
+            super::background::notify(
+                kind,
+                job.map(|j| j.profile.name.as_str()).unwrap_or(""),
+                extra["status"].as_str().unwrap_or(""),
+            );
+        }
         let Some(file) = &mut self.file else { return };
         let mut row = self.base.clone();
         row["ts_ms"] = json!(
@@ -81,6 +91,9 @@ impl Journal {
         if let Some(j) = job {
             let p = &j.profile;
             row["agent"] = json!(p.name);
+            if let Some(round) = j.round {
+                row["round"] = json!(round);
+            }
             row["backend"] = json!(p.backend);
             row["model"] = json!(p.model);
             row["effort"] = json!(p.effort);

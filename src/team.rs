@@ -1,14 +1,20 @@
 //! A session-scoped team. Only the coordinator has a terminal. The stdio MCP
 //! server owns all workers for exactly one coordinator.
 mod agent;
+mod background;
 mod config;
+mod db;
+mod hooks;
 mod journal;
 mod launcher;
 mod manager;
 mod mcp;
+mod memory;
 pub(crate) mod monitor;
 mod pane;
+mod project;
 mod session;
+mod stats;
 mod stream;
 mod usage;
 use usage::Usage;
@@ -138,6 +144,9 @@ impl Job {
                 let mut end = text.len().min(32768);
                 while !text.is_char_boundary(end) {
                     end -= 1;
+                }
+                if end < text.len() && memory::enabled() {
+                    self.full_answer = Some(text.into())
                 }
                 self.finish(
                     "done",

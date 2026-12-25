@@ -26,6 +26,13 @@ const HELP: &str = "parley  ·  jeden czat i zespół agentów
   parley sessions                Zapisane zespoły w tym katalogu
   parley resume [id]             Wznów zespół i czat koordynatora
   parley demo [model]            Przykładowe zadanie dla dwóch agentów Pi
+  parley memory --help          Pamięć projektu i wyszukiwanie (domyślnie wł.)
+  parley stats [--json]         Statystyki modeli w tym katalogu
+  parley codex --private        Bez pamięci i kontaktu z innymi zespołami
+  parley codex --background     Sesja w GNU Screen, w tle
+  parley ps | attach ID | detach ID | stop ID
+  parley notify on|off|status   Powiadomienia z tego projektu
+  parley schedule --help        Cykliczne zadania tylko do odczytu
   parley --version               Wersja Parley
 
 Podagenci: agy (Antigravity), claude, codex, pi (LM Studio) i własne adaptery.
@@ -162,12 +169,29 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
         }
         "monitor" => monitor::run(rest),
         "models" => models(rest),
+        "memory" => super::memory::run(rest),
+        "stats" => super::stats::show(rest),
+        "ps" | "attach" | "detach" | "stop" | "schedule" | "notify" => {
+            super::background::run(action, rest)
+        }
+        "hook" if alias && rest.len() == 1 => {
+            let _ = super::hooks::run(&rest[0]);
+            Ok(())
+        }
         "logs" => journal::show(rest),
         "sessions" if rest.is_empty() => session::list(),
         "demo" if rest.len() <= 1 => demo(rest.first().cloned()),
-        "resume" if rest.len() <= 1 => {
-            let saved = session::select(rest.first().map(String::as_str))?;
-            launch(&saved.coordinator, &[], Some(&saved), auto)
+        "resume" => {
+            let (flags, ids): (Vec<_>, Vec<_>) = rest
+                .iter()
+                .cloned()
+                .partition(|s| matches!(s.as_str(), "--private" | "--background"));
+            ensure!(
+                ids.len() <= 1 && flags.len() <= 2,
+                "parley resume [id] [--private] [--background]"
+            );
+            let saved = session::select(ids.first().map(String::as_str))?;
+            launch(&saved.coordinator, &flags, Some(&saved), auto)
         }
         "serve" if alias => {
             let (rest, run_id) = match rest {
@@ -240,6 +264,21 @@ pub(super) fn short_id() -> Result<String> {
 
 fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: bool) -> Result<()> {
     let resume = saved.map(|s| s.id.as_str());
+    let mut cli = cli.to_vec();
+    let mut take_flag = |name: &str| {
+        if let Some(i) = cli
+            .iter()
+            .take_while(|v| v.as_str() != "--")
+            .position(|s| s == name)
+        {
+            cli.remove(i);
+            true
+        } else {
+            false
+        }
+    };
+    let private = take_flag("--private");
+    let background = take_flag("--background");
     let run_id = match saved.and_then(|s| s.parley_id.as_deref()) {
         Some(id) => {
             ensure!(session::valid_id(id), "invalid Parley ID");
@@ -252,9 +291,27 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
         config::installed(host, &config::Registry::new()),
         "Brak wykonywalnego CLI {host} w PATH"
     );
+    let private = private || saved.is_some_and(|s| s.private);
+    if background {
+        return super::background::start(host, &cli, private, &run_id, resume);
+    }
+    let run_id = std::env::var("PARLEY_SCREEN")
+        .ok()
+        .filter(|v| session::valid_id(v))
+        .unwrap_or(run_id);
+    let cli = &cli[..];
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(host);
-    cmd.env_remove("PARLEY_DIR").env_remove("PARLEY_SELF");
+    cmd.env_remove("PARLEY_RUN")
+        .env_remove("PARLEY_SCREEN")
+        .env_remove("PARLEY_PROJECT")
+        .env_remove("PARLEY_DIR")
+        .env_remove("PARLEY_SELF");
+    if private {
+        cmd.env("PARLEY_PRIVATE", "1");
+    } else {
+        cmd.env_remove("PARLEY_PRIVATE");
+    }
     let open_monitor = || {
         if io::stderr().is_terminal() {
             eprintln!("[parley] {host} · {run_id}   /   parley monitor {run_id}");
@@ -276,7 +333,7 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
             }
             args.extend(["--id", &run_id]);
             let config = format!(
-                "mcp_servers.parley_team={{command={},args={},cwd={},env_vars=[\"PATH\",\"PI_CODING_AGENT_DIR\",\"CODEX_HOME\",\"CLAUDE_CONFIG_DIR\",\"PARLEY_LOG\"],required=true}}",
+                "mcp_servers.parley_team={{command={},args={},cwd={},env_vars=[\"PARLEY_PRIVATE\",\"PARLEY_RUN\",\"PARLEY_PROJECT\",\"PATH\",\"PI_CODING_AGENT_DIR\",\"CODEX_HOME\",\"CLAUDE_CONFIG_DIR\",\"PARLEY_LOG\"],required=true}}",
                 json!(exe),
                 json!(args),
                 json!(std::env::current_dir()?)
@@ -290,6 +347,9 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 "-c",
                 &config,
             ]);
+            if !private {
+                super::hooks::attach(&mut cmd, host, &run_id)?
+            }
             if let Some(id) = resume {
                 cmd.args(["resume", id]);
             }
@@ -308,15 +368,22 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 Some(id) => id.to_owned(),
                 None => uuid()?,
             };
-            let config = json!({"mcpServers":{"parley_team":{"command":exe,"args":["team","serve","--coordinator","claude",id,"--id",run_id]}}});
-            cmd.arg("--mcp-config")
-                .arg(config.to_string())
-                .arg(if resume.is_some() {
-                    "--resume"
-                } else {
-                    "--session-id"
-                })
-                .arg(&id);
+            let env = if private {
+                json!({"PARLEY_PRIVATE":"1"})
+            } else {
+                json!({"PARLEY_RUN":run_id})
+            };
+            let config = json!({"mcpServers":{"parley_team":{"command":exe,"env":env,"args":["team","serve","--coordinator","claude",id,"--id",run_id]}}});
+            cmd.arg("--mcp-config").arg(config.to_string());
+            if resume.is_none() {
+                cmd.arg("--session-id").arg(&id);
+            }
+            if !private {
+                super::hooks::attach(&mut cmd, host, &run_id)?
+            }
+            if resume.is_some() {
+                cmd.arg("--resume").arg(&id);
+            }
         }
         "pi" => {
             ensure!(
@@ -328,11 +395,21 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 .prefix("parley-")
                 .suffix(".mjs")
                 .tempfile()?;
-            writeln!(
-                extension,
-                "export default function(pi) {{\n  pi.on('session_start', (_, ctx) => {{\n    pi.registerMcpServer('parley_team', {{command: {}, args: ['team','serve','--coordinator','pi',ctx.sessionManager.getSessionId(),'--id','{run_id}'], exposure: 'direct'}});\n  }});\n}}",
-                json!(exe)
-            )?;
+            if !private {
+                super::hooks::attach(&mut cmd, host, &run_id)?;
+                extension.write_all(
+                    super::hooks::PI
+                        .replace("__PARLEY_ID__", &run_id)
+                        .replace("__PARLEY_EXE__", &json!(exe).to_string())
+                        .as_bytes(),
+                )?;
+            } else {
+                writeln!(
+                    extension,
+                    "export default function(pi) {{\n  pi.on('session_start', (_, ctx) => {{\n    pi.registerMcpServer('parley_team', {{command: {}, env: {{PARLEY_PRIVATE: '1'}}, args: ['team','serve','--coordinator','pi',ctx.sessionManager.getSessionId(),'--id','{run_id}'], exposure: 'direct'}});\n  }});\n}}",
+                    json!(exe)
+                )?;
+            }
             cmd.arg("--extension").arg(extension.path());
             if let Some(id) = resume {
                 cmd.args(["--session", id]);

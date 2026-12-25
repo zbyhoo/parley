@@ -23,6 +23,7 @@ fn tool(activity: &mut Activity, name: &str, args: &Value) {
         .as_str()
         .or(args["path"].as_str())
         .unwrap_or("");
+    activity.file = (!path.is_empty()).then(|| path.chars().take(512).collect());
     let pattern = args["pattern"].as_str().unwrap_or("");
     let what = match name.to_lowercase().as_str() {
         "read" => format!("czyta {path}"),
@@ -100,9 +101,27 @@ impl Stream {
             self.session = Some(id.to_owned());
         }
         // Antigravity emits an event envelope. Never relay intermediate steps.
+        if let Some(event @ ("init" | "step_update" | "result")) = v["event"].as_str() {
+            let payload = &v[event];
+            let model = [payload, v].into_iter().find_map(|data| {
+                data["model"]
+                    .as_str()
+                    .or(data["model_id"].as_str())
+                    .or(data["model"]["id"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+            });
+            let effort = payload["effort"]
+                .as_str()
+                .or(v["effort"].as_str())
+                .or_else(|| {
+                    model?
+                        .strip_prefix("gemini-4-neon-")
+                        .filter(|level| matches!(*level, "low" | "medium" | "high" | "xhigh"))
+                });
+            a.report(model, effort);
+        }
         match v["event"].as_str() {
             Some("init") => {
-                a.report(v["init"]["model"].as_str(), v["init"]["effort"].as_str());
                 a.note("czeka na model");
             }
             Some("step_update") => {
@@ -174,7 +193,12 @@ impl Stream {
                                 format!("MCP · {}", item["tool"].as_str().unwrap_or("narzędzie"))
                             }
                             Some("web_search") => "wyszukuje w sieci".into(),
-                            _ => "operacja na pliku".into(),
+                            _ => {
+                                a.file = item["changes"][0]["path"]
+                                    .as_str()
+                                    .map(|s| s.chars().take(512).collect());
+                                format!("edycja · {}", a.file.as_deref().unwrap_or("plik"))
+                            }
                         };
                         if done {
                             a.note(&format!("zakończył · {what}"));
@@ -315,6 +339,23 @@ mod tests {
         let text = serde_json::to_string(&a).unwrap();
         assert!(text.contains("czyta lib.rs"));
         assert!(!text.contains("private") && !text.contains("wyjście"));
+    }
+
+    #[test]
+    fn agy_model_changes_only_from_envelope_metadata() {
+        let mut s = Stream::default();
+        let mut a = Activity::idle();
+        s.event(
+            &serde_json::json!({"event":"init","model_id":"initial"}),
+            &mut a,
+        );
+        assert_eq!(a.model.as_deref(), Some("initial"));
+        s.event(&serde_json::json!({"event":"step_update","step_update":{"model":{"id":"gemini-4-neon-xhigh"}}}),&mut a);
+        assert_eq!(a.model.as_deref(), Some("gemini-4-neon-xhigh"));
+        assert_eq!(a.effort.as_deref(), Some("xhigh"));
+        s.event(&serde_json::json!({"event":"result","result":{"status":"SUCCESS","model_id":"final","effort":"low","response":"model: fake"}}),&mut a);
+        assert_eq!(a.model.as_deref(), Some("final"));
+        assert_eq!(a.effort.as_deref(), Some("low"));
     }
 
     #[test]

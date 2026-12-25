@@ -1,5 +1,7 @@
 //! Read-only monitor. One atomic snapshot per team process, outside the repo.
 //! Separate Rex panes need only share a working directory, not a socket or TTY.
+mod agy;
+mod pages;
 mod ui;
 use super::{Job, Usage};
 use anyhow::{Result, ensure};
@@ -36,6 +38,8 @@ fn label(text: &str, limit: usize) -> String {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Activity {
+    #[serde(default)]
+    pub file: Option<String>,
     task: String,
     start: u64,
     end: Option<u64>,
@@ -67,6 +71,7 @@ impl Activity {
     pub fn new(task: &str) -> Self {
         let start = now();
         Self {
+            file: None,
             task: label(task, 1200),
             start,
             end: None,
@@ -125,8 +130,11 @@ impl Activity {
 }
 
 pub(super) fn project_key() -> Result<String> {
+    key_for(&std::env::current_dir()?)
+}
+pub(super) fn key_for(path: &std::path::Path) -> Result<String> {
     let mut hash = DefaultHasher::new();
-    std::env::current_dir()?.canonicalize()?.hash(&mut hash);
+    path.canonicalize()?.hash(&mut hash);
     Ok(format!("{:016x}", hash.finish()))
 }
 
@@ -156,6 +164,8 @@ struct Entry {
 
 #[derive(Deserialize)]
 struct Snapshot {
+    #[serde(default)]
+    shared: bool,
     #[serde(default)]
     id: String,
     usage: Option<Usage>,
@@ -219,7 +229,7 @@ impl Publisher {
         serde_json::to_writer(
             &mut file,
             &serde_json::json!({
-                "id":id,"usage":usage,"pid":std::process::id(),"root":self.root,"start":self.start,"agents":agents
+                "id":id,"shared":std::env::var("PARLEY_RUN").as_deref()==Ok(id),"usage":usage,"pid":std::process::id(),"root":self.root,"start":self.start,"agents":agents
             }),
         )?;
         file.flush()?;
@@ -315,4 +325,27 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         "missing monitor ID"
     );
     ui::run(once, scope, owner)
+}
+
+// A deliberately narrow projection. The human-facing board also has task text,
+// approval prompts and tool descriptions that must never go to other teams.
+pub(super) fn presence() -> Result<Vec<Value>> {
+    use serde_json::json;
+    let mut list = vec![];
+    for s in read()?
+        .into_iter()
+        .filter(|s| s.shared && super::session::valid_id(&s.id))
+    {
+        let live = super::project::dir()?.join(format!("live-{}.json", s.id));
+        let current: Value = fs::read(live)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let agents:Vec<_>=s.agents.iter().map(|a|{
+            let p=&a.info;
+            json!({"agent":p["name"],"backend":p["backend"],"model":p["model"],"status":p["status"],"file":a.activity.file,"last":a.activity.last})
+        }).collect();
+        list.push(json!({"team":s.id,"coordinator":s.root,"status":current["status"],"tool":current["tool"],"file":current["file"],"at":current["at"],"agents":agents}));
+    }
+    Ok(list)
 }
