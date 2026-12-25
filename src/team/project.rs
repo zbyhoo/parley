@@ -35,8 +35,8 @@ fn mail() -> Result<Db> {
 
 pub fn send(id: &str, dst: &str, body: &str) -> Result<Value> {
     ensure!(
-        dst != id && !body.trim().is_empty() && body.len() <= 4096,
-        "expected another team and 1–4096 bytes"
+        dst != id && !body.trim().is_empty(),
+        "expected another team and a non-empty message"
     );
     let active = monitor::presence()?;
     for target in [id, dst] {
@@ -48,14 +48,6 @@ pub fn send(id: &str, dst: &str, body: &str) -> Result<Value> {
     let db = mail()?;
     let ts = now();
     db.transaction(|| {
-        db.run(
-            "DELETE FROM mail WHERE created<?",
-            &[&ts.saturating_sub(86400000).to_string()],
-        )?;
-        ensure!(
-            db.rows("SELECT count(*) FROM mail WHERE dst=?", &[dst])?[0].parse::<usize>()? < 100,
-            "inbox full"
-        );
         db.run(
             "INSERT INTO mail(dst,created,data) VALUES(?,?,?)",
             &[
@@ -87,8 +79,8 @@ pub fn inbox(id: &str, ack: Option<u64>) -> Result<Vec<Value>> {
         )?;
     }
     db.rows(
-        "SELECT json_set(data,'$.id',id) FROM mail WHERE dst=? AND created>=? ORDER BY id LIMIT 10",
-        &[id, &now().saturating_sub(86400000).to_string()],
+        "SELECT json_set(data,'$.id',id) FROM mail WHERE dst=? ORDER BY id",
+        &[id],
     )?
     .iter()
     .map(|s| Ok(serde_json::from_str(s)?))

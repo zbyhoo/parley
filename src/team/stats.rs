@@ -44,7 +44,13 @@ pub fn data() -> Result<Value> {
                     .unwrap_or("—")
                     .to_string()
             };
-            let key = (field("backend"), field("model"), field("effort"));
+            let mut key = (field("backend"), field("model"), field("effort"));
+            if key.0 == "agy"
+                && key.2 == "—"
+                && let Some(level) = super::agent::agy_effort(&key.1)
+            {
+                key.2 = level.to_owned();
+            }
             let m: &mut Metric = groups.entry(key).or_default();
             m.turns += 1;
             match v["status"].as_str() {

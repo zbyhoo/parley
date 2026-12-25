@@ -363,19 +363,11 @@ pub fn resolve(task: &mut Task, catalog: &Value) -> Result<()> {
         .or_else(|| ids.first().copied());
         task.model = id.map(str::to_owned);
     }
-    let model = task
-        .model
-        .as_deref()
-        .with_context(|| format!("no model catalog for {backend}, supply an explicit model ID"))?;
-    ensure!(
-        ids.is_empty()
-            || ids.contains(&model)
-            || (backend == "agy" && matches!(model, "neon" | "gemini-4-neon"))
-            || (backend == "claude" && model == "opus-5.6" && ids.contains(&"claude-opus-5-6")),
-        "model {model} is absent from the local {backend} catalog, check models"
-    );
-    if backend == "agy" && model.starts_with("gemini-4-neon-") {
-        // The level is part of the id. Task::validate checks for conflicts.
+    // Catalogs may be stale. Let the CLI resolve uncached IDs and native defaults.
+    let Some(model) = task.model.as_deref() else {
+        return Ok(());
+    };
+    if !ids.contains(&model) || (backend == "agy" && super::agent::agy_effort(model).is_some()) {
         return Ok(());
     }
     let supported = models
@@ -384,20 +376,15 @@ pub fn resolve(task: &mut Task, catalog: &Value) -> Result<()> {
         .and_then(|v| v["efforts"].as_array())
         .filter(|v| !v.is_empty())
         .or_else(|| entry["efforts"].as_array());
-    if let Some(levels) = supported.filter(|v| !v.is_empty()) {
-        if let Some(level) = task.effort.as_deref() {
-            ensure!(
-                levels.iter().any(|e| e == level),
-                "unsupported effort {level} for {model}"
-            );
-        } else {
-            task.effort = levels
-                .iter()
-                .find(|v| *v == "high")
-                .or_else(|| levels.first())
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-        }
+    if task.effort.is_none()
+        && let Some(levels) = supported
+    {
+        task.effort = levels
+            .iter()
+            .find(|v| *v == "high")
+            .or_else(|| levels.first())
+            .and_then(Value::as_str)
+            .map(str::to_owned);
     }
     Ok(())
 }

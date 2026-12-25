@@ -10,8 +10,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
 
-const LIMIT: usize = 128 * 1024;
-
 pub(super) fn diff() -> Result<String> {
     let output = Command::new("git")
         .args([
@@ -35,10 +33,6 @@ pub(super) fn diff() -> Result<String> {
         !code.trim().is_empty(),
         "empty diff (git diff HEAD excludes untracked files)"
     );
-    ensure!(
-        code.len() <= LIMIT,
-        "diff exceeds 128 KiB, supply a smaller patch"
-    );
     Ok(code)
 }
 
@@ -57,8 +51,18 @@ pub(super) fn pi_default() -> Option<String> {
 pub(super) enum Permissions {
     #[default]
     ReadOnly,
+    Inherit,
     WorkspaceWrite,
     Ask,
+}
+
+fn inherit() -> Permissions {
+    Permissions::Inherit
+}
+
+pub(super) fn agy_effort(model: &str) -> Option<&str> {
+    let (_, level) = model.strip_prefix("gemini-")?.rsplit_once('-')?;
+    matches!(level, "none" | "low" | "medium" | "high" | "xhigh" | "max").then_some(level)
 }
 
 fn remember() -> bool {
@@ -75,7 +79,7 @@ pub(super) struct Task {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub parent: Option<String>,
-    #[serde(default)]
+    #[serde(default = "inherit")]
     pub permissions: Permissions,
     #[serde(default = "remember")]
     pub persistent: bool,
@@ -91,22 +95,20 @@ pub(super) struct Task {
 
 impl Task {
     pub fn writable(&self) -> bool {
-        self.permissions != Permissions::ReadOnly
+        matches!(
+            self.permissions,
+            Permissions::WorkspaceWrite | Permissions::Ask
+        )
     }
     pub fn validate(&mut self, reg: &Registry) -> Result<()> {
         super::validate_name(&self.name)?;
         let role = self.role.get_or_insert_with(|| self.name.clone());
         ensure!(
-            !role.trim().is_empty()
-                && role.chars().count() <= 100
-                && !role.chars().any(char::is_control),
-            "expected a short role (1–100 characters)"
+            !role.trim().is_empty() && !role.chars().any(char::is_control),
+            "expected a non-empty role without control characters"
         );
         if let Some(text) = &self.task {
-            ensure!(
-                !text.trim().is_empty() && text.len() <= 32768,
-                "expected 1–32768 bytes of task text"
-            );
+            ensure!(!text.trim().is_empty(), "expected non-empty task text");
         } else {
             ensure!(!self.include_diff, "include_diff requires a task");
         }
@@ -154,6 +156,8 @@ impl Task {
                         let id = format!("gemini-4-neon-{level}");
                         self.effort = Some(level.to_owned());
                         self.model = Some(id);
+                    } else if self.effort.is_none() {
+                        self.effort = agy_effort(model).map(str::to_owned);
                     }
                 }
             }
@@ -163,7 +167,6 @@ impl Task {
             ensure!(
                 !model.is_empty()
                     && !model.starts_with('-')
-                    && model.len() <= 200
                     && model
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"/._-:".contains(&b)),
@@ -175,7 +178,6 @@ impl Task {
                 ensure!(
                     !level.is_empty()
                         && !level.starts_with('-')
-                        && level.len() <= 32
                         && level
                             .bytes()
                             .all(|c| c.is_ascii_alphanumeric() || c == b'-'),
@@ -318,10 +320,7 @@ impl Task {
         }
         if let Some(level) = &self.effort
             && !(backend == "agy"
-                && self
-                    .model
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with("gemini-4-neon-")))
+                && self.model.as_deref().and_then(agy_effort) == Some(level.as_str()))
         {
             cmd.args([
                 if backend == "pi" {

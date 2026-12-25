@@ -33,12 +33,11 @@ pub(super) use launcher::run;
 fn validate_name(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
-            && name.len() <= 32
             && name != "all"
             && name
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
-        "invalid name (use 1–32 ASCII letters, digits, dot, underscore or hyphen)"
+        "invalid name (use ASCII letters, digits, dot, underscore or hyphen)"
     );
     Ok(())
 }
@@ -72,14 +71,8 @@ impl Drop for Worker {
 fn output(mut file: &File) -> Result<String> {
     file.rewind()?;
     let mut bytes = Vec::new();
-    file.take(32769).read_to_end(&mut bytes)?;
-    let clipped = bytes.len() > 32768;
-    bytes.truncate(32768);
-    let mut text = String::from_utf8_lossy(&bytes).trim().to_owned();
-    if clipped {
-        text.push_str("\n[truncated]");
-    }
-    Ok(text)
+    file.read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
 }
 
 impl Job {
@@ -141,25 +134,7 @@ impl Job {
             let answer = std::mem::take(&mut w.stream.answer);
             let text = answer.trim();
             if exit.success() && w.stream.error.is_empty() && !text.is_empty() {
-                let mut end = text.len().min(32768);
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                if end < text.len() && memory::enabled() {
-                    self.full_answer = Some(text.into())
-                }
-                self.finish(
-                    "done",
-                    format!(
-                        "{}{}",
-                        &text[..end],
-                        if end < text.len() {
-                            "\n[truncated]"
-                        } else {
-                            ""
-                        }
-                    ),
-                );
+                self.finish("done", text.to_owned());
             } else {
                 let mut reason = std::mem::take(&mut w.stream.error);
                 if reason.is_empty() {
@@ -174,8 +149,6 @@ impl Job {
                 }
                 self.finish("failed", reason);
             }
-        } else if w.started.elapsed() >= Duration::from_secs(300) {
-            self.finish("timeout", "worker exceeded 300s".into());
         }
         Ok(())
     }
@@ -253,4 +226,46 @@ fn report(mut team: Team) -> Result<()> {
         "one or more workers failed"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn a_running_session_survives_days_without_output() {
+        let out = tempfile::tempfile().unwrap();
+        let child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(out.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let mut job = Job::new(Task::default());
+        job.info["status"] = json!("running");
+        job.running = Some(Worker {
+            plain: true,
+            spawn_ms: 0,
+            stream: stream::Stream::default(),
+            child,
+            background: false,
+            out,
+            err: tempfile::tempfile().unwrap(),
+            started: Instant::now() - Duration::from_secs(3 * 86400),
+        });
+        job.poll().unwrap();
+        assert_eq!(job.info["status"], "running");
+        let worker = job.running.as_mut().unwrap();
+        use std::io::Write;
+        worker
+            .child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"finished")
+            .unwrap();
+        worker.child.wait().unwrap();
+        job.poll().unwrap();
+        assert_eq!(job.result, "finished");
+    }
 }

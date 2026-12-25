@@ -48,8 +48,10 @@ pub struct Snapshot {
     pub parley_id: Option<String>,
     #[serde(default = "default_coordinator")]
     pub coordinator: String,
-    pub parallel: usize,
-    pub depth: usize,
+    #[serde(default)]
+    pub custom_limits: bool,
+    pub parallel: Option<usize>,
+    pub depth: Option<usize>,
     pub jobs: Vec<Job>,
     pub archived_usage: Option<Usage>,
 }
@@ -108,8 +110,8 @@ impl Store {
         coordinator: &str,
         parley_id: &str,
         jobs: &[Job],
-        parallel: usize,
-        depth: usize,
+        parallel: Option<usize>,
+        depth: Option<usize>,
         archived_usage: Option<Usage>,
     ) -> Result<()> {
         let mut file = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
@@ -125,7 +127,7 @@ impl Store {
                 }
             })
             .collect::<Vec<_>>();
-        let data = json!({"version":1,"private":std::env::var("PARLEY_PRIVATE").as_deref()==Ok("1"),"parley_id":parley_id,"coordinator":coordinator,"id":self.id,"cwd":self.cwd,"parallel":parallel,"depth":depth,"jobs":records,"archived_usage":archived_usage});
+        let data = json!({"version":1,"private":std::env::var("PARLEY_PRIVATE").as_deref()==Ok("1"),"parley_id":parley_id,"coordinator":coordinator,"id":self.id,"cwd":self.cwd,"custom_limits":true,"parallel":parallel,"depth":depth,"jobs":records,"archived_usage":archived_usage});
         serde_json::to_writer(&mut file, &data)?;
         file.flush()?;
         file.persist(&self.path)?;

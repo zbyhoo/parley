@@ -600,6 +600,7 @@ fn memory_settings_restart_and_private_templates() {
         c.call("wait", json!({"name":"writer"}))["result"],
         "response-writer"
     );
+    c.approve_team();
     c.call("update",json!({"name":"writer","permissions":"workspace-write","role":"Author","model":"second","effort":"fast"}));
     c.call("send", json!({"name":"writer","message":"next"}));
     c.call("wait", json!({"name":"writer"}));
@@ -645,7 +646,10 @@ fn memory_settings_restart_and_private_templates() {
     let agents = c.call("spawn", json!({"template":"group"}));
     assert_eq!(agents[0]["status"], "idle");
     assert_eq!(agents[0]["role"], "Author");
-    assert_eq!(agents[0]["permissions"], "workspace-write");
+    assert_eq!(
+        agents[0]["permissions"], "ask",
+        "templates do not carry user approval"
+    );
 }
 
 #[test]
@@ -654,12 +658,19 @@ fn nested_delegation_works_with_one_slot_and_removal_clears_the_tree() {
     let d = dir.path();
     let mut c = fixture(d);
     c.call("update", json!({"max_parallel":1,"max_depth":3}));
+    c.approve_team();
     let mut a = profile("chief");
     a["delegate"] = json!(true);
     a["task"] = json!("delegate");
     c.call("spawn", json!({"agents":[a]}));
     let result = c.call("wait", json!({"name":"chief"}));
     assert_eq!(result["result"], "merged leaf-report", "{result}");
+    for name in ["chief", "branch", "leaf"] {
+        assert_eq!(
+            fs::read_to_string(d.join(format!("{name}.flags"))).unwrap(),
+            "edit\nfirst\nslow\n"
+        );
+    }
     let tree = snapshot(d);
     assert!(
         tree.contains("└─ ✓ chief")
@@ -744,14 +755,16 @@ fn permissions_map_to_cli_flags_and_default_to_read_only() {
         c.call("wait", json!({"name":backend}));
         let flags = || fs::read_to_string(d.join(format!("{backend}.args"))).unwrap();
         assert!(flags().contains(read));
-        c.call(
-            "update",
-            json!({"name":backend,"permissions":"workspace-write"}),
+        c.approve_team();
+        assert_eq!(
+            c.call("list", json!({}))["settings"]["team_permissions"],
+            "workspace-write"
         );
         c.call("send", json!({"name":backend,"message":"edit"}));
         c.call("wait", json!({"name":backend}));
         assert!(flags().contains(write), "{backend}");
         assert!(!flags().contains("dangerously"));
+        c.call("update", json!({"team_permissions":"read-only"}));
     }
 }
 
@@ -783,6 +796,33 @@ fn depth_and_outgoing_permissions_are_checked_before_start() {
 }
 
 impl Client {
+    fn request_write(&mut self) -> Value {
+        self.send(
+            11,
+            "tools/call",
+            json!({"name":"update","arguments":{"team_permissions":"workspace-write"}}),
+        );
+        let form = self.read();
+        assert_eq!(form["method"], "elicitation/create", "{form}");
+        assert!(
+            form["params"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("podagentom")
+        );
+        form
+    }
+    fn approve_team(&mut self) {
+        self.enable_forms();
+        let form = self.request_write();
+        assert!(
+            form["params"]["requestedSchema"]["properties"]["confirm"]["title"]
+                .as_str()
+                .unwrap()
+                .contains("do końca tej sesji")
+        );
+        assert_eq!(self.answer(&form, "accept", true)["isError"], false);
+    }
     fn enable_forms(&mut self) {
         self.send(
             10,
@@ -1504,26 +1544,14 @@ fn independent_rounds_wait_for_the_whole_roster_and_survive_resume() {
       {"name":"one","backend":"claude","model":"first","effort":"high"},
       {"name":"two","backend":"codex","model":"second","effort":"high"}
     ]});
-    for (key, value) in [
-        ("role", json!("specjalista")),
-        ("permissions", json!("ask")),
-        ("model", json!("first")),
-        ("task", json!("start")),
-        ("peers", json!(["one"])),
-    ] {
-        let mut bad = panel.clone();
-        bad["agents"][1][key] = value;
-        c.reject("set_team", bad);
-    }
+    let mut bad = panel.clone();
+    bad["agents"][1]["task"] = json!("start");
+    c.reject("set_team", bad);
     let prepared = c.call("set_team", panel.clone());
     assert_eq!(prepared["agents"][0]["round"], "ready");
     assert_eq!(prepared["agents"][1]["role"], "Badacz");
     assert!(!d.join("codex.in").exists());
-    c.reject(
-        "spawn",
-        json!({"agents":[{"name":"excess","backend":"pi"}]}),
-    );
-    c.reject("send", json!({"name":"one","message":"narrow the topic"}));
+    c.call("spawn", json!({"agents":[{"name":"extra","backend":"pi"}]}));
     let consult = json!({"phase":"consult","brief":"Select direction"});
     c.reject("round", consult.clone());
     c.call(
@@ -1543,7 +1571,13 @@ fn independent_rounds_wait_for_the_whole_roster_and_survive_resume() {
     drop(c);
     let mut c = Client::new(d);
     assert_eq!(c.bind("panel")["agents"][0]["round"], "independent");
-    c.reject("round", json!({"phase":"independent","brief":"deeper"}));
+    c.call("round", json!({"phase":"independent","brief":"deeper"}));
+    for name in ["one", "two"] {
+        assert_eq!(c.call("wait", json!({"name":name}))["status"], "done");
+    }
+    assert!(!d.join("pi.in").exists());
+    c.call("send", json!({"name":"one","message":"followup"}));
+    c.call("wait", json!({"name":"one"}));
     c.call("round", consult);
     for name in ["one", "two"] {
         assert_eq!(c.call("wait", json!({"name":name}))["status"], "done");
@@ -1561,7 +1595,11 @@ fn independent_rounds_wait_for_the_whole_roster_and_survive_resume() {
     );
     c.reject("round", json!({"phase":"consult","brief":"too soon"}));
     c.call("stop", json!({"name":"one"}));
-    c.reject("round", json!({"phase":"consult","brief":"missing report"}));
+    c.call("wait", json!({"name":"two"}));
+    c.call(
+        "round",
+        json!({"phase":"consult","brief":"compare available reports"}),
+    );
 }
 
 #[test]
@@ -1599,12 +1637,14 @@ fn roster_resolves_models_from_the_local_catalog_and_respects_explicit_choices()
         {"name":"two","backend":"codex"},
         {"name":"three","backend":"agy"}
     ]});
-    let mut bad = plan.clone();
-    bad["agents"][1]["effort"] = json!("ultra");
-    c.reject("set_team", bad);
-    let mut bad = plan.clone();
-    bad["agents"][0]["model"] = json!("invented");
-    c.reject("set_team", bad);
+    let mut explicit = plan.clone();
+    explicit["agents"][1]["effort"] = json!("ultra");
+    explicit["agents"][0]["model"] = json!("new-uncached-model");
+    let actual = c.call("set_team", explicit);
+    assert_eq!(actual["agents"][1]["effort"], "ultra");
+    assert_eq!(actual["agents"][0]["model"], "new-uncached-model");
+    let mut plan = plan;
+    plan["replace"] = json!(["one", "two", "three"]);
     let team = c.call("set_team", plan);
     for (i, id) in ["claude-opus-5-6", "fixture", "gemini-4-neon-high"]
         .iter()
@@ -1655,4 +1695,187 @@ fn agy_model_is_visible_before_launch_and_reported_model_wins() {
     let switched = c.call("update", json!({"name":"writer","backend":"agy"}));
     assert_eq!(switched["model"], "other-model");
     assert!(snapshot(d).contains("other-model"));
+}
+
+#[test]
+fn team_grant_is_host_only_inherited_narrowable_and_session_scoped() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Client::new(dir.path());
+    c.bind("rights");
+    c.reject("update", json!({"team_permissions":"workspace-write"}));
+    c.enable_forms();
+    let form = c.request_write();
+    assert_eq!(c.answer(&form, "decline", false)["isError"], true);
+    let list = c.call(
+        "spawn",
+        json!({"agents":[
+            {"name":"grandchild","parent":"child","backend":"pi"},
+            {"name":"child","parent":"root","backend":"codex"},
+            {"name":"root","backend":"claude"},
+            {"name":"restricted","parent":"root","backend":"agy","permissions":"read-only"},
+            {"name":"nested","parent":"restricted","backend":"pi","permissions":"workspace-write"}
+        ]}),
+    );
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .all(|j| j["permissions"] == "read-only")
+    );
+    let form = c.request_write();
+    assert_eq!(c.answer(&form, "accept", true)["isError"], false);
+    let list = c.call("list", json!({}));
+    for i in 0..3 {
+        assert_eq!(list["agents"][i]["permissions"], "workspace-write");
+    }
+    for i in 3..5 {
+        assert_eq!(list["agents"][i]["permissions"], "read-only");
+    }
+    c.call("update", json!({"name":"child","permissions":"ask"}));
+    assert_eq!(c.call("list", json!({}))["agents"][0]["permissions"], "ask");
+    c.call("update", json!({"name":"child","permissions":"inherit"}));
+    assert_eq!(
+        c.call("list", json!({}))["agents"][0]["permissions"],
+        "workspace-write"
+    );
+    drop(c);
+    let mut c = Client::new(dir.path());
+    let restored = c.bind("rights");
+    assert_eq!(restored["settings"]["team_permissions"], "read-only");
+    assert_eq!(restored["agents"][0]["permissions"], "read-only");
+    let new = c.call("spawn",json!({"agents":[{"name":"another","backend":"pi","permissions":"workspace-write","task":"write"}]}));
+    assert_eq!(new[0]["status"], "needs_confirmation");
+    assert!(!dir.path().join("pi.args").exists());
+}
+
+#[test]
+fn no_default_team_depth_concurrency_or_message_size_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Client::new(dir.path());
+    let mut agents = vec![];
+    for i in 0..72 {
+        let mut p = json!({"name":format!("a{i}"),"backend":"pi"});
+        if i > 0 {
+            p["parent"] = json!(format!("a{}", i - 1));
+        }
+        if i < 6 {
+            p["task"] = json!("block");
+        }
+        agents.push(p);
+    }
+    let list = c.call("spawn", json!({"agents":agents}));
+    assert_eq!(list.as_array().unwrap().len(), 72);
+    assert_eq!(list[5]["status"], "running");
+    c.reject("update", json!({"name":"a0","parent":"a71"}));
+    c.call("update", json!({"max_depth":100,"max_parallel":100}));
+    let settings = c.call("update", json!({"max_depth":null,"max_parallel":null}));
+    assert!(settings["max_depth"].is_null() && settings["max_parallel"].is_null());
+    for i in 1..=35 {
+        let j = c.call("send", json!({"name":"a0","message":"queued"}));
+        assert_eq!(j["queued"], i);
+    }
+    c.call("stop", json!({"name":"all"}));
+    let msg = "ą".repeat(40000);
+    c.call("send", json!({"name":"a0","message":msg}));
+    assert_eq!(c.call("wait", json!({"name":"a0"}))["status"], "done");
+    assert!(
+        fs::read_to_string(dir.path().join("pi.in"))
+            .unwrap()
+            .ends_with(&msg)
+    );
+}
+
+#[test]
+fn agy_carbon_effort_is_visible_and_can_be_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Client::new(dir.path());
+    let tasks = c.call(
+        "spawn",
+        json!({"agents":[{"name":"rev-gemini","backend":"agy","model":"gemini-4-carbon-high"}]}),
+    );
+    assert_eq!(tasks[0]["effort"], "high");
+    assert!(
+        snapshot(dir.path()).lines().any(
+            |r| r.contains("gemini-4-carbon-high") && r.split_whitespace().any(|s| s == "high")
+        )
+    );
+    let updated = c.call("update", json!({"name":"rev-gemini","effort":"medium"}));
+    assert_eq!(updated["model"], "gemini-4-carbon-medium");
+    assert_eq!(updated["effort"], "medium");
+}
+
+#[test]
+fn more_than_24_automatic_messages_and_large_answers_are_delivered_in_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    let send = (0..35)
+        .map(|i| json!({"to":"receiver","message":format!("note-{i}")}))
+        .collect::<Vec<_>>();
+    let payload = json!({"parley":1,"send":send,"answer":"sent"});
+    fs::write(
+        d.join("fixture"),
+        format!(
+            r#"#!/bin/sh
+msg=$(cat)
+case "$msg" in
+  *"You are sender."*) echo '{payload}' ;;
+  *) echo "$msg" >> received ; head -c 70000 /dev/zero | tr '\000' x ; echo END ;;
+esac
+"#
+        ),
+    )
+    .unwrap();
+    let mut sender = profile("sender");
+    sender["peers"] = json!(["receiver"]);
+    sender["task"] = json!("start");
+    let mut receiver = profile("receiver");
+    receiver["persistent"] = json!(false);
+    c.call("spawn", json!({"agents":[sender,receiver]}));
+    assert_eq!(c.call("wait", json!({"name":"sender"}))["result"], "sent");
+    let r = c.call("wait", json!({"name":"receiver"}));
+    assert_eq!(r["result"].as_str().unwrap().len(), 70003);
+    assert!(
+        fs::read_to_string(d.join("received"))
+            .unwrap()
+            .contains("note-34")
+    );
+}
+
+#[test]
+fn legacy_defaults_are_removed_but_explicit_new_limits_survive_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    c.bind("legacy");
+    c.call(
+        "spawn",
+        json!({"agents":[{"name":"old","backend":"codex","permissions":"read-only"}]}),
+    );
+    drop(c);
+    let path = d.join(".local/state/parley/teams/legacy.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state.as_object_mut().unwrap().remove("custom_limits");
+    state["parallel"] = json!(4);
+    state["depth"] = json!(3);
+    fs::write(&path, state.to_string()).unwrap();
+    let mut c = Client::new(d);
+    let settings = c.bind("legacy")["settings"].clone();
+    assert!(settings["max_parallel"].is_null() && settings["max_depth"].is_null());
+    c.approve_team();
+    assert_eq!(
+        c.call("list", json!({}))["agents"][0]["permissions"],
+        "read-only"
+    );
+    assert_eq!(
+        c.call("update", json!({"name":"old","permissions":"inherit"}))["permissions"],
+        "workspace-write"
+    );
+    c.call("update", json!({"max_parallel":4,"max_depth":3}));
+    drop(c);
+    let mut c = Client::new(d);
+    let restored = c.bind("legacy");
+    assert_eq!(restored["settings"]["max_parallel"], 4);
+    assert_eq!(restored["settings"]["max_depth"], 3);
+    assert_eq!(restored["agents"][0]["permissions"], "read-only");
 }

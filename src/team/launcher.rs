@@ -28,6 +28,7 @@ const HELP: &str = "parley  ·  jeden czat i zespół agentów
   parley demo [model]            Przykładowe zadanie dla dwóch agentów Pi
   parley memory --help          Pamięć projektu i wyszukiwanie (domyślnie wł.)
   parley stats [--json]         Statystyki modeli w tym katalogu
+  parley codex --team-write     Zgoda na zapis przez zespół w tej sesji
   parley codex --private        Bez pamięci i kontaktu z innymi zespołami
   parley codex --background     Sesja w GNU Screen, w tle
   parley ps | attach ID | detach ID | stop ID
@@ -185,15 +186,21 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
             let (flags, ids): (Vec<_>, Vec<_>) = rest
                 .iter()
                 .cloned()
-                .partition(|s| matches!(s.as_str(), "--private" | "--background"));
+                .partition(|s| matches!(s.as_str(), "--private" | "--background" | "--team-write"));
             ensure!(
-                ids.len() <= 1 && flags.len() <= 2,
-                "parley resume [id] [--private] [--background]"
+                ids.len() <= 1 && flags.len() <= 3,
+                "parley resume [id] [--private] [--background] [--team-write]"
             );
             let saved = session::select(ids.first().map(String::as_str))?;
             launch(&saved.coordinator, &flags, Some(&saved), auto)
         }
         "serve" if alias => {
+            let team_write = rest.last().is_some_and(|s| s == "--team-write");
+            let rest = if team_write {
+                &rest[..rest.len() - 1]
+            } else {
+                rest
+            };
             let (rest, run_id) = match rest {
                 [args @ .., flag, id] if flag == "--id" => {
                     ensure!(session::valid_id(id), "invalid Parley ID");
@@ -217,6 +224,7 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
                 _ => "Codex · MCP",
             })?;
             team.coordinator = host.into();
+            team.team_write = team_write;
             if let Some(id) = run_id {
                 team.id = id;
             }
@@ -231,7 +239,7 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
                 !alias || rest.is_empty() || separator,
                 "parley team {host} -- [arguments]"
             );
-            launch(host, &rest[usize::from(separator)..], None, auto)
+            launch(host, &rest[usize::from(alias && separator)..], None, auto)
         }
         "agy" | "antigravity" => bail!(
             "Antigravity jest dostępne jako podagent. Uruchom parley, aby wybrać koordynatora."
@@ -279,6 +287,7 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
     };
     let private = take_flag("--private");
     let background = take_flag("--background");
+    let explicit_write = take_flag("--team-write");
     let run_id = match saved.and_then(|s| s.parley_id.as_deref()) {
         Some(id) => {
             ensure!(session::valid_id(id), "invalid Parley ID");
@@ -293,6 +302,9 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
     );
     let private = private || saved.is_some_and(|s| s.private);
     if background {
+        if explicit_write {
+            cli.insert(0, "--team-write".into());
+        }
         return super::background::start(host, &cli, private, &run_id, resume);
     }
     let run_id = std::env::var("PARLEY_SCREEN")
@@ -300,6 +312,20 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
         .filter(|v| session::valid_id(v))
         .unwrap_or(run_id);
     let cli = &cli[..];
+    // Only explicit launch options count. Never inspect a prompt or a project file for consent.
+    let opts = &cli[..cli.iter().position(|v| v == "--").unwrap_or(cli.len())];
+    let native_write = opts.iter().enumerate().any(|(i, arg)| {
+        let (key, value) = arg
+            .split_once('=')
+            .unwrap_or_else(|| (arg.as_str(), opts.get(i + 1).map_or("", String::as_str)));
+        matches!(
+            (host, key, value),
+            ("codex", "--sandbox" | "-s", "workspace-write")
+                | ("claude", "--permission-mode", "acceptEdits")
+        )
+    });
+    let team_write = explicit_write || native_write;
+    let team_arg = if team_write { ",'--team-write'" } else { "" };
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(host);
     cmd.env_remove("PARLEY_RUN")
@@ -332,6 +358,9 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 args.extend(["--session", id]);
             }
             args.extend(["--id", &run_id]);
+            if team_write {
+                args.push("--team-write");
+            }
             let config = format!(
                 "mcp_servers.parley_team={{command={},args={},cwd={},env_vars=[\"PARLEY_PRIVATE\",\"PARLEY_RUN\",\"PARLEY_PROJECT\",\"PATH\",\"PI_CODING_AGENT_DIR\",\"CODEX_HOME\",\"CLAUDE_CONFIG_DIR\",\"PARLEY_LOG\"],required=true}}",
                 json!(exe),
@@ -373,7 +402,20 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
             } else {
                 json!({"PARLEY_RUN":run_id})
             };
-            let config = json!({"mcpServers":{"parley_team":{"command":exe,"env":env,"args":["team","serve","--coordinator","claude",id,"--id",run_id]}}});
+            let mut args = vec![
+                "team",
+                "serve",
+                "--coordinator",
+                "claude",
+                &id,
+                "--id",
+                &run_id,
+            ];
+            if team_write {
+                args.push("--team-write");
+            }
+            let config =
+                json!({"mcpServers":{"parley_team":{"command":exe,"env":env,"args":args}}});
             cmd.arg("--mcp-config").arg(config.to_string());
             if resume.is_none() {
                 cmd.arg("--session-id").arg(&id);
@@ -400,13 +442,14 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 extension.write_all(
                     super::hooks::PI
                         .replace("__PARLEY_ID__", &run_id)
+                        .replace("__TEAM_ARG__", team_arg)
                         .replace("__PARLEY_EXE__", &json!(exe).to_string())
                         .as_bytes(),
                 )?;
             } else {
                 writeln!(
                     extension,
-                    "export default function(pi) {{\n  pi.on('session_start', (_, ctx) => {{\n    pi.registerMcpServer('parley_team', {{command: {}, env: {{PARLEY_PRIVATE: '1'}}, args: ['team','serve','--coordinator','pi',ctx.sessionManager.getSessionId(),'--id','{run_id}'], exposure: 'direct'}});\n  }});\n}}",
+                    "export default function(pi) {{\n  pi.on('session_start', (_, ctx) => {{\n    pi.registerMcpServer('parley_team', {{command: {}, env: {{PARLEY_PRIVATE: '1'}}, args: ['team','serve','--coordinator','pi',ctx.sessionManager.getSessionId(),'--id','{run_id}'{team_arg}], exposure: 'direct'}});\n  }});\n}}",
                     json!(exe)
                 )?;
             }

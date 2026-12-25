@@ -197,9 +197,10 @@ fn interval(s: &str) -> Result<u64> {
         Some(b'd') => 86400,
         _ => bail!(HELP),
     };
-    let seconds = count.saturating_mul(unit);
-    ensure!((60..=31536000).contains(&seconds), "Interwał 1m–365d");
-    Ok(seconds * 1000)
+    count
+        .checked_mul(unit * 1000)
+        .filter(|&ms| ms > 0 && ms <= i64::MAX as u64 - project::now())
+        .context("Podaj dodatni interwał mieszczący się w zakresie dat harmonogramu")
 }
 static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 extern "C" fn shutdown(_: libc::c_int) {

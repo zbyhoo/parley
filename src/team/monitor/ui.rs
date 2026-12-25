@@ -51,7 +51,11 @@ pub(super) fn fit(s: &str, n: usize) -> String {
 }
 
 fn clock(sec: u64) -> String {
-    format!("{:02}:{:02}", sec / 60, sec % 60)
+    match sec {
+        0..3600 => format!("{:02}:{:02}", sec / 60, sec % 60),
+        3600..86400 => format!("{:02}h{:02}", sec / 3600, sec / 60 % 60),
+        _ => format!("{}d{:02}h", sec / 86400, sec / 3600 % 24),
+    }
 }
 
 fn tokens(usage: Option<Usage>) -> String {
@@ -137,6 +141,13 @@ impl Entry {
         self.activity
             .effort
             .as_deref()
+            .or_else(|| {
+                if self.field("backend") == "agy" {
+                    super::super::agent::agy_effort(self.model())
+                } else {
+                    None
+                }
+            })
             .or(self.info["effort"].as_str())
             .unwrap_or("domyślny")
     }
@@ -815,6 +826,16 @@ mod tests {
     use super::*;
     use crate::team::monitor::Activity;
     use serde_json::json;
+
+    #[test]
+    fn old_agy_snapshot_uses_the_effort_in_the_model_name() {
+        let j = Entry {
+            usage: None,
+            info: json!({"backend":"agy","model":"gemini-4-carbon-high"}),
+            activity: Activity::idle(),
+        };
+        assert_eq!(j.effort(), "high");
+    }
 
     #[test]
     fn tree_keeps_all_worker_fields_in_small_and_large_panes() {

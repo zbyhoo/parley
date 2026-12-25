@@ -100,9 +100,9 @@ pracy. Widoczność plików zależy od zdarzeń CLI. Edycje przez powłokę mog�
 pozostać niewidoczne. Parley nie blokuje plików ani nie tworzy worktree.
 
 Wiadomości mogą dotrzeć do innego dostawcy. Nie przyznają uprawnień, nie
-uruchamiają tur i nie budzą bezczynnej sesji. Skrzynka przechowuje do 100
-wiadomości po 4096 bajtów. Wpisy starsze niż doba są pomijane i usuwane
-przy kolejnej wysyłce. Inne zespoły nie dostają promptów ani odpowiedzi
+uruchamiają tur i nie budzą bezczynnej sesji. Wiadomości zostają w skrzynce
+do potwierdzenia odbioru przez `inbox` z `ack`. Podpowiedź w czacie zawiera
+tylko podgląd. Inne zespoły nie dostają promptów ani odpowiedzi
 przez `activity`. Monitor użytkownika ma szerszy widok.
 
 `parley codex --private` pomija współdzielenie aktywności, skrzynkę, hooki
@@ -158,7 +158,7 @@ parley memory forget ID_ZESPOŁU
 parley memory clear --yes             # usuń tury i indeksy tego projektu
 ```
 
-Można powiązać do trzech katalogów z włączoną pamięcią. Odczyt przez model
+Można powiązać katalogi z włączoną pamięcią. Odczyt przez model
 wymaga udostępniania w obu projektach (domyślny tryb `--share`). Wynik z innego projektu ma identyfikator
 `KLUCZ:ID`. Usunięcie pamięci nie usuwa historii samego CLI, zapisów do
 wznowienia, skrzynki ani danych, które model już otrzymał.
@@ -212,9 +212,9 @@ parley schedule stop
 
 Wstaw identyfikator modelu z `parley models`. Alternatywnie uruchom
 `parley schedule run` na pierwszym planie. Jeden proces w katalogu wykonuje
-zadania kolejno. Interwały od 1m do 365d liczone są od dodania i od końca
-poprzedniej próby. Zadanie uruchamia jeden wbudowany CLI w trybie odczytu,
-z limitem pięciu minut. Wymaga działającego komputera, może zużywać
+zadania kolejno. Dodatnie interwały w minutach, godzinach lub dniach liczone są od dodania i od końca
+poprzedniej próby. Zadanie uruchamia jeden wbudowany CLI w trybie odczytu
+bez limitu czasu wykonania. Wymaga działającego komputera, może zużywać
 płatne tokeny i przesyłać dane dostawcy. Ograniczenia narzędzi zależą od CLI.
 Baza harmonogramu zawiera treść zadania i ostatni wynik także przy wyłączonej
 pamięci. Usunięcie wpisu nie zatrzymuje już rozpoczętej tury.
@@ -264,20 +264,22 @@ W `set_team` wystarczy wskazać CLI, nazwę agenta i rolę. Gdy pomijasz model,
 Parley preferuje pierwszy Opus z katalogu Claude, pierwszą pozycję katalogu
 Codexa, wariant Neon z odpowiadającym poziomem w Antigravity i skonfigurowany
 model w Pi. W pozostałych przypadkach wybiera pierwszy wpis katalogu.
-Bez katalogu Antigravity używa aliasu Neon, dla pozostałych CLI wymaga
-identyfikatora. Domyślny effort to `high`, jeśli widnieje wśród obsługiwanych,
+Bez katalogu Antigravity używa aliasu Neon, Codex i Claude korzystają
+z ustawień CLI, a Pi wymaga lokalnego modelu. Jawny identyfikator modelu
+można podać także wtedy, gdy brakuje go w lokalnym katalogu.
+Domyślny effort to `high`, jeśli widnieje wśród obsługiwanych,
 w przeciwnym razie pierwsza dostępna wartość lub ustawienie CLI. Jawne
 parametry mają pierwszeństwo. Katalog lokalny nie gwarantuje dostępu na koncie.
 
-Pole `shared_role` włącza tryb niezależnych opinii 2–8 różnych modeli. Mają
-jednakową rolę i uprawnienia do odczytu. Każdy zachowuje własną sesję między
-rundami. Parley zapisuje historię według ustawień projektu, ale pomija automatyczne
-podpowiedzi i informacje o innych zespołach w wiadomościach do tych agentów.
-Koordynator nadal widzi historię. Pliki projektu i ustawienia CLI pozostają dostępne.
+Pole `shared_role` nadaje uczestnikom wspólną rolę, jeśli nie mają własnej.
+Każdy zachowuje swoją sesję między rundami i dziedziczy uprawnienia jak
+pozostali agenci. Parley pomija automatyczne podpowiedzi z pamięci i informacje
+o innych zespołach w wiadomościach do uczestników. Możesz wysłać zadanie
+jednej osobie lub dołączyć przez `spawn` specjalistów spoza panelu.
 
-Pierwsza runda `independent` wysyła wszystkim wspólny brief. Po sukcesie całej
-grupy `consult` przekazuje wszystkim publiczne wyniki poprzedniej rundy
-(do 32 KiB na osobę). Może to przekazać treść odpowiedzi innym dostawcom.
+Runda `independent` wysyła wszystkim uczestnikom wspólny brief.
+Gdy panel skończy pracę, `consult` udostępnia uczestnikom pełne odpowiedzi
+tych, którzy zakończyli zadanie pomyślnie. Dane mogą trafić do innych dostawców.
 Po konsultacji można zlecić szczegółowe badanie tym samym składem i ponownie
 porównać wyniki. Monitor pokazuje fazę w szczegółach agenta. Samo przygotowanie
 składu nie uruchamia żadnej rundy. Dostęp do sieci zależy od CLI. Podagenci
@@ -323,8 +325,8 @@ Wystarczy opisać w czacie, kto z kim ma współpracować. Przykład
 > Na razie wszyscy tylko czytają. Zapisz role jako szablon „api”.
 
 > Ustaw limit dwóch procesów. Zleć architektowi analizę zależności,
-> a Oli i Janowi porównanie ich propozycji. Później ustaw Janowi edycję
-> za moją zgodą i zleć mu poprawienie dokumentacji.
+> a Oli i Janowi porównanie ich propozycji. Później poproś o zgodę na zapis
+> dla zespołu. Zostaw Oli tylko odczyt, a Janowi zleć poprawienie dokumentacji.
 
 Każdy zespół ma osobny proces MCP i własny stan do wznowienia. Praca z kilku terminali w tym
 samym katalogu nie łączy zespołów. Wszystkie role pracują jednak w tym samym
@@ -337,7 +339,7 @@ katalogu roboczym. Przy równoległej edycji rozdziel pliki między agentów.
 | `spawn` | Dodaje tablicę `agents` albo ładuje `template`. Bez `task` rola czeka, z zadaniem trafia do kolejki. |
 | `send` | Wysyła `message` do agenta o danym `name`. Zajęty agent otrzyma ją po bieżącej turze. |
 | `list` | Pokazuje drzewo powiązań, stan, kolejki, ustawienia i dostępne szablony. |
-| `wait` | Zwraca ostatni wynik, otwiera pytanie o zgodę lub po 5 s zwraca stan. Ponów dla `running`, `waiting` i `queued`. |
+| `wait` | Zwraca ostatni wynik, otwiera pytanie o zgodę lub po 25 s zwraca stan. Agent pracuje dalej. Ponów dla `running`, `waiting` i `queued`. |
 | `update` | Zmienia parametry wybranej roli, limity zespołu albo zapisuje szablon. |
 | `stop` | Przerywa pracę i czyści kolejkę. `recursive` obejmuje potomków. `name: "all"` zatrzymuje cały zespół. |
 | `remove` | Zatrzymuje i usuwa rolę z pamięcią. Przy usuwaniu gałęzi podaj `recursive: true`. |
@@ -351,16 +353,46 @@ Pi używa `defaultModel`, jeśli `defaultProvider` to `lmstudio`. W przeciwnym
 razie podaj model. Lokalną próbę uruchomisz przez `./dist/parley demo [model]`.
 Treść zadania i odczytanych plików może trafić do dostawcy wybranego CLI.
 Koordynator otrzymuje także wyniki Pi. Opcja `include_diff: true` w `spawn`
-lub `send` dołącza do zadania `git diff HEAD` bez plików nieśledzonych (128 KiB UTF-8).
+lub `send` dołącza do zadania `git diff HEAD` bez plików nieśledzonych.
 
 ### Uprawnienia i pytania do użytkownika
 
-- `permissions: "read-only"` jest domyślne. Parley ogranicza narzędzia lub
-  sandbox zależnie od CLI. To nie jest pełna izolacja systemu plików.
-- `permissions: "ask"` wymaga potwierdzenia przed każdą turą z edycją.
-  Zgoda dotyczy całej tury procesu i może obejmować kilka zmian w plikach.
-- `permissions: "workspace-write"` daje prawo edycji bez dodatkowego pytania
-  Parley. Wewnętrzne ograniczenia danego CLI nadal obowiązują.
+Domyślnie agent dziedziczy dostęp rodzica (`permissions: "inherit"`).
+Bez Twojej zgody na edycję zespół zaczyna od odczytu. Jeśli przy starcie
+przyznasz zarządcy prawo edycji poniższą opcją, Parley przekaże je również
+agentom i ich potomkom w tej sesji.
+
+```sh
+parley codex --sandbox workspace-write
+parley claude --permission-mode acceptEdits
+```
+
+Dla każdego zarządcy, także Pi, możesz osobno przyznać zespołowi prawo edycji
+przez `--team-write`, np. `parley pi --team-write` lub `parley resume ID --team-write`.
+Ta flaga nie zmienia ustawień samego zarządcy. Parley nie widzi zmian
+wprowadzanych wewnątrz interaktywnego CLI ani zgód zapisanych w jego konfiguracji.
+
+W czacie możesz poprosić zarządcę o prawo zapisu dla zespołu. Wywołanie
+`update` z samym `team_permissions: "workspace-write"` wymaga Twojego
+potwierdzenia w formularzu MCP. Jeśli klient nie obsługuje formularzy, użyj
+flagi przy starcie. Zgodę najlepiej nadać przed rozdzieleniem pracy.
+`team_permissions: "read-only"` cofa zgodę na następne uruchomienia.
+Już działający proces zachowuje swój dostęp do końca tury. Aby przerwać
+go od razu, użyj `stop`.
+
+- `permissions: "read-only"` ogranicza również wszystkich potomków tej roli.
+  Dotyczy to też profili zapisanych w starszych sesjach. Aby ponownie
+  dziedziczyć dostęp, ustaw dla danej roli `permissions: "inherit"`.
+- `permissions: "ask"` wymaga potwierdzenia każdej tury z prawem edycji.
+  Zgoda obejmuje całą turę i może dotyczyć kilku zmian.
+- `permissions: "workspace-write"` w profilu nie zastępuje zgody użytkownika.
+  Bez zgody zespołowej agent bezpośrednio pod zarządcą poprosi o zgodę na turę.
+  Potomek nie może rozszerzyć uprawnień rodzica.
+
+Dziedziczenie dotyczy edycji plików projektu. Poszczególne CLI stosują
+własne mechanizmy i różne zestawy narzędzi. Zgoda na edycję nie przenosi
+dostępu do powłoki, sieci ani serwerów MCP. Nie gwarantuje też izolacji
+systemu plików. Zgoda sesyjna wygasa po zamknięciu serwera zespołu.
 
 Agent może też przerwać pracę i zwrócić pytanie tak/nie. Monitor oznaczy
 go `?`. Gdy koordynator wywoła `wait`, Parley poprosi klienta MCP o formularz
@@ -379,8 +411,7 @@ z treścią zadania i decyzją użytkownika. Nie podawaj haseł ani tokenów.
 - Domyślne `persistent: true` oznacza jedną natywną rozmowę na agenta.
   Kolejny proces CLI wznawia ją po dokładnym ID przez `codex exec resume`,
   `claude --resume`, `pi --session` lub `agy --conversation`. Kontekst i jego
-  kompresję obsługuje CLI. Limit 32 KiB odpowiedzi dla koordynatora nie ucina
-  natywnej historii. Własne adaptery tekstowe dostają zapis wcześniejszych
+  kompresję obsługuje CLI. Własne adaptery tekstowe dostają zapis wcześniejszych
   zadań i zwróconych odpowiedzi, bo nie udostępniają protokołu sesji.
 - `clear_memory: true` lub zmiana CLI rozpoczyna nową rozmowę przy kolejnym zadaniu.
   Nie usuwa to starych plików historii CLI. `persistent: false` wyłącza
@@ -394,11 +425,15 @@ z treścią zadania i decyzją użytkownika. Nie podawaj haseł ani tokenów.
   `peers` to lista dozwolonych odbiorców w tej sesji. Dla rozmowy w obu
   kierunkach ustaw obie listy. Agent bez edycji nie może wysłać wiadomości
   do agenta z edycją. Komunikacja odbywa się między turami.
-- `update` bez nazwy przyjmuje `max_parallel` (1–64, domyślnie 4)
-  i `max_depth` (1–16, domyślnie 3). Bezpośredni podwładni mają poziom 1.
-  Limit zespołu wynosi 64 role. Jedna tura trwa do 5 minut i zwraca do
-  32 KiB. Jedno zlecenie ma wspólny budżet 24 automatycznych wiadomości,
-  delegowań i pytań, co ogranicza zapętlenia.
+- Parley nie ustala czasu pracy, budżetu tur, liczby agentów ani długości
+  kolejki. Nie obcina zadań, wyników ani dołączanego diffu. Koszty tokenów
+  i zużycie zasobów mogą rosnąć do zakończenia pracy lub ręcznego `stop`.
+  Procesy wymagają działającego serwera zespołu. Do pracy po odłączeniu
+  terminala użyj `--background`. Nadal obowiązują możliwości CLI i dostawcy.
+- Opcjonalnie `update` bez nazwy przyjmuje dodatnie `max_parallel`
+  i `max_depth`. Wartość `null` usuwa wybrane ustawienie. Przy wczytywaniu
+  starszych zapisów wartości 4 procesów i 3 poziomów są traktowane jako
+  dawne ustawienia domyślne. Jeśli wybrano je ręcznie, trzeba je ustawić ponownie.
 - `update` z samym `save_template` zapisuje profile w
   `~/.config/parley/teams/<nazwa>.json`. Plik zawiera też uprawnienia
   i relacje. Zadania, odpowiedzi i historia pozostają poza szablonem.
@@ -489,7 +524,8 @@ Przekierowane wyjście działa tak samo jak `--once`.
 Każdy korzeń oznacza osobny serwer zespołu w tym katalogu. Monitor jest
 tylko do odczytu. Pokazuje nazwę, CLI, model, effort, rolę, czas i ostatnią
 czynność zgłoszoną przez CLI. Jeśli CLI nie podało modelu lub effortu,
-widać ustawienie z zadania albo „domyślny”.
+widać ustawienie z zadania albo „domyślny”. W AGY monitor odczytuje też
+poziom z nazwy modelu, np. `gemini-4-carbon-high` daje `high`.
 
 Dla nowych agentów AGY bez wskazanego modelu `spawn` stosuje tę samą
 preferencję co `set_team` (Neon, a przy innym katalogu pierwszy dostępny

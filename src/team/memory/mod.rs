@@ -59,10 +59,7 @@ fn link(path: &str, add: bool) -> Result<()> {
     };
     let mut sources = cfg["sources"].as_object().cloned().unwrap_or_default();
     if add {
-        ensure!(
-            key != super::monitor::project_key()? && sources.len() < 3,
-            "Wskaż inny projekt, maksymalnie trzy źródła"
-        );
+        ensure!(key != super::monitor::project_key()?, "Wskaż inny projekt");
         let d = session::private_dir(&format!("projects/{key}"))?;
         ensure!(policy_at(&d).is_some(), "Pamięć źródła jest wyłączona");
         let name = std::path::Path::new(path)

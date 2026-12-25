@@ -12,7 +12,6 @@ pub(super) struct Stream {
     meter: super::usage::Meter,
     offset: u64,
     partial: Vec<u8>,
-    oversized: bool,
     pub session: Option<String>,
     pub answer: String,
     pub error: String,
@@ -43,19 +42,15 @@ impl Stream {
         let mut buf = [0; 16384];
         let mut budget = if finished { usize::MAX } else { 1024 * 1024 };
         while budget > 0 {
-            let count = file.read_at(&mut buf, self.offset)?;
+            let length = budget.min(buf.len());
+            let count = file.read_at(&mut buf[..length], self.offset)?;
             if count == 0 {
                 break;
             }
             self.offset += count as u64;
             budget -= count;
             for part in buf[..count].split_inclusive(|&byte| byte == b'\n') {
-                if self.partial.len() + part.len() > 4 * 1024 * 1024 {
-                    self.oversized = true;
-                }
-                if !self.oversized {
-                    self.partial.extend_from_slice(part);
-                }
+                self.partial.extend_from_slice(part);
                 if part.ends_with(b"\n") {
                     self.consume(a);
                 }
@@ -68,13 +63,11 @@ impl Stream {
     }
 
     fn consume(&mut self, a: &mut Activity) {
-        if !self.oversized
-            && let Ok(v) = serde_json::from_slice::<Value>(&self.partial)
-        {
+        if let Ok(v) = serde_json::from_slice::<Value>(&self.partial) {
             self.event(&v, a);
         }
         self.partial.clear();
-        self.oversized = false;
+        self.partial.shrink_to(16384);
     }
 
     fn event(&mut self, v: &Value, a: &mut Activity) {
@@ -113,11 +106,7 @@ impl Stream {
             let effort = payload["effort"]
                 .as_str()
                 .or(v["effort"].as_str())
-                .or_else(|| {
-                    model?
-                        .strip_prefix("gemini-4-neon-")
-                        .filter(|level| matches!(*level, "low" | "medium" | "high" | "xhigh"))
-                });
+                .or_else(|| model.and_then(super::agent::agy_effort));
             a.report(model, effort);
         }
         match v["event"].as_str() {
@@ -379,4 +368,23 @@ mod tests {
                 .contains("szuka „TODO” src/")
         );
     }
+}
+
+#[test]
+fn public_answer_can_span_many_reads_and_exceed_four_mib() {
+    let mut f = tempfile::tempfile().unwrap();
+    let answer = "a".repeat(4 * 1024 * 1024 + 1);
+    serde_json::to_writer(
+        &mut f,
+        &serde_json::json!({
+            "type":"item.completed","item":{"type":"agent_message","text":answer}
+        }),
+    )
+    .unwrap();
+    let mut stream = Stream::default();
+    let mut activity = Activity::idle();
+    stream.read(&f, false, &mut activity).unwrap();
+    stream.read(&f, true, &mut activity).unwrap();
+    assert_eq!(stream.answer.len(), answer.len());
+    assert!(stream.answer == answer);
 }

@@ -304,3 +304,25 @@ echo '{"result":{"pane":{"pane_id":"source"}}}'"#,
     interactive(d, &["claude"], &env);
     assert!(!fs::read_to_string(d.join("bad")).unwrap().contains("run\n"));
 }
+
+#[test]
+fn only_explicit_launch_options_propagate_team_write_to_mcp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    for host in ["codex", "claude"] {
+        cli(d, host, r#"printf '%s\n' "$@""#);
+        let args = if host == "codex" {
+            ["--sandbox", "workspace-write"]
+        } else {
+            ["--permission-mode", "acceptEdits"]
+        };
+        assert!(run(d, &[host, args[0], args[1]]).contains("\"--team-write\""));
+        assert!(!run(d, &[host, "--", args[0], args[1]]).contains("\"--team-write\""));
+        assert!(run(d, &[host, "--team-write", "--private"]).contains("\"--team-write\""));
+    }
+    cli(d, "pi", r#"/bin/cat "$2""#);
+    for mode in ["--private", "--no-monitor"] {
+        assert!(run(d, &["pi", "--team-write", mode]).contains("'--team-write'"));
+        assert!(!run(d, &["pi", mode]).contains("--team-write"));
+    }
+}
