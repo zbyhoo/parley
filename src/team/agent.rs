@@ -374,6 +374,7 @@ impl Task {
         super::service::inherit_slot(&mut cmd);
         let launching = Instant::now();
         let child = cmd
+            .env("PARLEY_WORKER", "1")
             .env_remove("PARLEY_DIR")
             .env_remove("PARLEY_SELF")
             .env_remove("PARLEY_LAUNCH")

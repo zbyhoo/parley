@@ -1,4 +1,4 @@
-//! Read a single SQLite snapshot. No IPC, policy, task bodies or results.
+//! Read-only SQLite snapshots. Keep the index queries separate from selected content.
 use super::{Index, JobState, Stamp, host, private_dir, stamp, valid_id};
 use crate::team::{db::Db, journal};
 use anyhow::{Result, ensure};
@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 
 // As in parley-inbox, immutable mode is only valid for a checkpointed,
 // standalone database. Never ignore a live WAL or create missing sidecars.
-fn standalone(dir: &Path) -> Result<Option<Stamp>> {
+fn standalone(dir: &Path, name: &str) -> Result<Option<Stamp>> {
     let mut present = [false; 4];
     let mut main = None;
     for (i, suffix) in ["", "-wal", "-shm", "-journal"].iter().enumerate() {
-        let path = dir.join(format!("state.sqlite{suffix}"));
+        let path = dir.join(format!("{name}{suffix}"));
         let m = match fs::symlink_metadata(path) {
             Err(e) if i > 0 && e.kind() == std::io::ErrorKind::NotFound => continue,
             m => m?,
@@ -64,7 +64,7 @@ const QUEUE: &str = "SELECT json_object(
         CASE WHEN json_type(spec,'$[1].coordinator')='object' THEN 2 ELSE 1 END ELSE 1 END)
     FROM jobs j WHERE request IS NOT NULL";
 
-fn status(value: Option<String>) -> String {
+pub(super) fn status(value: Option<String>) -> String {
     value
         .filter(|v| {
             matches!(
@@ -91,12 +91,14 @@ fn status(value: Option<String>) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-pub(super) fn load(index: &mut Index, dir: &Path) -> Result<()> {
-    let path = dir.join("state.sqlite");
-    if !private_dir(dir)? || !path.try_exists()? {
-        return Ok(());
-    }
-    let before = standalone(dir)?;
+pub(super) fn snapshot<T>(
+    dir: &Path,
+    name: &str,
+    read: impl FnOnce(&Db) -> Result<T>,
+) -> Result<T> {
+    ensure!(private_dir(dir)?, "private directory");
+    let path = dir.join(name);
+    let before = standalone(dir, name)?;
     let db = if before.is_some() {
         Db::immutable(&path)?
     } else {
@@ -104,12 +106,26 @@ pub(super) fn load(index: &mut Index, dir: &Path) -> Result<()> {
     };
     db.run("PRAGMA trusted_schema=OFF", &[])?;
     db.run("PRAGMA query_only=ON", &[])?;
-    let mut records = vec![];
-    db.snapshot(|| {
+    let result = db.snapshot(|| {
         ensure!(
             db.rows("PRAGMA user_version", &[])? == ["1"],
             "unsupported schema"
         );
+        read(&db)
+    })?;
+    drop(db);
+    if before.is_some() {
+        ensure!(before == standalone(dir, name)?, "database changed");
+    }
+    Ok(result)
+}
+
+pub(super) fn load(index: &mut Index, dir: &Path) -> Result<()> {
+    if !private_dir(dir)? || !dir.join("state.sqlite").try_exists()? {
+        return Ok(());
+    }
+    let mut records = vec![];
+    snapshot(dir, "state.sqlite", |db| {
         for sql in [SQL, QUEUE] {
             db.scan(sql, &[], |s| {
                 if let Ok(r) = serde_json::from_str::<Record>(s) {
@@ -122,10 +138,6 @@ pub(super) fn load(index: &mut Index, dir: &Path) -> Result<()> {
         }
         Ok(())
     })?;
-    drop(db);
-    if before.is_some() {
-        ensure!(before == standalone(dir)?, "database changed");
-    }
 
     // The service runs one job at a time. A runner can outlive the daemon
     // and its MCP servers. Probe only an existing slot and release immediately.

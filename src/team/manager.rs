@@ -36,6 +36,8 @@ impl Turn {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Job {
+    #[serde(skip, default = "next_generation")]
+    pub generation: u64,
     pub profile: Task,
     #[serde(skip)]
     access: Permissions,
@@ -58,12 +60,27 @@ pub(super) struct Job {
     next: Option<Task>,
 }
 
+fn next_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl Job {
+    pub fn monitor_task(&self) -> Option<&str> {
+        self.current
+            .as_ref()
+            .or_else(|| self.inbox.front())
+            .filter(|t| t.from == "coordinator")
+            .map(|t| t.text.as_str())
+    }
+
     pub(super) fn new(profile: Task) -> Self {
         let mut info = json!(profile);
         info["status"] = json!("idle");
         info["work_ms"] = json!(0);
         Self {
+            generation: next_generation(),
             access: Permissions::ReadOnly,
             profile,
             round: None,
@@ -158,7 +175,7 @@ impl Job {
                 turn.from, turn.text
             );
             self.current = Some(turn);
-            self.activity = monitor::Activity::idle();
+            self.activity.next_turn("");
             self.ask(question);
             return;
         }
@@ -215,7 +232,7 @@ impl Job {
         } else {
             format!("Wiadomość od {}", turn.from)
         };
-        self.activity = monitor::Activity::new(&label);
+        self.activity.next_turn(&label);
         self.current = Some(turn);
         match p.launch(&prompt, reg, background, self.session_id.as_deref()) {
             Ok(worker) => {

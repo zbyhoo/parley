@@ -1,10 +1,13 @@
 //! Read-only monitor. One atomic snapshot per team process, outside the repo.
-//! Separate Rex panes need only share a working directory, not a socket or TTY.
+//! Only the global interactive drilldown also requests volatile operations.
 mod agy;
 mod global;
+mod live;
 pub(super) use global::existing_project_dir;
+pub(super) use live::Preview;
 mod pages;
 mod process;
+pub(super) mod trace;
 mod ui;
 use super::{Job, Usage};
 use anyhow::{Result, ensure};
@@ -58,6 +61,12 @@ struct Sample {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Activity {
+    #[serde(skip)]
+    pub trace: trace::Trace,
+    #[serde(skip)]
+    preview_task: String,
+    #[serde(skip)]
+    prior_deltas: VecDeque<(u64, Option<u64>)>,
     #[serde(default)]
     pub file: Option<String>,
     task: String,
@@ -83,6 +92,18 @@ pub(super) struct Activity {
     pub(super) dirty: bool,
 }
 
+fn sample_deltas(
+    samples: impl Iterator<Item = Sample>,
+) -> impl Iterator<Item = (u64, Option<u64>)> {
+    let mut prev = Sample::default();
+    samples.filter_map(move |s| {
+        let report = s.report_ms != 0 && (prev.report_ms != s.report_ms || prev.total != s.total);
+        let delta = s.total.checked_sub(prev.total);
+        prev = s;
+        report.then_some((s.bucket, delta))
+    })
+}
+
 impl Activity {
     pub fn idle() -> Self {
         let mut a = Self::new("");
@@ -98,8 +119,11 @@ impl Activity {
         let started_ms = now_ms();
         let start = started_ms / 1000;
         Self {
+            trace: Default::default(),
+            preview_task: trace::clean(task),
+            prior_deltas: Default::default(),
             file: None,
-            task: label(task, 1200),
+            task: label(&trace::strip(task), 1200),
             start,
             end: None,
             last: start,
@@ -116,6 +140,29 @@ impl Activity {
         }
     }
 
+    // Transfer only numeric deltas, once, at a real turn boundary. A tool-only
+    // sample copies report_ms and must not manufacture a token observation.
+    pub fn next_turn(&mut self, task: &str) {
+        let mut next = Self::new(task);
+        let cutoff = (next.start / SAMPLE_SECONDS).saturating_sub(11);
+        let mut prior = std::mem::take(&mut self.prior_deltas);
+        prior.retain(|(bucket, _)| *bucket >= cutoff);
+        for (bucket, delta) in sample_deltas(self.samples.iter().copied()) {
+            if bucket < cutoff {
+                continue;
+            }
+            if let Some((b, current)) = prior.back_mut()
+                && *b == bucket
+            {
+                *current = current.zip(delta).map(|(a, b)| a.saturating_add(b));
+            } else {
+                prior.push_back((bucket, delta));
+            }
+        }
+        next.prior_deltas = prior;
+        *self = next;
+    }
+
     pub fn sample(&mut self, usage_changed: bool) {
         self.sample_at(now_ms(), usage_changed);
     }
@@ -129,6 +176,7 @@ impl Activity {
         sample.bucket = bucket;
         sample.tools = self.tools;
         if usage_changed && let Some(u) = self.usage {
+            self.last = ms / 1000;
             sample.report_ms = ms.saturating_sub(self.started_ms).max(1);
             sample.total = u.total;
             sample.output = u.output;
@@ -160,7 +208,7 @@ impl Activity {
 
     pub fn note(&mut self, what: &str) {
         let t = now();
-        let text = label(what, 220);
+        let text = label(&trace::strip(what), 220);
         if self.events.back().is_none_or(|(_, last)| last != &text) {
             if self.events.len() == 24 {
                 self.events.pop_front();
@@ -214,14 +262,14 @@ fn project_name() -> Option<String> {
 
 // exec replaces the launcher, retaining its PID. An abandoned marker is
 // never evidence of life by itself, even if the OS reuses that PID.
-pub(super) fn host_marker(host: &str, id: &str) -> Result<()> {
+pub(super) fn host_marker(host: &str, id: &str, private: bool) -> Result<()> {
     let pid = std::process::id();
     let dir = directory()?;
     let file = tempfile::NamedTempFile::new_in(&dir)?;
     serde_json::to_writer(
         &file,
         &serde_json::json!({
-            "pid":pid, "id":id, "start":now(), "project":project_name(), "root":host
+            "pid":pid, "id":id, "private":private, "start":now(), "project":project_name(), "root":host
         }),
     )?;
     file.persist(dir.join(format!("{pid}.host")))?;
@@ -291,7 +339,7 @@ fn tree(jobs: &[Job], parent: Option<&str>, indent: &str, rows: &mut Vec<Value>)
         let mut info = j.info.clone();
         info["indent"] = serde_json::json!(indent);
         info["last"] = serde_json::json!(last);
-        rows.push(serde_json::json!({"info":info,"activity":j.activity,"usage":j.usage()}));
+        rows.push(serde_json::json!({"info":info,"activity":j.activity,"usage":j.usage(),"generation":j.generation,"prior_deltas":j.activity.prior_deltas,"repeated_at":j.activity.trace.repeated_at()}));
         tree(
             jobs,
             Some(&j.profile.name),
@@ -302,6 +350,7 @@ fn tree(jobs: &[Job], parent: Option<&str>, indent: &str, rows: &mut Vec<Value>)
 }
 
 pub(super) struct Publisher {
+    server: Option<live::Server>,
     path: PathBuf,
     project: Option<String>,
     root: &'static str,
@@ -313,17 +362,22 @@ pub(super) struct Publisher {
 impl Publisher {
     pub fn new(root: &'static str) -> Result<Self> {
         let path = directory()?.join(format!("{}.json", std::process::id()));
+        let start = now();
         Ok(Self {
+            server: live::Server::bind(&path, start).ok(),
             path,
             project: project_name(),
             root,
-            start: now(),
+            start,
             last_count: None,
             last_id: String::new(),
         })
     }
 
     pub fn update(&mut self, jobs: &mut [Job], usage: Option<Usage>, id: &str) -> Result<()> {
+        if let Some(server) = &self.server {
+            let _ = server.serve(jobs, id, self.start);
+        }
         if self.last_id == id
             && self.last_count == Some(jobs.len())
             && !jobs.iter().any(|j| j.activity.dirty)
@@ -336,7 +390,7 @@ impl Publisher {
         serde_json::to_writer(
             &mut file,
             &serde_json::json!({
-                "project":self.project,"id":id,"shared":std::env::var("PARLEY_RUN").as_deref()==Ok(id),"usage":usage,"pid":std::process::id(),"root":self.root,"start":self.start,"agents":agents
+                "project":self.project,"id":id,"private":std::env::var("PARLEY_PRIVATE").as_deref()==Ok("1"),"shared":std::env::var("PARLEY_RUN").as_deref()==Ok(id),"usage":usage,"pid":std::process::id(),"root":self.root,"start":self.start,"agents":agents
             }),
         )?;
         file.flush()?;
@@ -412,9 +466,13 @@ Bez opcji pokazuje aktywne sesje i kolejkę ze wszystkich projektów.
 --local    wybór lokalnego zespołu, --all pokazuje wszystkie lokalne drzewa
 ID         lokalny monitor wybranej sesji
 W globalnym widoku h przełącza historię, / filtruje.
-Enter pokazuje agentów wybranej sesji nad metadanymi (na żywo lub ostatni zapis).
-↑/↓ i PgUp/PgDn przewijają, Enter lub Esc wraca do listy, q zamyka monitor.
-Globalna lista i --once pomijają szczegóły agentów.";
+Enter otwiera sesję. ↑/↓ wybiera agenta, koordynatora lub usługę.
+Drugi Enter pokazuje prywatne szczegóły tylko w terminalu właściciela.
+Esc cofa o poziom, PgUp/PgDn i g/G przewijają, r odświeża, q zamyka.
+Tokeny Δ 60 s dotyczą dostępnych raportów. Możliwa pętla oznacza 4 identyczne
+operacje z rzędu w 60 s. Monitor nie zatrzymuje pracy.
+Dane na żywo lub ostatni zapis. — oznacza brak danych.
+Globalna lista, --once i przekierowanie pomijają szczegóły agentów.";
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
     if matches!(args, [a] if matches!(a.as_str(),"-h"|"--help")) {

@@ -1,9 +1,11 @@
 //! Cross-project index for the human monitor. Keep agent details out of
 //! the index, including its caches, filters and non-interactive output.
 mod agents;
-#[cfg(test)]
-pub(super) use agents::Agent;
+mod content;
+mod metrics;
+pub(super) use agents::{Agent, Origin};
 pub(super) use agents::{Roster, Source};
+pub(super) use content::Content;
 mod database;
 use super::{path_key, runtime};
 use crate::team::{journal, session::valid_id};
@@ -44,9 +46,11 @@ pub(super) struct Row {
     pub live: bool,
     // Source identities only. Revalidate on open, including after a refresh.
     boards: Vec<(u64, u32)>,
+    preview: Option<(u64, u32)>,
     saved: Vec<(String, Stamp)>,
     log_stamp: Option<Stamp>,
     queue: bool,
+    private: bool,
     closed: bool,
     awaiting_prompt: bool,
 }
@@ -63,6 +67,7 @@ impl Row {
             && !previous.live
             && self.key == previous.key
             && self.id == previous.id
+            && self.private == previous.private
             && self.saved == previous.saved
             && self.log_stamp == previous.log_stamp
             && (self.log_stamp.is_some() || !self.saved.is_empty())
@@ -227,7 +232,14 @@ impl Index {
             if r.queue && !matches!(r.status(), "launching" | "running" | "cancelling") {
                 continue;
             }
+            if marker && board.root == "service-codex" {
+                if r.queue && r.host == "codex" {
+                    r.preview = Some((board.start, board.pid));
+                }
+                continue;
+            }
             r.live = true;
+            r.private |= board.private;
             if !r.queue {
                 r.source = match board.root.as_str() {
                     "Harmonogram" => "harmonogram",
@@ -304,6 +316,7 @@ impl Index {
                 r.host = host(&s.coordinator);
             }
             r.time(0, ms);
+            r.private |= s.private;
             r.saved.push((s.id.clone(), signature));
             cache.insert(path, (signature, s, ms));
         }
@@ -319,6 +332,8 @@ struct Board<A = serde::de::IgnoredAny> {
     root: String,
     project: Option<String>,
     agents: Option<Vec<A>>,
+    #[serde(default)]
+    private: bool,
 }
 
 impl<A> Board<A> {
@@ -332,6 +347,8 @@ impl<A> Board<A> {
 
 #[derive(Deserialize)]
 struct Saved {
+    #[serde(default)]
+    private: bool,
     version: u8,
     cwd: PathBuf,
     id: String,
@@ -417,7 +434,7 @@ fn modified(file: &File) -> u64 {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Stamp(u64, u64, u64, i64, i64, i64, i64);
+pub(super) struct Stamp(u64, u64, u64, i64, i64, i64, i64);
 fn stamp(m: &fs::Metadata) -> Stamp {
     Stamp(
         m.dev(),

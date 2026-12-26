@@ -18,7 +18,7 @@ const HELP: &str = "parley  ·  jeden czat i zespół agentów
   parley models [--json]         Lokalne katalogi CLI i modeli
   parley models --refresh        Odśwież katalog przez agy models
   parley monitor [--history]     Aktywne sesje lub historia ze wszystkich projektów
-                                 Enter pokazuje agentów wybranej sesji
+                                 Enter → sesja → agent → szczegóły, Esc cofa o poziom
   parley monitor --project TEKST Filtr projektu lub klucza
   parley monitor [id|--local|--all]  Lokalny podgląd zespołu lub zespołów
   parley monitor --once          Migawka dowolnego widoku
@@ -280,7 +280,8 @@ pub(super) fn short_id() -> Result<String> {
 
 fn host_command(host: &str, private: bool) -> Command {
     let mut cmd = Command::new(host);
-    cmd.env_remove("PARLEY_LAUNCH")
+    cmd.env("PARLEY_WORKER", "1")
+        .env_remove("PARLEY_LAUNCH")
         .env_remove("PARLEY_RUN")
         .env_remove("PARLEY_SCREEN")
         .env_remove("PARLEY_PROJECT")
@@ -398,7 +399,7 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
     }
     let open_monitor = || {
         // Hosts can be alive before, between and after their MCP connections.
-        let _ = monitor::host_marker(host, &run_id);
+        let _ = monitor::host_marker(host, &run_id, private);
         if io::stderr().is_terminal() {
             eprintln!("[parley] {host} · {run_id}   /   parley monitor {run_id}");
         }
