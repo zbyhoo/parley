@@ -190,7 +190,7 @@ pub(super) fn key_for(path: &std::path::Path) -> Result<String> {
     Ok(format!("{:016x}", hash.finish()))
 }
 
-fn directory() -> Result<PathBuf> {
+pub(super) fn directory() -> Result<PathBuf> {
     // TMPDIR may be different in Codex and Rex. Refuse symlinks or shared dirs.
     let uid = unsafe { libc::geteuid() };
     let path = PathBuf::from(format!("/tmp/parley-team-{uid}-{}", project_key()?));

@@ -680,3 +680,392 @@ exit 1"#,
     until(|| daemon.0.try_wait().unwrap().is_some());
     assert!(!f.state().join("s").exists());
 }
+
+impl Fixture {
+    fn coordinator() -> Self {
+        let f = Self::new();
+        fs::create_dir(f.repo()).unwrap();
+        f.write_plan(json!({"write":true,"prompt":"SECRET_PROMPT"}));
+        f.script("codex", include_str!("service_codex.sh"));
+        f
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.dir().join("repo")
+    }
+
+    fn write_plan(&self, coordinator: Value) {
+        let policy = json!({"demo":{"path":self.repo(),"observe":true,"tasks":{
+            "edit":{"mcp":"submit","coordinator":coordinator},
+            "audit":{"mcp":"submit","agents":[{"name":"a","backend":"codex","task":"SECRET_PROMPT"}]}
+        }}});
+        fs::write(self.state().join("policy.json"), policy.to_string()).unwrap();
+    }
+
+    fn remote(&self, name: &str, args: Value) -> Value {
+        // Each request closes Hermes's stdio connection, including submit.
+        let out = self.mcp(name == "submit", name, args);
+        assert_eq!(out["isError"], false, "{out}");
+        serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    fn edit(&self, key: &str) -> String {
+        self.remote("submit", json!({"project":"demo","task":"edit","key":key}))["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn terminal(&self, id: &str) -> Value {
+        until(|| self.events(id, 0)["terminal"] == true);
+        self.events(id, 0)["status"].clone()
+    }
+}
+
+#[test]
+fn coordinator_private_mcp_disconnect_and_restart() {
+    let f = Fixture::coordinator();
+    fs::write(f.repo().join("hold"), "").unwrap();
+    let daemon = f.daemon();
+    let id = f.edit("one");
+    until(|| f.repo().join("consulted").exists());
+    let start = f.remote("events", json!({"id":id}));
+    assert_eq!(start["status"], "running");
+    let queued = f.edit("two");
+    drop(daemon);
+    let _again = f.daemon();
+    assert_eq!(f.edit("one"), id);
+    assert_eq!(f.remote("status", json!({"id":queued}))["status"], "queued");
+    assert_eq!(
+        fs::read_to_string(f.repo().join("calls")).unwrap(),
+        "start\n"
+    );
+    f.run(&["cancel", &queued]);
+    assert_eq!(f.terminal(&queued), "cancelled");
+    fs::write(f.repo().join("release"), "").unwrap();
+    assert_eq!(f.terminal(&id), "coordinator_finished");
+    let after = f.remote("events", json!({"id":id,"cursor":start["cursor"]}));
+    assert_eq!(after["terminal"], true);
+    assert_eq!(after["events"].as_array().unwrap().len(), 1);
+    assert_eq!(after["status"], "coordinator_finished");
+    assert_eq!(f.edit("one"), id);
+    let result = f.service(&["result", &id]).output().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+        json!([{"agent":"codex","answer":"SECRET_RESULT"}])
+    );
+    for tool in ["result", "cancel", "history"] {
+        assert_eq!(f.mcp(true, tool, json!({"id":id}))["isError"], true);
+    }
+    assert_eq!(f.run(&["history"]).as_array().unwrap().len(), 2);
+    let projects = f.state().parent().unwrap().join("projects");
+    if projects.exists() {
+        for entry in fs::read_dir(projects).unwrap() {
+            assert!(
+                fs::read_dir(entry.unwrap().path())
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+        }
+    }
+    for dir in ["logs", "teams"] {
+        assert!(!f.state().parent().unwrap().join(dir).exists(), "{dir}");
+    }
+    let audit = f.run(&["submit", "demo", "audit", "read"]);
+    assert_eq!(f.terminal(audit["id"].as_str().unwrap()), "done");
+}
+
+#[test]
+fn coordinator_rejects_overrides_and_revalidates_queued_spec() {
+    let f = Fixture::coordinator();
+    let _daemon = f.daemon();
+    let p = f.state().join("policy.json");
+    let original: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+    let args = json!({"project":"demo","task":"edit","key":"one"});
+    let denied = || assert_eq!(f.mcp(true, "submit", args.clone())["isError"], true);
+    assert_eq!(f.mcp(false, "submit", args.clone())["isError"], true);
+    for field in [
+        "prompt", "message", "args", "command", "path", "cwd", "write", "sandbox", "model", "op",
+    ] {
+        let mut bad = args.clone();
+        bad[field] = json!("injected");
+        assert_eq!(f.mcp(true, "submit", bad)["isError"], true, "{field}");
+    }
+    for bad in [
+        json!({"prompt":"x"}),
+        json!({"write":false,"prompt":"x"}),
+        json!({"write":true,"prompt":"  "}),
+        json!({"write":true,"prompt":"x","args":[]}),
+        json!({"write":true,"prompt":"x","backend":"sh"}),
+    ] {
+        f.write_plan(bad);
+        denied();
+        f.deny(&["submit", "demo", "edit", "one"]);
+    }
+    let link = f.dir().join("link");
+    symlink(f.repo(), &link).unwrap();
+    for path in [link, f.dir().to_owned(), f.repo().join("."), "repo".into()] {
+        let mut bad = original.clone();
+        bad["demo"]["path"] = json!(path);
+        fs::write(&p, bad.to_string()).unwrap();
+        denied();
+    }
+    for (field, value) in [
+        ("mcp", json!("read")),
+        ("mcp", json!("none")),
+        ("agents", json!([])),
+    ] {
+        let mut bad = original.clone();
+        bad["demo"]["tasks"]["edit"][field] = value;
+        fs::write(&p, bad.to_string()).unwrap();
+        denied();
+    }
+    fs::write(&p, original.to_string()).unwrap();
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(f.state().join("runner.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let id = f.edit("one");
+    assert_eq!(f.run(&["status", &id])["status"], "queued");
+    f.write_plan(json!({"write":true,"prompt":"changed"}));
+    denied();
+    assert_eq!(f.mcp(false, "events", json!({"id":id}))["isError"], true);
+    drop(lock);
+    assert_eq!(f.terminal(&id), "denied");
+    assert!(!f.repo().join("calls").exists());
+}
+
+#[test]
+fn coordinator_cancel_running_and_no_replay_after_runner_crash() {
+    let f = Fixture::coordinator();
+    fs::write(f.repo().join("hold"), "").unwrap();
+    let daemon = f.daemon();
+    let id = f.edit("cancel");
+    let pid_path = f.repo().join("pid");
+    until(|| pid_path.exists());
+    let pid = || {
+        fs::read_to_string(&pid_path)
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap()
+    };
+    let child = pid();
+    assert_eq!(f.run(&["cancel", &id])["status"], "cancelling");
+    assert_eq!(f.terminal(&id), "cancelled");
+    assert_eq!(unsafe { libc::kill(child, 0) }, -1);
+    f.deny(&["result", &id]);
+    fs::remove_file(pid_path.clone()).unwrap();
+    let orphan = f.edit("lost");
+    until(|| pid_path.exists());
+    let runner = fs::read_to_string(f.repo().join("runner"))
+        .unwrap()
+        .trim()
+        .parse::<i32>()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(runner, libc::SIGKILL) }, 0);
+    drop(daemon);
+    let _again = f.daemon();
+    assert_eq!(f.edit("lost"), orphan);
+    let next = f.edit("next");
+    assert_eq!(f.events(&orphan, 0)["status"], "running");
+    assert_eq!(f.events(&next, 0)["status"], "queued");
+    fs::write(f.repo().join("release"), "").unwrap();
+    assert_eq!(f.terminal(&orphan), "uncertain");
+    assert_eq!(f.terminal(&next), "coordinator_finished");
+    assert_eq!(
+        fs::read_to_string(f.repo().join("calls")).unwrap(),
+        "start\n".repeat(3)
+    );
+}
+
+#[test]
+fn coordinator_never_accepts_partial_or_failed_turn() {
+    let f = Fixture::coordinator();
+    let _daemon = f.daemon();
+    for (mode, expected) in [
+        ("empty", "failed"),
+        ("partial", "failed"),
+        ("error", "failed"),
+        ("nonzero", "failed"),
+        ("limit", "limit"),
+        ("question", "needs_decision"),
+        ("missing_team", "uncertain"),
+        ("busy", "uncertain"),
+    ] {
+        fs::write(f.repo().join("mode"), mode).unwrap();
+        let id = f.edit(mode);
+        assert_eq!(f.terminal(&id), expected, "{mode}");
+        let result = f.service(&["result", &id]).output().unwrap();
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("SECRET"));
+    }
+}
+
+#[test]
+fn coordinator_excludes_interactive_parley_in_both_directions() {
+    let f = Fixture::coordinator();
+    let _daemon = f.daemon();
+    f.script("claude", "echo active > interactive; read -r line");
+    let interactive = || {
+        let mut cmd = f.cmd();
+        cmd.current_dir(f.repo())
+            .args(["claude", "--private", "--no-monitor"]);
+        cmd
+    };
+    let other = Process(interactive().stdin(Stdio::piped()).spawn().unwrap());
+    until(|| f.repo().join("interactive").exists());
+    assert_eq!(f.terminal(&f.edit("occupied")), "denied");
+    assert!(!f.repo().join("calls").exists());
+    drop(other);
+
+    fs::write(f.repo().join("hold"), "").unwrap();
+    let id = f.edit("active");
+    until(|| f.repo().join("consulted").exists());
+    let refused = interactive().output().unwrap();
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("Katalog zajęty"));
+    // Even the real job ID cannot stand in for the worker's exclusive lock.
+    let bin = f.dir().join("other");
+    fs::create_dir(&bin).unwrap();
+    f.script("other/codex", "echo entered > forged");
+    let forged = f
+        .cmd()
+        .current_dir(f.repo())
+        .env("PATH", bin)
+        .env("PARLEY_SERVICE_JOB", &id)
+        .args([
+            "codex",
+            "--private",
+            "--no-monitor",
+            "exec",
+            "--sandbox",
+            "workspace-write",
+        ])
+        .output()
+        .unwrap();
+    fs::write(f.repo().join("release"), "").unwrap();
+    assert_eq!(f.terminal(&id), "coordinator_finished");
+    assert!(!f.repo().join("forged").exists());
+    assert!(!forged.status.success());
+    assert!(String::from_utf8_lossy(&forged.stderr).contains("Katalog zajęty"));
+}
+
+#[test]
+fn coordinator_missing_codex_is_a_failed_launch() {
+    let f = Fixture::new();
+    fs::create_dir(f.repo()).unwrap();
+    f.write_plan(json!({"write":true,"prompt":"SECRET_PROMPT"}));
+    let _daemon = f.daemon();
+    assert_eq!(f.terminal(&f.edit("missing")), "failed");
+}
+
+#[test]
+fn coordinator_waits_for_inherited_locks() {
+    let f = Fixture::coordinator();
+    fs::write(f.repo().join("mode"), "lingering").unwrap();
+    let _daemon = f.daemon();
+    let id = f.edit("late");
+    assert_eq!(f.terminal(&id), "uncertain");
+    until(|| f.repo().join("late").exists());
+    assert_eq!(f.edit("late"), id);
+}
+
+#[test]
+fn coordinator_keeps_answer_after_reconnect_or_checklist() {
+    let f = Fixture::coordinator();
+    let _daemon = f.daemon();
+    for mode in ["checklist", "reconnect"] {
+        fs::write(f.repo().join("mode"), mode).unwrap();
+        assert_eq!(f.terminal(&f.edit(mode)), "coordinator_finished", "{mode}");
+    }
+}
+
+#[test]
+fn coordinator_pins_sandbox_and_refuses_consultant_writes() {
+    let f = Fixture::coordinator();
+    fs::write(f.repo().join("mode"), "access").unwrap();
+    let _daemon = f.daemon();
+    assert_eq!(f.terminal(&f.edit("access")), "coordinator_finished");
+    let replies = fs::read_to_string(f.repo().join("team.out")).unwrap();
+    for id in [4, 5] {
+        assert!(
+            replies
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .any(|v| v["id"] == id && v["result"]["isError"] == true),
+            "id={id}"
+        );
+    }
+}
+
+#[test]
+fn coordinator_probe_cannot_hide_a_later_decision() {
+    let f = Fixture::coordinator();
+    fs::write(f.repo().join("mode"), "probe").unwrap();
+    let _daemon = f.daemon();
+    assert_eq!(f.terminal(&f.edit("probe")), "needs_decision");
+}
+
+#[test]
+fn coordinator_rejects_truncated_completion() {
+    let f = Fixture::coordinator();
+    fs::write(f.repo().join("mode"), "truncated").unwrap();
+    let _daemon = f.daemon();
+    assert_eq!(f.terminal(&f.edit("truncated")), "limit");
+}
+
+#[test]
+fn coordinator_cancels_live_consultation() {
+    let f = Fixture::coordinator();
+    fs::write(f.repo().join("live"), "").unwrap();
+    let _daemon = f.daemon();
+    let id = f.edit("cancel-live");
+    until(|| f.repo().join("reader.pid").exists());
+    assert_eq!(f.run(&["cancel", &id])["status"], "cancelling");
+    assert_eq!(f.terminal(&id), "cancelled");
+    for name in ["codex.pid", "server.pid", "reader.pid"] {
+        let pid = fs::read_to_string(f.repo().join(name))
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "{name}");
+    }
+}
+
+#[test]
+fn coordinator_retries_busy_final_write_without_replaying() {
+    let f = Fixture::coordinator();
+    fs::write(f.repo().join("hold"), "").unwrap();
+    let _daemon = f.daemon();
+    let id = f.edit("busy");
+    until(|| f.repo().join("pid").exists());
+    let mut blocker = Process(
+        Command::new("sqlite3")
+            .arg(f.state().join("state.sqlite"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let input = blocker.0.stdin.as_mut().unwrap();
+    writeln!(input, "BEGIN IMMEDIATE; SELECT 1;").unwrap();
+    let mut line = String::new();
+    BufReader::new(blocker.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line.trim(), "1");
+    fs::write(f.repo().join("release"), "").unwrap();
+    // Hold the writer past SQLite's first 1 s busy timeout.
+    std::thread::sleep(Duration::from_millis(1500));
+    writeln!(input, "ROLLBACK;").unwrap();
+    drop(blocker);
+    assert_eq!(f.terminal(&id), "coordinator_finished");
+    assert_eq!(
+        fs::read_to_string(f.repo().join("calls")).unwrap(),
+        "start\n"
+    );
+}

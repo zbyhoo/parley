@@ -7,17 +7,21 @@ use std::process::{Child, Command, Stdio};
 // worker exec so that an orphaned CLI still holds the single execution slot.
 static SLOT: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
 pub fn inherit_slot(cmd: &mut Command) {
-    use std::os::fd::AsRawFd;
     if let Some(lock) = SLOT.get() {
-        let fd = lock.as_raw_fd();
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        inherit_lock(cmd, lock);
+    }
+}
+
+pub(in crate::team) fn inherit_lock(cmd: &mut Command, lock: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    let fd = lock.as_raw_fd();
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
 }
 
@@ -140,19 +144,29 @@ pub fn worker(id: &str) -> Result<()> {
         store::transition(&db, id, "running")
     })?;
     let (state, result) = execute(id, &db).unwrap_or(("uncertain", Value::Null));
-    db.transaction(|| {
-        if cancelling(&db, id)? {
-            return store::transition(&db, id, "cancelled");
-        }
-        db.run(
-            "UPDATE jobs SET result=? WHERE id=?",
-            &[&result.to_string(), id],
-        )?;
-        store::transition(&db, id, state)
+    retry_busy(|| {
+        db.transaction(|| {
+            if state != "uncertain" && cancelling(&db, id)? {
+                return store::transition(&db, id, "cancelled");
+            }
+            db.run(
+                "UPDATE jobs SET result=? WHERE id=?",
+                &[&result.to_string(), id],
+            )?;
+            store::transition(&db, id, state)
+        })
     })
 }
 
-fn cancelling(db: &Db, id: &str) -> Result<bool> {
+// Retry only the database operation after SQLite's busy timeout, never execution.
+pub(super) fn retry_busy<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
+    match op() {
+        Err(e) if e.is::<super::super::db::Busy>() => op(),
+        result => result,
+    }
+}
+
+pub(super) fn cancelling(db: &Db, id: &str) -> Result<bool> {
     let sql = "SELECT 1 FROM jobs WHERE id=? AND status='cancelling'";
     Ok(!db.rows(sql, &[id])?.is_empty())
 }
@@ -166,13 +180,17 @@ fn execute(id: &str, db: &Db) -> Result<(&'static str, Value)> {
         std::env::current_dir()?.canonicalize()? == a.path,
         "project changed"
     );
+    let tasks = match a.work {
+        store::Work::Coordinator(prompt) => return coordinator::run(db, id, &prompt),
+        store::Work::Agents(tasks) => tasks,
+    };
     let mut team = Team::new("Parley · usługa")?;
     team.id = id.into();
     team.coordinator = "service".into();
     if cancelling(db, id)? {
         return Ok(("cancelled", Value::Null));
     }
-    team.add(a.tasks()?)?;
+    team.add(tasks)?;
     loop {
         if cancelling(db, id)? {
             return Ok(("cancelled", Value::Null));
