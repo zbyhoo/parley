@@ -16,10 +16,14 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn now() -> u64 {
+    now_ms() / 1000
+}
+
+fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs()
+        .as_millis() as u64
 }
 
 fn label(text: &str, limit: usize) -> String {
@@ -36,6 +40,19 @@ fn label(text: &str, limit: usize) -> String {
     t.trim().into()
 }
 
+const SAMPLE_SECONDS: u64 = 5;
+
+// Cumulative counters at the last update of each occupied interval.
+// Tool activity never advances the timestamp of a CLI usage report.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+struct Sample {
+    bucket: u64,
+    tools: u32,
+    report_ms: u64,
+    total: u64,
+    output: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Activity {
     #[serde(default)]
@@ -48,6 +65,12 @@ pub(super) struct Activity {
     #[serde(default)]
     pub usage: Option<Usage>,
     pub tools: u32,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    samples: VecDeque<Sample>,
+    #[serde(skip)]
+    started_ms: u64,
+    #[serde(skip)]
+    turns: VecDeque<super::journal::TurnStats>,
     pub model: Option<String>,
     pub effort: Option<String>,
     // A single JSONL read can include several model switches.
@@ -69,7 +92,8 @@ impl Activity {
     }
 
     pub fn new(task: &str) -> Self {
-        let start = now();
+        let started_ms = now_ms();
+        let start = started_ms / 1000;
         Self {
             file: None,
             task: label(task, 1200),
@@ -78,12 +102,40 @@ impl Activity {
             last: start,
             events: VecDeque::from([(start, "start procesu".into())]),
             tools: 0,
+            started_ms,
+            samples: VecDeque::new(),
+            turns: VecDeque::new(),
             usage: None,
             model: None,
             effort: None,
             reports: Vec::new(),
             dirty: true,
         }
+    }
+
+    pub fn sample(&mut self, usage_changed: bool) {
+        self.sample_at(now_ms(), usage_changed);
+    }
+
+    fn sample_at(&mut self, ms: u64, usage_changed: bool) {
+        let mut sample = self.samples.back().copied().unwrap_or_default();
+        let bucket = (ms / 1000 / SAMPLE_SECONDS).max(sample.bucket);
+        if sample.bucket == bucket {
+            self.samples.pop_back();
+        }
+        sample.bucket = bucket;
+        sample.tools = self.tools;
+        if usage_changed && let Some(u) = self.usage {
+            sample.report_ms = ms.saturating_sub(self.started_ms).max(1);
+            sample.total = u.total;
+            sample.output = u.output;
+        }
+        self.samples.push_back(sample);
+        // Keep one preceding observation to calculate the first visible delta.
+        while self.samples.len() > 1 && self.samples[1].bucket + 60 <= bucket {
+            self.samples.pop_front();
+        }
+        self.dirty = true;
     }
 
     pub fn report(&mut self, model: Option<&str>, effort: Option<&str>) {
@@ -173,6 +225,21 @@ struct Snapshot {
     root: String,
     start: u64,
     agents: Vec<Entry>,
+}
+
+fn fill_history(boards: &mut [Snapshot], log: &mut super::journal::WorkLog) {
+    for board in boards {
+        if let Some(times) = log.times(&board.id) {
+            for j in &mut board.agents {
+                if let Some(work) = times.get(j.field("name")) {
+                    if j.info["work_ms"].is_null() {
+                        j.info["work_ms"] = work.ms.into();
+                    }
+                    j.activity.turns.clone_from(&work.turns);
+                }
+            }
+        }
+    }
 }
 
 // Keep TUI selection, scrolling and --once in the same depth-first order.

@@ -183,6 +183,188 @@ w prywatnym katalogu. Wspólne pliki modelu są w `~/.local/state/parley/models/
 Potrzebna jest systemowa biblioteka SQLite z FTS5 i JSON. Na Linuksie do
 kompilacji zainstaluj również pakiet deweloperski SQLite.
 
+### Usługa użytkownika i odbiór zdarzeń
+
+Usługa jest opcjonalna. Wystarcza jedna instancja na użytkownika. Samo
+nasłuchiwanie, odczyt stanu i oczekiwanie nie uruchamiają modeli. Zadania
+z kolejki uruchamiają osobne zespoły w katalogach wskazanych przez użytkownika.
+Interaktywny czat i jego serwer MCP nadal należą do uruchamiającego je CLI.
+
+Po zbudowaniu przez `cargo build --offline` można sprawdzić działanie bez
+instalacji. W przykładach `parley` oznacza ścieżkę do tej samej binarki,
+np. `./target/debug/parley`.
+
+```bash
+parley service run                     # pierwszy terminal
+parley service status                  # drugi terminal
+parley service history                 # do 100 ostatnio zmienionych zadań
+parley service install --dry-run macos
+parley service install --dry-run linux
+parley service status --dry-run
+parley service uninstall --dry-run
+```
+
+#### Dopuszczenie projektu
+
+Pierwszy start tworzy katalog `~/.local/state/parley/service` z prawami
+`0700`. Domyślnie żaden projekt nie jest obserwowany i nie ma zadań do
+uruchomienia. Aby je dopuścić, utwórz tam prywatny plik `policy.json`
+z prawami `0600`. Wstaw pełną ścieżkę z `pwd -P`. Przykład używa
+lokalnego Pi, wymaga działającego LM Studio i dostępnego modelu.
+
+```json
+{
+  "demo": {
+    "path": "/pełna/ścieżka/projektu",
+    "observe": true,
+    "tasks": {
+      "przeglad": {
+        "mcp": "read",
+        "agents": [
+          {"name": "opis", "backend": "pi", "model": "lokalny-model", "task": "Sprawdź README."},
+          {"name": "testy", "backend": "pi", "model": "lokalny-model", "task": "Oceń pokrycie testami."}
+        ]
+      }
+    }
+  }
+}
+```
+
+Możesz włączyć samo `observe` bez `tasks`. Każde zadanie ma ustaloną
+listę agentów, treść, opcjonalny model i wbudowane CLI (`pi`, `codex`,
+`claude`, `agy`). Praca odbywa się w trybie odczytu, bez przekazywania
+zgód z innych sesji, delegacji ani dowolnych adapterów. Ograniczenia narzędzi
+egzekwuje dane CLI. Używaj zaufanych projektów i programów. Zlecenie pracy
+może zużyć płatne tokeny i przekazać treści dostawcy.
+
+```bash
+parley service submit demo przeglad zlecenie-001
+parley service status ID
+parley monitor --once ID               # z katalogu projektu, podczas pracy
+parley service result ID               # odpowiedzi tylko dla lokalnego CLI
+parley service cancel ID               # anulowanie wyłącznie zlecenia kolejki
+```
+
+Kolejka wykonuje zespoły kolejno. W ramach jednego zespołu agenci mogą
+pracować równolegle. Zachowaj klucz zlecenia przed wysłaniem. Ponowne
+wysłanie tego samego zestawu z tym samym kluczem zwraca poprzednie ID.
+Zmiana specyfikacji pod tym kluczem powoduje odmowę. Usługa sprawdza
+politykę również przed wykonaniem. Cofnięcie dostępu nie przerywa już
+działającego procesu. Po awarii uruchamiają się tylko pozycje `queued`.
+Żywy wykonawca może dokończyć pracę i zapisać wynik mimo restartu demona.
+Po utracie wykonawcy bez potwierdzonego wyniku zobaczysz `uncertain`.
+Sprawdź możliwe skutki przed świadomym zleceniem pracy z nowym kluczem.
+Zadanie wymagające decyzji nie dostaje automatycznej zgody. Klucz jest
+unikalny w obrębie pary projekt i zadanie. Używaj liter ASCII, cyfr, `_`
+i `-`, do 128 znaków, bez początkowego `-`. Anulowanie wykonywanego
+zadania jest asynchroniczne. Dopiero `cancelled` potwierdza zakończenie
+próby. Anulowanie nie cofa wcześniejszych skutków.
+
+#### Hermes i interaktywne wznowienie
+
+Po włączeniu obserwacji otwórz `parley resume ID_ZESPOŁU`. Zwykłe hooki
+muszą działać, w Codexie może być potrzebna akceptacja w `/hooks`.
+Tryb `--private` pomija obserwację. Polecenia działają też w drugim
+terminalu lub panelu Rex. Zamknięcie podglądu albo klienta nie zatrzymuje
+zespołu. Do odłączania interaktywnego terminala używaj nadal
+`parley resume ID_ZESPOŁU --background` oraz `attach` i `detach`.
+
+```bash
+parley wait --json --id ID_ZESPOŁU --cursor 0 --timeout 0
+parley wait --json --id ID_ZADANIA --cursor 17 --timeout 25
+```
+
+Każdy zarejestrowany prompt dostaje własne `id`. Pierwszy odczyt po ID
+zespołu pozwala znaleźć ten identyfikator w `events`. Dla konkretnego
+zadania zacznij od zera lub jego własnego `seq` (w przykładzie 17).
+Po przetworzeniu odpowiedzi zapisz `cursor` razem z użytym ID. Odczyt
+zwraca do 100 zdarzeń o większym `seq` i bieżący `status`. Po pełnej stronie
+pobierz kolejną z nowym kursorem. Pole `terminal` wskazuje koniec konkretnego
+zadania. Strumień zespołu pozostaje otwarty dla kolejnych promptów. Odczyt
+`wait` korzysta z SQLite tylko do odczytu i działa również bez demona.
+Po rozłączeniu wznów z ostatnim zapisanym kursorem. Wielu odbiorców może
+czytać niezależnie. Powtórki rozpoznawaj po `seq`. Pusta tablica po
+upływie czasu oczekiwania nie potwierdza wykonania pracy.
+
+| Stan | Znaczenie |
+|---|---|
+| `awaiting_prompt` | Zarejestrowano sesję, brak jeszcze promptu |
+| `superseded` | Kolejny prompt zastąpił niezakończony poprzedni |
+| `cancelling`, `cancelled` | Zlecono anulowanie lub potwierdzono koniec próby |
+| `queued`, `launching`, `running` | Kolejka, trwała rezerwacja próby lub praca w toku |
+| `coordinator_finished` | Hook zakończył zadanie odpowiadające jednemu promptowi koordynatora i zgłosił odpowiedź przy otwartym CLI. Treść odpowiedzi może wymagać weryfikacji. |
+| `awaiting_coordinator` | Brak jednoznacznego końca, np. zespół nadal pracuje albo odpowiedź była pusta |
+| `idle` | Brak świeżych sygnałów interaktywnej pracy przez 300 s, próg ustawia `service run --idle-seconds N`. Możliwa jest dalsza praca. |
+| `needs_decision` | Potrzebna decyzja człowieka. Odpowiedz w źródłowym czacie. Dla zespołu z kolejki próba kończy się bez udzielenia zgody. |
+| `done` | Wszyscy agenci zlecenia kolejki zwrócili wynik |
+| `failed`, `limit`, `interrupted`, `denied`, `uncertain` | Błąd, zgłoszony limit, przerwanie, odmowa polityki albo brak pewności co do skutków |
+
+Koniec tury podagenta, wyjście procesu i cisza nie kończą zadania
+koordynatora. Hook zapisuje metadane także podczas restartu usługi,
+niezależnie od dziennika i pamięci projektu. Dostępność sygnałów błędów,
+limitów i pytań zależy od CLI. Nie odgadujemy ich z treści odpowiedzi.
+Bez hooków lub po nieudanym zapisie może brakować zdarzenia. Koniec wymaga
+także potwierdzenia przez serwer zespołu, że nie ma aktywnych podagentów.
+Jeśli CLI nie zgłosi limitu, może pozostać tylko sygnał bezczynności.
+Gdy host nie podaje ID tury ani promptu, obsługujemy jeden otwarty prompt
+naraz. W takim trybie spóźnionego, nieoznaczonego końca z wcześniejszej
+tury nie można wiarygodnie odróżnić od bieżącego. Wznowienie nie ponawia
+niezakończonych zadań.
+
+#### Osobny adapter MCP przez stdio
+
+Uruchamiaj lokalnie jako `parley service mcp`. Narzędzia `status` z
+argumentem `id` i `events` z `id` oraz opcjonalnym `cursor` działają
+wyłącznie dla zleceń z polityką `"mcp": "read"` lub `"mcp": "submit"`.
+Pominięcie pola oznacza brak dostępu. Dopiero drugi wariant wraz z
+`parley service mcp --submit` pozwala użyć `submit` z polami `project`,
+`task`, `key`. Adapter nie czyta sesji interaktywnych, odpowiedzi ani
+historii innych projektów. Nie ma narzędzia do powłoki, zatwierdzania,
+przejmowania sesji ani zdalnego dostępu.
+
+Gniazdo Unix `s` ma prawa `0600`. Obie strony sprawdzają UID. Proces
+mogący działać jako ten sam użytkownik ma dostęp do jego plików i CLI.
+Ograniczenia MCP dotyczą adaptera. Inny program tego użytkownika może
+połączyć się z gniazdem bezpośrednio.
+Nie wystawiaj adaptera ani gniazda w sieci. Baza SQLite zawiera
+niezaszyfrowane prywatne specyfikacje i wyniki kolejki. Strumień zdarzeń
+zawiera tylko ID, stan, czas i numer. Pamięć projektu, lokalny monitor
+i historie natywnych CLI zachowują własne zasady prywatności.
+
+#### Instalacja dla użytkownika
+
+`parley service install` zapisuje plik dla bieżącego systemu z bezwzględną
+ścieżką do uruchomionej binarki. Wybierz stabilną lokalizację. Program nie
+nadpisuje istniejącego pliku. Aktywacja wymaga osobnego polecenia. Na macOS
+użyj w sesji graficznej
+
+```bash
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/org.parley.runtime.plist"
+launchctl print "gui/$(id -u)/org.parley.runtime"
+# przed deinstalacją
+launchctl bootout "gui/$(id -u)/org.parley.runtime"
+```
+
+Na Linuksie plik trafia do `~/.config/systemd/user/parley.service`.
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now parley.service
+systemctl --user status parley.service
+# przed deinstalacją
+systemctl --user disable --now parley.service
+```
+
+Sprawdź też `PATH` widoczny w podglądzie jednostki. Usługa nie ładuje
+profilu powłoki ani kluczy API ze środowiska klienta. Przy zmianie ścieżki
+binarki odinstaluj starą jednostkę przed przeniesieniem programu.
+Deinstalator odmawia usunięcia zmodyfikowanego pliku.
+
+Po wyłączeniu użyj `parley service uninstall` z tej samej binarki i na
+Linuksie ponownie `systemctl --user daemon-reload`. Dane kolejki i polityka
+pozostają na dysku. Wylogowanie lub wyłączenie komputera może przerwać
+procesy. Nie zmieniamy konfiguracji logowania użytkownika.
+
 ### Praca w tle, powiadomienia i zadania cykliczne
 
 ```bash
@@ -538,16 +720,53 @@ roli bez modelu „auto · przy starcie”. Monitor nie zmienia zapisu sesji.
 
 Zakładka historii korzysta z pamięci Parley. Wąskie panele mają układ wielowierszowy.
 
-Strzałki ↑/↓ lub j/k wybierają agenta. Enter powiększa szczegóły i wraca do drzewa.
-Klawisz q zamyka sam monitor. Do jednorazowego podglądu służy
-`./dist/parley monitor --once`. Czas przy zdarzeniu liczony jest od startu
-agenta, najnowsze zdarzenie jest u góry. Monitor używa palety terminala.
+Na szerokim ekranie drzewo zespołu jest po lewej stronie, a panel wybranego
+agenta po prawej. W wąskim terminalu panele układają się jeden pod drugim.
+Monitor używa kolorów ANSI z Twojego terminala. `NO_COLOR=1 parley monitor`
+zostawia wyłącznie wyróżnienia tekstu. W widoku `--once` pozostaje prosta
+tabela, którą można przekierować do pliku.
 
-Kolumna `TOKENY` pokazuje zużycie agenta od utworzenia roli. W szczegółach widać
-wejście, odczyt z cache (już wliczony w wejście), wyjście i sumę bieżącej lub ostatniej
-tury. Nagłówek sumuje raporty podagentów, także usuniętych. Obejmuje tylko dane
-przekazane przez CLI. Pomija koordynatora i adaptery tekstowe. Znak `—` oznacza
-brak raportu. Liczniki zostają po `parley resume`, również dla ról bez pamięci.
+| Klawisz | Widok zespołu |
+|---|---|
+| ↑/↓ lub j/k | Wybierz agenta oznaczonego znakiem ▸. |
+| m | Przełącz drzewo między aktywnością a modelami i poziomem effort. |
+| w | Przełącz wykresy między odstępami 5 s a kolejnymi turami. |
+| Enter | Rozwiń panel agenta na cały ekran lub wróć do drzewa. |
+| q | Zamknij monitor. Zespół pracuje dalej. |
+
+W obu trybach drzewa kolumny `TOKENY` i `CZAS` pozostają przy nazwie
+każdego agenta. Pokazują łączne zużycie od utworzenia roli i sumę czasu
+działania jej procesów CLI, w tym trwającą turę. Oczekiwanie w kolejce lub
+na zgodę Parley nie zwiększa licznika. `Tura` w szczegółach podaje osobno
+czas bieżącej albo ostatniej tury. Dla starszych serwerów monitor korzysta
+z dziennika sesji. Znak `~` oznacza, że dostępny był tylko czas jednej tury.
+
+Panel agenta pokazuje bieżącą czynność, zadanie i dostęp do edycji.
+Pytania wymagające zgody i błędy są na górze. Do ostatnich operacji
+można wrócić klawiszem 3.
+
+Pod danymi wybranego agenta monitor rysuje trzy wykresy. Od lewej do prawej
+widać kolejne przyrosty liczby tokenów, średnią liczbę tokenów wyjściowych
+na sekundę i liczbę wywołań narzędzi. Każdy wykres ma własną skalę. Po prawej
+są wartości dla całej bieżącej lub ostatniej tury. Na wyższych wykresach
+znak ↑ oznacza maksimum widoczne na wykresie. W szerokim drzewie kolumna
+`NARZĘDZIA` pokazuje też ostatnie 10 słupków każdego agenta.
+
+W widoku czasu jeden słupek obejmuje 5 s, a okno do 5 minut. Raport trafia
+do słupka z chwili odbioru. Tempo to średnia między raportami CLI, od startu
+procesu dla pierwszego raportu. Obejmuje również czas oczekiwania na narzędzia.
+Przerwa bez raportu pozostaje pusta, a kreska oznacza zmierzone zero.
+Klawisz `w` pokazuje osobny słupek dla każdej tury z dziennika sesji
+oraz trwającą turę. Znak × oznacza brak pomiaru. W starszych sesjach
+bez próbek czasowych monitor od razu pokazuje tury. Przy wyłączonym
+dzienniku dostępne są tylko dane ostatniej lub bieżącej tury.
+
+W panelu tokenów ciągły odcinek oznacza wejście, a przerywany wyjście.
+Długości pokazują proporcję obu liczników podanych przez CLI. Odczyty
+z cache są raportowane osobno. Panel mieści się też w rozwiniętym widoku
+na mniejszych ekranach. Nagłówek sumuje raporty podagentów, także usuniętych.
+Pomija koordynatora i adaptery tekstowe. Znak `—` oznacza brak raportu.
+Liczniki zostają po `parley resume`, również dla ról bez pamięci.
 
 Parley odświeża liczby po otrzymaniu raportu. Claude i Antigravity mogą zgłaszać
 wyniki częściowe, Pi raportuje wiadomości, a `codex exec` podaje zużycie po turze.
@@ -558,7 +777,7 @@ ma `usage` i `turn_usage`).
 
 Podczas pracy zespół atomowo aktualizuje plik w prywatnym katalogu
 `/tmp/parley-team-…` (0700). Zawiera on m.in. skrót zadania, nazwy modeli,
-ostatnie 24 zdarzenia, ścieżki, wzorce wyszukiwania i ewentualny komunikat
+ostatnie 24 zdarzenia, próbki liczników, ścieżki, wzorce wyszukiwania i ewentualny komunikat
 błędu. Po normalnym wyjściu proces usuwa plik. Otwarty monitor zachowuje
 ostatni widok do pojawienia się nowej sesji. Po awarii osierocone pliki
 usuwa kolejne uruchomienie monitora w tym katalogu.

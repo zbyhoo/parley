@@ -1154,6 +1154,7 @@ fn usage_survives_followups_removal_and_restore_without_saving_ephemeral_history
             {"name":"temp","backend":"codex","task":"private task","persistent":false}
         ]}),
     );
+    let mut times = vec![];
     for name in ["first", "temp"] {
         let r = c.call("wait", json!({"name":name}));
         assert_eq!(
@@ -1161,6 +1162,8 @@ fn usage_survives_followups_removal_and_restore_without_saving_ephemeral_history
             json!({"total":1123,"input":1000,"output":123,"cached":200})
         );
         assert_eq!(r["turn_usage"], r["usage"]);
+        assert_eq!(r["work_ms"], r["duration_ms"]);
+        times.push(r["work_ms"].as_u64().unwrap());
     }
     assert!(snapshot(d).contains("2246 tok."));
     drop(c);
@@ -1169,10 +1172,14 @@ fn usage_survives_followups_removal_and_restore_without_saving_ephemeral_history
     assert_eq!(restored["usage"]["total"], 2246);
     assert_eq!(restored["agents"][1]["status"], "idle");
     assert!(restored["agents"][1]["turn_usage"].is_null());
+    for (i, ms) in times.iter().enumerate() {
+        assert_eq!(restored["agents"][i]["work_ms"], *ms);
+    }
     c.call("send", json!({"name":"first","message":"two"}));
     let r = c.call("wait", json!({"name":"first"}));
     assert_eq!(r["turn_usage"]["total"], 1123);
     assert_eq!(r["usage"]["total"], 2246);
+    assert_eq!(r["work_ms"], times[0] + r["duration_ms"].as_u64().unwrap());
     c.call("remove", json!({"name":"first"}));
     assert!(snapshot(d).contains("3369 tok."));
     drop(c);

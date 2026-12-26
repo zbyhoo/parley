@@ -13,6 +13,7 @@ mod memory;
 pub(crate) mod monitor;
 mod pane;
 mod project;
+mod service;
 mod session;
 mod stats;
 mod stream;
@@ -133,7 +134,13 @@ impl Job {
             }
             let answer = std::mem::take(&mut w.stream.answer);
             let text = answer.trim();
-            if exit.success() && w.stream.error.is_empty() && !text.is_empty() {
+            if w.stream.limited {
+                self.info["limit"] = json!(true);
+            } else {
+                self.info.as_object_mut().unwrap().remove("limit");
+            }
+            if exit.success() && w.stream.error.is_empty() && !text.is_empty() && !w.stream.limited
+            {
                 self.finish("done", text.to_owned());
             } else {
                 let mut reason = std::mem::take(&mut w.stream.error);

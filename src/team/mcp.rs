@@ -299,11 +299,15 @@ pub(super) fn serve(mut team: Team) -> Result<()> {
     let mut grant_request: Option<(String, Value)> = None;
     let mut form_id = 0u64;
     let mut supports_form = false;
+    let mut observer = super::service::events::Observer::new(&team);
     loop {
         if TERMINATING.load(Ordering::Relaxed) {
             return Ok(());
         }
         team.poll()?;
+        if let Some(obs) = &mut observer {
+            obs.update(&team, grant_request.is_some() || !forms.is_empty());
+        }
         let mut i = 0;
         while i < waits.len() {
             let (until, id, params) = &waits[i];
@@ -448,6 +452,9 @@ pub(super) fn serve(mut team: Team) -> Result<()> {
                     }
                     Ok(value)
                 })();
+                if let Some(obs) = &mut observer {
+                    obs.update(&team, grant_request.is_some() || !forms.is_empty());
+                }
                 if deferred {
                     continue;
                 }

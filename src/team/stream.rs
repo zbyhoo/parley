@@ -15,6 +15,24 @@ pub(super) struct Stream {
     pub session: Option<String>,
     pub answer: String,
     pub error: String,
+    pub limited: bool,
+}
+
+pub(super) fn is_limit(code: &str) -> bool {
+    matches!(
+        code,
+        "limit"
+            | "rate_limit"
+            | "rate_limit_error"
+            | "usage_limit_reached"
+            | "max_tokens"
+            | "max_output_tokens"
+            | "billing_error"
+            | "length"
+            | "timeout"
+            | "error_max_turns"
+            | "error_max_budget_usd"
+    )
 }
 
 fn tool(activity: &mut Activity, name: &str, args: &Value) {
@@ -64,7 +82,11 @@ impl Stream {
 
     fn consume(&mut self, a: &mut Activity) {
         if let Ok(v) = serde_json::from_slice::<Value>(&self.partial) {
+            let (usage, tools) = (a.usage, a.tools);
             self.event(&v, a);
+            if usage != a.usage || tools != a.tools {
+                a.sample(usage != a.usage);
+            }
         }
         self.partial.clear();
         self.partial.shrink_to(16384);
@@ -146,10 +168,30 @@ impl Stream {
         }
         let msg = &v["message"];
         let kind = v["type"].as_str().unwrap_or_default();
+        // Only provider envelope fields can classify a limit. Never scan output text.
+        if matches!(kind, "turn.failed" | "error" | "result" | "message_end")
+            || v["event"] == "result"
+        {
+            // Codex can follow a typed error with a message-only turn.failed.
+            let reported = [
+                &v["error"]["code"],
+                &v["code"],
+                &v["subtype"],
+                &msg["stopReason"],
+                &v["result"]["error"]["code"],
+            ]
+            .iter()
+            .filter_map(|v| v.as_str())
+            .any(is_limit);
+            self.limited = reported || (self.limited && matches!(kind, "error" | "turn.failed"));
+        }
         match kind {
             // codex exec --json. Retain the last public answer only.
             "thread.started" => a.note("uruchamia sesję"),
-            "turn.started" | "turn_start" | "agent_start" => a.note("czeka na model"),
+            "turn.started" | "turn_start" | "agent_start" => {
+                self.limited = false;
+                a.note("czeka na model");
+            }
             "item.started" | "item.updated" | "item.completed" => {
                 let item = &v["item"];
                 let done = kind == "item.completed";
@@ -208,7 +250,10 @@ impl Stream {
                     .unwrap_or("Codex task failed")
                     .into()
             }
-            "turn.completed" => self.error.clear(),
+            "turn.completed" => {
+                self.error.clear();
+                self.limited = false;
+            }
             "model_change" => {
                 if let Some(model) = v["modelId"].as_str() {
                     a.report(Some(model), None);
@@ -239,7 +284,10 @@ impl Stream {
             } else {
                 "zakończył narzędzie"
             }),
-            "auto_retry_start" => a.note("ponawia połączenie"),
+            "auto_retry_start" => {
+                self.limited = false;
+                a.note("ponawia połączenie");
+            }
             "message_end" if msg["role"] == "assistant" => {
                 a.report(msg["model"].as_str(), None);
                 self.error = msg["errorMessage"].as_str().unwrap_or_default().into();
@@ -308,6 +356,31 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn codex_limit_survives_generic_failure_only_for_this_attempt() {
+        let mut stream = Stream::default();
+        let mut activity = Activity::new("review");
+        let failure = serde_json::json!({"type":"turn.failed","error":{"message":"failed"}});
+        stream.event(
+            &serde_json::json!({"type":"error","code":"rate_limit_error"}),
+            &mut activity,
+        );
+        stream.event(&failure, &mut activity);
+        assert!(stream.limited);
+        stream.event(&serde_json::json!({"type":"turn.started"}), &mut activity);
+        stream.event(&failure, &mut activity);
+        assert!(!stream.limited);
+        stream.event(
+            &serde_json::json!({"type":"error","code":"rate_limit_error"}),
+            &mut activity,
+        );
+        stream.event(
+            &serde_json::json!({"type":"auto_retry_start"}),
+            &mut activity,
+        );
+        assert!(!stream.limited);
+    }
+
+    #[test]
     fn reads_complete_lines_without_disturbing_writer_or_exposing_private_blocks() {
         let mut f = tempfile::tempfile().unwrap();
         let mut s = Stream::default();
@@ -326,6 +399,7 @@ mod tests {
         s.read(&f, true, &mut a).unwrap();
         assert_eq!(s.answer, "wyjście");
         let text = serde_json::to_string(&a).unwrap();
+        assert_eq!(serde_json::to_value(&a).unwrap()["samples"][0]["tools"], 1);
         assert!(text.contains("czyta lib.rs"));
         assert!(!text.contains("private") && !text.contains("wyjście"));
     }

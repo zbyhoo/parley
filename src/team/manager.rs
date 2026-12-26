@@ -62,6 +62,7 @@ impl Job {
     pub(super) fn new(profile: Task) -> Self {
         let mut info = json!(profile);
         info["status"] = json!("idle");
+        info["work_ms"] = json!(0);
         Self {
             access: Permissions::ReadOnly,
             profile,
@@ -84,6 +85,20 @@ impl Job {
 
     pub fn usage(&self) -> Option<Usage> {
         Usage::combine(self.prior_usage, self.activity.usage)
+    }
+
+    // Count only time the CLI process actually ran, never queue or approval time.
+    fn finish_clock(&mut self, started: std::time::Instant) -> u128 {
+        let elapsed = started.elapsed().as_millis();
+        self.info["duration_ms"] = json!(elapsed);
+        self.info["work_ms"] = json!(
+            self.info["work_ms"]
+                .as_u64()
+                .unwrap_or_default()
+                .saturating_add(elapsed as u64)
+        );
+        self.activity.dirty = true;
+        elapsed
     }
 
     fn set_profile(&mut self, profile: Task, journal: &mut Journal) {
@@ -132,7 +147,9 @@ impl Job {
         let mut effective = self.profile.clone();
         effective.permissions = self.access;
         let p = &effective;
+        let work_ms = self.info["work_ms"].take();
         self.info = json!(p);
+        self.info["work_ms"] = work_ms;
         self.info["queued"] = json!(self.inbox.len());
         self.result.clear();
         if p.permissions == agent::Permissions::Ask && !turn.approved {
@@ -326,12 +343,9 @@ impl Team {
                 );
             }
             if j.running.is_none() {
-                j.info["duration_ms"] = json!(started.elapsed().as_millis());
-                self.journal.ended(
-                    j,
-                    j.info["status"].as_str().unwrap_or("failed"),
-                    started.elapsed().as_millis(),
-                );
+                let elapsed = j.finish_clock(started);
+                self.journal
+                    .ended(j, j.info["status"].as_str().unwrap_or("failed"), elapsed);
             }
             changed |= usage != j.activity.usage || previous != j.session_id || j.running.is_none();
         }
@@ -841,8 +855,8 @@ impl Team {
             );
         }
         if restart && let Some(w) = &j.running {
-            self.journal
-                .ended(j, "restarted", w.started.elapsed().as_millis());
+            let elapsed = j.finish_clock(w.started);
+            self.journal.ended(j, "restarted", elapsed);
         }
         if args["clear_memory"] == true {
             self.journal.event("memory_cleared", Some(j), json!({}));
@@ -907,8 +921,8 @@ impl Team {
         for j in &mut self.jobs {
             if names.contains(&j.profile.name) {
                 if let Some(w) = &j.running {
-                    self.journal
-                        .ended(j, "stopped", w.started.elapsed().as_millis());
+                    let elapsed = j.finish_clock(w.started);
+                    self.journal.ended(j, "stopped", elapsed);
                 }
                 if j.current.is_none() {
                     j.current = j.inbox.pop_front();
@@ -1256,6 +1270,20 @@ impl Team {
                 j.info["approval"]["permissions"] = json!(j.access);
             }
         }
+        if self.jobs.iter().any(|j| j.info["work_ms"].is_null()) {
+            let mut log = super::journal::WorkLog::default();
+            let times = log.times(&self.id);
+            for j in &mut self.jobs {
+                if j.info["work_ms"].is_null() {
+                    let ms = times
+                        .and_then(|m| m.get(&j.profile.name))
+                        .map(|w| w.ms)
+                        .or(j.info["duration_ms"].as_u64())
+                        .unwrap_or_default();
+                    j.info["work_ms"] = ms.into();
+                }
+            }
+        }
         self.store = Some(store);
         self.start_log(resumed);
         for j in &self.jobs {
@@ -1296,11 +1324,16 @@ impl Team {
 
 impl Drop for Team {
     fn drop(&mut self) {
-        for j in &self.jobs {
+        let mut interrupted = false;
+        for j in &mut self.jobs {
             if let Some(w) = &j.running {
-                self.journal
-                    .ended(j, "interrupted", w.started.elapsed().as_millis());
+                interrupted = true;
+                let elapsed = j.finish_clock(w.started);
+                self.journal.ended(j, "interrupted", elapsed);
             }
+        }
+        if interrupted {
+            let _ = self.checkpoint();
         }
         if self.shared()
             && let Ok(dir) = super::project::dir()

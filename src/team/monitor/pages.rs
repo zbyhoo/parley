@@ -1,12 +1,12 @@
 //! Project-wide views. Slow views are cached independently of the live tree.
-use super::ui::{BOLD, DIM, Lines, NORMAL, SELECT, fit};
+use super::ui::{BOLD, DIM, Lines, NORMAL, SELECT, fit, tokens};
 use super::{Snapshot, now};
 use crate::team::{memory, project, stats};
 use serde_json::Value;
 
 #[derive(Default)]
 pub(super) struct Pages {
-    tab: u8,
+    pub(super) tab: u8,
     scroll: usize,
     cache: Lines,
     refresh: u64,
@@ -15,26 +15,6 @@ pub(super) struct Pages {
     detail: Option<String>,
     selected: usize,
     ids: Vec<String>,
-}
-
-fn title(tab: u8, w: usize) -> String {
-    let names = if w >= 64 {
-        ["Zespół", "Projekt", "Zdarzenia", "Zużycie", "Historia"]
-    } else {
-        ["Team", "Prj", "Log", "Tok", "Hist"]
-    };
-    names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            if i == tab as usize {
-                format!("[{} {name}]", i + 1)
-            } else {
-                format!(" {} {name} ", i + 1)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(if w >= 64 { " " } else { "" })
 }
 
 impl Pages {
@@ -172,7 +152,7 @@ impl Pages {
         Ok(lines)
     }
 
-    fn project_rows(boards: &[Snapshot]) -> Lines {
+    fn project_rows(boards: &[Snapshot], w: usize, t: u64) -> Lines {
         let mut lines = vec![];
         for board in boards {
             let private = if board.shared { "" } else { "  ·  prywatna" };
@@ -218,7 +198,17 @@ impl Pages {
                         j.effort()
                     ),
                 ));
-                lines.push((NORMAL, format!("     {}", j.activity.current())));
+                let metrics = format!("{:>6} tok.  {:>5}", tokens(j.usage), j.work_time(t));
+                lines.push((
+                    NORMAL,
+                    format!(
+                        "     {} {metrics}",
+                        fit(
+                            j.activity.current(),
+                            w.saturating_sub(6 + metrics.chars().count())
+                        )
+                    ),
+                ));
             }
             lines.push((DIM, String::new()));
         }
@@ -255,51 +245,12 @@ impl Pages {
             .collect()
     }
 
-    pub fn draw(&mut self, mut tree: Lines, w: usize, h: usize, boards: &[Snapshot]) -> Lines {
-        if h < 10 || w < 38 {
-            return tree;
-        }
-        let nav = title(self.tab, w);
-        let items = boards.iter().flat_map(|b| &b.agents);
-        let waiting = items
-            .clone()
-            .filter(|j| j.field("status") == "needs_confirmation")
-            .count();
-        let busy = items.clone().filter(|j| j.running()).count();
-        let failed = items
-            .filter(|j| matches!(j.field("status"), "failed" | "timeout"))
-            .count();
-        let alert = format!("● {busy}   ? {waiting}   ! {failed}");
-        let mut lines = vec![
-            (BOLD, format!(" {}{alert}", fit(&tree[0].1, w - 20))),
-            (NORMAL, nav),
-        ];
-        if self.tab == 0 {
-            tree.remove(0);
-            tree.remove(0);
-            let room = h.saturating_sub(2);
-            if waiting > 0
-                && let Some(j) = boards
-                    .iter()
-                    .flat_map(|b| &b.agents)
-                    .find(|j| j.field("status") == "needs_confirmation")
-            {
-                lines.push((
-                    SELECT,
-                    format!(" ?  {} · zgoda w czacie koordynatora", j.field("name")),
-                ));
-            }
-            let footer = tree.pop().unwrap();
-            let available = h - lines.len() - 1;
-            lines.extend(tree.into_iter().take(available));
-            lines.resize(room + 1, (DIM, String::new()));
-            lines.push(footer);
-            return lines;
-        }
+    pub fn draw(&mut self, w: usize, h: usize, boards: &[Snapshot]) -> Lines {
+        let mut lines = vec![];
         let t = now();
         if self.tab == 1 {
             if self.refresh <= t {
-                self.cache = Self::project_rows(boards);
+                self.cache = Self::project_rows(boards, w, t);
                 self.refresh = t + 1;
             }
         } else if self.tab == 2 {
@@ -318,9 +269,9 @@ impl Pages {
             self.refresh = t + 3;
         }
         let sub = match self.tab {
-            1 => format!(" SESJE  {}   /   ostatnia aktywność", boards.len()),
-            2 => " OSTATNIE OPERACJE  /  najnowsze na górze".into(),
-            3 => " PROJEKT  /  tury podagentów · CLI, model, effort".into(),
+            1 => format!("Sesje projektu · {}", boards.len()),
+            2 => "Ostatnie operacje".into(),
+            3 => "Zużycie według modelu".into(),
             _ => format!(
                 " / {}{}",
                 String::from_utf8_lossy(&self.query),
@@ -335,7 +286,7 @@ impl Pages {
         if self.cache.is_empty() {
             lines.push((DIM, " Brak zdarzeń.".into()))
         }
-        let room = h - 4;
+        let room = h - 2;
         let select = self.tab == 4 && self.detail.is_none() && !self.ids.is_empty();
         if select {
             self.selected = self.selected.min(self.ids.len() - 1);
@@ -391,12 +342,7 @@ pub(super) fn live(id: &str) -> String {
 mod tests {
     use super::*;
     #[test]
-    fn tabs_fit_and_unicode_search_does_not_trigger_shortcuts() {
-        for width in [38, 48, 64, 80, 132] {
-            for tab in 0..5 {
-                assert!(title(tab, width).chars().count() <= width);
-            }
-        }
+    fn unicode_search_does_not_trigger_shortcuts() {
         let mut pages = Pages::default();
         for c in "5/żółć q123".bytes() {
             assert!(pages.key(c))
