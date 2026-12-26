@@ -2,7 +2,7 @@
 use super::line::{ACCENT, ERROR, Line, OK, WARN, len, panel};
 use super::{BOLD, DIM, Entry, NORMAL, clock, fit, tokens, width};
 
-fn wrap(text: &str, w: usize, n: usize) -> Vec<String> {
+pub(super) fn wrap(text: &str, w: usize, n: usize) -> Vec<String> {
     let mut rows = vec![];
     if n == 0 {
         return rows;

@@ -772,7 +772,267 @@ fn private_host_without_mcp_disappears_on_exit() {
     };
     let s = live();
     assert!(s.contains("aktywna") && s.contains("codex"), "{s}");
+    let mut view = Monitor::open(d, &[d], &[]);
+    view.input(b"", "Sesje");
+    let empty = view.input(b"\r", "Brak danych o agentach");
+    assert!(!empty.contains("na żywo"));
+
+    // A live coordinator alone doesn't make a saved agent live.
+    let id = s
+        .split_once('#')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let teams = d.join(".local/state/parley/teams");
+    fs::create_dir_all(&teams).unwrap();
+    fs::set_permissions(&teams, fs::Permissions::from_mode(0o700)).unwrap();
+    let file = teams.join("native.json");
+    fs::write(
+        &file,
+        json!({"version":1,"id":"native","cwd":d.canonicalize().unwrap(),"parley_id":id,
+        "jobs":[{"profile":{"name":"OldAgent","backend":"pi"},"info":{"status":"running"}}]})
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+    let saved = view.input(b"", "OldAgent");
+    assert!(
+        saved.contains("ostatni zapis")
+            && saved.contains("niepotwierdzone")
+            && !saved.contains("na żywo")
+    );
+    view.quit();
     writeln!(p.stdin.take().unwrap(), "bye").unwrap();
     assert!(p.wait().unwrap().success());
     assert!(!live().contains("codex"));
+}
+
+// Capture only the rows repainted after each input. A complete screen is
+// deliberately not accumulated across selections.
+struct Monitor(Child, fs::File);
+impl Monitor {
+    fn open(home: &Path, dirs: &[&Path], args: &[&str]) -> Self {
+        use std::os::fd::FromRawFd;
+        let (mut master, mut slave) = (-1, -1);
+        let mut size = libc::winsize {
+            ws_row: 12,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        unsafe {
+            assert_eq!(
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut size
+                ),
+                0
+            );
+        }
+        let master = unsafe { fs::File::from_raw_fd(master) };
+        let slave = unsafe { fs::File::from_raw_fd(slave) };
+        let child = cmd(home)
+            .env("PARLEY_MONITOR_DIRS", std::env::join_paths(dirs).unwrap())
+            .env("NO_COLOR", "1")
+            .arg("monitor")
+            .args(args)
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave)
+            .spawn()
+            .unwrap();
+        Self(child, master)
+    }
+
+    fn quit(mut self) {
+        self.1.write_all(b"q").unwrap();
+        assert!(self.0.wait().unwrap().success());
+    }
+
+    fn input(&mut self, keys: &[u8], expected: &str) -> String {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, Instant};
+        self.1.write_all(keys).unwrap();
+        let mut fd = libc::pollfd {
+            fd: self.1.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut output = vec![];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if unsafe { libc::poll(&mut fd, 1, 100) } > 0 {
+                let mut buf = [0; 8192];
+                let n = self.1.read(&mut buf).unwrap();
+                assert_ne!(n, 0);
+                output.extend_from_slice(&buf[..n]);
+            } else if String::from_utf8_lossy(&output).contains(expected) {
+                break;
+            }
+        }
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains(expected), "missing {expected} in {text:?}");
+        assert!(!text.contains("CANARY"), "{text:?}");
+        text
+    }
+}
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn global_enter_pins_worktree_refreshes_and_returns_to_filtered_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let a = home.join("repo-a");
+    let b = home.join("repo-b");
+    for d in [&a, &b] {
+        fs::create_dir(d).unwrap();
+        cli(
+            d,
+            "pi",
+            r#"echo '{"type":"tool_execution_start","toolName":"read","args":{"path":"/CANARY/file"}}'
+exec sleep 15"#,
+        );
+    }
+    let mut one = Client::new(&a, "same", false);
+    let mut two = Client::new(&b, "same", false);
+    one.call("spawn",json!({"agents":[{"name":"Ada","backend":"pi","model":"meta/test","role":"Architekt","task":"CANARY"}]}));
+    two.call(
+        "spawn",
+        json!({"agents":[{"name":"OtherAgent","backend":"pi","model":"other"}]}),
+    );
+    let mut view = Monitor::open(home, &[&a, &b], &[]);
+    let list = view.input(b"", "repo-b");
+    assert!(list.contains("repo-a") && !list.contains("Ada") && !list.contains("OtherAgent"));
+    let first = view.input(b"/repo-a\r\r", "wróć");
+    for word in ["Ada", "meta/test", "Architekt", "na żywo", "pi"] {
+        assert!(first.contains(word), "{first:?}");
+    }
+    assert!(!first.contains("OtherAgent"));
+    assert!(first.find("Ada").unwrap() < first.find("Metadane sesji").unwrap());
+    assert!(first.contains("  w toku") && first.contains("ID       same"));
+    if !first.contains("odczyt") {
+        view.input(b"", "odczyt");
+    }
+    one.call(
+        "spawn",
+        json!({"agents":[{"name":"NewAgent","backend":"pi","model":"local"}]}),
+    );
+    let update = view.input(b"", "NewAgent");
+    assert!(!update.contains("OtherAgent"));
+    view.input(b"G", "Zmiana");
+    view.input(b"g", "Ada");
+    let back = view.input(b"\r", "Filtr");
+    assert!(back.contains("repo-a") && !back.contains("Ada") && !back.contains("NewAgent"));
+    let second = view.input(b"/repo-b\r\r", "OtherAgent");
+    assert!(!second.contains("Ada") && !second.contains("NewAgent"));
+    view.input(b"\x1b", "Filtr");
+    view.quit();
+}
+
+#[test]
+fn global_enter_history_uses_saved_profiles_and_journal_without_raw_events() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let cwd = home.join("gone");
+    let mut hash = DefaultHasher::new();
+    cwd.hash(&mut hash);
+    let root = home.join(".local/state/parley");
+    let logs = root.join(format!("logs/{:016x}", hash.finish()));
+    let teams = root.join("teams");
+    fs::create_dir_all(&logs).unwrap();
+    fs::create_dir(&teams).unwrap();
+    for dir in [&logs, logs.parent().unwrap(), &teams] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let save = |path: std::path::PathBuf, body: String| {
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    save(teams.join("CANARY.json"),json!({"id":"CANARY","version":1,"cwd":cwd,"parley_id":"archived",
+        "jobs":[{"profile":{"name":"Tester","role":"Kontrola jakości","backend":"agy","model":"gemini"},
+            "info":{"status":"running","error":"CANARY","approval":{"question":"CANARY"}},
+            "activity":{"task":"CANARY","model":"reported","events":[[1,"edytuje /CANARY"]]},
+            "result":"CANARY","memory":["CANARY"]}]}).to_string());
+    save(logs.join("journal.jsonl"),[
+        json!({"event":"agent_created","team_id":"journal","agent":"Analyst","role":"Analiza","backend":"claude","status":"idle"}),
+        json!({"event":"turn_finished","team_id":"journal","agent":"Analyst","reported_model":"opus","status":"done"}),
+        json!({"event":"agent_created","team_id":"other","agent":"CANARY"})
+    ].map(|v|v.to_string()).join("\n")+"\n{");
+    save(
+        logs.join("empty.jsonl"),
+        json!({"event":"team_closed","team_id":"empty"}).to_string(),
+    );
+    save(teams.join("native.json"),json!({"id":"native","version":1,"cwd":cwd,"parley_id":"past",
+        "jobs":[{"profile":{"name":"Ephemeral","persistent":false,"backend":"agy"},"info":{"status":"idle"}},
+                {"profile":{"name":"Worker","backend":"pi"},"info":{"status":"running"}}]}).to_string());
+    save(logs.join("past.jsonl"),[
+        json!({"event":"turn_finished","team_id":"past","agent":"Ephemeral","reported_model":"flash","status":"failed"}),
+        json!({"event":"turn_finished","team_id":"past","agent":"Worker","status":"interrupted"})
+    ].map(|v|v.to_string()).join("\n"));
+    // Two logs claim the same legacy native ID. Neither may borrow its roster.
+    save(
+        teams.join("ambiguous.json"),
+        json!({"version":1,"id":"ambiguous","cwd":cwd,
+        "jobs":[{"profile":{"name":"CANARY"}}]})
+        .to_string(),
+    );
+    for id in ["conflictA", "conflictB"] {
+        save(
+            logs.join(format!("{id}.jsonl")),
+            json!({"event":"team_started","team_id":id,
+            "coordinator_session_id":"ambiguous"})
+            .to_string(),
+        );
+    }
+    let once = String::from_utf8(
+        cmd(&home)
+            .env("PARLEY_MONITOR_DIRS", "")
+            .args(["monitor", "--history", "--once"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    for hidden in ["Analyst", "Tester", "CANARY", "reported", "Kontrola"] {
+        assert!(!once.contains(hidden), "{once}");
+    }
+    let mut view = Monitor::open(&home, &[], &["--history"]);
+    let list = view.input(b"", "Sesje");
+    assert!(!list.contains("Tester") && !list.contains("Analyst"));
+    let saved = view.input(b"/archived\r\r", "wróć");
+    assert!(
+        saved.contains("Tester")
+            && saved.contains("Kontrola jakości")
+            && saved.contains("reported")
+            && saved.contains("edycja")
+            && saved.contains("ostatni zapis")
+            && !saved.contains("na żywo")
+            && !saved.contains("Analyst"),
+        "{saved:?}"
+    );
+    let log = view.input(b"/journal\r\r", "Analyst");
+    assert!(
+        log.contains("opus") && log.contains("Analiza") && !log.contains("Tester"),
+        "{log:?}"
+    );
+    view.input(b"/empty\r\r", "Brak danych o agentach");
+    let past = view.input(b"/past\r\r", "Ephemeral");
+    for word in ["flash", "niepowodzenie", "przerwany"] {
+        assert!(past.contains(word), "{past:?}");
+    }
+    for key in ["conflictA", "conflictB"] {
+        view.input(format!("/{key}\r\r").as_bytes(), key);
+    }
+    view.quit();
 }

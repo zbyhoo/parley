@@ -1,4 +1,4 @@
-use super::super::global::{Catalog, Page, Row};
+use super::super::global::{Catalog, Page, Roster, Row, Source};
 use super::*;
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,7 @@ fn name(r: &Row) -> String {
     }
 }
 
-fn details(r: &Row) -> Vec<String> {
+fn metadata(r: &Row) -> Vec<String> {
     let mut lines = vec![
         format!("ID       {}", r.id),
         format!("Projekt  {}", name(r)),
@@ -60,6 +60,47 @@ fn details(r: &Row) -> Vec<String> {
         }
     }
     lines
+}
+
+fn details(r: &Row, roster: &Roster, width: usize) -> Vec<Line> {
+    let mut rows = vec![];
+    let mut add = |style, text: &str| {
+        if len(text) <= width {
+            rows.push(Line::new(style, text));
+            return;
+        }
+        let indent = if text.starts_with("  ") { "  " } else { "" };
+        for part in super::details::wrap(text, width - indent.len(), usize::MAX) {
+            rows.push(Line::new(style, format!("{indent}{part}")));
+        }
+    };
+    if roster.agents.is_empty() {
+        add(
+            DIM,
+            match roster.source {
+                Source::Live if !roster.partial => "Brak podagentów w tej sesji",
+                Source::Team if !roster.partial => "Brak podagentów w zapisie",
+                _ => "Brak danych o agentach",
+            },
+        );
+    } else {
+        for agent in &roster.agents {
+            add(
+                BOLD,
+                &format!(
+                    "{} · {} / {} · {}",
+                    agent.name, agent.cli, agent.model, agent.role
+                ),
+            );
+            add(NORMAL, &format!("  {} · {}", agent.state, agent.action));
+        }
+    }
+    add(NORMAL, "");
+    add(ACCENT, "Metadane sesji");
+    for line in metadata(r) {
+        add(NORMAL, &line);
+    }
+    rows
 }
 
 fn print(page: Page, history: bool) -> io::Result<()> {
@@ -108,12 +149,12 @@ struct ViewState {
     visible: Vec<usize>,
     selected: usize,
     scroll: usize,
-    offset: usize,
     max_scroll: usize,
+    offset: usize,
     project: String,
     room: usize,
     history: bool,
-    details: bool,
+    details: Option<Roster>,
     editing: bool,
     query: Vec<u8>,
     escape: Vec<u8>,
@@ -125,21 +166,27 @@ impl ViewState {
         self.page.rows.get(*self.visible.get(self.selected)?)
     }
 
-    fn sync(&mut self, page: Page) {
-        let old = self.row().map(|r| (r.key.clone(), r.id.clone()));
-        self.page = page;
+    // Reuse a historical roster only while its validated sources are
+    // unchanged and the same details panel has stayed open.
+    fn sync(&mut self, page: Page) -> bool {
+        let previous = std::mem::replace(&mut self.page, page);
+        let old = self.visible.get(self.selected).map(|&i| &previous.rows[i]);
         self.filter();
-        if let Some((key, id)) = old {
+        if let Some(old) = old {
             if let Some(i) = self.visible.iter().position(|&i| {
                 let r = &self.page.rows[i];
-                r.key == key && r.id == id
+                r.key == old.key && r.id == old.id
             }) {
                 self.selected = i;
-            } else {
-                self.details = false;
-                self.scroll = 0;
+                let row = &self.page.rows[self.visible[i]];
+                return self.details.as_ref().is_some_and(|roster| {
+                    self.refresh || roster.partial || !row.same_archive(old)
+                });
             }
+            self.details = None;
+            self.scroll = 0;
         }
+        false
     }
 
     fn filter(&mut self) {
@@ -166,7 +213,7 @@ impl ViewState {
 
     fn cancel(&mut self) {
         self.escape.clear();
-        self.details = false;
+        self.details = None;
         if self.editing {
             self.editing = false;
             self.query.clear();
@@ -232,7 +279,7 @@ impl ViewState {
                 self.filter();
                 continue;
             }
-            let cursor = if self.details {
+            let cursor = if self.details.is_some() {
                 &mut self.scroll
             } else {
                 &mut self.selected
@@ -247,7 +294,7 @@ impl ViewState {
                 b'G' => *cursor = usize::MAX,
                 b'h' | 9 => {
                     self.history = !self.history;
-                    self.details = false;
+                    self.details = None;
                     self.selected = 0;
                     self.refresh = true;
                     self.visible.clear();
@@ -259,12 +306,14 @@ impl ViewState {
                         self.refresh = true;
                     }
                     self.editing = key == b'/';
-                    self.details = false;
+                    self.details = None;
                     self.filter();
                     self.selected = 0;
                 }
                 10 | 13 if self.row().is_some() => {
-                    self.details = !self.details;
+                    self.details = self.details.is_none().then(Roster::default);
+                    self.refresh |= self.details.is_some();
+                    self.max_scroll = usize::MAX;
                     self.scroll = 0;
                 }
                 _ => {}
@@ -288,23 +337,27 @@ impl ViewState {
                 " Aktywne i kolejka"
             },
         );
-        if self.page.incomplete {
+        if self.page.incomplete || self.details.as_ref().is_some_and(|r| r.partial) {
             top.put(WARN, " · niepełne");
         }
         let mut rows = vec![top];
         let query = String::from_utf8_lossy(&self.query);
-        rows.push(if self.editing {
-            Line::new(ACCENT, format!(" /{query}▏"))
-        } else if !self.project.is_empty() {
-            Line::new(
-                BOLD,
-                format!(" Projekt · {}  /{query}  c wyczyść", self.project),
-            )
-        } else if !query.is_empty() {
-            Line::new(BOLD, format!(" Filtr · {query}   c wyczyść"))
-        } else {
-            Line::new(DIM, " / filtr projektu, ID lub stanu")
-        });
+        rows.push(
+            if let Some(r) = self.row().filter(|_| self.details.is_some()) {
+                Line::new(BOLD, format!(" #{} · {}", r.id, name(r)))
+            } else if self.editing {
+                Line::new(ACCENT, format!(" /{query}▏"))
+            } else if !self.project.is_empty() {
+                Line::new(
+                    BOLD,
+                    format!(" Projekt · {}  /{query}  c wyczyść", self.project),
+                )
+            } else if !query.is_empty() {
+                Line::new(BOLD, format!(" Filtr · {query}   c wyczyść"))
+            } else {
+                Line::new(DIM, " / filtr projektu, ID lub stanu")
+            },
+        );
         let mut body = vec![];
         let pos = if self.visible.is_empty() {
             0
@@ -312,37 +365,26 @@ impl ViewState {
             self.selected + 1
         };
         let mut tag = format!("{pos}/{}", self.visible.len());
-        let title = if self.details { "Szczegóły" } else { "Sesje" };
+        let mut title = "Sesje";
         self.room = h - 5;
-        if self.details
-            && let Some(r) = self.row()
-        {
-            let lines = details(r);
-            let mut wrapped = vec![];
-            for s in lines {
-                let mut line = String::new();
-                let mut used = 0;
-                for ch in s.chars() {
-                    if used + width(ch) > w - 4 {
-                        wrapped.push(std::mem::take(&mut line));
-                        used = 0;
-                    }
-                    used += width(ch);
-                    line.push(ch);
-                }
-                wrapped.push(line);
-            }
-            self.max_scroll = wrapped.len().saturating_sub(self.room);
+        if let (Some(roster), Some(r)) = (&self.details, self.row()) {
+            title = match roster.source {
+                Source::Missing => "Agenci",
+                Source::Live => "Agenci · na żywo",
+                Source::Team | Source::Journal if w < 54 => "Agenci · zapis",
+                Source::Team => "Agenci · ostatni zapis zespołu",
+                Source::Journal => "Agenci · ostatni zapis z dziennika",
+            };
+            let lines = details(r, roster, w - 4);
+            self.max_scroll = lines.len().saturating_sub(self.room);
             self.scroll = self.scroll.min(self.max_scroll);
             tag = format!(
                 "{}–{}/{}",
                 self.scroll + 1,
-                (self.scroll + self.room).min(wrapped.len()),
-                wrapped.len()
+                (self.scroll + self.room).min(lines.len()),
+                lines.len()
             );
-            for s in wrapped.into_iter().skip(self.scroll).take(self.room) {
-                body.push(Line::new(NORMAL, s));
-            }
+            body.extend(lines.into_iter().skip(self.scroll).take(self.room));
         } else {
             let narrow = w < 84;
             if narrow {
@@ -401,12 +443,12 @@ impl ViewState {
             DIM,
             if self.editing {
                 " ↵ zatwierdź  Esc wyczyść"
-            } else if self.details {
-                " ↑↓ przewiń  ↵ wróć  q wyjście"
+            } else if self.details.is_some() {
+                " ↑↓ przewiń  ↵/Esc wróć  q wyjście"
             } else if self.history {
-                " h aktywne  ↵ szczegóły  q wyjście  ↑↓ wybór  PgUp/PgDn strona"
+                " h aktywne  ↵ agenci  q wyjście  ↑↓ wybór  PgUp/PgDn strona"
             } else {
-                " h historia  ↵ szczegóły  q wyjście  ↑↓ wybór  PgUp/PgDn strona"
+                " h historia  ↵ agenci  q wyjście  ↑↓ wybór  PgUp/PgDn strona"
             },
         ));
         rows
@@ -438,7 +480,9 @@ pub(in crate::team::monitor) fn run(once: bool, history: bool, project: String) 
     let mut last = Instant::now();
     while !STOP.load(Ordering::Relaxed) {
         if view.refresh || last.elapsed() >= Duration::from_secs(2) {
-            view.sync(catalog.read(view.history, &view.project));
+            if view.sync(catalog.read(view.history, &view.project)) {
+                view.details = view.row().map(|r| catalog.roster(r, view.history));
+            }
             view.refresh = false;
             last = Instant::now();
         }
@@ -508,12 +552,76 @@ mod tests {
         v.keys("/żółćq\x7f\r".as_bytes());
         assert_eq!(v.row().unwrap().id, "abc153");
         v.keys(b"\r");
-        assert!(v.details);
+        assert!(v.details.is_some());
         v.sync(Page {
             rows: vec![],
             incomplete: true,
         });
-        assert!(!v.details);
+        assert!(v.details.is_none());
         assert_eq!(v.draw(38, 10).len(), 10);
+    }
+    #[test]
+    fn details_fit_small_terminals_and_keep_scroll_until_selection_changes() {
+        let page = |key: &str| {
+            let mut r = Row::default();
+            r.key = key.into();
+            r.id = "same".into();
+            Page {
+                rows: vec![r],
+                incomplete: false,
+            }
+        };
+        let mut v = ViewState::default();
+        v.sync(page("one"));
+        v.keys(b"\r");
+        for (source, msg) in [
+            (Source::Missing, "Brak danych o agentach"),
+            (Source::Live, "Brak podagentów w tej sesji"),
+            (Source::Team, "Brak podagentów w zapisie"),
+        ] {
+            v.details.as_mut().unwrap().source = source;
+            assert!(v.draw(38, 10)[3].plain().contains(msg));
+        }
+        let roster = v.details.as_mut().unwrap();
+        roster.source = Source::Live;
+        for i in 1..=16 {
+            roster.agents.push(crate::team::monitor::global::Agent {
+                name: format!("Agent{i}"),
+                cli: "pi".into(),
+                model: "meta/test".into(),
+                role: "Jakość".into(),
+                state: "w toku",
+                action: "odczyt pliku",
+            });
+        }
+        for width in [38, 57, 80, 132] {
+            v.keys(b"g");
+            let lines = v.draw(width, 10);
+            assert_eq!(lines.len(), 10);
+            assert!(lines.iter().all(|l| l.cells <= width));
+            let top = lines.iter().map(Line::plain).collect::<String>();
+            for word in [
+                "Agent1",
+                "na żywo",
+                "pi",
+                "meta/test",
+                "Jakość",
+                "w toku",
+                "odczyt pliku",
+            ] {
+                assert!(top.contains(word), "{top}");
+            }
+            v.keys(b"\x1b[6~");
+            let next = v.draw(width, 10)[3].plain();
+            assert!(v.scroll > 0);
+            v.sync(page("one"));
+            assert_eq!(v.draw(width, 10)[3].plain(), next);
+            v.keys(b"Gk");
+            assert_eq!(v.scroll, v.max_scroll - 1);
+        }
+        v.sync(page("two"));
+        assert!(v.details.is_none());
+        v.keys(b"/Agent1\r\r");
+        assert!(v.visible.is_empty() && v.details.is_none());
     }
 }

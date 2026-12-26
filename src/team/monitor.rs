@@ -411,7 +411,10 @@ Bez opcji pokazuje aktywne sesje i kolejkę ze wszystkich projektów.
 --once     wypisz raz bez interfejsu (także przy przekierowaniu)
 --local    wybór lokalnego zespołu, --all pokazuje wszystkie lokalne drzewa
 ID         lokalny monitor wybranej sesji
-W globalnym widoku h przełącza historię, / filtruje, Enter otwiera szczegóły.";
+W globalnym widoku h przełącza historię, / filtruje.
+Enter pokazuje agentów wybranej sesji nad metadanymi (na żywo lub ostatni zapis).
+↑/↓ i PgUp/PgDn przewijają, Enter lub Esc wraca do listy, q zamyka monitor.
+Globalna lista i --once pomijają szczegóły agentów.";
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
     if matches!(args, [a] if matches!(a.as_str(),"-h"|"--help")) {
