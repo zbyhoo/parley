@@ -4,6 +4,7 @@ mod charts;
 mod dashboard;
 mod details;
 mod line;
+pub(super) mod overview;
 use super::{Entry, Scope, Snapshot, Usage, label, now, read};
 use anyhow::Result;
 use line::{ACCENT, ERROR, Line, OK, WARN, len, panel};
@@ -551,6 +552,54 @@ fn chooser(boards: &[Snapshot], selected: usize, w: usize, h: usize) -> Vec<Line
     rows
 }
 
+fn dimensions() -> (usize, usize) {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::ioctl(1, libc::TIOCGWINSZ, &mut ws);
+    }
+    let (w, h) = (ws.ws_col as usize, ws.ws_row as usize);
+    (w, h)
+}
+
+#[derive(Default)]
+struct Screen {
+    prev: Vec<Line>,
+    size: (usize, usize),
+}
+
+impl Screen {
+    fn paint(&mut self, mut rows: Vec<Line>, (w, h): (usize, usize), color: bool) -> Result<()> {
+        let mut out = io::stdout().lock();
+        if (w, h) != self.size {
+            self.prev.clear();
+            self.size = (w, h);
+            write!(out, "\x1b[2J")?;
+        }
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.resize(w);
+            if self.prev.get(i) != Some(row) {
+                write!(out, "\x1b[{};1H{}", i + 1, row.render(color))?;
+            }
+        }
+        self.prev = rows;
+        out.flush()?;
+        drop(out);
+        Ok(())
+    }
+}
+
+fn input(buf: &mut [u8]) -> io::Result<Option<usize>> {
+    let mut fd = libc::pollfd {
+        fd: 0,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    if unsafe { libc::poll(&mut fd, 1, 150) } > 0 {
+        return io::stdin().read(buf).map(Some);
+    }
+    Ok(None)
+}
+
 pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()> {
     // wcwidth uses LC_CTYPE for non-ASCII characters, including box drawing.
     unsafe {
@@ -613,8 +662,7 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
     if let Scope::Id(id) = &scope {
         view.message = Some(format!("Czekam na sesję {id}"));
     }
-    let mut prev = Vec::new();
-    let mut size = (0, 0);
+    let mut screen = Screen::default();
     let mut pick = 0;
     let mut pages = super::pages::Pages::default();
     while !STOP.load(Ordering::Relaxed) {
@@ -635,40 +683,16 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
         super::fill_history(&mut boards, &mut history);
         let choosing = matches!(scope, Scope::Pick) && boards.len() > 1;
         pick = pick.min(boards.len().saturating_sub(1));
-        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-        unsafe {
-            libc::ioctl(1, libc::TIOCGWINSZ, &mut ws);
-        }
-        let (w, h) = (ws.ws_col as usize, ws.ws_row as usize);
-        let mut out = io::stdout().lock();
-        if (w, h) != size {
-            prev.clear();
-            size = (w, h);
-            write!(out, "\x1b[2J")?;
-        }
-        let mut rows = if choosing {
+        let (w, h) = dimensions();
+        let rows = if choosing {
             chooser(&boards, pick, w, h)
         } else {
             view.sync(std::mem::take(&mut boards));
             view.draw(w, h, now(), &mut pages)
         };
-        for (i, row) in rows.iter_mut().enumerate() {
-            row.resize(w);
-            if prev.get(i) != Some(row) {
-                write!(out, "\x1b[{};1H{}", i + 1, row.render(color))?;
-            }
-        }
-        prev = rows;
-        out.flush()?;
-        drop(out);
-        let mut fd = libc::pollfd {
-            fd: 0,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        if unsafe { libc::poll(&mut fd, 1, 150) } > 0 {
-            let mut buf = [0; 64];
-            let n = io::stdin().read(&mut buf)?;
+        screen.paint(rows, (w, h), color)?;
+        let mut buf = [0; 64];
+        if let Some(n) = input(&mut buf)? {
             if n == 0 {
                 break;
             }

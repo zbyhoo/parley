@@ -274,7 +274,8 @@ fn claude_uses_the_requested_settings_and_demo_runs_without_codex() {
 
 fn snapshot(dir: &Path) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_parley"))
-        .args(["monitor", "--once"])
+        .args(["monitor", "--local", "--once"])
+        .env("HOME", dir)
         .current_dir(dir)
         .output()
         .unwrap();
@@ -1213,6 +1214,7 @@ fn same_directory_and_role_have_distinct_monitors_that_survive_resume() {
     let one = |id: &str| {
         let out = Command::new(env!("CARGO_BIN_EXE_parley"))
             .current_dir(d)
+            .env("HOME", d)
             .args(["monitor", id, "--once"])
             .output()
             .unwrap();

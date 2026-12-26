@@ -56,6 +56,22 @@ impl Fixture {
             .env("EXE", env!("CARGO_BIN_EXE_parley"));
         c
     }
+    fn monitor(&self, args: &[&str]) -> String {
+        let out = self
+            .cmd()
+            .env(
+                "PARLEY_MONITOR_DIRS",
+                std::env::join_paths([self.dir(), &self.repo()]).unwrap(),
+            )
+            .args(["monitor", "--once"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(!text.contains("SECRET") && !text.contains(self.dir().to_str().unwrap()));
+        text
+    }
     fn service(&self, args: &[&str]) -> Command {
         let mut c = self.cmd();
         c.arg("service").args(args);
@@ -169,6 +185,11 @@ done"#,
     hook("UserPromptSubmit", "one", json!({}));
     hook("UserPromptSubmit", "one", json!({}));
     let start = f.events("short", 0);
+    let active = f.monitor(&[]);
+    assert!(
+        active.contains("short") && active.contains("running"),
+        "{active}"
+    );
     let id = start["events"][0]["id"].as_str().unwrap();
     let cursor = start["cursor"].as_u64().unwrap();
     assert_eq!(start["events"].as_array().unwrap().len(), 1);
@@ -308,6 +329,10 @@ done"#,
         f.run(&["status", "short"])["status"],
         "coordinator_finished"
     );
+    let live = f.monitor(&[]);
+    assert_eq!(live.matches("short").count(), 1, "{live}");
+    assert!(live.contains("coordinator_finished"), "{live}");
+    assert!(f.monitor(&["--history"]).contains(id));
     assert!(server.0.try_wait().unwrap().is_none());
     drop(server.0.stdin.take());
     until(|| server.0.try_wait().unwrap().is_some());
@@ -351,6 +376,9 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"SECRET_RES
         let text = String::from_utf8_lossy(&out.stdout);
         out.status.success() && text.contains(id) && text.contains("usługa")
     });
+    let global = f.monitor(&[]);
+    assert_eq!(global.matches(id).count(), 1, "{global}");
+    assert!(global.contains("usługa · agenci"), "{global}");
     drop(client);
     let cancel = f.run(&["submit", "demo", "audit", "third"]);
     let cancel_id = cancel["id"].as_str().unwrap();
@@ -627,7 +655,7 @@ exit 1"#,
         "attempt\n"
     );
     f.deny(&["worker", id]);
-    // Let the monitor remove the snapshot of this crashed test process.
+    // The local monitor must ignore the snapshot of the crashed process.
     assert!(
         f.cmd()
             .args(["monitor", "--once", id])
@@ -733,7 +761,15 @@ fn coordinator_private_mcp_disconnect_and_restart() {
     assert_eq!(start["status"], "running");
     let queued = f.edit("two");
     drop(daemon);
+    let live = f.monitor(&[]);
+    assert_eq!(live.matches(&id).count(), 1, "{live}");
+    assert!(
+        live.contains("running") && live.contains("koordynator"),
+        "{live}"
+    );
+    assert!(live.contains(&queued) && live.contains("queued"), "{live}");
     let _again = f.daemon();
+    assert!(f.monitor(&[]).contains(&id));
     assert_eq!(f.edit("one"), id);
     assert_eq!(f.remote("status", json!({"id":queued}))["status"], "queued");
     assert_eq!(
@@ -744,6 +780,8 @@ fn coordinator_private_mcp_disconnect_and_restart() {
     assert_eq!(f.terminal(&queued), "cancelled");
     fs::write(f.repo().join("release"), "").unwrap();
     assert_eq!(f.terminal(&id), "coordinator_finished");
+    assert!(!f.monitor(&[]).contains(&id));
+    assert!(f.monitor(&["--history"]).contains("coordinator_finished"));
     let after = f.remote("events", json!({"id":id,"cursor":start["cursor"]}));
     assert_eq!(after["terminal"], true);
     assert_eq!(after["events"].as_array().unwrap().len(), 1);
@@ -1068,4 +1106,79 @@ fn coordinator_retries_busy_final_write_without_replaying() {
         fs::read_to_string(f.repo().join("calls")).unwrap(),
         "start\n"
     );
+}
+
+#[test]
+fn monitor_offline_all_jobs_and_old_journals_are_read_only() {
+    let f = Fixture::coordinator();
+    drop(f.daemon());
+    let path = f.state().join("state.sqlite");
+    let sql = format!(
+        r#"
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<135)
+        INSERT INTO jobs(id,team,status,updated,request,spec,result,project)
+        SELECT printf('job%03d',i),printf('job%03d',i),'done',1700000000000+i,
+        'SECRET_KEY',json_array('{}',json_object('agents','SECRET')),'SECRET_RESULT','demo' FROM n;
+        UPDATE jobs SET status='running' WHERE id='job005';
+        INSERT INTO launches(token,team,host,native,cwd,workers)
+        VALUES('SECRET_TOKEN','oldchat','claude','SECRET_NATIVE','{}','idle');
+        INSERT INTO jobs(id,team,status,updated,launch)
+        VALUES('orphan','oldchat','running',1,'SECRET_TOKEN');
+        INSERT INTO launches(token,team,host,native,cwd,workers)
+        SELECT 'SECRET_NEXT',team,host,native,cwd,'unknown' FROM launches;
+    "#,
+        f.repo().display(),
+        f.dir().display()
+    );
+    assert!(
+        Command::new("sqlite3")
+            .arg(&path)
+            .arg(sql)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let logs = f.state().parent().unwrap().join("logs");
+    let project = logs.join("1234567890abcdef");
+    fs::create_dir_all(&project).unwrap();
+    for dir in [&logs, &project] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let log = project.join("older.jsonl");
+    fs::write(
+        &log,
+        "{\"event\":\"team_closed\",\"ts_ms\":1000,\"role\":\"SECRET\"}\n{",
+    )
+    .unwrap();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+    symlink(&log, project.join("linked.jsonl")).unwrap();
+    let before = fs::metadata(&path).unwrap().modified().unwrap();
+    let entries = || fs::read_dir(f.state()).unwrap().count();
+    let count = entries();
+    let live = f.monitor(&[]);
+    for id in ["oldchat", "older", "job005"] {
+        assert!(!live.contains(id), "{live}");
+    }
+    let all = f.monitor(&["--history"]);
+    assert_eq!(all.matches("job").count(), 135, "{all}");
+    for id in ["job001", "job135", "older", "oldchat", "orphan"] {
+        assert!(all.contains(id), "{all}");
+    }
+    assert!(!all.contains("linked"));
+    assert!(
+        all.lines()
+            .any(|s| s.contains("oldchat") && s.contains("awaiting_prompt")),
+        "{all}"
+    );
+    let filtered = f.monitor(&["--project", "demo", "--history"]);
+    assert!(filtered.contains("job001") && !filtered.contains("older"));
+    assert!(
+        f.monitor(&["--project", "repo", "--history"])
+            .contains("job001")
+    );
+    assert_eq!(entries(), count);
+    assert_eq!(before, fs::metadata(&path).unwrap().modified().unwrap());
+    assert!(log.exists());
+    fs::write(path, "broken SECRET").unwrap();
+    assert!(f.monitor(&["--history"]).contains("older"));
 }

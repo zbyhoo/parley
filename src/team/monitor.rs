@@ -1,7 +1,10 @@
 //! Read-only monitor. One atomic snapshot per team process, outside the repo.
 //! Separate Rex panes need only share a working directory, not a socket or TTY.
 mod agy;
+mod global;
+pub(super) use global::existing_project_dir;
 mod pages;
+mod process;
 mod ui;
 use super::{Job, Usage};
 use anyhow::{Result, ensure};
@@ -185,15 +188,50 @@ pub(super) fn project_key() -> Result<String> {
     key_for(&std::env::current_dir()?)
 }
 pub(super) fn key_for(path: &std::path::Path) -> Result<String> {
+    Ok(path_key(&path.canonicalize()?))
+}
+
+fn path_key(path: &std::path::Path) -> String {
     let mut hash = DefaultHasher::new();
-    path.canonicalize()?.hash(&mut hash);
-    Ok(format!("{:016x}", hash.finish()))
+    path.hash(&mut hash);
+    format!("{:016x}", hash.finish())
+}
+
+fn runtime(key: &str) -> PathBuf {
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/tmp/parley-team-{uid}-{key}"))
+}
+
+fn project_name() -> Option<String> {
+    Some(
+        std::env::current_dir()
+            .ok()?
+            .file_name()?
+            .to_string_lossy()
+            .into(),
+    )
+}
+
+// exec replaces the launcher, retaining its PID. An abandoned marker is
+// never evidence of life by itself, even if the OS reuses that PID.
+pub(super) fn host_marker(host: &str, id: &str) -> Result<()> {
+    let pid = std::process::id();
+    let dir = directory()?;
+    let file = tempfile::NamedTempFile::new_in(&dir)?;
+    serde_json::to_writer(
+        &file,
+        &serde_json::json!({
+            "pid":pid, "id":id, "start":now(), "project":project_name(), "root":host
+        }),
+    )?;
+    file.persist(dir.join(format!("{pid}.host")))?;
+    Ok(())
 }
 
 pub(super) fn directory() -> Result<PathBuf> {
     // TMPDIR may be different in Codex and Rex. Refuse symlinks or shared dirs.
     let uid = unsafe { libc::geteuid() };
-    let path = PathBuf::from(format!("/tmp/parley-team-{uid}-{}", project_key()?));
+    let path = runtime(&project_key()?);
     if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&path)
         && e.kind() != std::io::ErrorKind::AlreadyExists
     {
@@ -265,6 +303,7 @@ fn tree(jobs: &[Job], parent: Option<&str>, indent: &str, rows: &mut Vec<Value>)
 
 pub(super) struct Publisher {
     path: PathBuf,
+    project: Option<String>,
     root: &'static str,
     start: u64,
     last_count: Option<usize>,
@@ -276,6 +315,7 @@ impl Publisher {
         let path = directory()?.join(format!("{}.json", std::process::id()));
         Ok(Self {
             path,
+            project: project_name(),
             root,
             start: now(),
             last_count: None,
@@ -296,7 +336,7 @@ impl Publisher {
         serde_json::to_writer(
             &mut file,
             &serde_json::json!({
-                "id":id,"shared":std::env::var("PARLEY_RUN").as_deref()==Ok(id),"usage":usage,"pid":std::process::id(),"root":self.root,"start":self.start,"agents":agents
+                "project":self.project,"id":id,"shared":std::env::var("PARLEY_RUN").as_deref()==Ok(id),"usage":usage,"pid":std::process::id(),"root":self.root,"start":self.start,"agents":agents
             }),
         )?;
         file.flush()?;
@@ -316,33 +356,31 @@ impl Drop for Publisher {
     }
 }
 
+// An atomic replacement between open and fstat may leave the old file
+// with zero links. Reopen the current name once without relaxing checks.
+fn open_snapshot(path: &std::path::Path) -> Result<fs::File> {
+    super::journal::open(path, false).or_else(|_| super::journal::open(path, false))
+}
+
 fn read() -> Result<Vec<Snapshot>> {
     let mut all = vec![];
-    for f in fs::read_dir(directory()?)?.flatten() {
+    let dir = runtime(&project_key()?);
+    if !global::private_dir(&dir)? {
+        return Ok(all);
+    }
+    for f in fs::read_dir(dir)?.flatten() {
         let path = f.path();
         if path.extension().is_none_or(|s| s != "json") {
             continue;
         }
-        let Some(pid) = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.parse::<i32>().ok())
-            .filter(|p| *p > 0)
-        else {
-            continue;
-        };
-        if unsafe { libc::kill(pid, 0) } != 0
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        {
-            let _ = fs::remove_file(&path);
-            continue;
-        }
-        if let Ok(bytes) = fs::read(&path)
-            && let Ok(mut board) = serde_json::from_slice::<Snapshot>(&bytes)
-            && board.pid == pid as u32
+        if process::candidate(&path)
+            && let Ok(file) = open_snapshot(&path)
+            && let Ok(mut board) =
+                serde_json::from_reader::<_, Snapshot>(std::io::BufReader::new(file))
+            && process::matches(&path, board.pid, board.start)
         {
             if board.id.is_empty() {
-                board.id = pid.to_string();
+                board.id = board.pid.to_string();
             }
             all.push(board);
         }
@@ -365,15 +403,39 @@ impl Scope {
     }
 }
 
+const HELP: &str = "parley monitor [--history] [--project TEKST] [--once]
+parley monitor [ID | --local | --all] [--once]
+Bez opcji pokazuje aktywne sesje i kolejkę ze wszystkich projektów.
+--history  pełna zachowana historia sesji i tur
+--project  fragment nazwy projektu lub początek klucza (min. 8 znaków)
+--once     wypisz raz bez interfejsu (także przy przekierowaniu)
+--local    wybór lokalnego zespołu, --all pokazuje wszystkie lokalne drzewa
+ID         lokalny monitor wybranej sesji
+W globalnym widoku h przełącza historię, / filtruje, Enter otwiera szczegóły.";
+
 pub(crate) fn run(args: &[String]) -> Result<()> {
-    let mut scope = Scope::Pick;
+    if matches!(args, [a] if matches!(a.as_str(),"-h"|"--help")) {
+        println!("{HELP}");
+        return Ok(());
+    }
+    let mut scope = None;
     let mut once = false;
+    let mut history = false;
+    let mut project = None;
     let mut owner = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--once" if !once => once = true,
-            "--all" if matches!(scope, Scope::Pick) => scope = Scope::All,
+            "--history" if !history => history = true,
+            "--project" if project.is_none() => {
+                project = args
+                    .next()
+                    .filter(|v| !v.starts_with('-') && !v.trim().is_empty());
+                ensure!(project.is_some(), HELP);
+            }
+            "--local" if scope.is_none() => scope = Some(Scope::Pick),
+            "--all" if scope.is_none() => scope = Some(Scope::All),
             "--owner" if owner.is_none() => {
                 owner = args
                     .next()
@@ -381,17 +443,19 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
                     .filter(|p| *p > 0);
                 ensure!(owner.is_some(), "invalid owner");
             }
-            id if matches!(scope, Scope::Pick) && super::session::valid_id(id) => {
-                scope = Scope::Id(id.to_owned())
+            id if scope.is_none() && super::session::valid_id(id) => {
+                scope = Some(Scope::Id(id.to_owned()))
             }
-            _ => anyhow::bail!("usage: parley monitor [id|--all] [--once]"),
+            _ => anyhow::bail!(HELP),
         }
     }
-    ensure!(
-        owner.is_none() || matches!(scope, Scope::Id(_)),
-        "missing monitor ID"
-    );
-    ui::run(once, scope, owner)
+    ensure!(owner.is_none() || matches!(scope, Some(Scope::Id(_))), HELP);
+    if let Some(scope) = scope {
+        ensure!(!history && project.is_none(), HELP);
+        ui::run(once, scope, owner)
+    } else {
+        ui::overview::run(once, history, project.cloned().unwrap_or_default())
+    }
 }
 
 // A deliberately narrow projection. The human-facing board also has task text,
