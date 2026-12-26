@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -101,14 +102,30 @@ fn open(wait: i32) -> Result<Db> {
 }
 
 fn open_at(dir: &std::path::Path, wait: i32) -> Result<Db> {
-    let db = Db::open(&dir.join(DB), wait)?;
+    let path = dir.join(DB);
+    // SQLite derives WAL and SHM permissions from the database. Publish a
+    // closed 0600 file before opening it: closing another descriptor later
+    // could release a concurrent SQLite connection's POSIX locks.
+    let meta = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let empty = tempfile::NamedTempFile::new_in(dir)?.into_temp_path();
+            if let Err(e) = empty.persist_noclobber(&path)
+                && e.error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(e.error.into());
+            }
+            fs::symlink_metadata(&path)?
+        }
+        result => result?,
+    };
+    ensure!(
+        meta.is_file() && meta.nlink() == 1 && meta.uid() == unsafe { libc::geteuid() },
+        "unsafe memory database"
+    );
+    let db = Db::open_existing(&path, wait)?;
     if db.rows("PRAGMA user_version", &[])? == ["0"] {
         // Hooks, MCP and the indexer can all arrive at the first turn together.
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join("schema.lock"))?;
+        let lock = lock_file(&dir.join("schema.lock"))?;
         lock.lock()?;
         if db.rows("PRAGMA user_version", &[])? == ["0"] {
             setup(&db)?;
@@ -117,6 +134,16 @@ fn open_at(dir: &std::path::Path, wait: i32) -> Result<Db> {
     }
     Ok(db)
 }
+fn lock_file(path: &std::path::Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .truncate(false)
+        .write(true)
+        .open(path)
+}
+
 fn setup(db: &Db) -> Result<()> {
     for sql in [
         "PRAGMA journal_mode=WAL",
@@ -235,11 +262,7 @@ fn index(auto: bool) -> Result<()> {
         semantic(),
         "Wyszukiwanie semantyczne jest wyłączone w tym projekcie"
     );
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(project::dir()?.join("index.lock"))?;
+    let file = lock_file(&project::dir()?.join("index.lock"))?;
     if file.try_lock().is_err() {
         return Ok(());
     }

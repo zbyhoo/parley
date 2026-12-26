@@ -1,6 +1,7 @@
 //! Agent metadata for one explicitly opened TUI row. Never deserialize Job,
 //! Activity or an untyped info object here, even for an old team file.
-use super::super::{label, open_snapshot, process};
+use super::super::{Sample, Usage, label, open_snapshot, process};
+use super::metrics::Metrics;
 use super::{Board, Catalog, Row, private_dir, project_key, runtime, stamp, state, valid_id};
 use crate::team::{journal, validate_name};
 use serde::Deserialize;
@@ -24,7 +25,21 @@ pub(in crate::team::monitor) enum Source {
     Journal,
 }
 
+#[derive(Default, Clone, PartialEq, Eq)]
+pub(in crate::team::monitor) enum Origin {
+    #[default]
+    Journal,
+    Board((u64, u32), u64),
+    Saved(String, super::Stamp),
+    Queue,
+    Coordinator,
+    Service,
+}
+
+#[derive(Default)]
 pub(in crate::team::monitor) struct Agent {
+    pub origin: Origin,
+    pub metrics: Metrics,
     pub name: String,
     pub cli: String,
     pub model: String,
@@ -66,6 +81,11 @@ struct Profile {
     reported_model: Option<String>,
     status: Option<String>,
     persistent: Option<bool>,
+    work_ms: Option<u64>,
+    duration_ms: Option<u64>,
+    exit_code: Option<i32>,
+    #[serde(skip)]
+    metrics: Metrics,
     #[serde(skip)]
     action: Option<&'static str>,
 }
@@ -90,7 +110,9 @@ impl Profile {
             _ => ("nieznany", "brak danych"),
         };
         Some(Agent {
-            name: label(&self.name, 64),
+            name: self.name,
+            metrics: self.metrics,
+            origin: Origin::Journal,
             cli: if self.backend.len() <= 32 && validate_name(&self.backend).is_ok() {
                 self.backend
             } else {
@@ -157,10 +179,24 @@ impl From<String> for Action {
 struct ActivityMeta {
     model: Option<String>,
     events: Vec<(u64, Action)>,
+    start: Option<u64>,
+    end: Option<u64>,
+    last: Option<u64>,
+    tools: Option<u64>,
+    usage: Option<Usage>,
+    samples: Vec<Sample>,
 }
 
 #[derive(Deserialize)]
 struct Entry {
+    usage: Option<Usage>,
+    prior_usage: Option<Usage>,
+    generation: Option<u64>,
+    repeated_at: Option<Vec<u64>>,
+    #[serde(default)]
+    prior_deltas: Vec<(u64, Option<u64>)>,
+    #[serde(skip)]
+    board: Option<(u64, u32)>,
     #[serde(default)]
     info: Profile,
     profile: Option<Profile>,
@@ -170,6 +206,28 @@ struct Entry {
 
 impl Entry {
     fn agent(self, live: bool, log: &mut History) -> Option<Agent> {
+        let a = self.activity;
+        let running = live && self.info.status.as_deref() == Some("running");
+        let mut metrics = Metrics {
+            start: a.start,
+            last: a.last.or(a.end).or_else(|| a.events.last().map(|e| e.0)),
+            running,
+            duration_ms: self
+                .info
+                .duration_ms
+                .or_else(|| a.end?.checked_sub(a.start?)?.checked_mul(1000)),
+            work_ms: self.info.work_ms,
+            tools: a.tools,
+            exit: self.info.exit_code,
+            turn: a.usage,
+            total: self
+                .usage
+                .or_else(|| Usage::combine(self.prior_usage, a.usage)),
+            samples: a.samples,
+            prior_deltas: self.prior_deltas,
+            repeated_at: self.repeated_at.unwrap_or_default(),
+            ..Default::default()
+        };
         let mut p = if live {
             self.info
         } else if let Some(mut profile) = self.profile {
@@ -182,8 +240,8 @@ impl Entry {
         } else {
             self.info
         };
-        p.reported_model = self.activity.model.or(p.reported_model);
-        let mut events = self.activity.events.into_iter().rev();
+        p.reported_model = a.model.or(p.reported_model);
+        let mut events = a.events.into_iter().rev();
         p.action = match p.status.as_deref() {
             Some("running") => events.next().and_then(|(_, a)| a.0),
             Some("failed" | "done" | "stopped" | "timeout") => {
@@ -204,17 +262,32 @@ impl Entry {
             // A shutdown also checkpoints running jobs after logging interruption.
             if p.persistent == Some(false) {
                 let last = last.unwrap_or_default();
+                let total = metrics.total;
+                let work = metrics.work_ms;
+                metrics = last.metrics;
+                metrics.total = total.or(metrics.total);
+                metrics.work_ms = work.or(metrics.work_ms);
                 p.status = last.status;
                 p.action = last.action;
                 p.reported_model = last.reported_model;
-            } else if p.status.as_deref() == Some("running")
-                && let Some(last) = last
-                && last.status.as_deref() == Some("interrupted")
-            {
-                p.status = last.status;
+            } else if let Some(last) = last {
+                metrics.journal = last.metrics.journal;
+                metrics.reports = last.metrics.reports;
+                metrics.work_ms = metrics.work_ms.or(last.metrics.work_ms);
+                if p.status.as_deref() == Some("running")
+                    && last.status.as_deref() == Some("interrupted")
+                {
+                    p.status = last.status;
+                    metrics.duration_ms = last.metrics.duration_ms;
+                }
             }
         }
-        p.agent(live)
+        p.metrics = metrics;
+        let mut agent = p.agent(live)?;
+        if let Some(board) = self.board {
+            agent.origin = Origin::Board(board, self.generation.unwrap_or_default());
+        }
+        Some(agent)
     }
 }
 
@@ -234,15 +307,22 @@ impl Roster {
 }
 
 impl Row {
-    fn read_board(&self, dir: &Path, (start, pid): (u64, u32)) -> Option<Vec<Entry>> {
+    pub(super) fn read_board<T: serde::de::DeserializeOwned>(
+        &self,
+        dir: &Path,
+        (start, pid): (u64, u32),
+    ) -> Option<Vec<T>> {
         // Only Index::live, scoped by live_keys(), supplies this reference.
-        let path = dir.join(format!("{pid}.json"));
+        let preview = self.preview == Some((start, pid));
+        let ext = if preview { "host" } else { "json" };
+        let path = dir.join(format!("{pid}.{ext}"));
         if !private_dir(dir).ok()? || !process::candidate(&path) {
             return None;
         }
         let file = open_snapshot(&path).ok()?;
-        let board: Board<Entry> = serde_json::from_reader(BufReader::new(file)).ok()?;
-        if board.session() != self.id
+        let board: Board<T> = serde_json::from_reader(BufReader::new(file)).ok()?;
+        if preview && board.root != "service-codex"
+            || board.session() != self.id
             || (board.start, board.pid) != (start, pid)
             || !process::matches(&path, pid, start)
         {
@@ -251,7 +331,10 @@ impl Row {
         board.agents
     }
 
-    fn team_agents(&self, root: &Path) -> Option<Vec<Entry>> {
+    pub(super) fn team_agents<T: serde::de::DeserializeOwned>(
+        &self,
+        root: &Path,
+    ) -> Option<Vec<T>> {
         // The index validated version, cwd key, filename and Parley ID
         // (including legacy aliases). Require that exact file, unmodified.
         let [(native, signature)] = self.saved.as_slice() else {
@@ -266,10 +349,10 @@ impl Row {
             return None;
         }
         #[derive(Deserialize)]
-        struct Team {
-            jobs: Vec<Entry>,
+        struct Team<T> {
+            jobs: Vec<T>,
         }
-        let team: Team = serde_json::from_reader(BufReader::new(&file)).ok()?;
+        let team: Team<T> = serde_json::from_reader(BufReader::new(&file)).ok()?;
         (stamp(&file.metadata().ok()?) == *signature).then_some(team.jobs)
     }
 
@@ -286,13 +369,84 @@ impl Row {
 
 impl Catalog {
     pub(in crate::team::monitor) fn roster(&mut self, row: &Row, history: bool) -> Roster {
+        let mut r = self.workers(row, history);
+        if !project_key(&row.key) || !valid_id(&row.id) {
+            return r;
+        }
+        if row.queue && row.host == "service" {
+            if let Some(profiles) = super::content::queue_profiles(row) {
+                for (name, backend, model) in profiles {
+                    if r.agents.iter().any(|a| a.name == name) {
+                        continue;
+                    }
+                    if let Some(mut agent) = (Profile {
+                        name,
+                        backend,
+                        model,
+                        ..Default::default()
+                    })
+                    .agent(false)
+                    {
+                        agent.origin = Origin::Queue;
+                        agent.action = "zlecenie usługi";
+                        r.agents.push(agent);
+                    }
+                }
+            }
+        } else if matches!(row.host, "codex" | "claude" | "pi")
+            || !row.saved.is_empty()
+            || row.source == "interaktywna"
+        {
+            if let Some(source) = row.preview
+                && let Some(entries) = row.read_board::<Entry>(&runtime(&row.key), source)
+                && entries.len() == 1
+                && let Some(mut item) = entries.into_iter().next()
+                && item.info.name == "coordinator"
+            {
+                item.board = Some(source);
+                if let Some(mut agent) = item.agent(true, &mut History::default()) {
+                    agent.role = "Koordynator usługi".into();
+                    r.agents.push(agent);
+                }
+            } else {
+                r.agents.push(Agent {
+                    name: "Koordynator".into(),
+                    cli: row.host.into(),
+                    model: "—".into(),
+                    role: "sesja".into(),
+                    state: row.state(),
+                    action: "hooki / zapis",
+                    origin: Origin::Coordinator,
+                    ..Default::default()
+                });
+            }
+        }
+        if !row.jobs.is_empty() {
+            r.agents.push(Agent {
+                name: "Usługa".into(),
+                cli: "Parley".into(),
+                model: "—".into(),
+                role: "zdarzenia".into(),
+                state: row.state(),
+                action: "historia zadań",
+                origin: Origin::Service,
+                ..Default::default()
+            });
+        }
+        r
+    }
+
+    fn workers(&mut self, row: &Row, history: bool) -> Roster {
         if !project_key(&row.key) || !valid_id(&row.id) {
             return Roster::default();
         }
         let mut entries = Vec::new();
         let mut verified = 0;
         for &source in &row.boards {
-            if let Some(board) = row.read_board(&runtime(&row.key), source) {
+            if let Some(mut board) = row.read_board::<Entry>(&runtime(&row.key), source) {
+                for e in &mut board {
+                    e.board = Some(source);
+                }
                 entries.extend(board);
                 verified += 1;
             }
@@ -322,19 +476,13 @@ impl Catalog {
         } else {
             row
         };
-        let mut roster = if let Some(entries) = selected.team_agents(&root) {
-            let needs_log = entries.iter().any(|e| {
-                e.profile
-                    .as_ref()
-                    .is_some_and(|p| p.persistent == Some(false))
-                    || e.info.status.as_deref() == Some("running")
-            });
-            let log = if needs_log {
-                row.journal_agents(&root).unwrap_or_default()
-            } else {
-                History::default()
-            };
-            Roster::snapshot(entries, false, log)
+        let mut roster = if let Some(entries) = selected.team_agents::<Entry>(&root) {
+            let log = row.journal_agents(&root).unwrap_or_default();
+            let mut r = Roster::snapshot(entries, false, log);
+            for agent in &mut r.agents {
+                agent.origin = Origin::Saved(selected.saved[0].0.clone(), selected.saved[0].1);
+            }
+            r
         } else {
             partial |= !selected.saved.is_empty();
             row.journal_agents(&root).unwrap_or_default().roster()
@@ -379,6 +527,11 @@ struct Record {
     status: Option<String>,
     role: Option<String>,
     changes: Option<Changes>,
+    ts_ms: Option<u64>,
+    duration_ms: Option<u64>,
+    usage: Option<Usage>,
+    tools: Option<u64>,
+    exit_code: Option<i32>,
 }
 #[derive(Deserialize)]
 struct Changes {
@@ -413,7 +566,8 @@ fn from_log(reader: impl BufRead, id: &str) -> History {
                 profiles.remove(&name);
                 continue;
             }
-            "agent_created" | "agent_restored" => {
+            "agent_restored" => None,
+            "agent_created" => {
                 profiles.remove(&name);
                 None
             }
@@ -441,6 +595,56 @@ fn from_log(reader: impl BufRead, id: &str) -> History {
             _ => continue,
         };
         let p = profiles.entry(name.clone()).or_default();
+        let m = &mut p.metrics;
+        let ts = ev.ts_ms.unwrap_or_default();
+        if ts > 0 {
+            m.last = Some(ts / 1000);
+        }
+        let mut note = ev.event.clone();
+        if ev.event == "turn_finished" {
+            if let Some(ms) = ev.duration_ms {
+                note.push_str(&format!(" · {ms} ms"));
+            }
+            if let Some(tools) = ev.tools {
+                note.push_str(&format!(" · {tools} narz."));
+            }
+            if let Some(code) = ev.exit_code {
+                note.push_str(&format!(" · exit {code}"));
+            }
+            m.turn = ev.usage;
+            m.tools = ev.tools;
+            m.exit = ev.exit_code;
+            m.duration_ms = ev.duration_ms;
+            m.total = Usage::combine(m.total, ev.usage);
+            if let Some(ms) = ev.duration_ms {
+                m.work_ms = Some(m.work_ms.unwrap_or_default().saturating_add(ms));
+            }
+            if let Some(u) = ev.usage {
+                note.push_str(&format!(" · {} tok.", u.total));
+                if ts > 0 {
+                    m.reports.push_back((ts / 1000, u.total));
+                    while m
+                        .reports
+                        .front()
+                        .is_some_and(|(t, _)| (ts / 1000).saturating_sub(*t) >= 60)
+                    {
+                        m.reports.pop_front();
+                    }
+                }
+            }
+        }
+        if let Some(status) = &ev.status
+            && matches!(
+                status.as_str(),
+                "done" | "failed" | "timeout" | "stopped" | "interrupted" | "running"
+            )
+        {
+            note.push_str(&format!(" · {status}"));
+        }
+        if m.journal.len() == 48 {
+            m.journal.pop_front();
+        }
+        m.journal.push_back((ts, note));
         p.name = name;
         if ev.event == "agent_updated" {
             if let Some(role) = ev.changes.and_then(|c| c.role) {
@@ -466,6 +670,10 @@ fn from_log(reader: impl BufRead, id: &str) -> History {
         }
     }
     History { profiles, partial }
+}
+
+pub(super) fn known(note: &str) -> bool {
+    Action::from(note.to_owned()).0.is_some() && note != "analizuje"
 }
 
 #[cfg(test)]
@@ -522,6 +730,27 @@ mod tests {
     }
 
     #[test]
+    fn journal_keeps_cumulative_counters_separate_from_last_turn_and_window() {
+        let log = [(1000, 10), (70000, 30), (80000, 50)]
+            .map(|(ts, n)| {
+                json!({
+                    "team_id":"history","agent":"A","event":"turn_finished","status":"done",
+                    "duration_ms":100,"ts_ms":ts,"tools":3,"exit_code":0,
+                    "usage":{"input":n,"output":2,"cached":3,"total":n+2}
+                })
+                .to_string()
+            })
+            .join("\n");
+        let roster = from_log(log.as_bytes(), "history").roster();
+        let metrics = &roster.agents[0].metrics;
+        assert_eq!(metrics.total.unwrap().total, 96);
+        assert_eq!(metrics.turn.unwrap().total, 52);
+        assert_eq!(metrics.work_ms, Some(300));
+        assert_eq!(metrics.delta(9999), Some(84));
+        assert_eq!(metrics.delta(9999), Some(84));
+    }
+
+    #[test]
     fn log_replays_profile_changes_removals_and_reuse() {
         let log = [
             json!({"event":"agent_created","agent":"A","role":"Initial"}),
@@ -568,7 +797,7 @@ mod tests {
         index.saved(&dir, &mut Default::default()).unwrap();
         let row = index.rows.into_values().next().unwrap();
         assert_eq!(
-            row.team_agents(tmp.path()).unwrap()[0]
+            row.team_agents::<Entry>(tmp.path()).unwrap()[0]
                 .profile
                 .as_ref()
                 .unwrap()
@@ -576,11 +805,11 @@ mod tests {
             "Alice"
         );
         write("/other");
-        assert!(row.team_agents(tmp.path()).is_none());
+        assert!(row.team_agents::<Entry>(tmp.path()).is_none());
         let target = dir.join("other");
         fs::rename(&path, &target).unwrap();
         symlink(target, &path).unwrap();
-        assert!(row.team_agents(tmp.path()).is_none());
+        assert!(row.team_agents::<Entry>(tmp.path()).is_none());
     }
     #[test]
     fn journal_does_not_leave_rejected_or_interrupted_turns_running() {
@@ -622,17 +851,17 @@ mod tests {
         index.live("1234567890abcdef", dir).unwrap();
         let row = index.rows.into_values().next().unwrap();
         let source = row.boards[0];
-        assert_eq!(row.read_board(dir, source).unwrap().len(), 1);
+        assert_eq!(row.read_board::<Entry>(dir, source).unwrap().len(), 1);
         for (id, p, t) in [
             ("other", pid, start),
             ("selected", pid + 1, start),
             ("selected", pid, 1),
         ] {
             write(id, p, t);
-            assert!(row.read_board(dir, source).is_none());
+            assert!(row.read_board::<Entry>(dir, source).is_none());
         }
         write("selected", pid, start);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(row.read_board(dir, source).is_none());
+        assert!(row.read_board::<Entry>(dir, source).is_none());
     }
 }

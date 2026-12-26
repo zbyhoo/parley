@@ -51,7 +51,6 @@ fn tool(activity: &mut Activity, name: &str, args: &Value) {
         "grep" => format!("szuka „{pattern}” {path}"),
         _ => format!("wywołuje {name}"),
     };
-    activity.tools += 1;
     activity.note(&what);
 }
 
@@ -93,6 +92,8 @@ impl Stream {
     }
 
     fn event(&mut self, v: &Value, a: &mut Activity) {
+        a.trace.observe(v, super::project::now());
+        a.tools = a.trace.total;
         if let Some(usage) = self.meter.event(v)
             && a.usage != Some(usage)
         {
@@ -204,9 +205,6 @@ impl Stream {
                     }
                     Some("reasoning") => a.note("analizuje"),
                     Some("command_execution" | "mcp_tool_call" | "web_search" | "file_change") => {
-                        if kind == "item.started" {
-                            a.tools += 1;
-                        }
                         let what = match item["type"].as_str() {
                             Some("command_execution") => {
                                 let cmd = item["command"].as_str().unwrap_or_default();

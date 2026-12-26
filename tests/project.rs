@@ -814,6 +814,10 @@ fn private_host_without_mcp_disappears_on_exit() {
 struct Monitor(Child, fs::File);
 impl Monitor {
     fn open(home: &Path, dirs: &[&Path], args: &[&str]) -> Self {
+        Self::start(home, dirs, args, false)
+    }
+
+    fn start(home: &Path, dirs: &[&Path], args: &[&str], worker: bool) -> Self {
         use std::os::fd::FromRawFd;
         let (mut master, mut slave) = (-1, -1);
         let mut size = libc::winsize {
@@ -836,7 +840,11 @@ impl Monitor {
         }
         let master = unsafe { fs::File::from_raw_fd(master) };
         let slave = unsafe { fs::File::from_raw_fd(slave) };
-        let child = cmd(home)
+        let mut command = cmd(home);
+        if worker {
+            command.env("PARLEY_WORKER", "1");
+        }
+        let child = command
             .env("PARLEY_MONITOR_DIRS", std::env::join_paths(dirs).unwrap())
             .env("NO_COLOR", "1")
             .arg("monitor")
@@ -931,7 +939,7 @@ exec sleep 15"#,
     assert!(!update.contains("OtherAgent"));
     view.input(b"G", "Zmiana");
     view.input(b"g", "Ada");
-    let back = view.input(b"\r", "Filtr");
+    let back = view.input(b"\x1b", "Filtr");
     assert!(back.contains("repo-a") && !back.contains("Ada") && !back.contains("NewAgent"));
     let second = view.input(b"/repo-b\r\r", "OtherAgent");
     assert!(!second.contains("Ada") && !second.contains("NewAgent"));
@@ -1035,4 +1043,310 @@ fn global_enter_history_uses_saved_profiles_and_journal_without_raw_events() {
         view.input(format!("/{key}\r\r").as_bytes(), key);
     }
     view.quit();
+}
+
+#[test]
+fn global_drilldown_only_reveals_selected_public_operations_in_a_tty() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    cli(
+        d,
+        "pi",
+        r#"
+echo '{"type":"session","id":"fixture"}'
+for n in 1 2 3 4; do
+echo '{"type":"tool_execution_start","toolCallId":"t'$n'","toolName":"bash","args":{"command":"cargo test example.rs --token CANARY"}}'
+echo '{"type":"tool_execution_end","toolCallId":"t'$n'","result":{"content":[{"type":"text","text":"passed-fixture \u001b]52;CANARY\u0007"},{"type":"thinking","text":"CANARY"}]}}'
+done
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"CANARY"},{"type":"text","text":"public-answer"}],"usage":{"input":70,"output":15,"cacheRead":20}}}'
+"#,
+    );
+    let mut client = Client::new(d, "trace", false);
+    client.call(
+        "spawn",
+        json!({"agents":[{"name":"Ada","backend":"pi","model":"test","task":"check-fixture"}]}),
+    );
+    let done = client.call("wait", json!({"name":"Ada"}));
+    assert_eq!(done["result"], "public-answer");
+    let list = client.call("list", json!({})).to_string();
+    for args in [
+        vec!["monitor", "--once"],
+        vec!["monitor", "--history", "--once"],
+        vec!["monitor"],
+    ] {
+        let output = cmd(d)
+            .env("PARLEY_MONITOR_DIRS", d)
+            .args(args)
+            .output()
+            .unwrap();
+        let global = String::from_utf8(output.stdout).unwrap();
+        assert!(global.contains("trace"));
+        for hidden in [
+            "Ada",
+            "check-fixture",
+            "example.rs",
+            "passed-fixture",
+            "CANARY",
+            "public-answer",
+        ] {
+            assert!(!global.contains(hidden));
+        }
+    }
+    let once = run(d, &["monitor", "--local", "--once"]);
+    for hidden in ["example.rs", "passed-fixture", "CANARY", "public-answer"] {
+        assert!(!once.contains(hidden) && !list.contains(hidden));
+    }
+    for (worker, args) in [(true, vec![]), (false, vec!["--once"])] {
+        use std::io::Read;
+        let mut monitor = Monitor::start(d, &[d], &args, worker);
+        let mut buf = [0; 4096];
+        let n = monitor.1.read(&mut buf).unwrap();
+        let reply = String::from_utf8_lossy(&buf[..n]);
+        assert!(!reply.contains('\x1b') && !reply.contains("Ada"));
+        assert!(monitor.0.wait().unwrap().success());
+    }
+    let mut view = Monitor::open(d, &[d], &[]);
+    view.input(b"", "trace");
+    let roster = view.input(b"\r", "pętla");
+    assert!(
+        roster.contains("105")
+            && !roster.contains("example.rs")
+            && !roster.contains("check-fixture")
+    );
+    let first = view.input(b"\r", "check-fixture");
+    let end = view.input(b"G", "passed-fixture");
+    let screen = first + &end;
+    for word in [
+        "cargo test example.rs",
+        "public-answer",
+        "105",
+        "cache 20",
+        "Δ 60 s 105",
+    ] {
+        assert!(screen.contains(word), "{screen}");
+    }
+    view.input(b"\x1b", "Agenci");
+    view.input(b"\x1b", "Sesje");
+    client.call("send", json!({"name":"Ada","message":"follow-up"}));
+    assert_eq!(client.call("wait", json!({"name":"Ada"}))["status"], "done");
+    let next = view.input(b"\r", "Δ60s 210");
+    assert!(next.contains("×4") && !next.contains("×8"));
+    view.input(b"\r", "Δ 60 s 210");
+    view.quit();
+}
+
+#[test]
+fn new_memory_is_private_with_umask_022() {
+    use std::os::unix::{fs::symlink, process::CommandExt};
+    let temp = tempfile::tempdir().unwrap();
+    let alias = temp.path().join("alias");
+    symlink(temp.path(), &alias).unwrap();
+    let home = alias.join("home");
+    fs::create_dir(&home).unwrap();
+    for _ in 0..2 {
+        let mut child = cmd(&home);
+        // SAFETY: only the forked child changes its mask, using a POSIX
+        // async-signal-safe call. Parallel tests keep their original mask.
+        unsafe {
+            child.pre_exec(|| {
+                libc::umask(0o022);
+                Ok(())
+            });
+        }
+        let out = child
+            .args(["memory", "enable", "--no-semantic"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let projects = fs::read_dir(home.join(".local/state/parley/projects")).unwrap();
+        let paths: Vec<_> = projects.map(|entry| entry.unwrap().path()).collect();
+        let [project] = paths.as_slice() else {
+            panic!("expected one project")
+        };
+        for name in [
+            "memory.sqlite",
+            "memory.json",
+            "schema.lock",
+            "memory.sqlite-wal",
+            "memory.sqlite-shm",
+        ] {
+            let file = match fs::symlink_metadata(project.join(name)) {
+                // SQLite may remove both sidecars on last close.
+                Err(e)
+                    if name.starts_with("memory.sqlite-")
+                        && e.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    continue;
+                }
+                result => result.unwrap(),
+            };
+            assert!(file.is_file(), "{name}");
+            assert_eq!(file.permissions().mode() & 0o777, 0o600, "{name}");
+        }
+    }
+}
+
+#[test]
+fn archived_agent_and_coordinator_are_separate_and_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    run(d, &["memory", "enable", "--no-semantic"]);
+    hook(
+        d,
+        "past",
+        json!({"hook_event_name":"UserPromptSubmit","session_id":"native","prompt":"coord-task"}),
+    );
+    hook(
+        d,
+        "past",
+        json!({"hook_event_name":"Stop","session_id":"native","last_assistant_message":"coord-reply"}),
+    );
+    let teams = d.join(".local/state/parley/teams");
+    fs::create_dir_all(&teams).unwrap();
+    fs::set_permissions(&teams, fs::Permissions::from_mode(0o700)).unwrap();
+    let file = teams.join("native.json");
+    fs::write(&file,json!({"version":1,"id":"native","cwd":d.canonicalize().unwrap(),"parley_id":"past","coordinator":"codex","jobs":[
+        {"profile":{"name":"A","backend":"pi"},"info":{"status":"done"},"activity":{"task":"A-task","events":[[13,"czyta src/main.rs"],[14,"CANARY"]]},"result":"A-reply"},
+        {"profile":{"name":"B","backend":"pi"},"info":{"status":"failed","error":"B-error"},"activity":{"task":"B-task"},"memory":["CANARY"]}
+    ]}).to_string()).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let project = fs::read_dir(d.join(".local/state/parley/projects"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let sides = || {
+        [
+            project.join("memory.sqlite-wal").exists(),
+            project.join("memory.sqlite-shm").exists(),
+        ]
+    };
+    let before = sides();
+    let modified = || {
+        [project.join("memory.sqlite"), teams.join("native.json")]
+            .map(|p| fs::metadata(p).unwrap().modified().unwrap())
+    };
+    let stamps = modified();
+    let mut view = Monitor::open(d, &[], &["--history"]);
+    view.input(b"", "past");
+    let list = view.input(b"\r", "Koordynator");
+    assert!(!list.contains("-task"));
+    let agent = view.input(b"\r", "A-reply") + &view.input(b"G", "src/main.rs");
+    assert!(!agent.contains("B-error") && !agent.contains("coord-reply"));
+    view.input(b"\x1b", "Agenci");
+    let b = view.input(b"j\r", "B-error");
+    assert!(!b.contains("A-reply") && !b.contains("coord-reply"));
+    view.input(b"\x1b", "Agenci");
+    let coord = view.input(b"j\r", "coord-reply");
+    assert!(coord.contains("coord-task") && !coord.contains("A-reply"));
+    view.quit();
+    assert_eq!(before, sides());
+    assert_eq!(stamps, modified());
+
+    // An older, overly permissive database must stay unread and unmodified.
+    let db = project.join("memory.sqlite");
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o644)).unwrap();
+    let mut view = Monitor::open(d, &[], &["--history"]);
+    view.input(b"", "past");
+    view.input(b"\r", "Koordynator");
+    let blocked = view.input(b"jj\r", "Szczegóły");
+    assert!(blocked.contains("Koordynator"));
+    assert!(!blocked.contains("coord-task") && !blocked.contains("coord-reply"));
+    view.quit();
+    assert_eq!(
+        fs::metadata(db).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    assert_eq!(before, sides());
+    assert_eq!(stamps, modified());
+}
+
+#[test]
+fn service_queue_details_are_scoped_to_job_and_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().canonicalize().unwrap();
+    let service = d.join(".local/state/parley/service");
+    fs::create_dir_all(&service).unwrap();
+    fs::set_permissions(&service, fs::Permissions::from_mode(0o700)).unwrap();
+    let db = service.join("state.sqlite");
+    let schema = format!(
+        r#"PRAGMA user_version=1;
+CREATE TABLE launches(team,token,cwd,native,host);
+CREATE TABLE jobs(team,id,status,updated,project,request,spec,result,launch);
+CREATE TABLE events(seq,id,team,status,ms);
+INSERT INTO jobs VALUES('demo','demo','done',2000,'repo','CANARY','["{}",{{"agents":[{{"name":"One","backend":"codex","task":"first-question"}},{{"name":"Two","backend":"pi","task":"CANARY"}}]}}]','[{{"agent":"Two","answer":"CANARY"}},{{"agent":"One","answer":"first-answer"}}]',NULL);
+INSERT INTO jobs VALUES('director','director','coordinator_finished',1000,'repo','CANARY','["{0}",{{"coordinator":{{"prompt":"review-changes","write":true}}}}]','[{{"agent":"codex","answer":"queue-reply"}}]',NULL);
+INSERT INTO events VALUES(1,'demo','demo','running',1000);
+INSERT INTO events VALUES(2,'demo','demo','done',2000);
+INSERT INTO events VALUES(3,'demo','other','CANARY',3000);"#,
+        d.display()
+    );
+    assert!(
+        Command::new("sqlite3")
+            .arg(&db)
+            .arg(schema)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
+    let before = fs::metadata(&db).unwrap().modified().unwrap();
+    let mut v = Monitor::open(&d, &[], &["--history"]);
+    let list = v.input(b"", "demo");
+    assert!(!list.contains("One"));
+    let session = v.input(b"\r", "Usługa");
+    assert!(session.contains("One") && !session.contains("first-question"));
+    let detail = v.input(b"\r", "first-answer");
+    assert!(detail.contains("first-question"));
+    v.input(b"\x1b", "Agenci");
+    v.input(b"jj\r", "Szczegóły");
+    v.input(b"G", "running");
+    let other = v.input(b"/director\r\r", "Koordynator");
+    assert!(!other.contains("review-changes"));
+    let reply = v.input(b"\r", "queue-reply");
+    assert!(reply.contains("review-changes") && !reply.contains("first-answer"));
+    v.quit();
+    assert_eq!(before, fs::metadata(&db).unwrap().modified().unwrap());
+    assert_eq!(fs::read_dir(service).unwrap().count(), 1);
+}
+
+#[test]
+fn live_monitor_handles_large_results_and_filters_mcp_and_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    cli(
+        d,
+        "codex",
+        r#"
+echo '{"type":"thread.started","thread_id":"thread"}'
+n=0
+while test "$n" -lt 32; do
+echo '{"type":"item.started","item":{"type":"command_execution","id":"i'$n'","command":"ls dir-'$n'"}}'
+printf '{"type":"item.completed","item":{"type":"command_execution","id":"i%s","aggregated_output":"output-%s-%03000d","exit_code":0}}\n' "$n" "$n" 0
+n=$((n+1))
+done
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":800,"output_tokens":20}}'
+"#,
+    );
+    let mut c = Client::new(d, "large", false);
+    c.call(
+        "spawn",
+        json!({"agents":[{"name":"C","backend":"codex","task":"work"}]}),
+    );
+    assert_eq!(c.call("wait", json!({"name":"C"}))["status"], "done");
+    assert!(!c.call("list", json!({})).to_string().contains("dir-"));
+    let mut v = Monitor::open(d, &[d], &[]);
+    v.input(b"", "large");
+    let session = v.input(b"\r", "Agenci");
+    assert!(!session.contains("pętla") && !session.contains("dir-"));
+    v.input(b"\r", "Szczegóły");
+    let page = v.input(b"\x1b[6~", "output-31");
+    assert!(page.contains("ls dir-31") && page.contains("exit=0"));
+    v.quit();
 }

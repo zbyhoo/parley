@@ -1,4 +1,5 @@
-use super::super::global::{Catalog, Page, Roster, Row, Source};
+use super::super::global::{Agent, Catalog, Content, Origin, Page, Roster, Row, Source};
+use super::super::trace::clean;
 use super::*;
 use std::time::{Duration, Instant};
 
@@ -62,45 +63,213 @@ fn metadata(r: &Row) -> Vec<String> {
     lines
 }
 
-fn details(r: &Row, roster: &Roster, width: usize) -> Vec<Line> {
-    let mut rows = vec![];
-    let mut add = |style, text: &str| {
-        if len(text) <= width {
-            rows.push(Line::new(style, text));
-            return;
-        }
-        let indent = if text.starts_with("  ") { "  " } else { "" };
-        for part in super::details::wrap(text, width - indent.len(), usize::MAX) {
-            rows.push(Line::new(style, format!("{indent}{part}")));
-        }
+fn number<T: std::fmt::Display>(n: Option<T>) -> String {
+    n.map(|n| n.to_string()).unwrap_or_else(|| "—".into())
+}
+
+fn warning(agent: &Agent) -> String {
+    let m = &agent.metrics;
+    let end = if m.running {
+        super::super::now_ms()
+    } else {
+        m.repeated_at.first().copied().unwrap_or_default()
     };
-    if roster.agents.is_empty() {
-        add(
+    let n = super::super::trace::repeats(&m.repeated_at, end);
+    if n >= 4 {
+        format!("⚠ możliwa pętla ×{n} · ")
+    } else {
+        String::new()
+    }
+}
+
+fn details(r: &Row, roster: &Roster, width: usize, selected: usize) -> (Vec<Line>, Vec<usize>) {
+    let mut rows = Vec::new();
+    let mut positions = Vec::new();
+    if roster
+        .agents
+        .iter()
+        .all(|a| matches!(a.origin, Origin::Coordinator | Origin::Service))
+    {
+        rows.push(Line::new(
             DIM,
             match roster.source {
                 Source::Live if !roster.partial => "Brak podagentów w tej sesji",
                 Source::Team if !roster.partial => "Brak podagentów w zapisie",
                 _ => "Brak danych o agentach",
             },
+        ));
+    }
+    for (i, a) in roster.agents.iter().enumerate() {
+        positions.push(rows.len());
+        let mark = if i == selected { "▸" } else { " " };
+        let m = &a.metrics;
+        let alert = warning(a);
+        let id = format!(
+            "{mark} {} · {} / {} · {}",
+            clean(&a.name),
+            clean(&a.cli),
+            clean(&a.model),
+            clean(&a.role)
         );
-    } else {
-        for agent in &roster.agents {
-            add(
-                BOLD,
-                &format!(
-                    "{} · {} / {} · {}",
-                    agent.name, agent.cli, agent.model, agent.role
-                ),
-            );
-            add(NORMAL, &format!("  {} · {}", agent.state, agent.action));
+        let style = if i == selected { SELECT } else { BOLD };
+        if len(&id) > width {
+            for line in super::details::wrap(&id, width, 2) {
+                rows.push(Line::new(style, line));
+            }
+        } else {
+            rows.push(Line::new(style, id));
+        }
+        let summary = if matches!(
+            a.origin,
+            Origin::Service | Origin::Coordinator | Origin::Queue
+        ) {
+            format!("  {} · {}", r.status(), a.action)
+        } else if m.total.is_none() && m.tools.is_none() && alert.is_empty() {
+            format!("  {} · {}", a.state, a.action)
+        } else {
+            format!(
+                "  {alert}{} · {} tok. · Δ60s {} · {} narz. · {}",
+                a.state,
+                tokens(m.total),
+                number(m.delta(now())),
+                number(m.tools),
+                a.action
+            )
+        };
+        let style = if alert.is_empty() { NORMAL } else { WARN };
+        if len(&summary) > width {
+            for line in super::details::wrap(&summary, width - 2, 3) {
+                rows.push(Line::new(style, format!("  {line}")));
+            }
+        } else {
+            rows.push(Line::new(style, summary));
         }
     }
-    add(NORMAL, "");
-    add(ACCENT, "Metadane sesji");
+    rows.push(Line::new(ACCENT, "Metadane sesji"));
     for line in metadata(r) {
-        add(NORMAL, &line);
+        if len(&line) <= width {
+            rows.push(Line::new(NORMAL, line));
+            continue;
+        }
+        for s in super::details::wrap(&line, width, usize::MAX) {
+            rows.push(Line::new(NORMAL, s));
+        }
     }
-    rows
+    (rows, positions)
+}
+
+fn usage(u: Option<Usage>) -> String {
+    u.map(|u| {
+        format!(
+            "{} · input {} · output {} · cache {}",
+            u.total, u.input, u.output, u.cached
+        )
+    })
+    .unwrap_or_else(|| "—".into())
+}
+
+fn drill(r: &Row, a: &Agent, detail: &Content, w: usize) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let mut add = |style, text: String| {
+        for line in text.lines() {
+            let mut part = String::new();
+            let mut used = 0;
+            for c in line.chars() {
+                if used + width(c) > w {
+                    lines.push(Line::new(style, std::mem::take(&mut part)));
+                    used = 0;
+                }
+                part.push(c);
+                used += width(c);
+            }
+            lines.push(Line::new(style, part));
+        }
+    };
+    let m = &a.metrics;
+    let sec = now();
+    let live_ms = if m.running {
+        m.start
+            .and_then(|t| sec.checked_sub(t))
+            .map(|d| d.saturating_mul(1000))
+    } else {
+        None
+    };
+    let duration = live_ms.or(m.duration_ms);
+    let work = m
+        .work_ms
+        .map(|n| n.saturating_add(live_ms.unwrap_or_default()));
+    let age = m
+        .last
+        .filter(|&t| t != 0)
+        .and_then(|t| sec.checked_sub(t))
+        .map(clock);
+    let state = if matches!(
+        a.origin,
+        Origin::Coordinator | Origin::Service | Origin::Queue
+    ) {
+        r.status()
+    } else {
+        a.state
+    };
+    let alert = warning(a);
+    add(
+        if alert.is_empty() { BOLD } else { WARN },
+        format!(
+            "{alert}{state} · {} / {} · narzędzia {} · exit {}",
+            clean(&a.cli),
+            clean(&a.model),
+            number(m.tools),
+            number(m.exit)
+        ),
+    );
+    if !detail.error.is_empty() {
+        add(ERROR, format!("Błąd · {}", detail.error));
+    }
+    if !detail.question.is_empty() {
+        add(WARN, format!("Zgoda · {}", detail.question));
+    }
+    add(
+        NORMAL,
+        format!(
+            "Praca {} · tura {} · od aktywności {}",
+            number(work.map(|n| clock(n / 1000))),
+            number(duration.map(|n| if n >= 1000 {
+                clock(n / 1000)
+            } else {
+                format!("{n} ms")
+            })),
+            number(age)
+        ),
+    );
+    add(
+        ACCENT,
+        format!(
+            "Łącznie {} · Δ 60 s {}",
+            usage(m.total),
+            number(m.delta(sec))
+        ),
+    );
+    add(NORMAL, format!("Tura {}", usage(m.turn)));
+    let field = |s: &String| {
+        if s.is_empty() {
+            "—".to_string()
+        } else {
+            s.clone()
+        }
+    };
+    add(BOLD, format!("Zadanie · {}", field(&detail.task)));
+    add(NORMAL, format!("Odpowiedź · {}", field(&detail.answer)));
+    for s in &detail.limits {
+        add(DIM, (*s).into());
+    }
+    add(ACCENT, "Operacje i zdarzenia · najnowsze na górze".into());
+    if detail.notes.is_empty() {
+        add(DIM, "Brak zarejestrowanych operacji".into());
+    }
+    for (ms, note) in detail.notes.iter().rev() {
+        add(NORMAL, format!("{}  {note}", date(*ms)));
+    }
+    lines
 }
 
 fn print(page: Page, history: bool) -> io::Result<()> {
@@ -150,11 +319,17 @@ struct ViewState {
     selected: usize,
     scroll: usize,
     max_scroll: usize,
+    inner_max: usize,
+    positions: Vec<usize>,
     offset: usize,
     project: String,
     room: usize,
     history: bool,
     details: Option<Roster>,
+    agent: usize,
+    content: Option<Content>,
+    inner_scroll: usize,
+    focus: bool,
     editing: bool,
     query: Vec<u8>,
     escape: Vec<u8>,
@@ -180,10 +355,10 @@ impl ViewState {
                 self.selected = i;
                 let row = &self.page.rows[self.visible[i]];
                 return self.details.as_ref().is_some_and(|roster| {
-                    self.refresh || roster.partial || !row.same_archive(old)
+                    self.refresh || !row.jobs.is_empty() || roster.partial || !row.same_archive(old)
                 });
             }
-            self.details = None;
+            self.close_session();
             self.scroll = 0;
         }
         false
@@ -211,9 +386,44 @@ impl ViewState {
         self.selected = self.selected.min(self.visible.len().saturating_sub(1));
     }
 
+    fn close_session(&mut self) {
+        self.details = None;
+        self.content = None;
+        self.agent = 0;
+        self.focus = false;
+        self.positions.clear();
+        self.scroll = 0;
+    }
+
+    fn reload(&mut self, catalog: &mut Catalog) {
+        let Some(row) = self.row() else { return };
+        let roster = catalog.roster(row, self.history);
+        let previous = self.details.as_ref().and_then(|r| r.agents.get(self.agent));
+        let pos = previous.and_then(|old| {
+            roster
+                .agents
+                .iter()
+                .position(|a| a.name == old.name && a.cli == old.cli && a.origin == old.origin)
+        });
+        let next = pos.unwrap_or_default();
+        let content = if self.content.is_some() {
+            pos.map(|i| row.content(&roster.agents[i]))
+        } else {
+            None
+        };
+        self.focus |= next != self.agent;
+        self.agent = next;
+        self.content = content;
+        self.details = Some(roster);
+    }
+
     fn cancel(&mut self) {
         self.escape.clear();
-        self.details = None;
+        if self.content.take().is_some() {
+            self.focus = true;
+            return;
+        }
+        self.close_session();
         if self.editing {
             self.editing = false;
             self.query.clear();
@@ -279,7 +489,65 @@ impl ViewState {
                 self.filter();
                 continue;
             }
-            let cursor = if self.details.is_some() {
+            if self.content.is_none()
+                && let Some(r) = &self.details
+            {
+                let last = r.agents.len().saturating_sub(1);
+                match key {
+                    b'j' if self.agent < last => {
+                        self.agent += 1;
+                        self.focus = true;
+                        continue;
+                    }
+                    b'k' if self
+                        .positions
+                        .get(self.agent)
+                        .is_some_and(|&p| self.scroll > p) =>
+                    {
+                        self.scroll -= 1;
+                        continue;
+                    }
+                    b'k' if self.agent > 0 => {
+                        self.agent -= 1;
+                        self.focus = true;
+                        continue;
+                    }
+                    b'g' => {
+                        self.agent = 0;
+                        self.focus = true;
+                    }
+                    b'G' => {
+                        self.agent = last;
+                        self.focus = false;
+                    }
+                    b'd' | b'u' => {
+                        self.scroll = if key == b'd' {
+                            self.scroll.saturating_add(self.room).min(self.max_scroll)
+                        } else {
+                            self.scroll.saturating_sub(self.room)
+                        };
+                        self.agent = self
+                            .positions
+                            .partition_point(|&p| p < self.scroll)
+                            .min(last);
+                        self.focus = false;
+                        continue;
+                    }
+                    10 | 13
+                        if !self.focus
+                            && self.positions.get(self.agent).is_some_and(|&p| {
+                                p < self.scroll || p >= self.scroll + self.room
+                            }) =>
+                    {
+                        self.focus = true;
+                        continue;
+                    }
+                    _ => (),
+                }
+            }
+            let cursor = if self.content.is_some() {
+                &mut self.inner_scroll
+            } else if self.details.is_some() {
                 &mut self.scroll
             } else {
                 &mut self.selected
@@ -294,7 +562,7 @@ impl ViewState {
                 b'G' => *cursor = usize::MAX,
                 b'h' | 9 => {
                     self.history = !self.history;
-                    self.details = None;
+                    self.close_session();
                     self.selected = 0;
                     self.refresh = true;
                     self.visible.clear();
@@ -306,9 +574,23 @@ impl ViewState {
                         self.refresh = true;
                     }
                     self.editing = key == b'/';
-                    self.details = None;
+                    self.close_session();
                     self.filter();
                     self.selected = 0;
+                }
+                b'r' => self.refresh = true,
+                10 | 13 if self.details.is_some() => {
+                    if self.content.is_none()
+                        && self
+                            .details
+                            .as_ref()
+                            .is_some_and(|r| r.agents.get(self.agent).is_some())
+                    {
+                        self.content = Some(Content::default());
+                        self.refresh = true;
+                        self.inner_scroll = 0;
+                        self.inner_max = usize::MAX;
+                    }
                 }
                 10 | 13 if self.row().is_some() => {
                     self.details = self.details.is_none().then(Roster::default);
@@ -319,7 +601,11 @@ impl ViewState {
                 _ => {}
             }
             self.selected = self.selected.min(self.visible.len().saturating_sub(1));
-            self.scroll = self.scroll.min(self.max_scroll);
+            if self.content.is_none() {
+                self.scroll = self.scroll.min(self.max_scroll);
+            } else {
+                self.inner_scroll = self.inner_scroll.min(self.inner_max);
+            }
         }
         false
     }
@@ -375,16 +661,55 @@ impl ViewState {
                 Source::Team => "Agenci · ostatni zapis zespołu",
                 Source::Journal => "Agenci · ostatni zapis z dziennika",
             };
-            let lines = details(r, roster, w - 4);
-            self.max_scroll = lines.len().saturating_sub(self.room);
-            self.scroll = self.scroll.min(self.max_scroll);
+            let (lines, positions) =
+                if let (Some(detail), Some(a)) = (&self.content, roster.agents.get(self.agent)) {
+                    title = if matches!(a.origin, Origin::Board(..))
+                        || (r.live
+                            && matches!(
+                                a.origin,
+                                Origin::Service | Origin::Coordinator | Origin::Queue
+                            )) {
+                        "Szczegóły · na żywo"
+                    } else {
+                        "Szczegóły · zapis"
+                    };
+                    rows[1] = Line::new(
+                        BOLD,
+                        format!(" {} · #{} · {}", clean(&a.name), r.id, name(r)),
+                    );
+                    (drill(r, a, detail, w - 4), vec![])
+                } else {
+                    details(r, roster, w - 4, self.agent)
+                };
+            let max = lines.len().saturating_sub(self.room);
+            let scroll = if self.content.is_some() {
+                self.inner_max = max;
+                &mut self.inner_scroll
+            } else {
+                self.max_scroll = max;
+                self.positions = positions;
+                &mut self.scroll
+            };
+            if self.focus
+                && self.content.is_none()
+                && let Some(pos) = self.positions.get(self.agent)
+            {
+                let end = self
+                    .positions
+                    .get(self.agent + 1)
+                    .copied()
+                    .unwrap_or(pos + 2);
+                *scroll = (*scroll).max(end.saturating_sub(self.room)).min(*pos);
+            }
+            self.focus = false;
+            *scroll = (*scroll).min(max);
             tag = format!(
                 "{}–{}/{}",
-                self.scroll + 1,
-                (self.scroll + self.room).min(lines.len()),
+                *scroll + 1,
+                (*scroll + self.room).min(lines.len()),
                 lines.len()
             );
-            body.extend(lines.into_iter().skip(self.scroll).take(self.room));
+            body.extend(lines.into_iter().skip(*scroll).take(self.room));
         } else {
             let narrow = w < 84;
             if narrow {
@@ -443,21 +768,43 @@ impl ViewState {
             DIM,
             if self.editing {
                 " ↵ zatwierdź  Esc wyczyść"
+            } else if self.content.is_some() {
+                " ↑↓ przewiń  Esc wróć  r odśwież  q wyjście"
             } else if self.details.is_some() {
-                " ↑↓ przewiń  ↵/Esc wróć  q wyjście"
+                " ↑↓ wybór  ↵ szczegóły  Esc wróć  r odśwież  q wyjście"
             } else if self.history {
                 " h aktywne  ↵ agenci  q wyjście  ↑↓ wybór  PgUp/PgDn strona"
             } else {
                 " h historia  ↵ agenci  q wyjście  ↑↓ wybór  PgUp/PgDn strona"
             },
         ));
+        for row in &mut rows {
+            if row.cells > w {
+                row.resize(w);
+            }
+        }
         rows
+    }
+}
+
+fn owner_terminal() -> bool {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return false;
+    }
+    unsafe {
+        let mut input: libc::stat = std::mem::zeroed();
+        let mut output: libc::stat = std::mem::zeroed();
+        libc::fstat(0, &mut input) == 0
+            && libc::fstat(1, &mut output) == 0
+            && input.st_uid == libc::geteuid()
+            && output.st_uid == input.st_uid
+            && input.st_rdev == output.st_rdev
     }
 }
 
 pub(in crate::team::monitor) fn run(once: bool, history: bool, project: String) -> Result<()> {
     let mut catalog = Catalog::default();
-    if once || !io::stdout().is_terminal() || !io::stdin().is_terminal() {
+    if once || std::env::var_os("PARLEY_WORKER").is_some() || !owner_terminal() {
         if let Err(e) = print(catalog.read(history, &project), history)
             && e.kind() != io::ErrorKind::BrokenPipe
         {
@@ -481,7 +828,7 @@ pub(in crate::team::monitor) fn run(once: bool, history: bool, project: String) 
     while !STOP.load(Ordering::Relaxed) {
         if view.refresh || last.elapsed() >= Duration::from_secs(2) {
             if view.sync(catalog.read(view.history, &view.project)) {
-                view.details = view.row().map(|r| catalog.roster(r, view.history));
+                view.reload(&mut catalog);
             }
             view.refresh = false;
             last = Instant::now();
@@ -592,6 +939,7 @@ mod tests {
                 role: "Jakość".into(),
                 state: "w toku",
                 action: "odczyt pliku",
+                ..Default::default()
             });
         }
         for width in [38, 57, 80, 132] {
@@ -616,8 +964,22 @@ mod tests {
             assert!(v.scroll > 0);
             v.sync(page("one"));
             assert_eq!(v.draw(width, 10)[3].plain(), next);
+            assert!(v.positions[v.agent] >= v.scroll && v.positions[v.agent] < v.scroll + v.room);
             v.keys(b"Gk");
             assert_eq!(v.scroll, v.max_scroll - 1);
+            v.keys(b"gj\r");
+            assert!(v.content.is_some());
+            v.content
+                .as_mut()
+                .unwrap()
+                .notes
+                .push((0, "żółć".repeat(220)));
+            let deep = v.draw(width, 10);
+            assert!(deep.iter().all(|l| l.cells <= width));
+            v.keys(b"Gk");
+            assert_eq!(v.inner_scroll, v.inner_max - 1);
+            v.keys(b"\x1bG");
+            assert!(v.content.is_none() && v.scroll == v.max_scroll);
         }
         v.sync(page("two"));
         assert!(v.details.is_none());

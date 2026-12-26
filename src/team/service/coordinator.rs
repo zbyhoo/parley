@@ -141,7 +141,13 @@ pub(super) fn run(db: &Db, id: &str, prompt: &str) -> Result<(&'static str, Valu
     let Ok(mut child) = cmd.spawn() else {
         return Ok(("failed", Value::Null));
     };
+    let mut preview = super::super::monitor::Preview::new().ok();
     let exit = loop {
+        if let Some(p) = &mut preview
+            && p.poll(&output, id).is_err()
+        {
+            preview = None;
+        }
         match runner::cancelling(db, id) {
             Ok(false) => (),
             Err(e) if e.is::<super::super::db::Busy>() => {
@@ -163,6 +169,7 @@ pub(super) fn run(db: &Db, id: &str, prompt: &str) -> Result<(&'static str, Valu
             }
         }
     };
+    drop(preview);
     // A descendant can outlive the group leader. Keep the queue slot and
     // require a fresh exclusive lock before reporting completion or cancel.
     let deadline = Instant::now() + Duration::from_secs(2);

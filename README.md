@@ -785,24 +785,67 @@ interaktywnych. Najnowsze zmiany są na górze.
 | Klawisz | Monitor globalny |
 |---|---|
 | h lub Tab | Przełącz aktywne sesje i pełną historię. |
-| ↑/↓ lub k/j | Wybierz sesję lub przewiń szczegóły. |
-| PgUp/PgDn, g/G | Przejdź o stronę, na początek lub koniec. |
-| / | Filtruj po projekcie, kluczu, ID sesji lub zadania i stanie. Enter zatwierdza, c poza edycją czyści filtr. |
-| Enter | Otwórz listę agentów wybranej sesji i jej metadane. Ponowny Enter lub Esc wraca do listy sesji z zachowanym filtrem. |
-| q | Zamknij monitor. |
+| ↑/↓ lub k/j | Wybierz sesję albo agenta. W szczegółach przewijaj po jednej linii. |
+| PgUp/PgDn, g/G | Przejdź o stronę, na początek lub koniec. Pod agentami są metadane sesji. |
+| / | Wróć do listy i filtruj po projekcie, kluczu, ID sesji lub zadania i stanie. Enter zatwierdza, c poza edycją czyści filtr. |
+| Enter | Otwórz sesję. Ustaw ▸ przy agencie, koordynatorze lub usłudze i naciśnij Enter ponownie. |
+| Esc | Wróć o poziom. Na liście pozostaje filtr sesji. |
+| r | Odśwież teraz. Monitor sam odświeża dane co 2 s. |
+| q | Zamknij monitor. Praca zespołu trwa dalej. |
 
-Od wersji 0.16.1 po naciśnięciu Enter najpierw zobaczysz agentów, także
-z innego worktree. Przy każdym są nazwa, CLI, model i rola, a poniżej stan
-i kategoria bieżącej lub ostatniej czynności, np. „odczyt pliku”.
-Strzałkami przewiniesz listę do metadanych sesji i zadań. Widok odświeża
-się co 2 sekundy. Wybór pozostaje przypięty do klucza projektu i ID sesji.
+#### Co zużywa tokeny w wersji 0.17.0
 
-„Na żywo” oznacza migawkę działającego procesu zespołu. Gdy jej brakuje,
-monitor pokazuje „ostatni zapis” z pliku zespołu lub dziennika. Stan „w toku”
-w takim zapisie nie potwierdza, że agent nadal pracuje. Dziennik pozwala
-odtworzyć zdarzenia takie jak koniec tury. Nie zawiera szczegółów narzędzi.
-Kreska oznacza brak pola lub ukrytą wartość. „Brak danych o agentach”
-oznacza, że nie udało się ustalić składu. Pusta migawka ma osobny komunikat.
+Uruchom `parley monitor`, wybierz sesję i naciśnij Enter. Przy agentach
+widać stan, łączne tokeny, przyrost Δ60s, liczbę narzędzi i ostatnią czynność,
+jeżeli CLI je zgłosiło. **Możliwa pętla** oznacza co najmniej cztery kolejne
+wywołania tego samego narzędzia z identycznymi argumentami w ciągu 60 s,
+w jednej turze. Porównanie korzysta z pełnych argumentów przed skróceniem
+i maskowaniem. Zmiana np. ścieżki lub zakresu odczytu przerywa serię.
+Początek, aktualizacje i wynik o tym samym ID liczą się raz. Odświeżanie
+nie dodaje operacji. Po zakończeniu widać ostatnią serię, dopóki działa
+serwer zespołu. Zwykłe odpytywanie też może wywołać ostrzeżenie.
+Monitor nigdy sam nie zatrzymuje agenta.
+
+Drugi Enter pokazuje zadanie, publiczną odpowiedź, błąd lub pytanie o zgodę,
+czas pracy procesów i tury, czas od aktywności, narzędzia oraz kod wyjścia.
+Niżej znajdziesz operacje od najnowszej, z czasem odbioru, m.in. plikami,
+wzorcami, poleceniami i dostępnymi wynikami tekstowymi. Na przykład
+po czterech wywołaniach `cargo test` sprawdź, czy kolejny wynik się zmienia.
+Wybór jest związany z projektem i ID sesji, a na żywo także z procesem
+i instancją agenta. Gdy źródło znika lub zmienia tożsamość, wybierz agenta
+ponownie. Zakończonej sesji szukaj pod `h`.
+
+Tokeny są podane dla tury i łącznie. Input zawiera odczyty z cache.
+Δ 60 s to przyrost zgłoszony w bieżącym i 11 poprzednich przedziałach
+po 5 s, do teraz lub do ostatniej aktywności w zapisie. Na żywo obejmuje
+również poprzednie tury agenta w tym procesie serwera. Migawka zapisana
+do wznowienia zachowuje próbki tylko ostatniej tury.
+Gdy dostępny jest tylko dziennik, okno obejmuje raporty zakończonych tur
+według czasu ich zakończenia. CLI może podać całą sumę dopiero po turze.
+Kreska oznacza brak pomiaru lub korektę w dół. Liczniki nie określają ceny.
+
+**Zakres danych**
+
+- Na żywo serwer trzyma w RAM do 48 operacji bieżącej lub ostatniej tury.
+  Pokazuje wybrane pola publicznych zdarzeń Codexa, Claude Code, Pi i AGY.
+  Tekst pola jest ograniczony do 4096 bajtów. Wynik bez pasującego ID może
+  pojawić się osobno. Adapter tekstowy nie dostarcza operacji.
+- Starsza migawka lub zapis zespołu zawiera do 24 skrótów czynności i do
+  1200 znaków zadania. Agent nietrwały może zostawić tylko profil i liczniki.
+  Dziennik pozwala pokazać do 48 ostatnich zdarzeń agenta. Pełnych poleceń
+  i wyników narzędzi nie da się z niego odzyskać. „W toku” w zapisie
+  historycznym nie potwierdza życia procesu.
+- Koordynator interaktywny udostępnia ostatni sygnał hooka, np. narzędzie
+  i plik, oraz zapisane pytania i odpowiedzi, jeżeli są dostępne. Włączona
+  pamięć tego projektu może uzupełnić widok o maksymalnie 12 tur danej roli.
+  Parley tworzy nową bazę `memory.sqlite` z prawami `0600` także przy
+  `umask 022`. Monitor pomija bazę, jeśli ona lub jej pliki pomocnicze
+  dają dostęp grupie lub innym użytkownikom. Nie zmienia praw starszych plików.
+  Monitor pomija powiązane projekty. Sesja `--private` pomija hooki i pamięć.
+- W kolejce wybierz wykonawcę, aby zobaczyć zadanie i zachowany wynik.
+  Dla koordynatora Codex w usłudze dostępne są również operacje w trakcie
+  pracy. Wiersz Usługa pokazuje do 100 zmian stanu z czasem i ID zadania.
+  Usługa nie zachowuje pełnego przebiegu wywołań.
 
 Znak ● oznacza aktywną sesję, ◷ pozycję kolejki, a · wpis historyczny.
 Pod agentami widać źródło, CLI, czas rozpoczęcia i zmiany, stan sesji
@@ -825,13 +868,20 @@ W globalnym widoku widać nazwę katalogu lub alias projektu usługi i klucz.
 Dawny dziennik może mieć tylko klucz. Dla zapisu bez krótkiego ID i bez
 powiązanego dziennika monitor pokazuje zastępcze ID `legacy-…`.
 Globalna lista, filtr, `--once` i przekierowane wyjście pomijają dane
-poszczególnych agentów. Tylko szczegóły wybranej sesji pokazują ich nazwy,
-modele i role. Dotyczy to także sesji `--private`. Używaj krótkich opisów
-ról bez poufnych informacji. Widok globalny nie pokazuje pełnych ścieżek,
-natywnych ID rozmów, treści zadań, odpowiedzi, pytań, poleceń, komunikatów
-błędów ani pamięci projektu. Nie uruchamia usługi, modeli ani zadań. Uszkodzone
-lub niedostępne źródło może pozostawić lukę. Sesji bez zachowanego zapisu
-nie da się odtworzyć po zakończeniu.
+poszczególnych agentów. Treść szczegółów otwiera się tylko po wyborze
+w tym samym terminalu właściciela. Dotyczy to także lokalnego zapisu
+`--private`. Uważaj przy udostępnianiu ekranu. Monitor usuwa sterowanie
+terminalem i maskuje typowe klucze, tokeny i hasła. Maskowanie jest
+heurystyczne i może pominąć sekret albo zasłonić część zwykłego tekstu.
+
+Pełniejsze dane na żywo wymagają tej samej binarki Parley po obu stronach
+lokalnego gniazda Unix w prywatnym katalogu monitora. Przy braku dostępu
+pozostaje migawka. Nowa treść operacji nie trafia do plików stanu, dziennika,
+MCP ani kontekstu innych agentów. Monitor nie włącza logów ani pamięci,
+nie importuje historii CLI i nie odczytuje bloków rozumowania. Ograniczenia
+interfejsu nie izolują systemowo innych procesów tego samego użytkownika.
+Uszkodzone lub niedostępne źródło może pozostawić lukę. Sesji bez zachowanego
+zapisu nie da się odtworzyć po zakończeniu.
 
 #### Lokalny monitor zespołu
 

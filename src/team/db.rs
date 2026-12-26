@@ -65,6 +65,9 @@ impl Db {
     pub fn open(path: &Path, wait: i32) -> Result<Self> {
         Self::connect(path, wait, 2 | 4)
     }
+    pub fn open_existing(path: &Path, wait: i32) -> Result<Self> {
+        Self::connect(path, wait, 2) // READWRITE, never CREATE
+    }
     pub fn read_only(path: &Path, wait: i32) -> Result<Self> {
         Self::connect(path, wait, 1)
     }
