@@ -1,5 +1,9 @@
-//! Cross-project projection for the human monitor only. No Activity, Job,
-//! command lines, prompts, role names, memory, or MCP presence data here.
+//! Cross-project index for the human monitor. Keep agent details out of
+//! the index, including its caches, filters and non-interactive output.
+mod agents;
+#[cfg(test)]
+pub(super) use agents::Agent;
+pub(super) use agents::{Roster, Source};
 mod database;
 use super::{path_key, runtime};
 use crate::team::{journal, session::valid_id};
@@ -38,6 +42,10 @@ pub(super) struct Row {
     pub failures: usize,
     pub jobs: Vec<JobState>,
     pub live: bool,
+    // Source identities only. Revalidate on open, including after a refresh.
+    boards: Vec<(u64, u32)>,
+    saved: Vec<(String, Stamp)>,
+    log_stamp: Option<Stamp>,
     queue: bool,
     closed: bool,
     awaiting_prompt: bool,
@@ -50,6 +58,16 @@ pub(super) struct JobState {
 }
 
 impl Row {
+    pub fn same_archive(&self, previous: &Self) -> bool {
+        !self.live
+            && !previous.live
+            && self.key == previous.key
+            && self.id == previous.id
+            && self.saved == previous.saved
+            && self.log_stamp == previous.log_stamp
+            && (self.log_stamp.is_some() || !self.saved.is_empty())
+    }
+
     pub fn status(&self) -> &str {
         if self.awaiting_prompt {
             return "awaiting_prompt";
@@ -131,10 +149,23 @@ fn host(s: &str) -> &'static str {
 struct Index {
     rows: BTreeMap<(String, String), Row>,
     names: HashMap<String, String>,
+    aliases: HashMap<(String, String), Option<String>>,
     incomplete: bool,
 }
 
 impl Index {
+    // A native session mentioned by multiple teams must remain separate.
+    fn alias(&mut self, key: &str, native: &str, id: &str) {
+        let entry = self
+            .aliases
+            .entry((key.into(), native.into()))
+            .or_insert_with(|| Some(id.into()));
+        if entry.as_deref() != Some(id) {
+            *entry = None;
+            self.incomplete = true;
+        }
+    }
+
     fn project(&mut self, path: &Path) -> String {
         // Stored cwd values were canonical at launch. Never visit them.
         let key = path_key(path);
@@ -181,17 +212,14 @@ impl Index {
             if !super::process::matches(&path, board.pid, board.start) {
                 continue;
             }
-            if let Some(name) = board.project
+            if let Some(ref name) = board.project
                 && !name.contains('/')
             {
                 self.names
                     .entry(key.into())
-                    .or_insert_with(|| super::label(&name, 100));
+                    .or_insert_with(|| super::label(name, 100));
             }
-            let id = board
-                .id
-                .filter(|id| !id.is_empty())
-                .unwrap_or_else(|| format!("pid-{}", board.pid));
+            let id = board.session();
             if !valid_id(&id) {
                 continue;
             }
@@ -210,7 +238,8 @@ impl Index {
                 r.host = host(&board.root);
             }
             if !marker {
-                r.agents = r.agents.max(Some(board.agents.len()));
+                r.boards.push((board.start, board.pid));
+                r.agents = r.agents.max(board.agents.map(|a| a.len()));
             }
             r.time(board.start * 1000, modified(&file));
         }
@@ -220,7 +249,6 @@ impl Index {
     fn saved(
         &mut self,
         dir: &Path,
-        aliases: &HashMap<(String, String), String>,
         cache: &mut HashMap<PathBuf, (Stamp, Saved, u64)>,
     ) -> Result<()> {
         if !private_dir(dir)? {
@@ -244,6 +272,7 @@ impl Index {
                 (s, ms)
             } else if let Ok(file) = super::open_snapshot(&path)
                 && let Ok(s) = serde_json::from_reader::<_, Saved>(BufReader::new(&file))
+                && file.metadata().is_ok_and(|m| stamp(&m) == signature)
             {
                 (s, modified(&file))
             } else {
@@ -257,7 +286,12 @@ impl Index {
             let id = s
                 .parley_id
                 .clone()
-                .or_else(|| aliases.get(&(key.clone(), s.id.clone())).cloned())
+                .or_else(|| {
+                    self.aliases
+                        .get(&(key.clone(), s.id.clone()))
+                        .cloned()
+                        .flatten()
+                })
                 .unwrap_or_else(|| format!("legacy-{}", path_key(Path::new(&s.id))));
             if !valid_id(&id) {
                 continue;
@@ -270,6 +304,7 @@ impl Index {
                 r.host = host(&s.coordinator);
             }
             r.time(0, ms);
+            r.saved.push((s.id.clone(), signature));
             cache.insert(path, (signature, s, ms));
         }
         Ok(())
@@ -277,14 +312,22 @@ impl Index {
 }
 
 #[derive(Deserialize)]
-struct Board {
+struct Board<A = serde::de::IgnoredAny> {
     id: Option<String>,
     pid: u32,
     start: u64,
     root: String,
     project: Option<String>,
-    #[serde(default)]
-    agents: Vec<serde::de::IgnoredAny>,
+    agents: Option<Vec<A>>,
+}
+
+impl<A> Board<A> {
+    fn session(&self) -> String {
+        self.id
+            .clone()
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| format!("pid-{}", self.pid))
+    }
 }
 
 #[derive(Deserialize)]
@@ -373,7 +416,7 @@ fn modified(file: &File) -> u64 {
         .map_or(0, |t| t.as_millis() as u64)
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Stamp(u64, u64, u64, i64, i64, i64, i64);
 fn stamp(m: &fs::Metadata) -> Stamp {
     Stamp(
@@ -460,12 +503,7 @@ fn read_log(file: File, id: &str) -> Result<Log> {
 }
 
 impl Catalog {
-    fn logs(
-        &mut self,
-        index: &mut Index,
-        dir: &Path,
-        aliases: &mut HashMap<(String, String), String>,
-    ) -> Result<()> {
+    fn logs(&mut self, index: &mut Index, dir: &Path) -> Result<()> {
         if !private_dir(dir)? {
             return Ok(());
         }
@@ -511,11 +549,12 @@ impl Catalog {
                     continue;
                 };
                 if let Some(native) = &log.native {
-                    aliases.insert((key.clone(), native.clone()), id.into());
+                    index.alias(&key, native, id);
                 }
                 index.incomplete |= log.partial;
                 let r = index.row(&key, id);
                 r.source = "dziennik";
+                r.log_stamp = Some(signature);
                 r.closed = log.closed;
                 r.host = log.host;
                 r.turns = log.turns;
@@ -534,22 +573,13 @@ impl Catalog {
         }
         match state() {
             Ok(Some(root)) => {
-                let mut aliases = HashMap::new();
-                if history
-                    && self
-                        .logs(&mut index, &root.join("logs"), &mut aliases)
-                        .is_err()
-                {
+                if history && self.logs(&mut index, &root.join("logs")).is_err() {
                     index.incomplete = true;
                 }
-                if database::load(&mut index, &root.join("service"), &mut aliases).is_err() {
+                if database::load(&mut index, &root.join("service")).is_err() {
                     index.incomplete = true;
                 }
-                if history
-                    && index
-                        .saved(&root.join("teams"), &aliases, &mut self.teams)
-                        .is_err()
-                {
+                if history && index.saved(&root.join("teams"), &mut self.teams).is_err() {
                     index.incomplete = true;
                 }
             }
@@ -558,7 +588,7 @@ impl Catalog {
         }
         match live_keys() {
             Ok(keys) => {
-                for key in keys {
+                for key in keys.into_iter().collect::<std::collections::BTreeSet<_>>() {
                     if index.live(&key, &runtime(&key)).is_err() {
                         index.incomplete = true;
                     }
@@ -576,6 +606,7 @@ impl Catalog {
             .into_values()
             .filter(|r| history || r.active())
             .filter_map(|mut row| {
+                row.boards.sort_unstable();
                 if row.project.is_empty() {
                     row.project = index.names.get(&row.key).cloned().unwrap_or_default();
                 }

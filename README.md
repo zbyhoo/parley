@@ -788,11 +788,24 @@ interaktywnych. Najnowsze zmiany są na górze.
 | ↑/↓ lub k/j | Wybierz sesję lub przewiń szczegóły. |
 | PgUp/PgDn, g/G | Przejdź o stronę, na początek lub koniec. |
 | / | Filtruj po projekcie, kluczu, ID sesji lub zadania i stanie. Enter zatwierdza, c poza edycją czyści filtr. |
-| Enter | Otwórz szczegóły lub wróć do listy. |
+| Enter | Otwórz listę agentów wybranej sesji i jej metadane. Ponowny Enter lub Esc wraca do listy sesji z zachowanym filtrem. |
 | q | Zamknij monitor. |
 
+Od wersji 0.16.1 po naciśnięciu Enter najpierw zobaczysz agentów, także
+z innego worktree. Przy każdym są nazwa, CLI, model i rola, a poniżej stan
+i kategoria bieżącej lub ostatniej czynności, np. „odczyt pliku”.
+Strzałkami przewiniesz listę do metadanych sesji i zadań. Widok odświeża
+się co 2 sekundy. Wybór pozostaje przypięty do klucza projektu i ID sesji.
+
+„Na żywo” oznacza migawkę działającego procesu zespołu. Gdy jej brakuje,
+monitor pokazuje „ostatni zapis” z pliku zespołu lub dziennika. Stan „w toku”
+w takim zapisie nie potwierdza, że agent nadal pracuje. Dziennik pozwala
+odtworzyć zdarzenia takie jak koniec tury. Nie zawiera szczegółów narzędzi.
+Kreska oznacza brak pola lub ukrytą wartość. „Brak danych o agentach”
+oznacza, że nie udało się ustalić składu. Pusta migawka ma osobny komunikat.
+
 Znak ● oznacza aktywną sesję, ◷ pozycję kolejki, a · wpis historyczny.
-W szczegółach widać źródło, CLI, czas rozpoczęcia i zmiany, stan sesji
+Pod agentami widać źródło, CLI, czas rozpoczęcia i zmiany, stan sesji
 oraz ostatni zapis zadania. Brak podagentów, koniec konsultacji i stan
 `coordinator_finished` pojedynczej tury interaktywnej nie zamykają CLI.
 Monitor weryfikuje procesy po UID, PID i czasie startu. Po restarcie demona
@@ -811,9 +824,12 @@ w testach z osobnym `HOME`. Nie ogranicza odczytu historii z tego `HOME`.
 W globalnym widoku widać nazwę katalogu lub alias projektu usługi i klucz.
 Dawny dziennik może mieć tylko klucz. Dla zapisu bez krótkiego ID i bez
 powiązanego dziennika monitor pokazuje zastępcze ID `legacy-…`.
-Widok nie pokazuje pełnych ścieżek, natywnych ID rozmów, treści zadań,
-odpowiedzi, pytań, nazw i ról agentów, poleceń, komunikatów błędów ani
-pamięci projektu. Nie uruchamia usługi, modeli ani zadań. Uszkodzone
+Globalna lista, filtr, `--once` i przekierowane wyjście pomijają dane
+poszczególnych agentów. Tylko szczegóły wybranej sesji pokazują ich nazwy,
+modele i role. Dotyczy to także sesji `--private`. Używaj krótkich opisów
+ról bez poufnych informacji. Widok globalny nie pokazuje pełnych ścieżek,
+natywnych ID rozmów, treści zadań, odpowiedzi, pytań, poleceń, komunikatów
+błędów ani pamięci projektu. Nie uruchamia usługi, modeli ani zadań. Uszkodzone
 lub niedostępne źródło może pozostawić lukę. Sesji bez zachowanego zapisu
 nie da się odtworzyć po zakończeniu.
 

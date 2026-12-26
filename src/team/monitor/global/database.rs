@@ -3,7 +3,6 @@ use super::{Index, JobState, Stamp, host, private_dir, stamp, valid_id};
 use crate::team::{db::Db, journal};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -92,11 +91,7 @@ fn status(value: Option<String>) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-pub(super) fn load(
-    index: &mut Index,
-    dir: &Path,
-    aliases: &mut HashMap<(String, String), String>,
-) -> Result<()> {
+pub(super) fn load(index: &mut Index, dir: &Path) -> Result<()> {
     let path = dir.join("state.sqlite");
     if !private_dir(dir)? || !path.try_exists()? {
         return Ok(());
@@ -158,7 +153,7 @@ pub(super) fn load(
             .map(|p| index.project(p))
             .unwrap_or_else(|| "—".into());
         if let Some(native) = item.native.filter(|s| valid_id(s)) {
-            aliases.insert((key.clone(), native), item.team.clone());
+            index.alias(&key, &native, &item.team);
         }
         let row = index.row(&key, &item.team);
         row.queue = item.kind != 0;
