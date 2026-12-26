@@ -75,6 +75,31 @@ impl Db {
             .canonicalize()?
             .join(path.file_name().unwrap());
         let name = CString::new(path.as_os_str().as_encoded_bytes())?;
+        Self::connect_name(name, wait, flags)
+    }
+
+    // Only for a standalone database. The caller must check for WAL and
+    // concurrent changes both before and after reading the snapshot.
+    pub fn immutable(path: &Path) -> Result<Self> {
+        use std::fmt::Write;
+        let mut uri = String::from("file:");
+        let path = path
+            .parent()
+            .unwrap()
+            .canonicalize()?
+            .join(path.file_name().unwrap());
+        for &b in path.as_os_str().as_encoded_bytes() {
+            if b.is_ascii_alphanumeric() || b"/._-".contains(&b) {
+                uri.push(b as char);
+            } else {
+                write!(uri, "%{b:02X}")?;
+            }
+        }
+        uri.push_str("?immutable=1");
+        Self::connect_name(CString::new(uri)?, 0, 1 | 0x40) // READONLY | URI
+    }
+
+    fn connect_name(name: CString, wait: i32, flags: i32) -> Result<Self> {
         let mut p = null_mut();
         // SQLITE_OPEN_NOFOLLOW. Caller owns the private parent directory.
         let rc = unsafe { sqlite3_open_v2(name.as_ptr(), &mut p, flags | 0x01000000, null()) };

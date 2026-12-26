@@ -60,7 +60,11 @@ impl WorkLog {
         if !session::valid_id(id) || std::env::var("PARLEY_LOG").as_deref() == Ok("0") {
             return None;
         }
-        let file = open(&directory().ok()?.join(format!("{id}.jsonl")), false).ok()?;
+        let file = open(
+            &monitor::existing_project_dir("logs")?.join(format!("{id}.jsonl")),
+            false,
+        )
+        .ok()?;
         let (offset, times) = self.teams.entry(id.to_owned()).or_default();
         let size = file.metadata().ok()?.len();
         if size < *offset {

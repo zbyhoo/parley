@@ -17,8 +17,10 @@ const HELP: &str = "parley  ·  jeden czat i zespół agentów
   parley pi [argumenty]          Pi z obsługą MCP
   parley models [--json]         Lokalne katalogi CLI i modeli
   parley models --refresh        Odśwież katalog przez agy models
-  parley monitor [id|--all]      Wybierz zespół lub pokaż wszystkie
-  parley monitor --once [id]     Jednorazowy podgląd
+  parley monitor [--history]     Globalnie aktywne sesje lub pełna historia
+  parley monitor --project TEKST Filtr projektu lub klucza
+  parley monitor [id|--local|--all]  Lokalny podgląd zespołu lub zespołów
+  parley monitor --once          Migawka dowolnego widoku
   parley codex --no-monitor      Bez automatycznego panelu w Rex i Herdr
   parley logs [id]               Historia zespołu (domyślnie ostatni log)
   parley logs [id] --agent NAME  Historia agenta, opcjonalnie --json
@@ -394,6 +396,8 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
         cmd.env("PARLEY_LAUNCH", token);
     }
     let open_monitor = || {
+        // Hosts can be alive before, between and after their MCP connections.
+        let _ = monitor::host_marker(host, &run_id);
         if io::stderr().is_terminal() {
             eprintln!("[parley] {host} · {run_id}   /   parley monitor {run_id}");
         }

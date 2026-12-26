@@ -324,10 +324,9 @@ pub(super) fn live(id: &str) -> String {
     if !super::super::session::valid_id(id) {
         return String::new();
     }
-    let Some(v) = project::dir()
-        .ok()
-        .and_then(|d| std::fs::read(d.join(format!("live-{id}.json"))).ok())
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    let Some(v) = super::existing_project_dir("projects")
+        .and_then(|d| super::open_snapshot(&d.join(format!("live-{id}.json"))).ok())
+        .and_then(|file| serde_json::from_reader::<_, Value>(file).ok())
     else {
         return String::new();
     };

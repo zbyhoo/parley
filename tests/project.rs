@@ -626,3 +626,153 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"New resear
     let history = c.call("memory_recent", json!({}));
     assert_eq!(history[0]["answer"], "New research result");
 }
+
+#[test]
+fn global_monitor_across_worktrees_never_exports_local_tasks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let a = home.join("worktree-a");
+    let b = home.join("worktree-b");
+    for d in [&a, &b] {
+        fs::create_dir(d).unwrap();
+    }
+    let monitor = |args: &[&str]| {
+        let out = cmd(home)
+            .env(
+                "PARLEY_MONITOR_DIRS",
+                std::env::join_paths([&a, &b]).unwrap(),
+            )
+            .arg("monitor")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert!(!s.contains("CANARY") && !s.contains('\x1b'), "{s}");
+        s
+    };
+    monitor(&["--once"]);
+    assert!(!home.join(".local").exists());
+    let start = |dir: &Path, id: &str| {
+        let mut child = cmd(dir)
+            .env("HOME", home)
+            .args([
+                "team",
+                "serve",
+                "--coordinator",
+                "claude",
+                &format!("CANARY-{id}"),
+                "--id",
+                id,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let mut c = Client(child, out);
+        c.request("initialize", json!({}));
+        c
+    };
+    let mut one = start(&a, "first");
+    let two = start(&b, "second");
+    cli(&a, "pi", "exit 1");
+    one.call(
+        "spawn",
+        json!({"agents":[{"name":"CANARY","backend":"pi","model":"test","role":"CANARY"}]}),
+    );
+    let live = monitor(&[]);
+    for field in ["first", "second", "worktree-a", "worktree-b"] {
+        assert!(live.contains(field), "{live}");
+    }
+    assert_eq!(live, monitor(&["--once"]));
+    assert!(!monitor(&["--project", "worktree-a"]).contains("second"));
+    assert!(run(&a, &["monitor", "--all", "--once"]).contains("CANARY"));
+    assert!(!run(&a, &["monitor", "--local", "--once"]).contains("second"));
+    drop(two);
+    assert!(!monitor(&[]).contains("second"));
+    let history = monitor(&["--history"]);
+    assert_eq!(history.matches("first").count(), 1, "{history}");
+    assert!(history.contains("second"), "{history}");
+}
+
+#[test]
+fn monitor_legacy_team_links_by_native_id_even_after_worktree_removal() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let cwd = home.join("deleted-worktree");
+    let mut hash = DefaultHasher::new();
+    cwd.hash(&mut hash);
+    let state = home.join(".local/state/parley");
+    let logs = state.join(format!("logs/{:016x}", hash.finish()));
+    let teams = state.join("teams");
+    fs::create_dir_all(&logs).unwrap();
+    fs::create_dir(&teams).unwrap();
+    for dir in [&logs, logs.parent().unwrap(), &teams] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let file = |path: std::path::PathBuf, body: Value| {
+        fs::write(&path, body.to_string()).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    for id in ["CANARY1", "CANARY2"] {
+        file(
+            teams.join(format!("{id}.json")),
+            json!({"version":1,"private":true,"id":id,"cwd":cwd,
+            "jobs":[{"result":"CANARY","approval":{"question":"CANARY"}}]}),
+        );
+    }
+    file(
+        logs.join("early.jsonl"),
+        json!({"event":"team_started","coordinator_session_id":"CANARY1","ts_ms":100}),
+    );
+    let list = |flags: &[&str]| {
+        let r = cmd(&home)
+            .env("PARLEY_MONITOR_DIRS", "")
+            .arg("monitor")
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(r.status.success());
+        String::from_utf8(r.stdout).unwrap()
+    };
+    assert!(!list(&[]).contains("early"));
+    let s = list(&["--history"]);
+    assert!(!s.contains("CANARY"), "{s}");
+    assert!(s.contains("early") && s.contains("niepotwierdzona"), "{s}");
+    assert_eq!(s.matches("legacy-").count(), 1, "{s}");
+    assert_eq!(s.matches("deleted-worktree").count(), 2, "{s}");
+}
+
+#[test]
+fn private_host_without_mcp_disappears_on_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    cli(d, "codex", "echo ready; read -r line");
+    let mut p = cmd(d)
+        .args(["codex", "--private", "--no-monitor"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(p.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert_eq!(ready, "ready\n");
+    let live = || {
+        let r = cmd(d)
+            .env("PARLEY_MONITOR_DIRS", d)
+            .args(["monitor", "--once"])
+            .output()
+            .unwrap();
+        assert!(r.status.success());
+        String::from_utf8(r.stdout).unwrap()
+    };
+    let s = live();
+    assert!(s.contains("aktywna") && s.contains("codex"), "{s}");
+    writeln!(p.stdin.take().unwrap(), "bye").unwrap();
+    assert!(p.wait().unwrap().success());
+    assert!(!live().contains("codex"));
+}

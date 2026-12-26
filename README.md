@@ -68,7 +68,7 @@ pamięci oraz ostatnie pary pytań i odpowiedzi sprawdzisz przez
 
 ### Projekt i monitor
 
-Klawisze 1–5 przełączają widoki. Kolory pochodzą z terminala.
+W lokalnym monitorze (`parley monitor --local` lub `parley monitor ID`) klawisze 1–5 przełączają widoki. Kolory pochodzą z terminala.
 
 | Klawisz | Widok |
 |---|---|
@@ -762,19 +762,76 @@ dla tego uruchomienia. Zapis stanu do wznawiania i historia CLI działają osobn
 
 ### Monitor
 
-Monitor otwarty przez Parley czeka wyłącznie na ID przekazane przez koordynatora.
-Ręcznie uruchomione `parley monitor` wybiera jedyną aktywną sesję, a przy
-kilku wyświetla listę z ID, CLI i rolami. Wybierz strzałkami i Enterem.
-Monitor pozostaje przy wybranym zespole, nawet gdy inny rozpocznie pracę.
+Od wersji 0.16.0 ręcznie uruchomiony `parley monitor` pokazuje aktywne sesje
+i kolejkę użytkownika we wszystkich projektach i worktree. Możesz go otworzyć
+z dowolnego katalogu, także przy wyłączonej usłudze.
 
 ```bash
-parley monitor 5b3e8b01f62a     # konkretne ID Parley
-parley monitor --all            # wszystkie sesje w tym katalogu
-parley monitor --once           # migawka wszystkich bez pytania
+parley monitor
+parley monitor --once                       # aktywne sesje i kolejka
+parley monitor --history                    # pełna zachowana historia
+parley monitor --history --once             # całość bez limitu 100
+parley monitor --history --project demo     # fragment nazwy lub początek klucza (min. 8 znaków)
+parley monitor --help
+```
+
+Przekierowanie wejścia lub wyjścia działa jak `--once`. Czas jest lokalny.
+Przy powtarzających się nazwach katalogów listę uzupełnia skrót klucza projektu.
+Każdy wiersz odpowiada parze klucz projektu i ID Parley. Wznowienia oraz
+kolejne tury tego samego zespołu znajdziesz razem. W historii `--once`
+wiersze wcięte pod sesją zawierają też ID, stan i czas poszczególnych zadań
+interaktywnych. Najnowsze zmiany są na górze.
+
+| Klawisz | Monitor globalny |
+|---|---|
+| h lub Tab | Przełącz aktywne sesje i pełną historię. |
+| ↑/↓ lub k/j | Wybierz sesję lub przewiń szczegóły. |
+| PgUp/PgDn, g/G | Przejdź o stronę, na początek lub koniec. |
+| / | Filtruj po projekcie, kluczu, ID sesji lub zadania i stanie. Enter zatwierdza, c poza edycją czyści filtr. |
+| Enter | Otwórz szczegóły lub wróć do listy. |
+| q | Zamknij monitor. |
+
+Znak ● oznacza aktywną sesję, ◷ pozycję kolejki, a · wpis historyczny.
+W szczegółach widać źródło, CLI, czas rozpoczęcia i zmiany, stan sesji
+oraz ostatni zapis zadania. Brak podagentów, koniec konsultacji i stan
+`coordinator_finished` pojedynczej tury interaktywnej nie zamykają CLI.
+Monitor weryfikuje procesy po UID, PID i czasie startu. Po restarcie demona
+wykonawcę kolejki może nadal potwierdzać zajęta blokada jedynej próby.
+Sam zapis `running` po awarii nie potwierdza życia. Bez potwierdzenia sesja
+pozostaje w historii, a niepewny wynik trzeba sprawdzić w źródłowym projekcie.
+
+Globalny monitor czyta prywatne migawki Parley z `/tmp/parley-team-<uid>-<klucz>`
+i bazę `~/.local/state/parley/service/state.sqlite`. Do historii dołącza
+dzienniki `logs/<klucz>/*.jsonl` i zapisy `teams/*.json` ze stanu Parley.
+Nie przeszukuje katalogów domowych ani repozytoriów. Zmienna
+`PARLEY_MONITOR_DIRS` ogranicza wykrywanie migawek w `/tmp` do podanych
+bezwzględnych katalogów projektów oddzielonych dwukropkiem. Przydaje się
+w testach z osobnym `HOME`. Nie ogranicza odczytu historii z tego `HOME`.
+
+W globalnym widoku widać nazwę katalogu lub alias projektu usługi i klucz.
+Dawny dziennik może mieć tylko klucz. Dla zapisu bez krótkiego ID i bez
+powiązanego dziennika monitor pokazuje zastępcze ID `legacy-…`.
+Widok nie pokazuje pełnych ścieżek, natywnych ID rozmów, treści zadań,
+odpowiedzi, pytań, nazw i ról agentów, poleceń, komunikatów błędów ani
+pamięci projektu. Nie uruchamia usługi, modeli ani zadań. Uszkodzone
+lub niedostępne źródło może pozostawić lukę. Sesji bez zachowanego zapisu
+nie da się odtworzyć po zakończeniu.
+
+#### Lokalny monitor zespołu
+
+Monitor automatyczny w Rex i Herdr czeka tylko na ID swojego koordynatora.
+`--local` otwiera jedyną aktywną sesję z bieżącego katalogu albo pozwala
+wybrać ją strzałkami i Enterem. Wybrany zespół pozostaje przypięty.
+Ten widok może zawierać prywatne treści.
+
+```bash
+parley monitor 5b3e8b01f62a
+parley monitor --local
+parley monitor --all                    # wszystkie drzewa w tym katalogu
+parley monitor --local --once           # dawna lokalna migawka
 parley monitor --once 5b3e8b01f62a
 ```
 
-Przekierowane wyjście działa tak samo jak `--once`.
 Każdy korzeń oznacza osobny serwer zespołu w tym katalogu. Monitor jest
 tylko do odczytu. Pokazuje nazwę, CLI, model, effort, rolę, czas i ostatnią
 czynność zgłoszoną przez CLI. Jeśli CLI nie podało modelu lub effortu,
@@ -844,15 +901,17 @@ Parley odświeża liczby po otrzymaniu raportu. Claude i Antigravity mogą zgła
 wyniki częściowe, Pi raportuje wiadomości, a `codex exec` podaje zużycie po turze.
 Podsumowanie CLI zastępuje częściowe liczby tej samej tury. To suma przetworzonych
 tokenów, niezależna od limitu kontekstu i ceny. Dokładne wartości są też w
-`monitor --once` i w odpowiedziach MCP (`list` zwraca sumę w `usage`, a każdy agent
+`monitor --local --once` i w odpowiedziach MCP (`list` zwraca sumę w `usage`, a każdy agent
 ma `usage` i `turn_usage`).
 
 Podczas pracy zespół atomowo aktualizuje plik w prywatnym katalogu
 `/tmp/parley-team-…` (0700). Zawiera on m.in. skrót zadania, nazwy modeli,
 ostatnie 24 zdarzenia, próbki liczników, ścieżki, wzorce wyszukiwania i ewentualny komunikat
 błędu. Po normalnym wyjściu proces usuwa plik. Otwarty monitor zachowuje
-ostatni widok do pojawienia się nowej sesji. Po awarii osierocone pliki
-usuwa kolejne uruchomienie monitora w tym katalogu.
+ostatni widok do pojawienia się nowej sesji. Monitor pomija osierocone
+pliki bez ich usuwania. Uruchomienie interaktywnego CLI zostawia też
+w tym samym katalogu mały plik `<pid>.host` z metadanymi procesu. Dzięki
+niemu monitor rozpoznaje otwarty czat także między połączeniami MCP.
 
 ## 📦 Instalacja
 
