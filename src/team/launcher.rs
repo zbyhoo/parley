@@ -199,8 +199,9 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
             launch(&saved.coordinator, &flags, Some(&saved), auto)
         }
         "serve" if alias => {
+            let consultations = rest.last().is_some_and(|s| s == "--consult-only");
             let team_write = rest.last().is_some_and(|s| s == "--team-write");
-            let rest = if team_write {
+            let rest = if team_write || consultations {
                 &rest[..rest.len() - 1]
             } else {
                 rest
@@ -235,7 +236,7 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
             if let Some(id) = id {
                 team.bind(id, existing)?;
             }
-            mcp::serve(team)
+            mcp::serve(team, consultations)
         }
         host if HOSTS.contains(&host) => {
             let separator = rest.first().is_some_and(|s| s == "--");
@@ -272,6 +273,53 @@ pub(super) fn uuid() -> Result<String> {
 
 pub(super) fn short_id() -> Result<String> {
     Ok(uuid()?.replace('-', "")[..12].to_owned())
+}
+
+fn host_command(host: &str, private: bool) -> Command {
+    let mut cmd = Command::new(host);
+    cmd.env_remove("PARLEY_LAUNCH")
+        .env_remove("PARLEY_RUN")
+        .env_remove("PARLEY_SCREEN")
+        .env_remove("PARLEY_PROJECT")
+        .env_remove("PARLEY_DIR")
+        .env_remove("PARLEY_SELF");
+    if private {
+        cmd.env("PARLEY_PRIVATE", "1");
+    } else {
+        cmd.env_remove("PARLEY_PRIVATE");
+    }
+    cmd
+}
+
+fn codex_team(cmd: &mut Command, exe: &std::path::Path, args: &[&str]) -> Result<()> {
+    let config = format!(
+        "mcp_servers.parley_team={{command={},args={},cwd={},env_vars=[\"PARLEY_LAUNCH\",\"PARLEY_PRIVATE\",\"PARLEY_RUN\",\"PARLEY_PROJECT\",\"PATH\",\"PI_CODING_AGENT_DIR\",\"CODEX_HOME\",\"CLAUDE_CONFIG_DIR\",\"PARLEY_LOG\"],required=true}}",
+        json!(exe),
+        json!(args),
+        json!(std::env::current_dir()?)
+    );
+    cmd.args([
+        "--no-daemon",
+        "--disable",
+        "multi_agent",
+        "--disable",
+        "multi_agent_v2",
+        "-c",
+        &config,
+    ]);
+    Ok(())
+}
+
+// The queue worker already holds the exclusive worktree lock. Configure
+// its private coordinator in-process, without a launcher bypass via env.
+pub(super) fn service_codex(id: &str) -> Result<Command> {
+    let mut cmd = host_command("codex", true);
+    codex_team(
+        &mut cmd,
+        &std::env::current_exe()?,
+        &["team", "serve", "--id", id, "--consult-only"],
+    )?;
+    Ok(cmd)
 }
 
 fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: bool) -> Result<()> {
@@ -328,21 +376,12 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 | ("claude", "--permission-mode", "acceptEdits")
         )
     });
+    let lock = super::service::coordinator::worktree_lock(false)?;
     let team_write = explicit_write || native_write;
     let team_arg = if team_write { ",'--team-write'" } else { "" };
     let exe = std::env::current_exe()?;
-    let mut cmd = Command::new(host);
-    cmd.env_remove("PARLEY_LAUNCH")
-        .env_remove("PARLEY_RUN")
-        .env_remove("PARLEY_SCREEN")
-        .env_remove("PARLEY_PROJECT")
-        .env_remove("PARLEY_DIR")
-        .env_remove("PARLEY_SELF");
-    if private {
-        cmd.env("PARLEY_PRIVATE", "1");
-    } else {
-        cmd.env_remove("PARLEY_PRIVATE");
-    }
+    let mut cmd = host_command(host, private);
+    super::service::inherit_lock(&mut cmd, &lock);
     let launch = if private {
         None
     } else {
@@ -377,21 +416,7 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
             if team_write {
                 args.push("--team-write");
             }
-            let config = format!(
-                "mcp_servers.parley_team={{command={},args={},cwd={},env_vars=[\"PARLEY_LAUNCH\",\"PARLEY_PRIVATE\",\"PARLEY_RUN\",\"PARLEY_PROJECT\",\"PATH\",\"PI_CODING_AGENT_DIR\",\"CODEX_HOME\",\"CLAUDE_CONFIG_DIR\",\"PARLEY_LOG\"],required=true}}",
-                json!(exe),
-                json!(args),
-                json!(std::env::current_dir()?)
-            );
-            cmd.args([
-                "--no-daemon",
-                "--disable",
-                "multi_agent",
-                "--disable",
-                "multi_agent_v2",
-                "-c",
-                &config,
-            ]);
+            codex_team(&mut cmd, &exe, &args)?;
             if !private {
                 super::hooks::attach(&mut cmd, host, &run_id)?
             }

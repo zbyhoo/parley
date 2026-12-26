@@ -230,7 +230,7 @@ lokalnego Pi, wymaga działającego LM Studio i dostępnego modelu.
 }
 ```
 
-Możesz włączyć samo `observe` bez `tasks`. Każde zadanie ma ustaloną
+Możesz włączyć samo `observe` bez `tasks`. Zadanie `agents` ma ustaloną
 listę agentów, treść, opcjonalny model i wbudowane CLI (`pi`, `codex`,
 `claude`, `agy`). Praca odbywa się w trybie odczytu, bez przekazywania
 zgód z innych sesji, delegacji ani dowolnych adapterów. Ograniczenia narzędzi
@@ -259,6 +259,78 @@ unikalny w obrębie pary projekt i zadanie. Używaj liter ASCII, cyfr, `_`
 i `-`, do 128 znaków, bez początkowego `-`. Anulowanie wykonywanego
 zadania jest asynchroniczne. Dopiero `cancelled` potwierdza zakończenie
 próby. Anulowanie nie cofa wcześniejszych skutków.
+
+#### Hermes i jedno zadanie z zapisem
+
+W prywatnym `policy.json` możesz zamiast `agents` wybrać `coordinator`.
+Przykład dopuszcza jedną konkretną pracę w osobnym, zaufanym worktree.
+Wstaw dokładną ścieżkę z `pwd -P` i dostosuj treść przed uruchomieniem.
+
+```json
+{
+  "demo": {
+    "path": "/home/anna/worktrees/demo-docs",
+    "tasks": {
+      "popraw-readme": {
+        "mcp": "submit",
+        "coordinator": {
+          "write": true,
+          "prompt": "Popraw literówki tylko w README.md. Poproś przez parley_team o konsultację tylko do odczytu i poczekaj na wynik. Nie wykonuj commitów. Podsumuj zmiany."
+        }
+      }
+    }
+  }
+}
+```
+
+Wymagane są `write: true` i niepusty `prompt`. Mieszanie obu typów zadań,
+obce pola i ścieżki przez dowiązania powodują odmowę. Katalog roboczy
+powinien być oddzielony od stanu i konfiguracji Parley, katalogu Codexa
+oraz binarek. Usługa sprawdza ponownie politykę i tożsamość katalogu przed
+startem. Użyj oddzielnego worktree dla każdej równoległej pracy.
+Kolejka działa szeregowo. Gdy w tym samym katalogu działa interaktywny
+koordynator tej wersji Parley, próba zapisu kończy się stanem `denied`.
+Podczas zapisu Parley odmówi też otwarcia w nim interaktywnego czatu.
+Blokada dotyczy dokładnego katalogu, nie obejmuje edytorów, innych
+podkatalogów ani programów uruchomionych poza Parley.
+
+Uruchom usługę niezależnie od Hermesa. Jako lokalny serwer MCP stdio
+w Hermesie ustaw pełną ścieżkę do Parley oraz argumenty
+`["service", "mcp", "--submit"]`. Przykładowe parametry `tools/call`
+
+```json
+{"name":"submit","arguments":{"project":"demo","task":"popraw-readme","key":"docs-001"}}
+```
+
+Zapisz zwrócone `id`. Hermes może zamknąć połączenie od razu. Po ponownym
+połączeniu wywołaj `status` z `{"id":"ID"}` lub `events` z
+`{"id":"ID","cursor":0}` i zachowaj zwrócony kursor. Gdy połączenie
+urwie się przed otrzymaniem ID, ponów identyczne zgłoszenie z tym samym
+kluczem. Hermes nie podaje promptu, komendy, ścieżki, modelu ani opcji.
+Wynik i anulowanie są dostępne lokalnie przez `parley service result ID`
+i `parley service cancel ID`.
+
+Wykonawca usługi trzyma wyłączną blokadę katalogu i uruchamia `codex exec`
+bez terminala Hermesa, z tą samą prywatną konfiguracją Parley co
+`parley codex --private --no-monitor exec`. Przekazuje prompt na stdin i używa
+`--sandbox workspace-write`, `--ephemeral` oraz polityki zatwierdzania
+`never`. W ustawieniach sandboxa wyłącza sieć i dodatkowe katalogi zapisu,
+w tym `/tmp` i `TMPDIR`. Prawo zapisu dotyczy koordynatora. W jego zwykłym serwerze
+`parley_team` konsultanci mają tylko odczyt, bez formularzy zgody i zapisu
+sesji do wznowienia. To osobny serwer od adaptera Hermesa. Potrzebujesz
+skonfigurowanego Codexa w PATH usługi. Konsultacje mogą uruchamiać inne
+lokalnie skonfigurowane CLI. Używaj zaufanych konfiguracji i adapterów.
+Uruchomienie może przekazać dane dostawcom i zużyć płatne tokeny.
+
+`coordinator_finished` wymaga udanego wyjścia, końcowej odpowiedzi,
+`turn.completed` oraz potwierdzenia zamknięcia zespołu bez zaległej
+pracy dla każdego uruchomienia serwera. Jeśli po wyjściu Codexa nadal
+działa jego grupa procesów lub potomek trzyma blokadę, usługa po dwóch
+sekundach zgłasza `uncertain`, także przy anulowaniu. Taki proces może
+nadal blokować kolejkę. Sprawdź zmiany w katalogu. Ten stan potwierdza zakończenie
+tury, ale nie poprawność zmian. Brak potwierdzenia zespołu daje
+`uncertain`. Prompt i odpowiedź pozostają w prywatnej bazie kolejki.
+Adapter i dzienniki usługi ich nie wyświetlają.
 
 #### Hermes i interaktywne wznowienie
 
@@ -292,7 +364,7 @@ upływie czasu oczekiwania nie potwierdza wykonania pracy.
 | `superseded` | Kolejny prompt zastąpił niezakończony poprzedni |
 | `cancelling`, `cancelled` | Zlecono anulowanie lub potwierdzono koniec próby |
 | `queued`, `launching`, `running` | Kolejka, trwała rezerwacja próby lub praca w toku |
-| `coordinator_finished` | Hook zakończył zadanie odpowiadające jednemu promptowi koordynatora i zgłosił odpowiedź przy otwartym CLI. Treść odpowiedzi może wymagać weryfikacji. |
+| `coordinator_finished` | Koordynator kolejki zakończył turę lub hook sesji interaktywnej zgłosił odpowiedź przy otwartym CLI. |
 | `awaiting_coordinator` | Brak jednoznacznego końca, np. zespół nadal pracuje albo odpowiedź była pusta |
 | `idle` | Brak świeżych sygnałów interaktywnej pracy przez 300 s, próg ustawia `service run --idle-seconds N`. Możliwa jest dalsza praca. |
 | `needs_decision` | Potrzebna decyzja człowieka. Odpowiedz w źródłowym czacie. Dla zespołu z kolejki próba kończy się bez udzielenia zgody. |

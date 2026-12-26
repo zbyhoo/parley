@@ -74,6 +74,8 @@ pub fn init() -> Result<Db> {
         "CREATE TABLE IF NOT EXISTS launches(
             token TEXT PRIMARY KEY,team TEXT,host TEXT,native TEXT,cwd TEXT,
             workers TEXT DEFAULT 'unknown')",
+        "CREATE TABLE IF NOT EXISTS consultations(
+            id TEXT NOT NULL, server TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(id,server))",
         "PRAGMA user_version=1",
     ];
     db.transaction(|| {
@@ -105,11 +107,24 @@ pub struct Project {
     pub tasks: BTreeMap<String, Plan>,
 }
 #[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Plan {
+    Agents {
+        #[serde(default)]
+        mcp: Access,
+        agents: Vec<Agent>,
+    },
+    Coordinator {
+        #[serde(default)]
+        mcp: Access,
+        coordinator: Coordinator,
+    },
+}
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Plan {
-    #[serde(default)]
-    pub mcp: Access,
-    pub agents: Vec<Agent>,
+pub struct Coordinator {
+    write: bool,
+    prompt: String,
 }
 #[derive(Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -133,9 +148,13 @@ pub fn policy() -> Result<BTreeMap<String, Project>> {
     ensure!(file.metadata()?.len() <= 1024 * 1024, "policy");
     Ok(serde_json::from_reader(file)?)
 }
+pub enum Work {
+    Agents(Vec<Task>),
+    Coordinator(String),
+}
 pub struct Allowed {
     pub path: PathBuf,
-    pub plan: Plan,
+    pub work: Work,
     pub spec: String,
 }
 pub fn allowed(project: &str, task: &str, remote: bool, submit: bool) -> Result<Allowed> {
@@ -146,43 +165,60 @@ pub fn allowed(project: &str, task: &str, remote: bool, submit: bool) -> Result<
         "path"
     );
     let plan = p.tasks.remove(task).context("task")?;
+    let mcp = match &plan {
+        Plan::Agents { mcp, .. } | Plan::Coordinator { mcp, .. } => mcp,
+    };
     ensure!(
-        !remote || plan.mcp == Access::Submit || (!submit && plan.mcp == Access::Read),
+        !remote || *mcp == Access::Submit || (!submit && *mcp == Access::Read),
         "denied"
     );
-    ensure!(!plan.agents.is_empty(), "no agents");
-    let spec = json!([p.path, plan]).to_string();
-    let a = Allowed {
-        path: p.path,
-        plan,
-        spec,
+    // Keep the original agents spec byte-for-byte compatible with queued jobs.
+    let mut spec = json!([p.path, plan]);
+    let work = match plan {
+        Plan::Coordinator { coordinator, .. } => {
+            ensure!(
+                coordinator.write && !coordinator.prompt.trim().is_empty(),
+                "write"
+            );
+            super::coordinator::validate_path(&p.path)?;
+            let meta = p.path.metadata()?;
+            spec.as_array_mut()
+                .unwrap()
+                .push(json!([meta.dev(), meta.ino()]));
+            Work::Coordinator(coordinator.prompt)
+        }
+        Plan::Agents { agents, .. } => {
+            ensure!(!agents.is_empty(), "no agents");
+            Work::Agents(tasks(&agents)?)
+        }
     };
-    a.tasks()?;
-    Ok(a)
+    Ok(Allowed {
+        path: p.path,
+        work,
+        spec: spec.to_string(),
+    })
 }
-impl Allowed {
-    pub fn tasks(&self) -> Result<Vec<Task>> {
-        self.plan
-            .agents
-            .iter()
-            .map(|a| {
-                ensure!(
-                    matches!(a.backend.as_str(), "codex" | "pi" | "agy" | "claude")
-                        && a.model.as_ref().is_none_or(|m| !m.starts_with('-')),
-                    "backend"
-                );
-                let mut t = Task {
-                    name: a.name.clone(),
-                    backend: a.backend.clone(),
-                    model: a.model.clone(),
-                    task: Some(a.task.clone()),
-                    ..Task::default()
-                };
-                t.validate(&config::Registry::new())?;
-                Ok(t)
-            })
-            .collect()
-    }
+
+fn tasks(agents: &[Agent]) -> Result<Vec<Task>> {
+    agents
+        .iter()
+        .map(|a| {
+            ensure!(
+                matches!(a.backend.as_str(), "codex" | "pi" | "agy" | "claude")
+                    && a.model.as_ref().is_none_or(|m| !m.starts_with('-')),
+                "backend"
+            );
+            let mut t = Task {
+                name: a.name.clone(),
+                backend: a.backend.clone(),
+                model: a.model.clone(),
+                task: Some(a.task.clone()),
+                ..Task::default()
+            };
+            t.validate(&config::Registry::new())?;
+            Ok(t)
+        })
+        .collect()
 }
 pub fn lookup(db: &Db, id: &str, mcp: bool) -> Result<Allowed> {
     let s = db

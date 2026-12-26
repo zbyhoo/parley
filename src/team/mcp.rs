@@ -271,7 +271,15 @@ extern "C" fn terminate(_: libc::c_int) {
     TERMINATING.store(true, Ordering::Relaxed);
 }
 
-pub(super) fn serve(mut team: Team) -> Result<()> {
+pub(super) fn serve(mut team: Team, consultations: bool) -> Result<()> {
+    let mut initialized = false;
+    let server = if consultations {
+        // Keep readers in the coordinator process group for cancellation.
+        team.background = false;
+        Some(super::service::coordinator::begin_consultations(&team.id)?)
+    } else {
+        None
+    };
     for signal in [libc::SIGTERM, libc::SIGHUP] {
         unsafe {
             libc::signal(signal, terminate as *const () as libc::sighandler_t);
@@ -302,7 +310,7 @@ pub(super) fn serve(mut team: Team) -> Result<()> {
     let mut observer = super::service::events::Observer::new(&team);
     loop {
         if TERMINATING.load(Ordering::Relaxed) {
-            return Ok(());
+            break;
         }
         team.poll()?;
         if let Some(obs) = &mut observer {
@@ -331,7 +339,7 @@ pub(super) fn serve(mut team: Team) -> Result<()> {
         }
         let line = match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(line) => line,
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => continue,
         };
         let request: Value = serde_json::from_str(&line)?;
@@ -373,9 +381,11 @@ pub(super) fn serve(mut team: Team) -> Result<()> {
         match request["method"].as_str().unwrap_or_default() {
             "initialize" => {
                 let cap = &params["capabilities"]["elicitation"];
-                supports_form = cap
-                    .as_object()
-                    .is_some_and(|o| o.is_empty() || o.contains_key("form"));
+                initialized = true;
+                supports_form = !consultations
+                    && cap
+                        .as_object()
+                        .is_some_and(|o| o.is_empty() || o.contains_key("form"));
                 reply(
                     id,
                     json!({
@@ -393,10 +403,17 @@ pub(super) fn serve(mut team: Team) -> Result<()> {
             "tools/call" => {
                 let mut deferred = false;
                 let out = (|| {
-                    if team.coordinator == "codex"
+                    if !consultations
+                        && team.coordinator == "codex"
                         && let Some(thread) = params["_meta"]["threadId"].as_str()
                     {
                         team.bind(thread, false)?;
+                    }
+                    if consultations && params["name"] == "update" {
+                        ensure!(
+                            params["arguments"].get("save_template").is_none(),
+                            "consultations cannot save templates"
+                        );
                     }
                     if params["name"] == "update"
                         && let Some(access) = params["arguments"].get("team_permissions")
@@ -483,4 +500,10 @@ pub(super) fn serve(mut team: Team) -> Result<()> {
             }
         }
     }
+    if let Some(server) = server
+        && initialized
+    {
+        super::service::coordinator::finish_consultations(team, &server)?;
+    }
+    Ok(())
 }
