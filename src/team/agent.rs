@@ -371,10 +371,12 @@ impl Task {
         if background {
             cmd.process_group(0);
         }
+        super::service::inherit_slot(&mut cmd);
         let launching = Instant::now();
         let child = cmd
             .env_remove("PARLEY_DIR")
             .env_remove("PARLEY_SELF")
+            .env_remove("PARLEY_LAUNCH")
             .env_remove("PARLEY_RUN")
             .env_remove("PARLEY_PROJECT")
             .stdout(out.try_clone()?)

@@ -34,6 +34,9 @@ pub fn attach(cmd: &mut Command, host: &str, id: &str) -> Result<()> {
         }
     }
     if host == "claude" {
+        for event in ["StopFailure", "PermissionRequest"] {
+            hooks[event] = json!([{"hooks":[{"type":"command","command":command,"timeout":2}]}]);
+        }
         cmd.arg("--settings")
             .arg(json!({"hooks":hooks}).to_string());
     }
@@ -41,31 +44,34 @@ pub fn attach(cmd: &mut Command, host: &str, id: &str) -> Result<()> {
 }
 
 pub const PI: &str = r#"
+import {randomUUID} from "node:crypto";
 import {execFileSync} from "node:child_process";
 export default function(pi) {
   const exe = __PARLEY_EXE__;
+  let turn="", reason="";
   const run = (ctx,hook_event_name,data={}) => {
     try {
-      const input = JSON.stringify({hook_event_name,session_id:ctx.sessionManager.getSessionId(),model:ctx.model?.id,...data});
-      const out = execFileSync(exe,["team","hook","pi"],{input,encoding:"utf8",timeout:400,stdio:["pipe","pipe","ignore"]});
+      const input = JSON.stringify({hook_event_name,turn_id:turn,session_id:ctx.sessionManager.getSessionId(),model:ctx.model?.id,...data});
+      const out = execFileSync(exe,["team","hook","pi"],{input,encoding:"utf8",timeout:1500,stdio:["pipe","pipe","ignore"]});
       return out ? JSON.parse(out).hookSpecificOutput?.additionalContext : "";
     } catch {return ""}
   };
   pi.on("session_start",(_,ctx)=>{
-    pi.registerMcpServer("parley_team",{command:exe,env:{PARLEY_RUN:"__PARLEY_ID__"},args:["team","serve","--coordinator","pi",ctx.sessionManager.getSessionId(),"--id","__PARLEY_ID__"__TEAM_ARG__],exposure:"direct"});
+    pi.registerMcpServer("parley_team",{command:exe,env:{PARLEY_RUN:"__PARLEY_ID__",...(process.env.PARLEY_LAUNCH ? {PARLEY_LAUNCH:process.env.PARLEY_LAUNCH} : {})},args:["team","serve","--coordinator","pi",ctx.sessionManager.getSessionId(),"--id","__PARLEY_ID__"__TEAM_ARG__],exposure:"direct"});
   });
   let answer="";
   pi.on("before_agent_start",(ev,ctx)=>{
-    answer="";
+    turn=randomUUID(); reason=""; answer="";
     const text=run(ctx,"UserPromptSubmit",{prompt:ev.prompt});
     if(text) return {message:{customType:"parley",content:text,display:false}};
   });
   pi.on("tool_call",(ev,ctx)=>{run(ctx,"PreToolUse",{tool_name:ev.toolName,tool_input:{path:ev.input?.path}})});
   pi.on("tool_result",(_,ctx)=>{run(ctx,"PostToolUse")});
   pi.on("message_end",ev=>{
+    if(ev.message.role==="assistant") reason=ev.message.stopReason || "";
     if(ev.message.role==="assistant") answer=ev.message.content.filter(b=>b.type==="text").map(b=>b.text).join("\n");
   });
-  pi.on("agent_settled",(_,ctx)=>{run(ctx,"Stop",{last_assistant_message:answer});answer=""});
+  pi.on("agent_settled",(_,ctx)=>{run(ctx,"Stop",{last_assistant_message:answer,stop_reason:reason});answer=""});
 }
 "#;
 
@@ -76,11 +82,16 @@ pub fn run(host: &str) -> Result<()> {
     std::env::set_current_dir(std::env::var_os("PARLEY_PROJECT").context("missing project")?)?;
     let input: Value = serde_json::from_reader(std::io::stdin().take(4 * 1024 * 1024))?;
     let event = input["hook_event_name"].as_str().unwrap_or("");
-    let turn = input["turn_id"].as_str().unwrap_or("");
+    let turn = input["turn_id"]
+        .as_str()
+        .or(input["prompt_id"].as_str())
+        .unwrap_or("");
     let native = input["session_id"].as_str().unwrap_or("");
-    if !session::valid_id(native) || input["agent_id"].is_string() {
+    if !session::valid_id(native) || !input["agent_id"].is_null() || !input["subagent_id"].is_null()
+    {
         return Ok(());
     }
+    let _ = super::service::events::hook(host, &id, native, turn, &input);
     let mut activity = json!({"at":project::now(),"status":"working","model":input["model"]});
     match event {
         "SessionStart" | "UserPromptSubmit" => {

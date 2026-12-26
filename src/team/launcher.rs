@@ -34,6 +34,8 @@ const HELP: &str = "parley  ·  jeden czat i zespół agentów
   parley ps | attach ID | detach ID | stop ID
   parley notify on|off|status   Powiadomienia z tego projektu
   parley schedule --help        Cykliczne zadania tylko do odczytu
+  parley service --help         Lokalna kolejka i zdarzenia koordynatora
+  parley wait --id ID --json    Zdarzenia od kursora
   parley --version               Wersja Parley
 
 Podagenci: agy (Antigravity), claude, codex, pi (LM Studio) i własne adaptery.
@@ -170,6 +172,8 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
         }
         "monitor" => monitor::run(rest),
         "models" => models(rest),
+        "service" => super::service::run(rest),
+        "wait" => super::service::run(&args),
         "memory" => super::memory::run(rest),
         "stats" => super::stats::show(rest),
         "ps" | "attach" | "detach" | "stop" | "schedule" | "notify" => {
@@ -250,7 +254,7 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
 
 // Claude accepts a caller-selected session UUID. Bind the very same ID to
 // its private server so that resume never guesses from cwd or modification time.
-fn uuid() -> Result<String> {
+pub(super) fn uuid() -> Result<String> {
     let mut bytes = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     bytes[6] = (bytes[6] & 15) | 64;
@@ -328,7 +332,8 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
     let team_arg = if team_write { ",'--team-write'" } else { "" };
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(host);
-    cmd.env_remove("PARLEY_RUN")
+    cmd.env_remove("PARLEY_LAUNCH")
+        .env_remove("PARLEY_RUN")
         .env_remove("PARLEY_SCREEN")
         .env_remove("PARLEY_PROJECT")
         .env_remove("PARLEY_DIR")
@@ -337,6 +342,17 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
         cmd.env("PARLEY_PRIVATE", "1");
     } else {
         cmd.env_remove("PARLEY_PRIVATE");
+    }
+    let launch = if private {
+        None
+    } else {
+        super::service::events::attach(host, &run_id, resume).unwrap_or_else(|_| {
+            eprintln!("Parley · nie udało się włączyć obserwacji zdarzeń");
+            None
+        })
+    };
+    if let Some(token) = &launch {
+        cmd.env("PARLEY_LAUNCH", token);
     }
     let open_monitor = || {
         if io::stderr().is_terminal() {
@@ -362,7 +378,7 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 args.push("--team-write");
             }
             let config = format!(
-                "mcp_servers.parley_team={{command={},args={},cwd={},env_vars=[\"PARLEY_PRIVATE\",\"PARLEY_RUN\",\"PARLEY_PROJECT\",\"PATH\",\"PI_CODING_AGENT_DIR\",\"CODEX_HOME\",\"CLAUDE_CONFIG_DIR\",\"PARLEY_LOG\"],required=true}}",
+                "mcp_servers.parley_team={{command={},args={},cwd={},env_vars=[\"PARLEY_LAUNCH\",\"PARLEY_PRIVATE\",\"PARLEY_RUN\",\"PARLEY_PROJECT\",\"PATH\",\"PI_CODING_AGENT_DIR\",\"CODEX_HOME\",\"CLAUDE_CONFIG_DIR\",\"PARLEY_LOG\"],required=true}}",
                 json!(exe),
                 json!(args),
                 json!(std::env::current_dir()?)
@@ -399,6 +415,8 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
             };
             let env = if private {
                 json!({"PARLEY_PRIVATE":"1"})
+            } else if let Some(token) = &launch {
+                json!({"PARLEY_RUN":run_id,"PARLEY_LAUNCH":token})
             } else {
                 json!({"PARLEY_RUN":run_id})
             };

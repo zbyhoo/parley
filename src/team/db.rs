@@ -37,6 +37,14 @@ unsafe extern "C" {
     fn sqlite3_finalize(s: Handle) -> c_int;
 }
 
+#[derive(Debug)]
+pub(super) struct Busy;
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SQLite busy")
+    }
+}
+impl std::error::Error for Busy {}
 pub(super) struct Db(Handle);
 struct Statement(Handle);
 impl Drop for Db {
@@ -55,6 +63,12 @@ impl Drop for Statement {
 }
 impl Db {
     pub fn open(path: &Path, wait: i32) -> Result<Self> {
+        Self::connect(path, wait, 2 | 4)
+    }
+    pub fn read_only(path: &Path, wait: i32) -> Result<Self> {
+        Self::connect(path, wait, 1)
+    }
+    fn connect(path: &Path, wait: i32, flags: i32) -> Result<Self> {
         let path = path
             .parent()
             .unwrap()
@@ -62,8 +76,8 @@ impl Db {
             .join(path.file_name().unwrap());
         let name = CString::new(path.as_os_str().as_encoded_bytes())?;
         let mut p = null_mut();
-        // READWRITE | CREATE | NOFOLLOW. Caller owns the private parent directory.
-        let rc = unsafe { sqlite3_open_v2(name.as_ptr(), &mut p, 2 | 4 | 0x01000000, null()) };
+        // SQLITE_OPEN_NOFOLLOW. Caller owns the private parent directory.
+        let rc = unsafe { sqlite3_open_v2(name.as_ptr(), &mut p, flags | 0x01000000, null()) };
         ensure!(!p.is_null(), "SQLite allocation failed");
         let db = Self(p);
         db.check(rc)?;
@@ -72,6 +86,9 @@ impl Db {
     }
 
     fn check(&self, rc: i32) -> Result<()> {
+        if matches!(rc, 5 | 6) {
+            return Err(Busy.into());
+        } // SQLITE_BUSY / SQLITE_LOCKED
         if rc != 0 {
             let msg = unsafe { CStr::from_ptr(sqlite3_errmsg(self.0)) };
             bail!("SQLite: {}", msg.to_string_lossy())
@@ -137,7 +154,13 @@ impl Db {
         Ok(rows)
     }
     pub fn transaction<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.run("BEGIN IMMEDIATE", &[])?;
+        self.with_transaction("BEGIN IMMEDIATE", f)
+    }
+    pub fn snapshot<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.with_transaction("BEGIN", f)
+    }
+    fn with_transaction<T>(&self, begin: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.run(begin, &[])?;
         let outcome = f().and_then(|v| {
             self.run("COMMIT", &[])?;
             Ok(v)
