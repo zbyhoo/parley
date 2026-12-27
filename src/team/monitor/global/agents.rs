@@ -38,6 +38,10 @@ pub(in crate::team::monitor) enum Origin {
 
 #[derive(Default)]
 pub(in crate::team::monitor) struct Agent {
+    #[cfg(feature = "desktop")]
+    pub parent: Option<String>,
+    #[cfg(feature = "desktop")]
+    pub effort: Option<String>,
     pub origin: Origin,
     pub metrics: Metrics,
     pub name: String,
@@ -73,6 +77,10 @@ fn role_label(role: &str) -> bool {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Profile {
+    #[cfg(feature = "desktop")]
+    parent: Option<String>,
+    #[cfg(feature = "desktop")]
+    effort: Option<String>,
     name: String,
     #[serde(alias = "cli")]
     backend: String,
@@ -110,6 +118,10 @@ impl Profile {
             _ => ("nieznany", "brak danych"),
         };
         Some(Agent {
+            #[cfg(feature = "desktop")]
+            parent: self.parent.filter(|s| validate_name(s).is_ok()),
+            #[cfg(feature = "desktop")]
+            effort: self.effort.filter(|s| validate_name(s).is_ok()),
             name: self.name,
             metrics: self.metrics,
             origin: Origin::Journal,

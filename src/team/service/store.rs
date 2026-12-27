@@ -314,3 +314,6 @@ pub fn events(db: &Db, id: &str, cursor: u64, mcp: bool) -> Result<Value> {
         Ok(json!({"events":events,"cursor":cursor,"status":latest["status"],"terminal":terminal}))
     })
 }
+
+#[cfg(feature = "desktop")]
+mod desktop;

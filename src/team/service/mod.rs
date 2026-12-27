@@ -92,3 +92,26 @@ fn wait(args: &[String]) -> Result<()> {
         std::thread::sleep(Duration::from_millis(200));
     }
 }
+
+#[cfg(feature = "desktop")]
+pub(super) fn desktop_plans() -> Result<Value> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut plans = Vec::new();
+    for (project, policy) in store::policy()? {
+        if !session::valid_id(&project) {
+            continue;
+        }
+        for (task, plan) in policy.tasks {
+            if session::valid_id(&task) && policy.path.is_absolute() {
+                // Detect edits while a human reviews a submission. The daemon
+                // remains authoritative and checks its policy on every submit.
+                let mut revision = DefaultHasher::new();
+                policy.path.hash(&mut revision);
+                serde_json::to_vec(&plan)?.hash(&mut revision);
+                plans.push(json!({"project":project,"task":task,
+                    "revision":revision.finish().to_string(), "write": matches!(plan, store::Plan::Coordinator{..})}));
+            }
+        }
+    }
+    Ok(json!(plans))
+}

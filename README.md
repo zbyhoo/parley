@@ -979,6 +979,12 @@ pliki bez ich usuwania. Uruchomienie interaktywnego CLI zostawia też
 w tym samym katalogu mały plik `<pid>.host` z metadanymi procesu. Dzięki
 niemu monitor rozpoznaje otwarty czat także między połączeniami MCP.
 
+## Aplikacja dla macOS
+
+[Parley.app dla Apple Silicon](desktop/README.md) udostępnia rozmowy, monitor,
+kolejkę i narzędzia projektu w polskim interfejsie. Współpracuje z Parley
+0.17.0 i opcjonalną usługą użytkownika. [Zakres funkcji i testy](desktop/PARITY.md).
+
 ## 📦 Instalacja
 
 Wymagania: **macOS** lub **Linux** oraz wybrane CLI agentów w `PATH`.
