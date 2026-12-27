@@ -1,6 +1,6 @@
 # Zmiany w Parley
 
-## 1.0.0 (niewydane)
+## 1.0.0 (2026-12-27)
 
 - Zarządca dostaje wyniki, pytania i ostrzeżenia całego zespołu. Parley
   może obudzić bezczynną sesję Claude Code, Codexa lub Pi.

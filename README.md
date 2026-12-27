@@ -24,7 +24,7 @@ yay -S parley-ai
 cargo install --git https://github.com/zbyhoo/parley --bin parley --locked
 ```
 
-Ten opis dotyczy przygotowywanej wersji 1.0.0. Sprawdź zainstalowaną wersję
+Ten opis dotyczy wersji 1.0.0. Sprawdź zainstalowaną wersję
 przez `parley --version`. Jeśli pracujesz na lokalnej kopii źródeł, uruchom
 `./build.sh` i używaj `./dist/parley`. Do kompilacji potrzebujesz Rusta
 z Cargo i systemowej biblioteki SQLite z JSON i FTS5, na Linuksie także
