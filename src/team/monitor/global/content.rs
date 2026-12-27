@@ -2,6 +2,7 @@
 //! policy reads or write-capable database openers.
 use super::super::{live, open_snapshot, runtime, trace::clean};
 use super::{Agent, Origin, Row, database, path_key, private_dir, state};
+use crate::team::FailureReason;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -31,6 +32,8 @@ struct Approval {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Notes {
+    #[serde(default, deserialize_with = "FailureReason::read_optional")]
+    failure_reason: Option<FailureReason>,
     task: String,
     file: Option<String>,
     events: Vec<(u64, String)>,
@@ -212,7 +215,9 @@ impl Row {
                     }
                     match j.info.status.as_str() {
                         "failed" | "timeout" | "stopped" => {
-                            if !answer.is_empty() {
+                            if let Some(reason) = j.activity.failure_reason {
+                                out.error = reason.label();
+                            } else if !answer.is_empty() {
                                 out.error = answer
                             }
                         }

@@ -3,7 +3,7 @@
 use super::super::{Sample, Usage, label, open_snapshot, process};
 use super::metrics::Metrics;
 use super::{Board, Catalog, Row, private_dir, project_key, runtime, stamp, state, valid_id};
-use crate::team::{journal, validate_name};
+use crate::team::{FailureReason, journal, validate_name};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
@@ -531,6 +531,8 @@ struct Record {
     duration_ms: Option<u64>,
     usage: Option<Usage>,
     tools: Option<u64>,
+    #[serde(default, deserialize_with = "FailureReason::read_optional")]
+    failure_reason: Option<FailureReason>,
     exit_code: Option<i32>,
 }
 #[derive(Deserialize)]
@@ -602,6 +604,11 @@ fn from_log(reader: impl BufRead, id: &str) -> History {
         }
         let mut note = ev.event.clone();
         if ev.event == "turn_finished" {
+            if ev.status.as_deref() != Some("done")
+                && let Some(reason) = ev.failure_reason
+            {
+                note.push_str(&format!(" · {}", reason.label()));
+            }
             if let Some(ms) = ev.duration_ms {
                 note.push_str(&format!(" · {ms} ms"));
             }
@@ -636,7 +643,7 @@ fn from_log(reader: impl BufRead, id: &str) -> History {
         if let Some(status) = &ev.status
             && matches!(
                 status.as_str(),
-                "done" | "failed" | "timeout" | "stopped" | "interrupted" | "running"
+                "done" | "failed" | "timeout" | "stopped" | "interrupted" | "restarted" | "running"
             )
         {
             note.push_str(&format!(" · {status}"));
@@ -726,6 +733,40 @@ mod tests {
             "x\u{200b}y",
         ] {
             assert!(!model_id(value) && !role_label(value));
+        }
+    }
+
+    #[test]
+    fn history_only_shows_known_reasons_on_unsuccessful_turns() {
+        let mut log = String::new();
+        for (status, reason) in [
+            ("failed", None),
+            ("failed", Some(json!("provider_error"))),
+            ("failed", Some(json!("permission_denied"))),
+            ("restarted", Some(json!("restarted"))),
+            ("failed", Some(json!("unknown_canary"))),
+            ("failed", Some(json!({"message":"CANARY"}))),
+            ("done", Some(json!("provider_error"))),
+        ] {
+            let mut row = json!({"event":"turn_finished","agent":"A","status":status,"duration_ms":50,"exit_code":0});
+            if let Some(v) = reason {
+                row["failure_reason"] = v;
+            }
+            log.push_str(&format!("{row}\n"));
+        }
+        let roster = from_log(log.as_bytes(), "session").roster();
+        assert!(!roster.partial);
+        let m = &roster.agents[0].metrics;
+        assert_eq!(m.work_ms, Some(350));
+        assert_eq!(m.journal.len(), 7);
+        for (i, (_, note)) in m.journal.iter().enumerate() {
+            assert!(note.contains("exit 0") && !note.to_lowercase().contains("canary"));
+            match i {
+                1 => assert!(note.contains("failure_reason=provider_error")),
+                2 => assert!(note.contains("failure_reason=permission_denied")),
+                3 => assert!(note.contains("failure_reason=restarted")),
+                _ => assert!(!note.contains("failure_reason")),
+            }
         }
     }
 

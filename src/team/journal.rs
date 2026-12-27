@@ -1,6 +1,6 @@
 //! Append-only diagnostic metadata. The MCP owner writes once, regardless of
 //! how many monitors are open. Never serialize a whole Job, Activity or request.
-use super::{Job, Task, monitor, session};
+use super::{FailureReason, Job, Task, monitor, session};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -222,12 +222,12 @@ impl Journal {
     }
 
     pub fn ended(&mut self, job: &Job, status: &str, duration_ms: u128) {
-        self.event(
-            "turn_finished",
-            Some(job),
-            json!({"status":status,"duration_ms":duration_ms,
-            "tools":job.activity.tools,"usage":job.activity.usage,"exit_code":job.info["exit_code"]}),
-        );
+        let mut fields = json!({"status":status,"duration_ms":duration_ms,
+            "tools":job.activity.tools,"usage":job.activity.usage,"exit_code":job.info["exit_code"]});
+        if let Some(reason) = FailureReason::for_status(status, job.activity.failure_reason) {
+            fields["failure_reason"] = json!(reason);
+        }
+        self.event("turn_finished", Some(job), fields);
     }
 }
 
@@ -353,6 +353,12 @@ fn format_row(row: &Value) -> String {
             text.push_str(&format!("  {k}={v}"));
         }
     }
+    if row["event"] == "turn_finished"
+        && row["status"] != "done"
+        && let Some(reason) = FailureReason::parse(&row["failure_reason"])
+    {
+        text.push_str(&format!("  {}", reason.label()));
+    }
     if let Some(total) = row["usage"]["total"].as_u64() {
         text.push_str(&format!("  tokens={total}"));
     }
@@ -391,4 +397,17 @@ fn legacy_times_accumulate_completed_turns_until_the_role_is_recreated() {
     );
     assert_eq!(times["a"].ms, 0);
     assert!(times["a"].turns.is_empty());
+}
+
+#[test]
+fn text_logs_never_echo_unrecognized_or_inapplicable_reasons() {
+    for (status, reason) in [
+        ("failed", json!("unknown_canary")),
+        ("failed", json!({"provider_error":null})),
+        ("failed", json!("permission_denied\\nCANARY")),
+        ("done", json!("provider_error")),
+    ] {
+        let row = json!({"event":"turn_finished","status":status,"failure_reason":reason});
+        assert!(!format_row(&row).contains("failure_reason"));
+    }
 }

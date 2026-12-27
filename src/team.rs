@@ -21,7 +21,7 @@ mod usage;
 use usage::Usage;
 
 use agent::Task;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use manager::{Job, Team};
 use serde_json::{Value, json};
 use std::fs::File;
@@ -41,6 +41,54 @@ fn validate_name(name: &str) -> Result<()> {
         "invalid name (use ASCII letters, digits, dot, underscore or hyphen)"
     );
     Ok(())
+}
+
+/// The only failure metadata shared with journals and monitor snapshots.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FailureReason {
+    ProviderError,
+    PermissionDenied,
+    RateLimited,
+    LimitReached,
+    Timeout,
+    EmptyResponse,
+    SessionMissing,
+    SessionInvalid,
+    SessionMismatch,
+    NonzeroExit,
+    PollError,
+    Stopped,
+    Restarted,
+    Interrupted,
+}
+
+impl FailureReason {
+    fn for_status(status: &str, failure: Option<Self>) -> Option<Self> {
+        Some(match status {
+            "done" => return None,
+            "timeout" => Self::Timeout,
+            "stopped" => Self::Stopped,
+            "restarted" => Self::Restarted,
+            "interrupted" => Self::Interrupted,
+            _ => failure.unwrap_or(Self::ProviderError),
+        })
+    }
+
+    // Unknown or malformed values must not discard an otherwise usable turn.
+    fn parse(value: &Value) -> Option<Self> {
+        value.as_str()?;
+        serde::Deserialize::deserialize(value).ok()
+    }
+
+    fn read_optional<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Self>, D::Error> {
+        let value: Value = serde::Deserialize::deserialize(d)?;
+        Ok(Self::parse(&value))
+    }
+
+    fn label(self) -> String {
+        format!("failure_reason={}", json!(self).as_str().unwrap())
+    }
 }
 
 struct Worker {
@@ -99,11 +147,20 @@ impl Job {
         self.result = result;
     }
 
+    fn fail(&mut self, reason: FailureReason, result: String) {
+        self.activity.failure_reason = Some(reason);
+        self.finish("failed", result);
+    }
+
     fn poll(&mut self) -> Result<()> {
         let Some(w) = &mut self.running else {
             return Ok(());
         };
         let exit = w.child.try_wait()?;
+        // Validation can end the turn before the rest of the exit handling.
+        if let Some(exit) = exit {
+            self.info["exit_code"] = json!(exit.code());
+        }
         if w.plain {
             if exit.is_some() {
                 w.stream.answer = output(&w.out)?;
@@ -113,49 +170,62 @@ impl Job {
             if self.profile.persistent
                 && let Some(id) = w.stream.session.take()
             {
-                ensure!(session::valid_id(&id), "invalid session ID from CLI");
-                ensure!(
-                    self.session_id.as_ref().is_none_or(|old| old == &id),
-                    "CLI opened a different session instead of resuming the saved one"
-                );
+                if w.stream.invalid_session {
+                    self.fail(
+                        FailureReason::SessionInvalid,
+                        "invalid session ID from CLI".into(),
+                    );
+                    return Ok(());
+                }
+                if w.stream.session_mismatch
+                    || self.session_id.as_ref().is_some_and(|old| old != &id)
+                {
+                    self.fail(
+                        FailureReason::SessionMismatch,
+                        "CLI opened a different session instead of resuming the saved one".into(),
+                    );
+                    return Ok(());
+                }
                 self.session_id = Some(id);
             }
         }
         if let Some(exit) = exit {
-            self.info["exit_code"] = json!(exit.code());
-            if exit.success()
-                && !w.plain
-                && self.profile.persistent
-                && self.session_id.is_none()
-                && w.stream.error.is_empty()
-                && !w.stream.answer.is_empty()
-            {
-                bail!("CLI did not report a session ID. Cannot guarantee conversation continuity.");
-            }
             let answer = std::mem::take(&mut w.stream.answer);
             let text = answer.trim();
-            if w.stream.limited {
+            let failure = if let Some(limit) = w.stream.limit {
                 self.info["limit"] = json!(true);
+                limit
+            } else if w.stream.denied {
+                FailureReason::PermissionDenied
+            } else if !w.stream.error.is_empty() {
+                FailureReason::ProviderError
+            } else if !exit.success() {
+                FailureReason::NonzeroExit
+            } else if text.is_empty() {
+                FailureReason::EmptyResponse
+            } else if !w.plain && self.profile.persistent && self.session_id.is_none() {
+                self.fail(
+                    FailureReason::SessionMissing,
+                    "CLI did not report a session ID. Cannot guarantee conversation continuity."
+                        .into(),
+                );
+                return Ok(());
             } else {
-                self.info.as_object_mut().unwrap().remove("limit");
-            }
-            if exit.success() && w.stream.error.is_empty() && !text.is_empty() && !w.stream.limited
-            {
                 self.finish("done", text.to_owned());
-            } else {
-                let mut reason = std::mem::take(&mut w.stream.error);
-                if reason.is_empty() {
-                    reason = output(&w.err)?;
-                }
-                if reason.is_empty() {
-                    reason = "no final answer in agent stream".into();
-                }
-                // Pi JSON mode can return exit code zero even on model errors.
-                if !exit.success() {
-                    reason = format!("{exit}: {reason}");
-                }
-                self.finish("failed", reason);
+                return Ok(());
+            };
+            let mut reason = std::mem::take(&mut w.stream.error);
+            if reason.is_empty() {
+                reason = output(&w.err)?;
             }
+            if reason.is_empty() {
+                reason = "no final answer in agent stream".into();
+            }
+            // Pi JSON mode can return exit code zero even on model errors.
+            if !exit.success() {
+                reason = format!("{exit}: {reason}");
+            }
+            self.fail(failure, reason);
         }
         Ok(())
     }
@@ -239,6 +309,58 @@ fn report(mut team: Team) -> Result<()> {
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn session_failure_keeps_an_already_observed_exit_code() {
+        use std::io::Write;
+        let mut job = Job::new(Task {
+            persistent: true,
+            ..Task::default()
+        });
+        let mut out = tempfile::tempfile().unwrap();
+        writeln!(
+            out,
+            "{}",
+            json!({"event":"init","conversation_id":"../bad"})
+        )
+        .unwrap();
+        let mut child = Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        job.running = Some(Worker {
+            plain: false,
+            spawn_ms: 0,
+            stream: stream::Stream::default(),
+            child,
+            background: false,
+            out,
+            err: tempfile::tempfile().unwrap(),
+            started: Instant::now(),
+        });
+        job.poll().unwrap();
+        assert_eq!(
+            job.activity.failure_reason,
+            Some(FailureReason::SessionInvalid)
+        );
+        assert_eq!(job.info["exit_code"], 0);
+    }
+
+    #[test]
+    fn saved_jobs_tolerate_missing_or_unknown_reasons() {
+        let saved = json!(Job::new(Task::default()));
+        for value in [
+            Value::Null,
+            json!("unknown_canary"),
+            json!({"provider_error":null}),
+            json!(13),
+        ] {
+            let mut row = saved.clone();
+            row["activity"]["failure_reason"] = value;
+            let restored: Job = serde_json::from_value(row).unwrap();
+            assert!(restored.activity.failure_reason.is_none());
+        }
+        let restored: Job = serde_json::from_value(saved).unwrap();
+        assert!(restored.activity.failure_reason.is_none());
+    }
 
     #[test]
     fn a_running_session_survives_days_without_output() {

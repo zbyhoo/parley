@@ -224,10 +224,12 @@ impl Entry {
         let indent = self.info["indent"].as_str().unwrap_or_default();
         let branch = if last { "└─" } else { "├─" };
         let (_, mark, what) = self.state(false);
-        let tail = if self.field("status") == "failed" {
-            format!("{what} · {}", self.activity.current())
-        } else {
-            what.into()
+        let tail = match (self.field("status"), self.activity.failure_reason) {
+            ("failed" | "stopped" | "timeout" | "interrupted" | "restarted", Some(reason)) => {
+                format!("{what} · {}", reason.label())
+            }
+            ("failed", None) => format!("{what} · {}", self.activity.current()),
+            _ => what.into(),
         };
         let elapsed = self.work_time(t);
         let prefix = format!(" {indent}{branch} {mark} ");

@@ -1,7 +1,7 @@
 //! Read incremental JSONL without moving the child's shared file offset.
 //! Keep only public tool activity and the final answer. Never forward the
 //! transcript, reasoning blocks, prompts, or tool results to the coordinator.
-use super::monitor::Activity;
+use super::{FailureReason, monitor::Activity};
 use anyhow::Result;
 use serde_json::Value;
 use std::fs::File;
@@ -15,24 +15,98 @@ pub(super) struct Stream {
     pub session: Option<String>,
     pub answer: String,
     pub error: String,
-    pub limited: bool,
+    pub limit: Option<FailureReason>,
+    pub denied: bool,
+    pub invalid_session: bool,
+    pub session_mismatch: bool,
+}
+
+fn limit_reason(code: &str) -> Option<FailureReason> {
+    Some(match code {
+        "rate_limit" | "rate_limit_error" => FailureReason::RateLimited,
+        "timeout" => FailureReason::Timeout,
+        "limit"
+        | "usage_limit_reached"
+        | "max_tokens"
+        | "max_output_tokens"
+        | "billing_error"
+        | "length"
+        | "error_max_turns"
+        | "error_max_budget_usd" => FailureReason::LimitReached,
+        _ => return None,
+    })
 }
 
 pub(super) fn is_limit(code: &str) -> bool {
-    matches!(
-        code,
-        "limit"
-            | "rate_limit"
-            | "rate_limit_error"
-            | "usage_limit_reached"
-            | "max_tokens"
-            | "max_output_tokens"
-            | "billing_error"
-            | "length"
-            | "timeout"
-            | "error_max_turns"
-            | "error_max_budget_usd"
-    )
+    limit_reason(code).is_some()
+}
+
+// Inspect only error metadata, never response text, tool arguments or stderr.
+// Provider strings are hints for selecting a constant and never become labels.
+fn agy_failure(data: &Value) -> Option<FailureReason> {
+    let error = &data["error"];
+    if data["permission_denied"] == true {
+        return Some(FailureReason::PermissionDenied);
+    }
+    for field in [
+        &data["code"],
+        &data["status"],
+        &data["state"],
+        &error["code"],
+        &error["status"],
+        &error["type"],
+        error,
+        &error["message"],
+        data, // A failed tool can report its error as a string.
+    ] {
+        if field == 429 {
+            return Some(FailureReason::RateLimited);
+        }
+        if field == 403 {
+            return Some(FailureReason::PermissionDenied);
+        }
+        let Some(raw) = field.as_str() else { continue };
+        let code = raw.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+        if let Some(reason) = limit_reason(&code) {
+            return Some(reason);
+        }
+        if code == "deadline_exceeded" {
+            return Some(FailureReason::Timeout);
+        }
+        if matches!(
+            code.as_str(),
+            "denied" | "rejected" | "blocked" | "forbidden" | "403"
+        ) || code.contains("permission_denied")
+            || code.contains("permission_was_denied")
+            || code.contains("tool_denied")
+            || code.contains("tool_execution_denied")
+            || code.contains("tool_call_denied")
+            || code.contains("not_permitted")
+        {
+            return Some(FailureReason::PermissionDenied);
+        }
+        if matches!(code.as_str(), "resource_exhausted" | "429")
+            || code.contains("rate_limit")
+            || code.contains("too_many_requests")
+        {
+            return Some(FailureReason::RateLimited);
+        }
+    }
+    None
+}
+
+pub(super) fn agy_tool_denied(step: &Value) -> bool {
+    let info = &step["tool_info"];
+    let denied = |data: &Value| agy_failure(data) == Some(FailureReason::PermissionDenied);
+    if denied(step) || denied(info) {
+        return true;
+    }
+    // Only failed steps carry error metadata in result/output. Successful
+    // tools can return arbitrary text or JSON that looks like a denial.
+    matches!(step["state"].as_str(), Some("FAILED" | "ERROR"))
+        && [&info["result"], &info["output"], &step["result"]]
+            .into_iter()
+            .any(denied)
 }
 
 fn tool(activity: &mut Activity, name: &str, args: &Value) {
@@ -114,6 +188,9 @@ impl Stream {
             },
         };
         if let Some(id) = id {
+            // A single read can contain both init and result.
+            self.invalid_session |= !super::session::valid_id(id);
+            self.session_mismatch |= self.session.as_deref().is_some_and(|old| old != id);
             self.session = Some(id.to_owned());
         }
         // Antigravity emits an event envelope. Never relay intermediate steps.
@@ -143,6 +220,7 @@ impl Stream {
                     Some("user_input") => a.note("czeka na model"),
                     Some("checkpoint") => a.note("kończy krok"),
                     Some("tool") => {
+                        self.denied |= agy_tool_denied(step);
                         let name = step["tool_name"].as_str().unwrap_or("narzędzie");
                         if step["state"] == "DONE" {
                             a.note(&format!("zakończył {name}"));
@@ -155,11 +233,21 @@ impl Stream {
             }
             Some("result") => {
                 let result = &v["result"];
-                if result["status"] == "SUCCESS" {
+                let failure = agy_failure(result).or_else(|| agy_failure(v));
+                self.denied |= failure == Some(FailureReason::PermissionDenied);
+                self.limit = failure.filter(|r| *r != FailureReason::PermissionDenied);
+                if result["status"] == "SUCCESS" && failure.is_none() {
                     self.answer = result["response"].as_str().unwrap_or_default().into();
+                    self.error.clear();
+                    // A worker can recover from an earlier denied tool and answer.
+                    if !self.answer.trim().is_empty() {
+                        self.denied = false;
+                    }
                 } else {
+                    self.answer.clear();
                     self.error = result["error"]
                         .as_str()
+                        .or_else(|| result["error"]["message"].as_str())
                         .filter(|s| !s.is_empty())
                         .unwrap_or("Antigravity task failed")
                         .into();
@@ -170,8 +258,8 @@ impl Stream {
         let msg = &v["message"];
         let kind = v["type"].as_str().unwrap_or_default();
         // Only provider envelope fields can classify a limit. Never scan output text.
-        if matches!(kind, "turn.failed" | "error" | "result" | "message_end")
-            || v["event"] == "result"
+        if matches!(kind, "turn.failed" | "error" | "result")
+            || (kind == "message_end" && msg["role"] == "assistant")
         {
             // Codex can follow a typed error with a message-only turn.failed.
             let reported = [
@@ -179,18 +267,21 @@ impl Stream {
                 &v["code"],
                 &v["subtype"],
                 &msg["stopReason"],
-                &v["result"]["error"]["code"],
+                &v["error"]["type"],
             ]
             .iter()
             .filter_map(|v| v.as_str())
-            .any(is_limit);
-            self.limited = reported || (self.limited && matches!(kind, "error" | "turn.failed"));
+            .find_map(|s| limit_reason(&s.to_ascii_lowercase()));
+            if reported.is_some() || !matches!(kind, "error" | "turn.failed") {
+                self.limit = reported;
+            }
         }
         match kind {
             // codex exec --json. Retain the last public answer only.
             "thread.started" => a.note("uruchamia sesję"),
             "turn.started" | "turn_start" | "agent_start" => {
-                self.limited = false;
+                self.limit = None;
+                self.denied = false;
                 a.note("czeka na model");
             }
             "item.started" | "item.updated" | "item.completed" => {
@@ -250,7 +341,8 @@ impl Stream {
             }
             "turn.completed" => {
                 self.error.clear();
-                self.limited = false;
+                self.limit = None;
+                self.denied = false;
             }
             "model_change" => {
                 if let Some(model) = v["modelId"].as_str() {
@@ -283,7 +375,8 @@ impl Stream {
                 "zakończył narzędzie"
             }),
             "auto_retry_start" => {
-                self.limited = false;
+                self.limit = None;
+                self.denied = false;
                 a.note("ponawia połączenie");
             }
             "message_end" if msg["role"] == "assistant" => {
@@ -354,6 +447,18 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn pi_tool_messages_do_not_clear_the_assistant_limit() {
+        let mut stream = Stream::default();
+        let mut activity = Activity::idle();
+        stream.event(&serde_json::json!({"type":"message_end","message":{"role":"assistant","stopReason":"length"}}),&mut activity);
+        stream.event(
+            &serde_json::json!({"type":"message_end","message":{"role":"toolResult"}}),
+            &mut activity,
+        );
+        assert_eq!(stream.limit, Some(FailureReason::LimitReached));
+    }
+
+    #[test]
     fn codex_limit_survives_generic_failure_only_for_this_attempt() {
         let mut stream = Stream::default();
         let mut activity = Activity::new("review");
@@ -363,10 +468,10 @@ mod tests {
             &mut activity,
         );
         stream.event(&failure, &mut activity);
-        assert!(stream.limited);
+        assert_eq!(stream.limit, Some(FailureReason::RateLimited));
         stream.event(&serde_json::json!({"type":"turn.started"}), &mut activity);
         stream.event(&failure, &mut activity);
-        assert!(!stream.limited);
+        assert!(stream.limit.is_none());
         stream.event(
             &serde_json::json!({"type":"error","code":"rate_limit_error"}),
             &mut activity,
@@ -375,7 +480,7 @@ mod tests {
             &serde_json::json!({"type":"auto_retry_start"}),
             &mut activity,
         );
-        assert!(!stream.limited);
+        assert!(stream.limit.is_none());
     }
 
     #[test]
