@@ -59,7 +59,7 @@ fn fixture() -> tempfile::TempDir {
     fs::write(
         p.join("codex"),
         r#"#!/bin/sh
-test "$1" != app-server || exit 1
+test "$PARLEY_WORKER" = 1 || exit 1
 cat >/dev/null
 while test -f block; do sleep 0.05; done
 echo start >> starts

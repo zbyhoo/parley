@@ -17,7 +17,7 @@ fn server_with_id(dir: &Path, id: &str) -> Command {
         ("curl", "exit 1"),
         (
             "codex",
-            r#"test "$1" != app-server || exit 1
+            r#"test "$PARLEY_WORKER" = 1 || exit 1
 input=$(cat)
 echo '{"type":"thread.started","thread_id":"fixture"}'
 case "$input" in

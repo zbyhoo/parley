@@ -33,8 +33,8 @@ fn run(path: &Path, args: &[&str]) -> String {
 fn cli(path: &Path, name: &str, body: &str) {
     let file = path.join(name);
     // A background quota read must not overwrite the worker's captured prompt.
-    let guard = if name == "codex" {
-        "test \"$1\" != app-server || exit 1\n"
+    let guard = if matches!(name, "codex" | "claude") {
+        "case \"$1\" in app-server|--version|models|login) exit 1 ;; esac\n"
     } else {
         ""
     };

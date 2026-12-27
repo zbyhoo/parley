@@ -13,9 +13,9 @@
 # GitHub Release zawiedzie Homebrew albo AUR.
 #
 # Użycie:
-#   packaging/release.sh             # po wysłaniu main do origin i udanym CI na obu systemach
+#   packaging/release.sh             # po testach lokalnych wysyła main i tag razem do origin
 #   packaging/release.sh --publish-tag vX.Y.Z  # tylko kanały istniejącego tagu z origin
-#       Tryb --publish-tag nie uruchamia testów i nie wymaga CI.
+#       Tryb --publish-tag nie uruchamia testów ani nie wysyła main i tagu.
 #   packaging/release.sh --dry-run   # nic nie zmienia na zewnątrz; pliki w target/release-dry/
 #   packaging/release.sh --no-brew   # pomiń Homebrew
 #   packaging/release.sh --no-aur    # pomiń AUR
@@ -84,36 +84,6 @@ check_main() {
   [ "$(git rev-parse --verify HEAD)" = "$HEAD_SHA" ] || die "HEAD zmienił się podczas wydania. Uruchom testy ponownie."
   status="$(git status --porcelain)" || die "nie można sprawdzić drzewa roboczego"
   [ -z "$status" ] || die "drzewo robocze nie jest czyste — zacommituj zmiany"
-}
-
-require_ci() {
-  local run_id url="repos/$SRC_REPO/actions"
-  # Sprawdzamy ostatni przebieg z push na main dla tego SHA, także gdy
-  # workflow kończy się sukcesem mimo pominięcia jednego z zadań.
-  local response
-  response="$(gh api "$url/workflows/ci.yml/runs?branch=main&event=push&head_sha=$HEAD_SHA&per_page=1")" \
-    || die "nie można pobrać stanu CI dla $HEAD_SHA. Sprawdź połączenie i uprawnienia gh."
-  run_id="$(python3 -I -c '
-import json, sys
-runs = json.load(sys.stdin)["workflow_runs"]
-if not runs:
-    sys.exit(1)
-run = runs[0]
-if (run["head_sha"] != sys.argv[1] or run["head_branch"] != "main"
-        or run["event"] != "push" or run["status"] != "completed"
-        or run["conclusion"] != "success" or type(run["id"]) is not int):
-    sys.exit(1)
-print(run["id"])
-' "$HEAD_SHA" <<< "$response")" || die "brak potwierdzenia udanego CI dla $HEAD_SHA. Sprawdź Actions dla origin/main i ponów wydanie."
-  response="$(gh api "$url/runs/$run_id/jobs?per_page=100")" || die "nie można pobrać zadań CI z Actions."
-  python3 -I -c '
-import json, sys
-jobs = json.load(sys.stdin)["jobs"]
-for name in ("Linux", "macOS"):
-    selected = [j for j in jobs if j["name"] == name]
-    if len(selected) != 1 or selected[0]["status"] != "completed" or selected[0]["conclusion"] != "success":
-        sys.exit(1)
-' <<< "$response" || die "CI dla $HEAD_SHA wymaga sukcesu Linux i macOS. Sprawdź oba zadania w Actions."
 }
 
 # Odczytujemy identyfikator z origin i rozwiązujemy go bez współdzielonego
@@ -217,8 +187,10 @@ elif [ -z "$PUBLISH_TAG" ]; then
   if [ -n "$LOCAL_TAG_SHA" ] && [ "$LOCAL_TAG_SHA" != "$HEAD_SHA" ]; then
     die "tag $TAG już istnieje na innym commicie ($LOCAL_TAG_SHA) — podbij wersję w Cargo.toml"
   fi
-  [ "$(remote_ref refs/heads/main)" = "$HEAD_SHA" ] \
-    || die "HEAD musi być na szczycie origin/main. Zsynchronizuj main, wyślij commit i poczekaj na CI."
+  REMOTE_MAIN="$(remote_ref refs/heads/main)" || die "nie można sprawdzić origin/main"
+  [ -n "$REMOTE_MAIN" ] || die "brak gałęzi origin/main"
+  git merge-base --is-ancestor "$REMOTE_MAIN" "$HEAD_SHA" 2>/dev/null \
+    || die "lokalny main nie zawiera wszystkich zmian z origin/main. Zsynchronizuj gałęzie i ponów wydanie."
   if [ -n "$REMOTE_TAG" ]; then
     REMOTE_COMMIT="$(fetch_tag_commit "$TAG" "$REMOTE_TAG")" || die "nie można pobrać tagu $TAG z origin"
     [ "$REMOTE_COMMIT" = "$HEAD_SHA" ] || die "tag $TAG już istnieje w origin na innym commicie"
@@ -227,7 +199,6 @@ elif [ -z "$PUBLISH_TAG" ]; then
   fi
 
   run_tests
-  require_ci
 fi
 
 # Sprawdź oba kanały przed utworzeniem tagu lub GitHub Release. Każde
@@ -256,6 +227,9 @@ if [ "$DRY" = 0 ] && [ -z "$PUBLISH_TAG" ]; then
   if [ -n "$REMOTE_TAG" ]; then
     if [ -z "$LOCAL_TAG_SHA" ]; then
       git update-ref "refs/tags/$TAG" "$REMOTE_TAG" ""
+    fi
+    if [ "$REMOTE_MAIN" != "$HEAD_SHA" ]; then
+      git push origin "$HEAD_SHA:refs/heads/main"
     fi
     echo "==> main i tag $TAG są już w origin"
   else

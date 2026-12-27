@@ -145,25 +145,6 @@ case "$1" in
     exit 0 ;;
   api)
     case "$2" in
-      "repos/test/parley/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$MOCK_SHA&per_page=1")
-        echo ci >> "$MOCK_STATE/events.log"
-        sha="$MOCK_SHA"; status=completed; conclusion=success
-        case "$MOCK_CI" in
-          missing) echo '{"workflow_runs":[]}'; exit 0 ;;
-          offline) exit 1 ;;
-          wrong_sha) sha=other ;;
-          pending) status=in_progress ;;
-          failed) conclusion=failure ;;
-        esac
-        printf '{"workflow_runs":[{"id":42,"head_sha":"%s","status":"%s","conclusion":"%s","event":"push","head_branch":"main"}]}\n' "$sha" "$status" "$conclusion" ;;
-      "repos/test/parley/actions/runs/42/jobs?per_page=100")
-        linux=success; mac=success
-        case "$MOCK_CI" in
-          linux_failed) linux=failure ;;
-          mac_skipped) mac=skipped ;;
-          no_mac) echo '{"jobs":[{"name":"Linux","status":"completed","conclusion":"success"}]}'; exit 0 ;;
-        esac
-        printf '{"jobs":[{"name":"Linux","status":"completed","conclusion":"%s"},{"name":"macOS","status":"completed","conclusion":"%s"}]}\n' "$linux" "$mac" ;;
       "repos/test/parley/releases?per_page=100"|"repos/test/homebrew-parley/releases?per_page=100")
         [ "$3" = --paginate ] && [ "$4" = --jq ] && [ "$5" = '.[].tag_name' ] || exit 2
         repo=${2#repos/}; repo=${repo%%/releases*}
@@ -360,8 +341,8 @@ cat > "$MOCK_BIN/python3" <<'MOCK_PYTHON'
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Walidacja odpowiedzi API i wersji używa Pythona na lokalnych danych.
-if [ "$1" = -I ] && { [ "$2" = -c ] || [ "$2" = - ]; }; then exec "$REAL_PYTHON" "$@"; fi
+# Sprawdzanie wersji kanału używa Pythona na lokalnych danych.
+if [ "$1" = -I ] && [ "$2" = - ]; then exec "$REAL_PYTHON" "$@"; fi
 echo "python3 $*" >> "$MOCK_STATE/python3.log"
 echo "python_test $*" >> "$MOCK_STATE/events.log"
 [ "$#" = 4 ] && [ "$*" = "-B -m unittest tests/test_parley_inbox.py" ] || exit 2
@@ -518,8 +499,8 @@ EOF
   export PARLEY_AUR_REMOTE="$CASE_DIR/aur.git"
   unset PARLEY_IN_RELEASE_TEST
 
-  export MOCK_SHA="$("$REAL_GIT" -C "$WORK" rev-parse HEAD)"
-  export MOCK_CHANGE="" MOCK_GH_ERROR="" MOCK_TAR="" MOCK_CI=success
+  MOCK_SHA="$("$REAL_GIT" -C "$WORK" rev-parse HEAD)"
+  export MOCK_CHANGE="" MOCK_GH_ERROR="" MOCK_TAR=""
   export MOCK_INTERLEAVE_TAG=""
   export MOCK_FORBID_EXTERNAL=0
   export MOCK_FAIL_PUSH=""
@@ -623,8 +604,6 @@ test_missing_tests_abort_before_tag() {
     setup_fixture
     "$REAL_GIT" -C "$WORK" mv "$script" "$script.missing"
     "$REAL_GIT" -C "$WORK" commit --quiet -m "przeniesiono $script"
-    "$REAL_GIT" -C "$WORK" push -q origin main
-    MOCK_SHA="$("$REAL_GIT" -C "$WORK" rev-parse HEAD)"
     expect_fail "brak $script" bash "$WORK/packaging/release.sh"
     assert_contains "$LAST_OUT" "$script"
     assert_eq "$(event_count 'git_tag ')" 0 "brak tagowania bez $script"
@@ -846,23 +825,45 @@ test_atomic_push() {
   echo "ok - konkurencyjna zmiana main odrzuca też tag"
 }
 
-test_ci_gate() {
-  local mode
+test_main_sync() {
   setup_fixture
-  for mode in missing offline wrong_sha pending failed linux_failed mac_skipped no_mac; do
-    MOCK_CI="$mode"
-    expect_fail "brak zielonego CI ($mode)" bash "$WORK/packaging/release.sh"
-    assert_contains "$LAST_OUT" "CI"
-    assert_no_tag
-  done
-  assert_pushes 0 0 0
-  MOCK_CI=success
   "$REAL_GIT" -C "$WORK" commit --quiet --allow-empty -m ahead
-  expect_fail "commit tylko lokalnie" bash "$WORK/packaging/release.sh"
+  local head tag
+  head="$("$REAL_GIT" -C "$WORK" rev-parse HEAD)"
+  expect_ok bash "$WORK/packaging/release.sh"
+  assert_pushes 1 1 1
+  assert_eq "$("$REAL_GIT" --git-dir="$MOCK_ORIGIN_BARE" rev-parse main)" "$head" "wysłano lokalny main"
+  assert_eq "$("$REAL_GIT" --git-dir="$MOCK_ORIGIN_BARE" rev-parse 'refs/tags/v0.19.0^{commit}')" "$head" "tag na wysłanym commicie"
+  assert_release
+
+  # W origin jest już tag na lokalnym HEAD, ale brakuje aktualizacji main.
+  setup_fixture
+  "$REAL_GIT" -C "$WORK" commit --quiet --allow-empty -m tagged
+  "$REAL_GIT" -C "$WORK" tag -a v0.19.0 -m existing
+  "$REAL_GIT" -C "$WORK" push -q origin refs/tags/v0.19.0
+  head="$("$REAL_GIT" -C "$WORK" rev-parse HEAD)"
+  tag="$("$REAL_GIT" -C "$WORK" rev-parse refs/tags/v0.19.0)"
+  expect_ok bash "$WORK/packaging/release.sh"
+  assert_pushes 1 1 1
+  assert_eq "$("$REAL_GIT" --git-dir="$MOCK_ORIGIN_BARE" rev-parse main)" "$head" "uzupełniono main"
+  assert_eq "$("$REAL_GIT" --git-dir="$MOCK_ORIGIN_BARE" rev-parse refs/tags/v0.19.0)" "$tag" "tag bez zmian"
+  assert_eq "$(event_count 'git_tag ')" 0 "bez ponownego tagowania"
+
+  setup_fixture
+  # Lokalny origin/main nadal wskazuje na poprzedni commit.
+  "$REAL_GIT" clone -q "$MOCK_ORIGIN_BARE" "$CASE_DIR/other"
+  "$REAL_GIT" -C "$CASE_DIR/other" commit --quiet --allow-empty -m remote
+  "$REAL_GIT" -C "$CASE_DIR/other" push -q origin main
+  expect_fail "main za origin/main" bash "$WORK/packaging/release.sh"
   assert_contains "$LAST_OUT" "origin/main"
+  "$REAL_GIT" -C "$WORK" fetch -q origin main
+  "$REAL_GIT" -C "$WORK" commit --quiet --allow-empty -m local
+  expect_fail "rozbieżny main" bash "$WORK/packaging/release.sh"
+  assert_contains "$LAST_OUT" "origin/main"
+  assert_eq "$(event_count 'cargo_test ')" 0 "weryfikacja origin/main przed testami"
   assert_no_tag
   assert_pushes 0 0 0
-  echo "ok - wymagane CI dla dokładnego SHA na main, Linux i macOS"
+  echo "ok - wydanie wysyła lokalne commity i blokuje main, gdy brakuje zmian z origin"
 }
 
 test_gh_failures() {
@@ -897,7 +898,7 @@ test_invalid_tar() {
 test_publish_tag() {
   setup_fixture
   expect_ok bash "$WORK/packaging/release.sh" --help
-  assert_contains "$LAST_OUT" "nie uruchamia testów i nie wymaga CI"
+  assert_contains "$LAST_OUT" "Tryb --publish-tag nie uruchamia testów"
   expect_fail "nieistniejący tag" bash "$WORK/packaging/release.sh" --publish-tag v0.19.0
   assert_contains "$LAST_OUT" "brak tagu"
   assert_no_tag
@@ -913,13 +914,11 @@ test_publish_tag() {
   "$REAL_GIT" -C "$WORK" commit -qam "następna wersja"
   "$REAL_GIT" -C "$WORK" push -q origin main
   "$REAL_GIT" -C "$WORK" checkout -qb other
-  MOCK_CI=missing
   expect_ok bash "$WORK/packaging/release.sh" --publish-tag v0.19.0
   assert_pushes 0 1 1
   assert_release
   assert_eq "$(event_count 'git_tag ')" 0 "bez nowego tagu"
   assert_eq "$(event_count 'cargo_test ')" 0 "bez testowania innego HEAD"
-  assert_eq "$(event_count ci)" 0 "bez sprawdzania CI innego HEAD"
   ! "$REAL_GIT" -C "$WORK" rev-parse --verify -q refs/tags/v0.19.0 >/dev/null || fail "utworzono lokalny tag"
   assert_eq "$("$REAL_GIT" --git-dir="$CASE_DIR/tap.git" show HEAD:README.md)"     "$("$REAL_GIT" -C "$WORK" show "$MOCK_SHA:packaging/homebrew-tap-README.md")" "README z tagu"
   assert_contains "$("$REAL_GIT" --git-dir="$CASE_DIR/aur.git" show HEAD:PKGBUILD)" "pkgver=0.19.0"
@@ -938,8 +937,6 @@ fixture_version() {
     mv "$WORK/$file.new" "$WORK/$file"
   done
   "$REAL_GIT" -C "$WORK" commit -qam "wersja $1"
-  "$REAL_GIT" -C "$WORK" push -q origin main
-  MOCK_SHA="$("$REAL_GIT" -C "$WORK" rev-parse HEAD)"
 }
 
 test_no_downgrade() {
@@ -1062,7 +1059,7 @@ test_preflight_guards
 test_local_build
 test_worktree_changes
 test_atomic_push
-test_ci_gate
+test_main_sync
 test_gh_failures
 test_invalid_tar
 test_publish_tag

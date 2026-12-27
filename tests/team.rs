@@ -18,6 +18,7 @@ fn install_cli(path: impl AsRef<Path>, script: &str) -> std::io::Result<()> {
 
 fn command(dir: &Path) -> Command {
     let pi = r#"#!/bin/sh
+case "$1" in --version|models|login) exit 1 ;; esac
 input=$(cat)
 case "$0" in
   *claude) echo '{"type":"system","subtype":"init","session_id":"claude-native"}' ;;
@@ -40,13 +41,13 @@ esac
     }
     let codex = dir.join("codex");
     install_cli(&codex,r#"#!/bin/sh
-if test "$1" = app-server; then exit 1; fi
+case "$1" in app-server|--version|models|login) exit 1 ;; esac
 printf '%s\n' "$@" > "$0.args"
-cat > "$0.in"
+input=$(tee "$0.in")
 echo '{"type":"thread.started","thread_id":"test"}'
 echo '{"type":"turn.started"}'
 echo '{"type":"item.started","item":{"type":"command_execution","command":"/bin/zsh -lc rg secret"}}'
-if grep -q watch "$0.in"; then exec sleep 15; fi
+case "$input" in *watch*) exec sleep 15 ;; esac
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"codex ok"}}'
 case " $* " in
   *" resume "*) echo '{"type":"turn.completed","usage":{"input_tokens":2000,"output_tokens":246,"cached_input_tokens":400}}' ;;
@@ -58,17 +59,18 @@ esac
         &agy,
         r#"#!/bin/sh
 if test "$1" = models; then echo 'orbit-4-wave-high'; exit 0; fi
-if test "$1" = usage; then exit 1; fi
+case "$1" in usage|--version|login) exit 1 ;; esac
 printf '%s\n' "$@" > "$0.args"
 pwd > "$0.cwd"
-cat > "$0.in"
+input=$(tee "$0.in")
 echo '{"event":"init","conversation_id":"agy-native","init":{"model":"orbit-4-wave-high"}}'
 echo '{"event":"step_update","step_update":{"text":"hidden"}}'
-if grep -q FAIL_TASK "$0.in"; then
-  echo '{"event":"result","result":{"status":"ERROR","error":"model unavailable"}}'
-else
-  echo '{"event":"result","result":{"status":"SUCCESS","response":"agy ok"}}'
-fi
+case "$input" in
+*FAIL_TASK*)
+  echo '{"event":"result","result":{"status":"ERROR","error":"model unavailable"}}' ;;
+*)
+  echo '{"event":"result","result":{"status":"SUCCESS","response":"agy ok"}}' ;;
+esac
 "#,
     )
     .unwrap();
@@ -2803,6 +2805,7 @@ fn clear_memory_keeps_the_live_answer_and_forgets_the_session() {
         install_cli(
             d.join(backend),
             r#"#!/bin/sh
+test "$PARLEY_WORKER" = 1 || exit 1
 echo "$*" > args
 case "$0" in
  *claude) echo '{"type":"system","subtype":"init","session_id":"old"}' ;;
@@ -3104,12 +3107,15 @@ fn codex_requires_successful_completion_and_keeps_partial_text() {
     install_cli(
         d.join("codex"),
         r#"#!/bin/sh
-cat > input
+test "$PARLEY_WORKER" = 1 || exit 1
+input=$(cat)
 echo '{"type":"thread.started","thread_id":"test"}'
-if grep -q retry input; then echo '{"type":"error","message":"retry"}'; fi
+case "$input" in *retry*) echo '{"type":"error","message":"retry"}' ;; esac
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"public text"}}'
-if grep -q retry input; then echo '{"type":"turn.completed"}'; fi
-if grep -q truncated input; then echo '{"type":"turn.completed","stop_reason":"max_tokens"}'; fi
+case "$input" in
+  *retry*) echo '{"type":"turn.completed"}' ;;
+  *truncated*) echo '{"type":"turn.completed","stop_reason":"max_tokens"}' ;;
+esac
 "#,
     )
     .unwrap();
