@@ -586,6 +586,14 @@ slow-work"*) while ! test -f finish; do sleep 0.02; done; echo worked;;
   *"Current task from coordinator:
 ask-child"*) echo '{"parley":1,"spawn":[{"name":"kid","role":"Helper","task":"child-question"}]}';;
   *"Child results"*) echo '{"parley":1,"confirm":"Child asks: Use option A?"}';;
+  *"Current task from coordinator:
+two-children"*) echo '{"parley":1,"spawn":[{"name":"kid","role":"Helper","task":"child-question"},{"name":"slow","role":"Helper","task":"child-slow"}]}';;
+  *"Current task from parent:
+child-slow"*) while ! test -f release; do sleep 0.02; done; echo ready;;
+  *"Current task from sender:
+peer-slow"*) while ! test -f peer-release; do sleep 0.02; done; echo ready;;
+  *"Current task from coordinator:
+many-notes"*) echo '{"parley":1,"send":[{"to":"receiver","message":"peer-slow"},{"to":"receiver","message":"two"},{"to":"locked","message":"one"}],"answer":"sent"}';;
   *"Current task from parent:
 child-question"*) echo '{"parley":1,"confirm":"Use option A?"}';;
   *"Current task from coordinator:
@@ -1983,6 +1991,14 @@ fn a_slow_model_server_leaves_availability_unknown() {
     server.join().unwrap();
 }
 
+fn until(mut done: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !done() {
+        assert!(start.elapsed().as_secs() < 8);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 fn asked(state: &Value, queued: u64) {
     assert_eq!(state["status"], "done", "{state}");
     assert_eq!(state["question"], true);
@@ -2164,4 +2180,182 @@ fn work_from_a_read_only_agent_never_gains_write_access() {
     c.call("send", json!({"name":"receiver","message":"edit"}));
     c.call("wait", json!({"name":"receiver"}));
     assert!(flags("receiver").starts_with("edit\n"));
+}
+
+#[test]
+fn a_parent_closes_only_the_questions_it_received() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    let mut parent = profile("parent");
+    parent["delegate"] = json!(true);
+    let mut other = profile("other");
+    other["parent"] = json!("parent");
+    other["task"] = json!("question");
+    c.call("spawn", json!({"agents":[parent,other]}));
+    asked(&c.call("wait", json!({"name":"other"})), 0);
+    c.call("send", json!({"name":"parent","message":"two-children"}));
+    until(|| c.call("list", json!({}))["agents"][2]["name"] == "kid");
+    // The parent still waits for "slow" when the first question is answered
+    // and the same child asks a new one.
+    asked(&c.call("wait", json!({"name":"kid"})), 0);
+    c.call("send", json!({"name":"kid","message":"question"}));
+    asked(&c.call("wait", json!({"name":"kid"})), 0);
+    fs::write(d.join("release"), "").unwrap();
+    asked(&c.call("wait", json!({"name":"parent"})), 0);
+    for name in ["other", "kid"] {
+        asked(&c.call("wait", json!({"name":name})), 0);
+    }
+}
+
+#[test]
+fn a_message_sent_before_reading_a_question_is_not_an_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.bind("unread");
+    let mut a = profile("editor");
+    a["task"] = json!("question");
+    c.call("spawn", json!({"agents":[a]}));
+    // The list shows that there is a question, but not its text.
+    until(|| {
+        let list = c.call("list", json!({}));
+        assert!(!list.to_string().contains("Use option A?"));
+        list["agents"][0]["question"] == true
+    });
+    c.reject("assign_task", json!({"name":"editor","task":"refused"}));
+    let state = c.call("send", json!({"name":"editor","message":"early-one"}));
+    asked(&state, 1);
+    assert!(state["note"].as_str().unwrap().contains("Call wait"));
+    drop(c);
+    let mut c = Client::new(d);
+    c.bind("unread");
+    let state = c.call("send", json!({"name":"editor","message":"early-two"}));
+    asked(&state, 2);
+    let state = c.call("wait", json!({"name":"editor"}));
+    asked(&state, 2);
+    assert_eq!(state["result"], "Use option A?");
+    drop(c);
+    // The resumed conversation already contains the question.
+    let mut c = Client::new(d);
+    c.bind("unread");
+    let state = c.call("send", json!({"name":"editor","message":"the-answer"}));
+    assert_eq!(state["status"], "running");
+    assert!(state["question"].is_null() && state["note"].is_null());
+    c.call("wait", json!({"name":"editor"}));
+    let input = fs::read_to_string(d.join("editor.last")).unwrap();
+    let place = |text: &str| input.find(text).unwrap();
+    assert!(place("the-answer") < place("early-one"));
+    assert!(place("early-one") < place("early-two"));
+}
+
+#[test]
+fn settings_can_change_during_a_read_only_turn_with_queued_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    let mut sender = profile("sender");
+    sender["peers"] = json!(["receiver", "locked"]);
+    let mut agents = vec![sender];
+    for name in ["receiver", "locked"] {
+        let mut a = profile(name);
+        a["task"] = json!("slow-work");
+        agents.push(a);
+    }
+    for a in &mut agents {
+        a["permissions"] = json!("read-only");
+    }
+    c.call("spawn", json!({"agents":agents}));
+    c.call(
+        "update",
+        json!({"name":"receiver","permissions":"workspace-write"}),
+    );
+    c.call("send", json!({"name":"sender","message":"many-notes"}));
+    assert_eq!(c.call("wait", json!({"name":"sender"}))["result"], "sent");
+    // Write access is already scheduled here, so this does not raise it.
+    c.call("update", json!({"name":"receiver","model":"second"}));
+    // This one would raise the access of queued messages.
+    c.reject(
+        "update",
+        json!({"name":"locked","permissions":"workspace-write"}),
+    );
+    c.call("update", json!({"name":"locked","model":"second"}));
+    // Now a message from the read-only sender runs in a writable profile.
+    fs::write(d.join("finish"), "").unwrap();
+    until(|| {
+        let state = &c.call("list", json!({}))["agents"][1];
+        state["status"] == "running" && state["queued"] == 1
+    });
+    assert_eq!(
+        c.call("list", json!({}))["agents"][1]["permissions"],
+        "read-only"
+    );
+    c.call("update", json!({"name":"receiver","effort":"fast"}));
+    // A scheduled restriction can be withdrawn before it takes effect.
+    for permissions in ["read-only", "inherit"] {
+        c.call(
+            "update",
+            json!({"name":"receiver","permissions":permissions}),
+        );
+    }
+    fs::write(d.join("peer-release"), "").unwrap();
+    c.call("wait", json!({"name":"receiver"}));
+    assert_eq!(
+        fs::read_to_string(d.join("receiver.flags")).unwrap(),
+        "read
+second
+fast
+"
+    );
+}
+
+#[test]
+fn unmarked_saved_work_from_another_agent_stays_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.bind("unmarked");
+    let mut kid = profile("kid");
+    kid["parent"] = json!("parent");
+    c.call(
+        "spawn",
+        json!({"agents":[profile("current"),profile("queued"),profile("own"),profile("parent"),kid]}),
+    );
+    drop(c);
+    let path = d.join(".local/state/parley/teams/unmarked.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    // Version 0.17 saved turns without the sender's access.
+    let turn = |from: &str| json!({"text":"work","from":from,"patch":null});
+    let jobs = &mut state["jobs"];
+    jobs[0]["current"] = turn("reader");
+    jobs[1]["inbox"] = json!([turn("reader")]);
+    jobs[2]["inbox"] = json!([turn("coordinator")]);
+    jobs[3]["current"] = turn("reader");
+    jobs[3]["waiting"] = json!(["kid"]);
+    jobs[3]["info"]["status"] = json!("waiting");
+    jobs[4]["current"] = turn("parent");
+    fs::write(&path, state.to_string()).unwrap();
+    let mut c = Client::new(d);
+    c.bind("unmarked");
+    for name in ["current", "queued", "own", "kid"] {
+        c.call("send", json!({"name":name,"resume_pending":true}));
+    }
+    // The last turn of "parent" comes from the team, but continues the same work.
+    for (name, mode) in [
+        ("current", "read"),
+        ("queued", "read"),
+        ("own", "edit"),
+        ("kid", "read"),
+        ("parent", "read"),
+    ] {
+        assert_eq!(c.call("wait", json!({"name":name}))["status"], "done");
+        let flags = fs::read_to_string(d.join(format!("{name}.flags"))).unwrap();
+        assert!(
+            flags.starts_with(&format!(
+                "{mode}
+"
+            )),
+            "{name}: {flags}"
+        );
+    }
 }

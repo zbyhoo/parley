@@ -602,7 +602,7 @@ katalogu roboczym. Przy równoległej edycji rozdziel pliki między agentów.
 | `set_team` | Ustawia pełny skład `agents`. Podaj dokładne nazwy dotychczasowych agentów w `replace` lub pustą tablicę dla nowego zespołu. Opcjonalne `shared_role` włącza rundy. |
 | `round` | Wysyła wspólny `brief` w fazie `phase` o wartości `independent` lub `consult`. |
 | `spawn` | Dodaje tablicę `agents` albo ładuje `template`. Bez `task` rola czeka, z zadaniem trafia do kolejki. |
-| `send` | Wysyła `message` do agenta o danym `name`. Zajęty agent otrzyma ją po bieżącej turze. |
+| `send` | Wysyła `message` do agenta o danym `name`. Zajęty agent otrzyma ją po bieżącej turze. Po odczytaniu pytania przez `wait` jest odpowiedzią. |
 | `list` | Pokazuje drzewo powiązań, stan, kolejki, ustawienia i dostępne szablony. |
 | `wait` | Zwraca ostatni wynik lub pytanie agenta (`question: true`), a po 25 s bieżący stan. Agent pracuje dalej. Ponów dla `running`, `waiting` i `queued`. |
 | `update` | Zmienia parametry wybranej roli, limity zespołu albo zapisuje szablon. |
@@ -673,10 +673,14 @@ systemu plików.
 Agent może przerwać pracę i zwrócić pytanie tak/nie. Koordynator dostaje je
 w wyniku `wait` z polem `question: true`, zadaje Ci je w czacie i przekazuje
 odpowiedź agentowi przez `send`. Do tego czasu kolejka tego agenta czeka, także
-po wznowieniu sesji. Odpowiedź trafia na jej początek. `stop` odrzuca pytanie
+po wznowieniu sesji. Odpowiedzią jest pierwsza wiadomość koordynatora wysłana
+po odczytaniu pytania przez `wait` i to ona trafia na początek kolejki.
+Wcześniejsza wiadomość trafia na koniec, pytanie pozostaje otwarte, a wynik
+`send` informuje o tym w polu `note`. `stop` odrzuca pytanie
 razem z kolejką. Pytanie nie zajmuje miejsca w limicie procesów i nie blokuje
 innych agentów. Rodzic dostaje polecenie, by nie odpowiadać na pytanie potomka,
-tylko zadać je jako własne.
+tylko zadać je jako własne. Zamyka to tylko pytania, które rodzic dostał
+w raportach.
 
 Parley nie przechwytuje natywnych dialogów CLI o logowanie, dostęp do systemu
 czy konkretne wywołanie narzędzia. Nie podawaj haseł ani tokenów w odpowiedziach

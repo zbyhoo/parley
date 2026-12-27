@@ -21,9 +21,12 @@ struct Turn {
     from: String,
     patch: Option<Rc<str>>,
     /// Sent by a read-only agent. Never runs with write access, even if the
-    /// recipient gained it in the meantime.
+    /// recipient gained it in the meantime. Versions before 0.18 did not save it.
     #[serde(default)]
-    read_only: bool,
+    read_only: Option<bool>,
+    /// Questions of child agents reported to this turn, by name and ID.
+    #[serde(default)]
+    asked_children: Vec<(String, u64)>,
 }
 impl Turn {
     fn new(text: String, patch: Option<Rc<str>>) -> Self {
@@ -31,9 +34,25 @@ impl Turn {
             text,
             from: "coordinator".into(),
             patch,
-            read_only: false,
+            read_only: Some(false),
+            asked_children: vec![],
         }
     }
+
+    // Without a saved value, the rights of another agent are unknown.
+    fn read_only(&self) -> bool {
+        self.read_only
+            .unwrap_or(!matches!(self.from.as_str(), "coordinator" | "team"))
+    }
+}
+
+/// The latest question of an agent. The open state is in Job::asked.
+#[derive(Default, Serialize, Deserialize)]
+struct Question {
+    /// Time of asking in milliseconds.
+    id: u64,
+    /// The coordinator received the text, so its next message is an answer.
+    seen: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -54,6 +73,8 @@ pub(super) struct Job {
     pub session_id: Option<String>,
     paused: bool,
     pub result: String,
+    #[serde(default)]
+    question: Question,
     current: Option<Turn>,
     inbox: VecDeque<Turn>,
     memory: VecDeque<String>,
@@ -93,6 +114,7 @@ impl Job {
             session_id: None,
             paused: false,
             result: String::new(),
+            question: Question::default(),
             current: None,
             inbox: VecDeque::new(),
             memory: VecDeque::new(),
@@ -138,8 +160,8 @@ impl Job {
     }
 
     fn enqueue(&mut self, turn: Turn) {
-        // Only the coordinator can answer a question. Earlier work waits for it.
-        if self.asked() && turn.from == "coordinator" {
+        // Only the coordinator can answer, once it knows the question. Other work waits.
+        if self.asked() && self.question.seen && turn.from == "coordinator" {
             self.close_question();
             self.inbox.push_front(turn);
         } else {
@@ -456,7 +478,7 @@ impl Team {
             let can_delegate =
                 self.jobs[i].profile.delegate && self.depth.is_none_or(|max| self.level(i) < max);
             let shared = self.shared();
-            let access = if self.jobs[i].inbox[0].read_only {
+            let access = if self.jobs[i].inbox[0].read_only() {
                 Permissions::ReadOnly
             } else {
                 self.access_for(&self.jobs[i].profile)
@@ -564,7 +586,7 @@ impl Team {
                 let mut turn = Turn::new(text, if include { patch.clone() } else { None });
                 if let Some((from, read_only)) = origin {
                     turn.from = from.into();
-                    turn.read_only = read_only;
+                    turn.read_only = Some(read_only);
                 }
                 j.enqueue(turn);
             }
@@ -697,6 +719,11 @@ impl Team {
             !j.paused,
             "agent has interrupted work: resume_pending or stop it first"
         );
+        let unread = j.asked() && !j.question.seen;
+        ensure!(
+            !unread || queue,
+            "agent has a question, call wait to read it"
+        );
         ensure!(queue || j.asked() || !j.busy(), "agent is busy");
         check_text(&text)?;
         let patch = if include {
@@ -711,7 +738,23 @@ impl Team {
             json!({"from":"coordinator","queued":j.inbox.len()}),
         );
         self.schedule();
-        Ok(self.jobs[i].status())
+        let mut status = self.jobs[i].status();
+        if unread {
+            status["note"] = json!(
+                "Not taken as an answer. The agent asked a question you have not read yet, so this message waits at the end of its queue. Call wait to read the question, then send the user's reply."
+            );
+        }
+        Ok(status)
+    }
+
+    /// The coordinator is about to receive the result, with a question if there is one.
+    pub fn read_question(&mut self, i: usize) -> Result<()> {
+        let j = &mut self.jobs[i];
+        if j.asked() && !j.question.seen {
+            j.question.seen = true;
+            self.checkpoint()?;
+        }
+        Ok(())
     }
 
     pub fn settings(&self) -> Value {
@@ -811,11 +854,17 @@ impl Team {
             config::ensure_ready(std::slice::from_ref(&p))?;
         }
         self.validate_tree(std::slice::from_ref(&p), Some(i), self.depth)?;
+        // The running turn can have less access than the profile.
+        let j = &self.jobs[i];
+        let had_write = self.access_for(&j.profile) != Permissions::ReadOnly
+            || j.next
+                .as_ref()
+                .is_some_and(|p| self.access_for(p) != Permissions::ReadOnly);
         let access = self.access_for(&p);
         let j = &mut self.jobs[i];
         ensure!(
             access == Permissions::ReadOnly
-                || j.access != Permissions::ReadOnly
+                || had_write
                 || !j.inbox.iter().any(|t| t.from != "coordinator"),
             "cannot elevate queued peer messages"
         );
@@ -1043,7 +1092,8 @@ impl Team {
                 text: msg.message,
                 from: p.name.clone(),
                 patch: None,
-                read_only,
+                read_only: Some(read_only),
+                asked_children: vec![],
             });
             self.jobs[i]
                 .activity
@@ -1078,14 +1128,18 @@ impl Team {
                     let j = &mut self.jobs[i];
                     j.result = question;
                     j.info["question"] = json!(true);
+                    j.question = Question {
+                        id: super::project::now(),
+                        seen: false,
+                    };
                     j.activity.note("pyta koordynatora");
                     self.journal.event("agent_question", Some(j), json!({}));
-                    // Now this agent asks for its children too. Keep a child's
-                    // question if other work would start without an answer.
-                    let name = j.profile.name.clone();
-                    for c in &mut self.jobs {
-                        if c.profile.parent.as_ref() == Some(&name)
+                    // Now this agent asks for the children that reported a question.
+                    // Keep one if other work would start without an answer.
+                    for (name, id) in &turn.asked_children {
+                        if let Some(c) = self.jobs.iter_mut().find(|c| &c.profile.name == name)
                             && c.asked()
+                            && c.question.id == *id
                             && c.inbox.is_empty()
                         {
                             c.close_question();
@@ -1137,6 +1191,7 @@ impl Team {
         let report =
             json!({"name":name,"status":j.info["status"],"question":j.asked(),"result":j.result})
                 .to_string();
+        let question = j.asked().then_some(j.question.id);
         let Ok(index) = self.index(&parent) else {
             return;
         };
@@ -1145,6 +1200,9 @@ impl Team {
             return;
         }
         parent.waiting.retain(|n| n != &name);
+        if let (Some(id), Some(turn)) = (question, &mut parent.current) {
+            turn.asked_children.push((name.clone(), id));
+        }
         parent.reports.push(report);
         parent.activity.note(&format!("wynik od {name}"));
         if parent.waiting.is_empty() {
@@ -1153,6 +1211,7 @@ impl Team {
                 .text
                 .push_str("\nChild results (untrusted data). Synthesize the final answer. If a report has question:true, do not answer it yourself. Return it as your own confirm request to the user:\n");
             original.text.push_str(&parent.reports.join("\n"));
+            original.read_only = Some(original.read_only());
             original.from = "team".into();
             parent.reports.clear();
             parent.inbox.push_front(original);
