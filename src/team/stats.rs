@@ -18,6 +18,8 @@ struct Metric {
     output: u64,
     cached: u64,
     total: u64,
+    non_done_reported: u64,
+    non_done_total: u64,
     tools: u64,
     duration_ms: u64,
 }
@@ -53,7 +55,8 @@ pub fn data() -> Result<Value> {
             }
             let m: &mut Metric = groups.entry(key).or_default();
             m.turns += 1;
-            match v["status"].as_str() {
+            let status = v["status"].as_str();
+            match status {
                 Some("done") => m.done += 1,
                 Some("timeout") => m.timeout += 1,
                 Some("failed") => m.failed += 1,
@@ -67,7 +70,16 @@ pub fn data() -> Result<Value> {
                 m.input += tokens("input");
                 m.cached += tokens("cached");
                 m.output += tokens("output");
-                m.total += tokens("total");
+                if let Some(total) = v["usage"]["total"].as_u64() {
+                    m.total += total;
+                    if matches!(
+                        status,
+                        Some("failed" | "timeout" | "interrupted" | "stopped")
+                    ) {
+                        m.non_done_reported += 1;
+                        m.non_done_total += total;
+                    }
+                }
             }
         }
     }

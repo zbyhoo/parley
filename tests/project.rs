@@ -194,6 +194,74 @@ fn hook_pairs_turns_gates_context_and_forgets_all_chunks() {
     assert!(run(p, &["memory", "status"]).contains("\"chunks\":0"));
 }
 
+fn stats_with_events(home: &Path, events: &[Value]) -> Value {
+    let args = ["stats", "--json"];
+    assert_eq!(run(home, &args).trim(), "[]");
+    let logs = fs::read_dir(home.join(".local/state/parley/logs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut file = fs::File::create_new(logs.join("synthetic.jsonl")).unwrap();
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap();
+    for event in events {
+        writeln!(file, "{event}").unwrap();
+    }
+    serde_json::from_str(&run(home, &args)).unwrap()
+}
+
+#[test]
+fn stats_non_done_usage_only_includes_explicit_statuses_per_model() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let rows = stats_with_events(
+        tmp.path(),
+        &[
+            json!({"event":"turn_finished","model":"a","status":"failed","usage":{"total":15}}),
+            json!({"event":"turn_finished","model":"a","status":"timeout","usage":{"total":25}}),
+            json!({"event":"turn_finished","model":"a","status":"interrupted","usage":{"total":30}}),
+            json!({"event":"turn_finished","model":"a","status":"stopped","usage":{"total":40}}),
+            json!({"event":"turn_finished","model":"a","status":"done","usage":{"total":100}}),
+            json!({"event":"turn_finished","model":"b","status":"unknown","usage":{"total":50}}),
+            json!({"event":"turn_finished","model":"b","usage":{"total":60}}),
+        ],
+    );
+    assert_eq!(rows[0]["model"], "a");
+    assert_eq!(rows[0]["reported"], 5);
+    assert_eq!(rows[0]["total"], 210);
+    assert_eq!(rows[0]["interrupted"], 2);
+    assert_eq!(rows[0]["non_done_reported"], 4);
+    assert_eq!(rows[0]["non_done_total"], 110);
+    assert_eq!(rows[1]["model"], "b");
+    assert_eq!(rows[1]["interrupted"], 2);
+    assert_eq!(rows[1]["non_done_reported"], 0);
+    assert_eq!(rows[1]["non_done_total"], 0);
+    let text = run(tmp.path(), &["stats"]);
+    assert!(text.contains("✓ 1/5   błędy 1   limit 1   przerwane 2"));
+    assert!(text.contains("210 tok."));
+}
+
+#[test]
+fn stats_non_done_usage_distinguishes_missing_total_from_zero() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let rows = stats_with_events(
+        tmp.path(),
+        &[
+            json!({"event":"turn_finished","model":"missing","status":"failed","usage":{"input":9}}),
+            json!({"event":"turn_finished","model":"missing","status":"failed","usage":{"total":null}}),
+            json!({"event":"turn_finished","model":"missing","status":"failed"}),
+            json!({"event":"turn_finished","model":"zero","status":"failed","usage":{"total":0}}),
+        ],
+    );
+    assert_eq!(rows[0]["reported"], 2);
+    assert_eq!(rows[0]["input"], 9);
+    assert_eq!(rows[0]["non_done_reported"], 0);
+    assert_eq!(rows[0]["non_done_total"], 0);
+    assert_eq!(rows[1]["non_done_reported"], 1);
+    assert_eq!(rows[1]["non_done_total"], 0);
+}
+
 #[test]
 fn worker_records_public_answer_without_tools_or_chain_of_thought() {
     let tmp = tempfile::tempdir().unwrap();
