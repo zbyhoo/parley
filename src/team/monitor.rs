@@ -2,6 +2,7 @@
 //! Only the global interactive drilldown also requests volatile operations.
 mod agy;
 mod global;
+mod groups;
 mod live;
 pub(super) use global::existing_project_dir;
 pub(super) use live::Preview;
@@ -9,7 +10,7 @@ mod pages;
 mod process;
 pub(super) mod trace;
 mod ui;
-use super::{Job, Usage};
+use super::{Job, Usage, diagnostics, session};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -42,6 +43,22 @@ fn effort_label<'a>(
         } else {
             "nieustalony"
         })
+}
+
+/// Warnings past their thresholds, the same in both monitors. Empty if none.
+fn warning(repeats: usize, silent_ms: u64) -> String {
+    let mut found = vec![];
+    if repeats > 0 {
+        found.push(format!("możliwa pętla ×{repeats}"));
+    }
+    if silent_ms > 0 {
+        found.push(format!("cisza {} min", silent_ms / 60_000));
+    }
+    if found.is_empty() {
+        String::new()
+    } else {
+        format!("⚠ {}", found.join(" · "))
+    }
 }
 
 fn now() -> u64 {
@@ -113,6 +130,9 @@ pub(super) struct Activity {
     pub reports: Vec<(Option<String>, Option<String>)>,
     #[serde(skip)]
     pub(super) dirty: bool,
+    /// Whole minutes of a silence past its threshold, as last published.
+    #[serde(skip)]
+    silent_minutes: u64,
 }
 
 fn sample_deltas(
@@ -141,12 +161,13 @@ impl Activity {
     pub fn new(task: &str) -> Self {
         let started_ms = now_ms();
         let start = started_ms / 1000;
+        let preview_task = trace::clean(task);
         Self {
             trace: Default::default(),
-            preview_task: trace::clean(task),
+            task: label(&preview_task, 1200),
+            preview_task,
             prior_deltas: Default::default(),
             file: None,
-            task: label(&trace::strip(task), 1200),
             start,
             end: None,
             last: start,
@@ -160,6 +181,7 @@ impl Activity {
             effort: None,
             reports: Vec::new(),
             dirty: true,
+            silent_minutes: 0,
         }
     }
 
@@ -323,10 +345,45 @@ struct Entry {
     activity: Activity,
 }
 
+impl Entry {
+    fn cause(&self) -> Option<&'static str> {
+        matches!(self.field("status"), "failed" | "timeout")
+            .then(|| diagnostics::cause(self.field("code")))
+            .flatten()
+    }
+
+    /// Show the cause instead of the raw CLI error, which ends the activity.
+    /// Servers of earlier versions do not publish the code.
+    fn explain(&mut self) {
+        let Some(cause) = self.cause() else { return };
+        let text = match self.info["exit_code"].as_i64() {
+            Some(n) if self.field("code") == "exit_nonzero" => format!("{cause} (kod {n})"),
+            _ => cause.into(),
+        };
+        let last = self.activity.last;
+        self.activity.events.pop_back();
+        self.activity.events.push_back((last, text));
+    }
+
+    /// Repetition and silence of a running agent, without any tool data.
+    fn alert(&self, t: u64, closed: bool) -> String {
+        if closed || !self.running() {
+            return String::new();
+        }
+        let times = self.info["repeated_at"].as_array().into_iter().flatten();
+        let times: Vec<_> = times.filter_map(Value::as_u64).collect();
+        // The clock of the view has whole seconds.
+        let repeats = trace::repeats(&times, t * 1000 + 999);
+        warning(repeats, self.info["silent_ms"].as_u64().unwrap_or_default())
+    }
+}
+
 #[derive(Deserialize)]
 struct Snapshot {
     #[serde(default)]
     shared: bool,
+    /// None from a server too old to tell.
+    private: Option<bool>,
     #[serde(default)]
     id: String,
     usage: Option<Usage>,
@@ -334,6 +391,43 @@ struct Snapshot {
     root: String,
     start: u64,
     agents: Vec<Entry>,
+    /// Empty for a team without groups.
+    #[serde(skip)]
+    groups: Vec<groups::Group>,
+}
+
+impl Snapshot {
+    /// Agents and tasks may leave the terminal of the owner.
+    fn public(&self) -> bool {
+        self.private == Some(false)
+    }
+
+    // The publisher may be an older server, so only the reader groups the tree.
+    fn arrange(&mut self) {
+        let nodes: Vec<_> = self
+            .agents
+            .iter()
+            .map(|j| groups::Node {
+                name: j.field("name"),
+                parent: j.info["parent"].as_str(),
+                group: j.info["group"].as_str(),
+            })
+            .collect();
+        let Some((groups, places)) = groups::arrange(&nodes) else {
+            return;
+        };
+        groups::reorder(&mut self.agents, &places);
+        for (j, place) in self.agents.iter_mut().zip(places) {
+            j.info["indent"] = place.indent.into();
+            j.info["last"] = place.last.into();
+        }
+        self.groups = groups;
+    }
+
+    fn counts(&self, group: usize, closed: bool) -> groups::Counts {
+        let agents = &self.agents[groups::range(&self.groups, group)];
+        groups::Counts::of(agents.iter().map(|j| j.kind(closed)))
+    }
 }
 
 fn fill_history(boards: &mut [Snapshot], log: &mut super::journal::WorkLog) {
@@ -362,7 +456,14 @@ fn tree(jobs: &[Job], parent: Option<&str>, indent: &str, rows: &mut Vec<Value>)
         let mut info = j.selection_info();
         info["indent"] = serde_json::json!(indent);
         info["last"] = serde_json::json!(last);
-        rows.push(serde_json::json!({"info":info,"activity":j.activity,"usage":j.usage(),"generation":j.generation,"prior_deltas":j.activity.prior_deltas,"repeated_at":j.activity.trace.repeated_at()}));
+        let times = j.activity.trace.repeated_at();
+        if times.len() >= 4 {
+            info["repeated_at"] = serde_json::json!(times);
+        }
+        if j.activity.silent_minutes > 0 {
+            info["silent_ms"] = serde_json::json!(j.activity.silent_minutes * 60_000);
+        }
+        rows.push(serde_json::json!({"info":info,"activity":j.activity,"usage":j.usage(),"generation":j.generation,"prior_deltas":j.activity.prior_deltas,"repeated_at":times}));
         tree(
             jobs,
             Some(&j.profile.name),
@@ -398,6 +499,16 @@ impl Publisher {
     }
 
     pub fn update(&mut self, jobs: &mut [Job], usage: Option<Usage>, id: &str) -> Result<()> {
+        // Silence changes nothing else in a job, so it has to ask for a snapshot.
+        let ms = now_ms();
+        for j in jobs.iter_mut() {
+            let m = diagnostics::metrics(j, ms);
+            let silent = m.silent_ms.filter(|_| m.stalled()).unwrap_or_default() / 60_000;
+            if j.activity.silent_minutes != silent {
+                j.activity.silent_minutes = silent;
+                j.activity.dirty = true;
+            }
+        }
         if let Some(server) = &self.server {
             let _ = server.serve(jobs, id, self.start);
         }
@@ -413,7 +524,8 @@ impl Publisher {
         serde_json::to_writer(
             &mut file,
             &serde_json::json!({
-                "project":self.project,"id":id,"private":std::env::var("PARLEY_PRIVATE").as_deref()==Ok("1"),"shared":std::env::var("PARLEY_RUN").as_deref()==Ok(id),"usage":usage,"pid":std::process::id(),"root":self.root,"start":self.start,"agents":agents
+                "project":self.project,"id":id,"private":session::private(),"shared":session::shared(id),
+                "usage":usage,"pid":std::process::id(),"root":self.root,"start":self.start,"agents":agents
             }),
         )?;
         file.flush()?;
@@ -439,6 +551,11 @@ fn open_snapshot(path: &std::path::Path) -> Result<fs::File> {
     super::journal::open(path, false).or_else(|_| super::journal::open(path, false))
 }
 
+/// Whether the process that wrote this snapshot or marker still runs.
+pub(super) fn process_matches(path: &std::path::Path, pid: u32, start: u64) -> bool {
+    process::matches(path, pid, start)
+}
+
 fn read() -> Result<Vec<Snapshot>> {
     let mut all = vec![];
     let dir = runtime(&project_key()?);
@@ -454,16 +571,25 @@ fn read() -> Result<Vec<Snapshot>> {
             && let Ok(file) = open_snapshot(&path)
             && let Ok(mut board) =
                 serde_json::from_reader::<_, Snapshot>(std::io::BufReader::new(file))
-            && process::matches(&path, board.pid, board.start)
+            && process_matches(&path, board.pid, board.start)
         {
             if board.id.is_empty() {
                 board.id = board.pid.to_string();
+            }
+            for j in &mut board.agents {
+                j.explain();
+                // An older server only strips terminal sequences.
+                j.activity.task = trace::clean(&j.activity.task);
             }
             all.push(board);
         }
     }
     all.sort_by_key(|s| (s.start, s.pid));
     Ok(all)
+}
+
+fn service_jobs() -> Result<Vec<String>> {
+    global::service_jobs(&runtime(&project_key()?))
 }
 
 enum Scope {
@@ -473,10 +599,15 @@ enum Scope {
 }
 
 impl Scope {
-    fn filter(&self, boards: &mut Vec<Snapshot>) {
-        if let Scope::Id(id) = self {
-            boards.retain(|s| &s.id == id);
+    fn has(&self, id: &str) -> bool {
+        match self {
+            Scope::Id(wanted) => wanted == id,
+            _ => true,
         }
+    }
+
+    fn filter(&self, boards: &mut Vec<Snapshot>) {
+        boards.retain(|s| self.has(&s.id));
     }
 }
 
@@ -490,13 +621,21 @@ Bez opcji pokazuje aktywne sesje i kolejkę ze wszystkich projektów.
 ID         lokalny monitor wybranej sesji
 W globalnym widoku h przełącza historię, / filtruje.
 Enter otwiera sesję. ↑/↓ wybiera agenta, koordynatora lub usługę.
+Enter na nagłówku grupy zwija ją lub rozwija, liczniki stanów zostają.
 Drugi Enter pokazuje prywatne szczegóły tylko w terminalu właściciela.
 Esc cofa o poziom, PgUp/PgDn i g/G przewijają, r odświeża, q zamyka.
 Tokeny Δ 60 s dotyczą dostępnych raportów. Możliwa pętla oznacza 4 identyczne
-operacje z rzędu w 60 s. Monitor nie zatrzymuje pracy.
+operacje z rzędu w 60 s. Cisza oznacza brak zdarzeń CLI od 5 min, a przy otwartej
+operacji od 30 min. Monitor nie zatrzymuje pracy.
 Dane na żywo lub ostatni zapis. — oznacza brak danych.
 Limity dostawców: ile zostało w najciaśniejszym oknie, ↻ czas do odnowienia.
-Globalna lista, --once i przekierowanie pomijają szczegóły agentów.";
+Globalna lista, --once i przekierowanie pomijają szczegóły agentów.
+Sesje prywatne są tylko w interaktywnym terminalu właściciela, także w historii.
+--once i przekierowanie pomijają je lokalnie i globalnie, podobnie jak sesje
+starszych serwerów, które nie podają prywatności. Zlecenia usługi zostają na
+liście bez szczegółów.
+Globalne --once podaje grupy oraz przyczyny błędów i ostrzeżenia z liczbą
+agentów, bez ich nazw.";
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
     if matches!(args, [a] if matches!(a.as_str(),"-h"|"--help")) {
@@ -550,7 +689,7 @@ pub(super) fn presence() -> Result<Vec<Value>> {
     let mut list = vec![];
     for s in read()?
         .into_iter()
-        .filter(|s| s.shared && super::session::valid_id(&s.id))
+        .filter(|s| s.shared && s.public() && session::valid_id(&s.id))
     {
         let live = super::project::dir()?.join(format!("live-{}.json", s.id));
         let current: Value = fs::read(live)

@@ -1,13 +1,14 @@
 //! Local snapshots keyed by the coordinator's session, never just
 //! the working directory. Native conversation contents stay with each CLI.
-use super::{Job, Usage};
+use super::{Job, Usage, events::Events};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -16,6 +17,18 @@ pub fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+pub(super) fn private() -> bool {
+    std::env::var("PARLEY_PRIVATE").as_deref() == Ok("1")
+}
+
+/// Only the public manager of this launch may share data with other sessions.
+pub(super) fn shared(id: &str) -> bool {
+    valid_id(id)
+        && std::env::var("PARLEY_RUN").as_deref() == Ok(id)
+        && !private()
+        && std::env::var_os("PARLEY_WORKER").is_none()
 }
 
 fn directory() -> Result<PathBuf> {
@@ -38,13 +51,53 @@ pub(super) fn private_dir(subdir: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
+// Check the envelope before interpreting jobs, which may have a newer schema.
+#[derive(Deserialize)]
+struct Header<E = serde::de::IgnoredAny> {
+    version: u64,
+    cwd: PathBuf,
+    id: String,
+    parley_id: Option<String>,
+    #[serde(default)]
+    private: bool,
+    events: Option<E>,
+}
+
+impl<E> Header<E> {
+    fn check(&self, native: &str, cwd: &Path) -> Result<()> {
+        ensure!(self.cwd == cwd, "wrong project for this team");
+        ensure!(self.id == native, "wrong team session ID");
+        ensure!(
+            self.version <= 1,
+            "newer Parley team snapshot version {}. Update Parley to resume",
+            self.version
+        );
+        ensure!(self.version == 1, "invalid Parley team snapshot version");
+        Ok(())
+    }
+}
+
+// Inspect the opened descriptor so a path replacement cannot bypass the check.
+fn open_snapshot(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file()
+            && meta.nlink() == 1
+            && meta.uid() == unsafe { libc::geteuid() }
+            && meta.mode() & 0o077 == 0,
+        "unsafe Parley team snapshot"
+    );
+    Ok(file)
+}
+
 #[derive(Deserialize)]
 pub struct Snapshot {
-    version: u8,
     #[serde(default)]
     pub private: bool,
-    cwd: PathBuf,
-    pub id: String,
     pub parley_id: Option<String>,
     #[serde(default = "default_coordinator")]
     pub coordinator: String,
@@ -55,11 +108,29 @@ pub struct Snapshot {
     #[serde(default)]
     pub read_only: bool,
     pub jobs: Vec<Job>,
+    #[serde(default)]
+    pub events: Events,
     pub archived_usage: Option<Usage>,
 }
 
 fn default_coordinator() -> String {
     "codex".into()
+}
+
+// Hooks must not acquire the writer lock or load worker conversations.
+pub(super) fn pending_events(team: &str, native: &str) -> Result<Events> {
+    ensure!(
+        valid_id(team) && valid_id(native),
+        "invalid team or session ID"
+    );
+    let file = open_snapshot(&directory()?.join(format!("{native}.json")))?;
+    let preview: Header<Events> = serde_json::from_reader(std::io::BufReader::new(file))?;
+    preview.check(native, &std::env::current_dir()?.canonicalize()?)?;
+    ensure!(
+        !preview.private && preview.parley_id.as_deref() == Some(team),
+        "wrong team"
+    );
+    Ok(preview.events.unwrap_or_default())
 }
 
 pub struct Store {
@@ -71,6 +142,14 @@ pub struct Store {
 
 impl Store {
     pub fn open(id: &str, existing: bool) -> Result<(Self, Option<Snapshot>)> {
+        Self::open_with_wait(id, existing, Duration::ZERO)
+    }
+
+    fn open_with_wait(
+        id: &str,
+        existing: bool,
+        wait: Duration,
+    ) -> Result<(Self, Option<Snapshot>)> {
         ensure!(valid_id(id), "invalid coordinator session ID");
         let dir = directory()?;
         let path = dir.join(format!("{id}.json"));
@@ -82,15 +161,55 @@ impl Store {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(dir.join(format!("{id}.lock")))?;
-        lock.try_lock()
-            .context("team already open in another session")?;
+        let deadline = Instant::now() + wait;
+        loop {
+            match lock.try_lock() {
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(
+                        Duration::from_millis(25)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                }
+                result => break result.context("team already open in another session")?,
+            }
+        }
         let cwd = std::env::current_dir()?.canonicalize()?;
         let state = if existing || path.try_exists()? {
-            let saved: Snapshot = serde_json::from_reader(File::open(&path)?)
-                .context("invalid Parley team snapshot")?;
+            let mut bytes = Vec::new();
+            open_snapshot(&path)?.read_to_end(&mut bytes)?;
+            let header: Header =
+                serde_json::from_slice(&bytes).context("invalid Parley team snapshot")?;
+            header.check(id, &cwd)?;
+            let mut saved: Snapshot =
+                serde_json::from_slice(&bytes).context("invalid Parley team snapshot")?;
+            let mut last = 0;
+            for entry in &saved.events.pending {
+                let id = entry.event.id;
+                ensure!(
+                    id > last && id < saved.events.next_id,
+                    "invalid team event sequence"
+                );
+                last = id;
+            }
             ensure!(
-                saved.version == 1 && saved.id == id && saved.cwd == cwd,
-                "wrong project or team snapshot version"
+                saved.events.next_id > 0 && saved.events.next_id < u64::MAX,
+                "invalid team event counter"
+            );
+            // Older writers may have kept turn numbers without the queue.
+            for job in &mut saved.jobs {
+                saved.events.next_turn = saved.events.next_turn.max(
+                    job.turn
+                        .checked_add(1)
+                        .context("team turn counter exhausted")?,
+                );
+                if !job.profile.persistent {
+                    job.history.clear();
+                }
+                job.history.drain(..job.history.len().saturating_sub(20));
+            }
+            ensure!(
+                saved.events.next_turn < u64::MAX,
+                "team turn counter exhausted"
             );
             Some(saved)
         } else {
@@ -116,6 +235,10 @@ impl Store {
                     json!(j)
                 } else {
                     let mut role = Job::new(j.next_profile().clone());
+                    role.turn = j.turn;
+                    if let Some(code) = j.info.get("unavailable") {
+                        role.info["unavailable"] = code.clone();
+                    }
                     role.prior_usage = j.usage();
                     role.info["work_ms"] = j.info["work_ms"].clone();
                     json!(role)
@@ -123,7 +246,7 @@ impl Store {
             })
             .collect::<Vec<_>>();
         data["version"] = json!(1);
-        data["private"] = json!(std::env::var("PARLEY_PRIVATE").as_deref() == Ok("1"));
+        data["private"] = json!(private());
         data["id"] = json!(self.id);
         data["cwd"] = json!(self.cwd);
         data["custom_limits"] = json!(true);
@@ -165,7 +288,8 @@ pub fn select(id: Option<&str>) -> Result<Resume> {
                 .native
         }
     };
-    let (_, state) = Store::open(&native, true)?;
+    // The previous server may still be flushing its final checkpoint.
+    let (_, state) = Store::open_with_wait(&native, true, super::wake::RECONNECT)?;
     let saved = state.context("missing session")?;
     Ok(Resume {
         private: saved.private,
@@ -190,31 +314,45 @@ fn sessions() -> Result<Vec<Summary>> {
         if path.extension().is_none_or(|s| s != "json") || !entry.file_type()?.is_file() {
             continue;
         }
-        let Ok(file) = File::open(&path) else {
+        let Ok(file) = open_snapshot(&path) else {
             continue;
         };
-        let Ok(state) = serde_json::from_reader::<_, Snapshot>(file) else {
+        let mut bytes = Vec::new();
+        if (&file).read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        let Ok(header) = serde_json::from_slice::<Header>(&bytes) else {
             continue;
         };
-        if state.cwd == cwd
-            && state.version == 1
-            && path.file_stem().and_then(|v| v.to_str()) == Some(&state.id)
+        if header.cwd != cwd
+            || !valid_id(&header.id)
+            || header.version == 0
+            || path.file_stem().and_then(|v| v.to_str()) != Some(&header.id)
         {
+            continue;
+        }
+        let roles = if header.version > 1 {
+            format!("nowszy format v{} · zaktualizuj Parley", header.version)
+        } else {
+            let Ok(state) = serde_json::from_slice::<Snapshot>(&bytes) else {
+                continue;
+            };
             let roles = state
                 .jobs
                 .iter()
                 .map(|j| j.profile.name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            list.push((
-                entry.metadata()?.modified()?,
-                Summary {
-                    native: state.id,
-                    short: state.parley_id,
-                    roles: format!("{}  {roles}", state.coordinator),
-                },
-            ));
-        }
+            format!("{}  {roles}", state.coordinator)
+        };
+        list.push((
+            file.metadata()?.modified()?,
+            Summary {
+                native: header.id,
+                short: header.parley_id.filter(|id| valid_id(id)),
+                roles,
+            },
+        ));
     }
     list.sort_by_key(|item| std::cmp::Reverse(item.0));
     Ok(list.into_iter().map(|(_, item)| item).collect())
@@ -232,4 +370,52 @@ pub fn list() -> Result<()> {
         println!("{}  {}", s.native, s.roles);
     }
     Ok(())
+}
+
+#[test]
+fn failed_reservations_roll_back_only_new_marks_and_retry_after_recovery() {
+    use super::Team;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("snapshots");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("session.json");
+    let mut team = Team::default();
+    team.store = Some(Store {
+        id: "session".into(),
+        cwd: tmp.path().into(),
+        path: path.clone(),
+        _lock: tempfile::tempfile().unwrap(),
+    });
+    team.events.push(None, "result", "completed");
+    team.events.push(None, "result", "completed");
+    assert!(team.reserve_wake(&[1], false).unwrap());
+    assert!(!team.reserve_wake(&[1], false).unwrap());
+    let saved = fs::read(&path).unwrap();
+    let moved = tmp.path().join("moved");
+    fs::rename(&dir, &moved).unwrap();
+    assert!(team.save_failed().is_none());
+    assert!(team.reserve_wake(&[1, 2], false).is_err());
+    let since = team.save_failed().expect("first failed checkpoint");
+    assert!(team.reserve_wake(&[1, 2], true).is_err());
+    assert_eq!(team.save_failed(), Some(since));
+    assert!(team.events.pending[0].woken);
+    assert!(!team.events.pending[1].woken);
+    assert!(team.events.pending.iter().all(|p| !p.notified));
+    assert_eq!(team.events.pending.len(), 3);
+    assert_eq!(team.events.pending[2].event.kind, "save_error");
+    fs::rename(moved, &dir).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), saved);
+    assert!(team.reserve_wake(&[1, 2], false).unwrap());
+    assert!(team.save_failed().is_none());
+    assert_eq!(team.events.pending[2].event.kind, "save_error");
+    assert!(team.reserve_wake(&[1, 2], true).unwrap());
+    let saved: Snapshot = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert!(
+        saved
+            .events
+            .pending
+            .iter()
+            .take(2)
+            .all(|p| p.woken && p.notified)
+    );
 }

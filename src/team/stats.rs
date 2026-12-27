@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
+use std::path::Path;
 
 #[derive(Default, Serialize)]
 struct Metric {
@@ -21,9 +22,15 @@ struct Metric {
     tools: u64,
     duration_ms: u64,
 }
+/// For agents over MCP. Skips private sessions and events from versions that did
+/// not record visibility. The user's own views count everything.
 pub fn data() -> Result<Value> {
+    collect(&journal::directory()?, true)
+}
+
+fn collect(dir: &Path, shared_only: bool) -> Result<Value> {
     let mut groups = BTreeMap::new();
-    for f in std::fs::read_dir(journal::directory()?)?.flatten() {
+    for f in std::fs::read_dir(dir)?.flatten() {
         if !f.file_type()?.is_file() || f.path().extension().is_none_or(|x| x != "jsonl") {
             continue;
         }
@@ -34,7 +41,7 @@ pub fn data() -> Result<Value> {
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if v["event"] != "turn_finished" {
+            if v["event"] != "turn_finished" || (shared_only && v["shared"] != true) {
                 continue;
             }
             let field = |k: &str| {
@@ -84,7 +91,7 @@ pub fn data() -> Result<Value> {
 }
 pub fn lines(width: usize) -> Result<Vec<String>> {
     let mut lines = vec![];
-    let values = data()?;
+    let values = collect(&journal::directory()?, false)?;
     let rows = values.as_array().unwrap();
     let max = rows
         .iter()
@@ -129,7 +136,7 @@ pub fn lines(width: usize) -> Result<Vec<String>> {
 }
 pub fn show(args: &[String]) -> Result<()> {
     if args == ["--json"] {
-        println!("{}", data()?)
+        println!("{}", collect(&journal::directory()?, false)?)
     } else {
         ensure!(args.is_empty(), "parley stats [--json]");
         println!(
@@ -138,4 +145,30 @@ pub fn show(args: &[String]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[test]
+fn agents_see_only_turns_recorded_as_shared() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let mut file = journal::open(&dir.path().join("log.jsonl"), true).unwrap();
+    // Visibility belongs to each event, a session can be resumed as private.
+    for (shared, total) in [
+        (json!(true), 1),
+        (json!(false), 10),
+        (json!(null), 100),
+        (json!("true"), 1000),
+    ] {
+        let mut row = json!({"event":"turn_finished","backend":"b","model":"m","effort":"e",
+            "status":"done","usage":{"total":total}});
+        if !shared.is_null() {
+            row["shared"] = shared;
+        }
+        writeln!(file, "{row}").unwrap();
+    }
+    for (shared_only, turns, total) in [(true, 1, 1), (false, 4, 1111)] {
+        let rows = collect(dir.path(), shared_only).unwrap();
+        assert_eq!(rows[0]["turns"], turns);
+        assert_eq!(rows[0]["total"], total);
+    }
 }

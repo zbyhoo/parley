@@ -1,0 +1,18 @@
+PRAGMA foreign_keys=OFF;
+BEGIN TRANSACTION;
+CREATE TABLE turns (id INTEGER PRIMARY KEY AUTOINCREMENT,team TEXT NOT NULL, agent TEXT NOT NULL, data TEXT NOT NULL);
+INSERT INTO turns VALUES(1,'compatteam','reader','{"agent":"reader","answer":"fixture answer","backend":"codex","duration_ms":116,"effort":"medium","file":null,"from":"coordinator","model":"fixture-model","question":"fixture input","session":"native-test","team":"compatteam","ts_ms":1798391384955,"usage":{"cached":10,"input":100,"output":22,"total":122}}');
+INSERT INTO turns VALUES(2,'compatteam','review','{"agent":"review","answer":"Continue test?","backend":"claude","duration_ms":115,"effort":"high","file":null,"from":"coordinator","model":"fixture-model","question":"fixture question","session":"fixture-claude","team":"compatteam","ts_ms":1798391384958,"usage":null}');
+INSERT INTO turns VALUES(3,'fixturepeer','coordinator','{"agent":"coordinator","answer":"","kind":"message","question":"fixture note","team":"fixturepeer","to":"compatteam","ts_ms":1798391384972}');
+CREATE TABLE pending (team TEXT, native TEXT, turn TEXT, data TEXT NOT NULL, PRIMARY KEY(team,native,turn));
+CREATE VIRTUAL TABLE parts USING fts5(body,turn UNINDEXED,side UNINDEXED,tokenize='unicode61 remove_diacritics 2');
+INSERT INTO parts(rowid,body,turn,side) VALUES(1,'fixture input','1','question');
+INSERT INTO parts(rowid,body,turn,side) VALUES(2,'fixture answer','1','answer');
+INSERT INTO parts(rowid,body,turn,side) VALUES(3,'fixture question','2','question');
+INSERT INTO parts(rowid,body,turn,side) VALUES(4,'Continue test?','2','answer');
+INSERT INTO parts(rowid,body,turn,side) VALUES(5,'fixture note','3','question');
+CREATE TABLE vectors (part INTEGER PRIMARY KEY,code TEXT NOT NULL);
+DELETE FROM sqlite_sequence;
+INSERT INTO sqlite_sequence VALUES('turns',3);
+COMMIT;
+PRAGMA user_version=1;

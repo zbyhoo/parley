@@ -4,6 +4,8 @@ mod agent;
 mod background;
 mod config;
 mod db;
+mod diagnostics;
+mod events;
 mod hooks;
 mod journal;
 mod launcher;
@@ -14,11 +16,13 @@ pub(crate) mod monitor;
 mod pane;
 mod project;
 pub(crate) mod quota;
+mod requests;
 mod service;
 mod session;
 mod stats;
 mod stream;
 mod usage;
+mod wake;
 use usage::Usage;
 
 use agent::Task;
@@ -115,6 +119,7 @@ fn output(mut file: &File) -> Result<String> {
 
 impl Job {
     fn add_usage(&self, result: &mut Value) {
+        result["group"] = json!(self.profile.group);
         result["usage"] = json!(self.usage());
         result["turn_usage"] = json!(self.activity.usage);
     }
@@ -142,6 +147,12 @@ impl Job {
             info["note"] = json!("wymaga wyboru modelu");
         }
         info
+    }
+
+    pub(super) fn running_ms(&self) -> u64 {
+        self.running.as_ref().map_or(0, |w| {
+            u64::try_from(w.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+        })
     }
 
     fn status(&self) -> Value {
@@ -178,26 +189,46 @@ impl Job {
         let Some(w) = &mut self.running else {
             return Ok(());
         };
-        let exit = w.try_wait()?;
+        let exit = w
+            .try_wait()
+            .inspect_err(|_| self.info["code"] = json!("worker_error"))?;
         if w.plain {
+            self.denied = false;
+            self.info["denied"] = json!(false);
             if exit.is_some() {
-                w.stream.answer = output(&w.out)?;
+                w.stream.answer =
+                    output(&w.out).inspect_err(|_| self.info["code"] = json!("worker_error"))?;
             }
         } else {
-            w.stream.read_from(
-                &w.out,
-                exit.is_some(),
-                &mut self.activity,
-                Some(&self.profile.backend),
-            )?;
+            // Sample on every poll so a sleeping host does not count as silence.
+            self.activity.trace.silent();
+            w.stream
+                .read_from(
+                    &w.out,
+                    exit.is_some(),
+                    &mut self.activity,
+                    Some(&self.profile.backend),
+                )
+                .inspect_err(|_| self.info["code"] = json!("stream_error"))?;
+            if self.denied != w.stream.denied || self.info.get("denied").is_none() {
+                self.denied = w.stream.denied;
+                self.info["denied"] = json!(self.denied);
+            }
+            if let Some(action) = &w.stream.denied_action {
+                self.info["denied_action"] = json!(action);
+            } else if !self.denied {
+                self.info.as_object_mut().unwrap().remove("denied_action");
+            }
             if self.profile.persistent
                 && let Some(id) = w.stream.session.take()
             {
-                ensure!(session::valid_id(&id), "invalid session ID from CLI");
-                ensure!(
-                    self.session_id.as_ref().is_none_or(|old| old == &id),
-                    "CLI opened a different session instead of resuming the saved one"
-                );
+                let valid = !w.stream.changed_session && session::valid_id(&id);
+                let resumed = self.session_id.as_ref().is_none_or(|old| old == &id);
+                if !valid || !resumed {
+                    self.info["code"] = json!(w.stream.limit_code.unwrap_or("session_mismatch"));
+                    ensure!(valid, "invalid session ID from CLI");
+                    bail!("CLI opened a different session instead of resuming the saved one");
+                }
                 self.session_id = Some(id);
             }
             if self.session_id.is_some() {
@@ -207,9 +238,13 @@ impl Job {
         if let Some(exit) = exit {
             self.info["exit_code"] = json!(exit.code());
             let codex = self.profile.backend == "codex";
+            if !w.plain {
+                w.stream.check_exit(&self.profile.backend, exit.success());
+            }
             if codex && !w.stream.completed && w.stream.error.is_empty() {
                 w.stream.error = "Codex stream ended without turn.completed".into();
-                let stderr = output(&w.err)?;
+                let stderr =
+                    output(&w.err).inspect_err(|_| self.info["code"] = json!("stream_error"))?;
                 if !stderr.is_empty() {
                     w.stream.error.push_str(&format!(": {stderr}"));
                 }
@@ -218,36 +253,66 @@ impl Job {
                 && !w.plain
                 && self.profile.persistent
                 && self.session_id.is_none()
+                && w.stream.limit_code.is_none()
+                && !w.stream.terminal_denial
                 && w.stream.error.is_empty()
                 && !w.stream.answer.is_empty()
             {
+                self.info["code"] = json!("session_mismatch");
                 bail!("CLI did not report a session ID. Cannot guarantee conversation continuity.");
             }
             let answer = std::mem::take(&mut w.stream.answer);
             let text = answer.trim();
-            if w.stream.limited {
+            if w.stream.limit_code.is_some() {
                 self.info["limit"] = json!(true);
             } else {
                 self.info.as_object_mut().unwrap().remove("limit");
             }
-            if exit.success() && w.stream.error.is_empty() && !text.is_empty() && !w.stream.limited
+            if exit.success()
+                && w.stream.error.is_empty()
+                && !text.is_empty()
+                && w.stream.limit_code.is_none()
+                && !w.stream.terminal_denial
             {
+                self.info["code"] = json!("completed");
                 self.finish("done", text.to_owned());
             } else {
-                let mut reason = std::mem::take(&mut w.stream.error);
+                self.info["code"] = json!(w.stream.limit_code.unwrap_or_else(|| {
+                    if w.stream.terminal_denial {
+                        "permission_denied"
+                    } else if !exit.success() {
+                        "exit_nonzero"
+                    } else if !w.stream.error.is_empty() {
+                        "stream_error"
+                    } else {
+                        "empty_result"
+                    }
+                }));
+                let mut reason = if w.stream.terminal_denial && w.stream.limit_code.is_none() {
+                    "CLI denied permission".to_owned()
+                } else {
+                    std::mem::take(&mut w.stream.error)
+                };
+
                 if reason.is_empty() {
                     reason = output(&w.err)?;
                 }
                 if reason.is_empty() {
-                    reason = "no final answer in agent stream".into();
+                    reason = if w.stream.limit_code == Some("output_limit") {
+                        "output limit reached"
+                    } else {
+                        "no final answer in agent stream"
+                    }
+                    .into();
                 }
                 // Pi JSON mode can return exit code zero even on model errors.
                 if !exit.success() {
                     reason = format!("{exit}: {reason}");
                 }
+                let partial = codex || w.stream.limit_code == Some("output_limit");
                 self.finish("failed", reason);
                 // Keep the partial reply in wait, outside the activity/error label.
-                if codex && !text.is_empty() {
+                if partial && !text.is_empty() {
                     self.result.push_str(&format!("\nPartial answer:\n{text}"));
                 }
             }

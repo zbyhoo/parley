@@ -97,6 +97,38 @@ class Inbox(unittest.TestCase):
         self.assertEqual(self.db.execute("PRAGMA data_version").fetchone(), before)
         self.assertEqual(self.invoke(), "")
 
+    def test_coordinator_queue_and_revocation(self):
+        self.invoke()
+        policy = json.loads(self.policy.read_text())
+        tasks = policy["demo"]["tasks"]
+        tasks["edit"] = dict(coordinator=dict(write=True, prompt="SECRET_PROMPT"))
+        tasks["disabled"] = dict(coordinator=dict(write=False, prompt="SECRET_PROMPT"))
+        self.policy.write_text(json.dumps(policy))
+        done = self.event(1, "coordinator_finished", task="edit")
+        ask = self.event(2, "needs_decision", task="edit")
+        denied = self.event(3, "denied", task="edit")
+        self.event(4, "done", task="edit")
+        self.event(5, "coordinator_finished", task="disabled")
+        self.assertEqual(self.invoke().splitlines(), [
+            f"Parley · demo · {done} · koordynator zakończył turę",
+            f"Parley · demo · {ask} · potrzebna decyzja",
+            f"Parley · demo · {denied} · odmowa wykonania",
+        ])
+        self.event(6, "coordinator_finished", task="edit")
+        self.allow()
+        self.assertEqual(self.invoke(), "")
+
+    def test_future_database_does_not_move_cursor(self):
+        self.invoke()
+        old = self.cursor.read_bytes()
+        self.event(1, "done")
+        self.db.execute("PRAGMA user_version=2")
+        self.db.close()
+        before = self.path.read_bytes()
+        self.assertEqual(self.invoke(error=True), "")
+        self.assertEqual(self.cursor.read_bytes(), old)
+        self.assertEqual(self.path.read_bytes(), before)
+
     def test_denied_projects_and_revocation(self):
         self.invoke()
         self.event(1, "done", project="SECRET_BAD")

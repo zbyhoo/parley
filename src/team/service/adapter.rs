@@ -31,10 +31,14 @@ fn tools(write: bool) -> Value {
 }
 fn call(params: &Value, write: bool) -> Result<Value> {
     let name = params["name"].as_str().context("name")?;
-    ensure!(
-        matches!(name, "status" | "events") || write && name == "submit",
-        "denied"
-    );
+    if !matches!(name, "status" | "events") && !(write && name == "submit") {
+        let reason = if name == "submit" {
+            "Zlecanie wymaga uruchomienia adaptera z --submit."
+        } else {
+            "Narzędzie niedostępne w adapterze usługi."
+        };
+        return Err(ipc::Refusal(reason.into()).into());
+    }
     let mut args = params["arguments"].as_object().context("args")?.clone();
     ensure!(args.insert("op".into(), json!(name)).is_none(), "op");
     ipc::call(&serde_json::from_value(Value::Object(args))?, true)
@@ -67,7 +71,16 @@ pub fn serve(write: bool) -> Result<()> {
             Some("tools/list") => response["result"] = tools(write),
             Some("tools/call") => {
                 let result = call(p, write);
-                response["result"] = json!({"isError":result.is_err(),"content":[{"type":"text","text":result.map(|v|v.to_string()).unwrap_or_else(|e| if e.is::<store::ChoiceError>() { e.to_string() } else { "Odmowa".into() })}]});
+                let error = result.is_err();
+                let text = match result {
+                    Ok(value) => value.to_string(),
+                    Err(e) if e.is::<store::ChoiceError>() || e.is::<ipc::Refusal>() => {
+                        e.to_string()
+                    }
+                    Err(_) => "Niepoprawne argumenty lub brak połączenia z usługą.".into(),
+                };
+                response["result"] =
+                    json!({"isError":error,"content":[{"type":"text","text":text}]});
             }
             _ => response["error"] = json!({"code":-32601,"message":"Method not found"}),
         }

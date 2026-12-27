@@ -16,6 +16,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn sqlite3_close(db: Handle) -> c_int;
     fn sqlite3_errmsg(db: Handle) -> *const c_char;
+    fn sqlite3_extended_errcode(db: Handle) -> c_int;
     fn sqlite3_busy_timeout(db: Handle, ms: c_int) -> c_int;
     fn sqlite3_prepare_v2(
         db: Handle,
@@ -62,6 +63,77 @@ impl Drop for Statement {
     }
 }
 impl Db {
+    pub fn private_file(path: &Path, create: bool) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        // SQLite derives WAL and SHM permissions from the database. Publish a
+        // closed 0600 file before opening it: closing another descriptor later
+        // could release a concurrent SQLite connection's POSIX locks.
+        let meta = match std::fs::symlink_metadata(path) {
+            Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {
+                let empty =
+                    tempfile::NamedTempFile::new_in(path.parent().expect("database directory"))?
+                        .into_temp_path();
+                if let Err(e) = empty.persist_noclobber(path)
+                    && e.error.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return Err(e.error.into());
+                }
+                std::fs::symlink_metadata(path)?
+            }
+            result => result?,
+        };
+        ensure!(
+            meta.is_file() && meta.nlink() == 1 && meta.uid() == unsafe { libc::geteuid() },
+            "unsafe database file"
+        );
+        Ok(())
+    }
+
+    // Probe existing files read-only. Even closing the last writable WAL
+    // connection can checkpoint pages into a database we must leave alone.
+    pub fn open_v1(path: &Path, wait: i32, create: bool) -> Result<Self> {
+        let db = if !create || path.try_exists()? {
+            let probe = Self::read_only(path, wait)?;
+            // Only a hot rollback journal needs a writable handle to restore
+            // the committed state before SQLite can tell us its version.
+            const SQLITE_READONLY_ROLLBACK: c_int = 8 | (3 << 8);
+            if let Err(error) = probe.version_v1()
+                && unsafe { sqlite3_extended_errcode(probe.0) } != SQLITE_READONLY_ROLLBACK
+            {
+                return Err(error);
+            }
+            drop(probe);
+            Self::open_existing(path, wait)?
+        } else {
+            Self::open(path, wait)?
+        };
+        db.version_v1()?;
+        Ok(db)
+    }
+
+    pub fn version_v1(&self) -> Result<i32> {
+        let rows = self.rows("PRAGMA user_version", &[])?;
+        match rows.first().map(String::as_str) {
+            Some("0") => Ok(0),
+            Some("1") => Ok(1),
+            Some(version) => bail!("Unsupported SQLite schema version {version} (expected 0 or 1)"),
+            None => bail!("Missing SQLite schema version"),
+        }
+    }
+
+    pub fn init_v1(&self, setup: impl FnOnce() -> Result<()>) -> Result<()> {
+        if self.version_v1()? == 0 {
+            self.transaction(|| {
+                if self.version_v1()? == 0 {
+                    setup()?;
+                    self.run("PRAGMA user_version=1", &[])?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn open(path: &Path, wait: i32) -> Result<Self> {
         Self::connect(path, wait, 2 | 4)
     }

@@ -3,13 +3,18 @@
 mod charts;
 mod dashboard;
 mod details;
+mod heading;
+pub(super) mod keys;
 pub(super) mod limits;
 mod line;
 pub(super) mod overview;
+use super::groups::{self, Kind, Mark, Spot};
 use super::{Entry, Scope, Snapshot, Usage, label, now, read};
 use crate::team::quota::{self, Provider};
 use anyhow::Result;
+use keys::Key;
 use line::{ACCENT, ERROR, Line, OK, WARN, len, panel};
+use std::collections::HashSet;
 use std::io::{self, IsTerminal, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -36,6 +41,9 @@ pub(super) fn width(c: char) -> usize {
 }
 
 pub(super) fn fit(s: &str, n: usize) -> String {
+    if n == 0 {
+        return String::new();
+    }
     let mut left = n;
     let mut text = String::new();
     for c in s.chars() {
@@ -194,6 +202,10 @@ impl Entry {
             _ => false,
         }
     }
+    pub(super) fn kind(&self, closed: bool) -> Option<Kind> {
+        let choice = self.info["choice_required"] == true;
+        groups::kind(self.field("status"), self.asks(), choice, !closed)
+    }
     fn state(&self, closed: bool) -> (u8, &'static str, &str) {
         match self.field("status") {
             "running" | "waiting" | "queued" if closed => (DIM, "–", "brak połączenia"),
@@ -228,11 +240,15 @@ impl Entry {
         let indent = self.info["indent"].as_str().unwrap_or_default();
         let branch = if last { "└─" } else { "├─" };
         let (_, mark, what) = self.state(false);
-        let tail = if self.field("status") == "failed" {
+        let mut tail = if self.field("status") == "failed" {
             format!("{what} · {}", self.activity.current())
         } else {
             what.into()
         };
+        let alert = self.alert(t, false);
+        if !alert.is_empty() {
+            tail.push_str(&format!(" · {alert}"));
+        }
         let elapsed = self.work_time(t);
         let prefix = format!(" {indent}{branch} {mark} ");
         let used = tokens(self.usage);
@@ -307,6 +323,7 @@ fn root(s: &Snapshot, closed: bool) -> String {
 struct View {
     selected: usize,
     offset: usize,
+    page: usize,
     boards: Vec<Snapshot>,
     closed: bool,
     project: String,
@@ -316,9 +333,86 @@ struct View {
     message: Option<String>,
     closed_at: u64,
     limits: Vec<Provider>,
+    /// Session ID and name. Kept while a group is empty or the server restarts.
+    folded: HashSet<(String, String)>,
+}
+
+/// Selectable rows with the index of their board.
+fn spots(boards: &[Snapshot], folded: &HashSet<(String, String)>) -> Vec<(usize, Spot)> {
+    let mut rows = vec![];
+    for (b, s) in boards.iter().enumerate() {
+        let open = |name: &str| !folded.contains(&(s.id.clone(), name.to_owned()));
+        let list = groups::spots(&s.groups, s.agents.len(), open);
+        rows.extend(list.into_iter().map(|spot| (b, spot)));
+    }
+    rows
+}
+
+/// A session keeps its ID after a restart of the server. The number tells apart
+/// several servers of one session.
+type Board = (String, usize);
+
+fn marks(boards: &[Snapshot], spots: &[(usize, Spot)]) -> Vec<Mark<Board, String>> {
+    let mark = |&(b, spot): &(usize, Spot)| {
+        let s = &boards[b];
+        let number = boards[..b].iter().filter(|o| o.id == s.id).count();
+        let (group, agent) = match spot {
+            Spot::Group(g, _) => (Some(s.groups[g].name.as_str()), None),
+            Spot::Agent(i) => (groups::of(&s.groups, i), Some(s.agents[i].field("name"))),
+        };
+        Mark {
+            scope: (s.id.clone(), number),
+            group: group.map(str::to_owned),
+            agent: agent.map(str::to_owned),
+        }
+    };
+    spots.iter().map(mark).collect()
 }
 
 impl View {
+    fn spots(&self) -> Vec<(usize, Spot)> {
+        spots(&self.boards, &self.folded)
+    }
+
+    fn enter(&mut self) {
+        match self.spots().get(self.selected) {
+            _ if self.expanded => self.expanded = false,
+            Some(&(b, Spot::Group(g, open))) => {
+                let s = &self.boards[b];
+                let key = (s.id.clone(), s.groups[g].name.clone());
+                if open {
+                    self.folded.insert(key);
+                } else {
+                    self.folded.remove(&key);
+                }
+            }
+            Some(_) => self.expanded = true,
+            None => {}
+        }
+    }
+
+    fn go(&mut self, key: u8) {
+        let last = self.spots().len().saturating_sub(1);
+        let key = if key == 9 { b'j' } else { key };
+        self.selected = step(key, self.selected, self.page, last);
+        self.settle();
+    }
+
+    /// Start from the top of other boards. Folded groups stay folded.
+    fn reset(&mut self) {
+        self.boards.clear();
+        self.closed = false;
+        self.selected = 0;
+        self.offset = 0;
+        self.expanded = false;
+    }
+
+    /// Only an agent has details to open. A heading shows the tree again.
+    fn settle(&mut self) {
+        let spot = self.spots().get(self.selected).map(|s| s.1);
+        self.expanded &= matches!(spot, Some(Spot::Agent(_)));
+    }
+
     fn sync(&mut self, boards: Vec<Snapshot>) {
         if !self.closed && boards.is_empty() {
             self.closed_at = now();
@@ -327,16 +421,37 @@ impl View {
         if self.closed {
             return;
         }
-        let key = self
-            .boards
-            .iter()
-            .flat_map(|s| s.agents.iter().map(move |a| (s.pid, a.field("name"))))
-            .nth(self.selected);
-        let mut keys = boards
-            .iter()
-            .flat_map(|s| s.agents.iter().map(move |a| (s.pid, a.field("name"))));
-        self.selected = keys.position(|x| Some(x) == key).unwrap_or_default();
+        let old_spots = self.spots();
+        let old = marks(&self.boards, &old_spots);
+        let all_spots = spots(&boards, &HashSet::new());
+        let all = marks(&boards, &all_spots);
+        // An open agent stays open, even after moving to a folded group.
+        if self.expanded
+            && let Some(was) = old.get(self.selected).filter(|m| m.agent.is_some())
+            && let Some(i) = all.iter().position(|m| m.same(was))
+            && let Some(group) = &all[i].group
+        {
+            let id = boards[all_spots[i].0].id.clone();
+            self.folded.remove(&(id, group.clone()));
+        }
+        let new_spots = spots(&boards, &self.folded);
+        let next = groups::follow(&old, self.selected, &marks(&boards, &new_spots), &all);
+        // Rows added or removed above must not move the selected one on screen.
+        let line = |boards: &[Snapshot], spots: &[(usize, Spot)], i: usize| match spots.get(i) {
+            Some((b, _)) if boards.len() > 1 => i + b + 1,
+            _ => i,
+        };
+        // At the top they stay visible, if the selection fits too.
+        if self.offset > 0 {
+            self.offset = (self.offset + line(&boards, &new_spots, next)).saturating_sub(line(
+                &self.boards,
+                &old_spots,
+                self.selected,
+            ));
+        }
+        self.selected = next;
         self.boards = boards;
+        self.settle();
     }
 
     fn chrome(&self, w: usize, tab: usize) -> Vec<Line> {
@@ -429,29 +544,32 @@ impl View {
         }
         rows.extend(self.dashboard(w, h - 3 - usize::from(tall), t));
         let mut foot = Line::new(NORMAL, " ");
+        let spots = self.spots();
+        let spot = spots.get(self.selected).map(|s| s.1);
         let keys = [
             ("↑↓", "agent"),
             (
                 "↵",
-                if self.expanded {
-                    "drzewo"
-                } else if w < 48 {
-                    "opis"
-                } else {
-                    "szczegóły"
+                match spot {
+                    _ if self.expanded => "drzewo",
+                    Some(Spot::Group(_, true)) => "zwiń",
+                    Some(Spot::Group(_, false)) => "rozwiń",
+                    _ if w < 48 => "opis",
+                    _ => "szczegóły",
                 },
             ),
             ("m", if self.models { "praca" } else { "modele" }),
             ("q", if w < 48 { "wyjdź" } else { "wyjście" }),
         ];
+        let narrow_group = w < 48 && matches!(spot, Some(Spot::Group(..)));
         for (key, name) in keys {
-            if self.expanded && key == "m" {
+            if (self.expanded || narrow_group) && key == "m" {
                 continue;
             }
             foot.put(ACCENT, key);
             foot.put(DIM, format!(" {name}  "));
         }
-        let count = self.boards.iter().map(|b| b.agents.len()).sum::<usize>();
+        let count = spots.len();
         let pos = format!("{}/{}", self.selected + 1, count);
         if !tall {
             let room = w.saturating_sub(foot.cells + pos.len() + 3);
@@ -601,6 +719,45 @@ fn input(buf: &mut [u8]) -> io::Result<Option<usize>> {
     Ok(None)
 }
 
+/// Private sessions and the content of agents are only for the owner, never for
+/// a worker, a coordinator or a pipe.
+fn owner_terminal() -> bool {
+    if ["PARLEY_WORKER", "PARLEY_COORDINATOR"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+        || !io::stdin().is_terminal()
+        || !io::stdout().is_terminal()
+    {
+        return false;
+    }
+    unsafe {
+        let mut input: libc::stat = std::mem::zeroed();
+        let mut output: libc::stat = std::mem::zeroed();
+        libc::fstat(0, &mut input) == 0
+            && libc::fstat(1, &mut output) == 0
+            && input.st_uid == libc::geteuid()
+            && output.st_uid == input.st_uid
+            && input.st_rdev == output.st_rdev
+    }
+}
+
+/// Jobs of the service always run as private. The global list names them too,
+/// so the plain local list keeps their heading, without agents.
+const SERVICE: &str = "Parley · usługa";
+
+fn listed(s: &Snapshot) -> bool {
+    s.public() || s.root == SERVICE
+}
+
+fn service_heading(id: &str) -> String {
+    format!("{SERVICE}  #{id}   szczegóły tylko w terminalu")
+}
+
+fn group_heading(s: &Snapshot, group: usize) -> String {
+    let name = label(&super::trace::clean(&s.groups[group].name), 200);
+    format!("  Grupa {name} · {}", s.counts(group, false).text())
+}
+
 pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()> {
     // wcwidth uses LC_CTYPE for non-ASCII characters, including box drawing.
     unsafe {
@@ -608,18 +765,27 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
     }
     let mut agy = super::agy::Models::default();
     let mut history = super::super::journal::WorkLog::default();
-    if once || !io::stdout().is_terminal() || !io::stdin().is_terminal() {
+    if once || !owner_terminal() {
         let mut boards = read()?;
+        boards.retain(listed);
         scope.filter(&mut boards);
         agy.fill(&mut boards);
         super::fill_history(&mut boards, &mut history);
-        if boards.is_empty() {
+        boards.iter_mut().for_each(Snapshot::arrange);
+        // The server of such a job looks like a private session, so it is gone.
+        let mut jobs = super::service_jobs()?;
+        jobs.retain(|id| scope.has(id) && boards.iter().all(|s| &s.id != id));
+        if boards.is_empty() && jobs.is_empty() {
             match &scope {
                 Scope::Id(id) => println!("Brak aktywnej sesji {id} w tym katalogu."),
                 _ => println!("Brak aktywnych zespołów w tym katalogu."),
             }
         }
         for s in &boards {
+            if !s.public() {
+                println!("{}", service_heading(&s.id));
+                continue;
+            }
             println!("{}", label(&root(s, false), 200));
             if let Some(u) = s.usage {
                 println!(
@@ -630,7 +796,15 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
             if !s.agents.is_empty() {
                 println!("{}", header(168));
             }
-            for (i, j) in s.agents.iter().enumerate() {
+            for spot in groups::spots(&s.groups, s.agents.len(), |_| true) {
+                let i = match spot {
+                    Spot::Agent(i) => i,
+                    Spot::Group(g, _) => {
+                        println!("{}", group_heading(s, g));
+                        continue;
+                    }
+                };
+                let j = &s.agents[i];
                 let text = j.snapshot_row(i + 1 == s.agents.len(), now());
                 println!(
                     "{}{}",
@@ -647,6 +821,9 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
                     println!("     {}", label(&j.activity.task, 1200));
                 }
             }
+        }
+        for id in &jobs {
+            println!("{}", service_heading(id));
         }
         for line in limits::snapshot(&quota::cached(), super::now_ms()) {
             println!("{line}");
@@ -670,6 +847,7 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
     let mut pick = 0;
     let mut pages = super::pages::Pages::default();
     let mut limits_at = 0;
+    let mut reader = keys::Reader::default();
     while !STOP.load(Ordering::Relaxed) {
         if let Some(pid) = owner
             && unsafe { libc::kill(pid, 0) } != 0
@@ -686,6 +864,7 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
         }
         agy.fill(&mut boards);
         super::fill_history(&mut boards, &mut history);
+        boards.iter_mut().for_each(Snapshot::arrange);
         let choosing = matches!(scope, Scope::Pick) && boards.len() > 1;
         pick = pick.min(boards.len().saturating_sub(1));
         let (w, h) = dimensions();
@@ -702,51 +881,58 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
         };
         screen.paint(rows, (w, h), color)?;
         let mut buf = [0; 64];
-        if let Some(n) = input(&mut buf)? {
-            if n == 0 {
-                break;
-            }
-            let count: usize = view.boards.iter().map(|b| b.agents.len()).sum();
-            for c in &buf[..n] {
-                if choosing {
-                    match c {
-                        b'q' | b'Q' | 3 | 4 => return Ok(()),
-                        10 | 13 => {
-                            view.message = Some(format!("Czekam na sesję {}", boards[pick].id));
-                            scope = Scope::Id(boards[pick].id.clone());
-                            break;
-                        }
-                        b'j' | b'B' | 9 => pick = (pick + 1).min(boards.len() - 1),
-                        b'k' | b'A' => pick = pick.saturating_sub(1),
-                        _ => {}
-                    }
-                    continue;
-                }
-                let project_before = pages.project();
-                if pages.key(*c) {
-                    if project_before != pages.project() {
-                        view.boards.clear();
-                        view.closed = false;
-                        view.selected = 0;
-                        view.offset = 0;
-                    }
-                    continue;
-                }
+        let pressed = match input(&mut buf)? {
+            Some(0) => break,
+            Some(n) => reader.read(&buf[..n]),
+            None if reader.timeout() => vec![Key::Byte(27)],
+            None => continue,
+        };
+        for key in pressed {
+            let (Key::Byte(c) | Key::Nav(c)) = key;
+            if choosing {
                 match c {
                     b'q' | b'Q' | 3 | 4 => return Ok(()),
-                    10 | 13 if pages.tab == 0 && count > 0 => view.expanded = !view.expanded,
-                    b'w' if pages.tab == 0 => view.by_turn = !view.by_turn,
-                    b'm' if !view.expanded && pages.tab == 0 => view.models = !view.models,
-                    b'j' | b'B' | 9 => {
-                        view.selected = (view.selected + 1).min(count.saturating_sub(1))
+                    10 | 13 => {
+                        view.message = Some(format!("Czekam na sesję {}", boards[pick].id));
+                        scope = Scope::Id(boards[pick].id.clone());
+                        break;
                     }
-                    b'k' | b'A' => view.selected = view.selected.saturating_sub(1),
-                    _ => {}
+                    9 => pick = (pick + 1).min(boards.len() - 1),
+                    _ => pick = step(c, pick, h.saturating_sub(4) / 2, boards.len() - 1),
                 }
+                continue;
+            }
+            let project_before = pages.project();
+            if pages.press(key) {
+                if project_before != pages.project() {
+                    view.reset();
+                }
+                continue;
+            }
+            match c {
+                b'q' | b'Q' | 3 | 4 => return Ok(()),
+                10 | 13 if pages.tab == 0 => view.enter(),
+                b'w' if pages.tab == 0 => view.by_turn = !view.by_turn,
+                b'm' if !view.expanded && pages.tab == 0 => view.models = !view.models,
+                _ => view.go(c),
             }
         }
     }
     Ok(())
+}
+
+/// The position after a navigation key. Any other key keeps it.
+pub(super) fn step(key: u8, pos: usize, page: usize, last: usize) -> usize {
+    match key {
+        b'j' => pos.saturating_add(1),
+        b'k' => pos.saturating_sub(1),
+        b'd' => pos.saturating_add(page.max(1)),
+        b'u' => pos.saturating_sub(page.max(1)),
+        b'g' => 0,
+        b'G' => last,
+        _ => pos,
+    }
+    .min(last)
 }
 
 #[cfg(test)]
@@ -772,7 +958,77 @@ mod tests {
             }
             assert_eq!(j.state(false).2, expected);
             assert!(j.snapshot_row(true, now()).ends_with(expected));
+            // The counters of a group say the same as the rows.
+            for status in ["idle", "paused", "done", "stopped"] {
+                j.info["status"] = json!(status);
+                if missing {
+                    assert_eq!(j.state(false).2, expected, "{status}");
+                    assert_eq!(j.kind(false), Some(Kind::Waiting), "{status}");
+                }
+            }
         }
+    }
+
+    #[test]
+    fn plain_list_skips_private_and_unknown_sessions() {
+        let mut s = team(&TEAM).pop().unwrap();
+        for (private, expected) in [(Some(false), true), (Some(true), false), (None, false)] {
+            s.private = private;
+            assert_eq!(listed(&s), expected);
+        }
+        s.root = SERVICE.into();
+        assert!(listed(&s) && !s.public());
+    }
+
+    #[test]
+    fn no_room_means_no_text_even_without_width() {
+        for s in ["", "abc", "測", "\u{301}", "\u{301}a"] {
+            assert_eq!(fit(s, 0), "", "{s:?}");
+        }
+        assert_eq!(fit("abc", 2), "a…");
+    }
+
+    #[test]
+    fn known_causes_replace_raw_errors_and_warnings_need_running_work() {
+        let t = now();
+        let mut v = View {
+            boards: team(&[("ada", "", "failed"), ("jan", "", "running")]),
+            ..Default::default()
+        };
+        let agents = &mut v.boards[0].agents;
+        agents[0].activity.note("CANARY /tmp/plik");
+        agents[0].info["code"] = json!("exit_nonzero");
+        agents[0].info["exit_code"] = json!(3);
+        agents[0].explain();
+        agents[1].info["silent_ms"] = json!(420_000);
+        agents[1].info["repeated_at"] = json!(vec![t * 1000; 4]);
+        let row = agents[0].snapshot_row(false, t);
+        assert!(row.ends_with("błąd · CLI zakończyło się błędem (kod 3)"));
+        let row = agents[1].snapshot_row(true, t);
+        assert!(
+            row.ends_with(" · ⚠ możliwa pętla ×4 · cisza 7 min"),
+            "{row}"
+        );
+        for (w, h) in [(38, 10), (54, 24), (80, 28), (132, 28)] {
+            v.selected = 0;
+            let text = screen(&mut v, w, h);
+            assert!(text.contains("CLI zakończyło się"), "{w}x{h}: {text}");
+            assert!(!text.contains("CANARY"), "{text}");
+            v.selected = 1;
+            let text = screen(&mut v, w, h);
+            assert!(text.contains("⚠ możliwa pętla ×4"), "{w}x{h}: {text}");
+            assert!(text.contains("cisza 7 min"), "{w}x{h}: {text}");
+        }
+        v.closed = true;
+        assert!(!screen(&mut v, 80, 28).contains('⚠'));
+        let j = &mut v.boards[0].agents[1];
+        j.info["status"] = json!("done");
+        assert!(j.alert(t, false).is_empty());
+        // An older server does not tell the cause.
+        j.info["status"] = json!("failed");
+        j.activity.note("stary opis");
+        j.explain();
+        assert_eq!(j.activity.current(), "stary opis");
     }
 
     #[test]
@@ -853,15 +1109,252 @@ mod tests {
             selected: 7,
             boards: vec![Snapshot {
                 shared: false,
+                private: Some(false),
                 id: "abcdef012345".into(),
                 usage: None,
                 pid: 1,
                 root: "Claude Code · MCP".into(),
                 start: now(),
                 agents,
+                groups: vec![],
             }],
             ..View::default()
         }
+    }
+
+    /// Name, group and status of each agent. "ask" stands for an open question.
+    fn team(agents: &[(&str, &str, &str)]) -> Vec<Snapshot> {
+        let mut s = sample_view().boards.pop().unwrap();
+        s.agents = agents
+            .iter()
+            .map(|&(name, group, status)| Entry {
+                usage: None,
+                info: json!({"name":name,"backend":"pi","model":"test","effort":"high",
+                    "status":if status == "ask" { "done" } else { status },
+                    "question":status == "ask",
+                    "group":Some(group).filter(|g| !g.is_empty())}),
+                activity: Activity::idle(),
+            })
+            .collect();
+        s.arrange();
+        vec![s]
+    }
+
+    fn selection(v: &View) -> String {
+        let (b, spot) = v.spots()[v.selected];
+        match spot {
+            Spot::Group(g, _) => format!("[{}]", v.boards[b].groups[g].name),
+            Spot::Agent(i) => v.boards[b].agents[i].field("name").into(),
+        }
+    }
+
+    const TEAM: [(&str, &str, &str); 7] = [
+        ("solo", "", "idle"),
+        ("ada", "recenzenci", "ask"),
+        ("jan", "wykonawcy", "running"),
+        ("ewa", "recenzenci", "failed"),
+        ("ola", "recenzenci", "running"),
+        ("iza", "recenzenci", "done"),
+        ("leo", "wykonawcy", "queued"),
+    ];
+
+    #[test]
+    fn folded_groups_keep_questions_and_errors_visible_at_every_width() {
+        let mut v = View {
+            boards: team(&TEAM),
+            ..Default::default()
+        };
+        assert_eq!(selection(&v), "[recenzenci]");
+        for folded in [false, true] {
+            if folded {
+                v.enter();
+            }
+            for w in [38, 44, 48, 54, 62, 80, 104, 105, 132, 200] {
+                for h in [10, 12, 14, 21, 24, 28, 40, 53] {
+                    let rows = v.draw(w, h, now(), &mut super::super::pages::Pages::default());
+                    assert_eq!(rows.len(), h);
+                    for row in rows {
+                        assert!(row.cells <= w, "{w}x{h}: {}", row.plain());
+                    }
+                }
+                let text = screen(&mut v, w, 28);
+                // The name alone is also the title of the details panel.
+                let heading = if folded {
+                    "▸▸ recenzenci"
+                } else {
+                    "▸▾ recenzenci"
+                };
+                let line = text.lines().find(|l| l.contains(heading)).unwrap();
+                let short = line.contains("?1") && line.contains("!1");
+                let long = line.contains("? pytania 1") && line.contains("! błędy 1");
+                assert!(short || long, "{w}: {line}");
+                for name in ["wykonawcy", "Pozostali", "solo", "jan"] {
+                    assert!(text.contains(name), "{w} missing {name}: {text}");
+                }
+            }
+            let text = screen(&mut v, 38, 53);
+            assert_eq!(text.contains("├─ ? ada"), !folded, "{text}");
+        }
+        // The panel of the group still names its agents, problems first.
+        let text = screen(&mut v, 132, 28);
+        assert!(text.find("ada").unwrap() < text.find("ola").unwrap());
+        assert!(text.contains("4 · pytania 1 · błędy 1 · w toku 1 · gotowe 1"));
+    }
+
+    #[test]
+    fn selection_and_folding_survive_moves_removals_and_restarts() {
+        let mut v = View {
+            boards: team(&TEAM),
+            ..Default::default()
+        };
+        v.selected = v.spots().len() - 3;
+        assert_eq!(selection(&v), "leo");
+        // The agent moves to another group, then to a folded one.
+        let mut agents = TEAM;
+        agents[6].1 = "recenzenci";
+        v.sync(team(&agents));
+        assert_eq!(selection(&v), "leo");
+        v.sync(team(&TEAM));
+        let fold = ("abcdef012345".to_owned(), "recenzenci".to_owned());
+        v.folded.insert(fold.clone());
+        v.selected = v
+            .spots()
+            .iter()
+            .position(|s| s.1 == Spot::Agent(5))
+            .unwrap();
+        assert_eq!(selection(&v), "leo");
+        v.sync(team(&agents));
+        assert_eq!(selection(&v), "[recenzenci]");
+        assert!(v.folded.contains(&fold));
+        // A group can disappear for a while and stays folded.
+        v.sync(team(&TEAM[..1]));
+        assert_eq!(selection(&v), "solo");
+        v.sync(team(&TEAM));
+        assert!(v.folded.contains(&fold));
+        assert_eq!(selection(&v), "solo");
+        // Open details follow their agent instead.
+        v.selected = v
+            .spots()
+            .iter()
+            .position(|s| s.1 == Spot::Agent(5))
+            .unwrap();
+        v.expanded = true;
+        v.sync(team(&agents));
+        assert_eq!(selection(&v), "leo");
+        assert!(!v.folded.contains(&fold));
+        // A removed agent leaves the selection next to its place.
+        v.sync(team(&agents[..6]));
+        assert_eq!(selection(&v), "iza");
+    }
+
+    #[test]
+    fn selection_survives_a_restart_and_stays_with_its_own_server() {
+        // Two servers of one session, with the same agents.
+        let boards = |pid: u32| {
+            let mut boards = team(&TEAM);
+            boards.extend(team(&TEAM));
+            boards[0].pid = pid;
+            boards[1].pid = pid + 1;
+            boards
+        };
+        let mut v = View {
+            boards: boards(1),
+            ..Default::default()
+        };
+        for wanted in [(0, Spot::Agent(5)), (1, Spot::Agent(5))] {
+            v.selected = v.spots().iter().position(|s| *s == wanted).unwrap();
+            v.expanded = true;
+            v.sync(boards(7));
+            assert_eq!(v.spots()[v.selected], wanted);
+            assert!(v.expanded);
+            assert_eq!(selection(&v), "leo");
+        }
+    }
+
+    #[test]
+    fn a_group_heading_is_never_left_in_open_details() {
+        let open = |name: &str| {
+            let mut v = View {
+                boards: team(&TEAM),
+                expanded: true,
+                ..Default::default()
+            };
+            while selection(&v) != name {
+                v.selected += 1;
+            }
+            v
+        };
+        for (from, key, to, expanded) in [
+            ("ada", b'j', "ewa", true),
+            ("ada", b'k', "[recenzenci]", false),
+            ("leo", b'g', "[recenzenci]", false),
+            ("iza", 9, "[wykonawcy]", false),
+        ] {
+            let mut v = open(from);
+            v.go(key);
+            assert_eq!((selection(&v).as_str(), v.expanded), (to, expanded));
+        }
+        // The whole group of the open agent is gone.
+        let mut v = open("jan");
+        let rest: Vec<_> = TEAM.into_iter().filter(|a| a.1 != "wykonawcy").collect();
+        v.sync(team(&rest));
+        assert_eq!(selection(&v), "[Pozostali]");
+        assert!(!v.expanded);
+    }
+
+    #[test]
+    fn another_tab_closes_the_details_with_the_selection() {
+        // Without groups the first row is an agent, which could stay open.
+        let agents = [("ada", "", "idle"), ("jan", "", "idle")];
+        let mut v = View {
+            boards: team(&agents),
+            selected: 1,
+            expanded: true,
+            ..Default::default()
+        };
+        v.reset();
+        v.sync(team(&agents));
+        assert_eq!(selection(&v), "ada");
+        assert!(!v.expanded && !v.closed);
+    }
+
+    #[test]
+    fn plain_group_heading_hides_a_secret_in_the_name() {
+        let boards = team(&[("ada", "Testy token=CANARY", "running")]);
+        assert_eq!(
+            group_heading(&boards[0], 0),
+            "  Grupa Testy [ukryto] · 1 · w toku 1"
+        );
+    }
+
+    #[test]
+    fn rows_added_above_do_not_move_the_selected_agent_on_screen() {
+        let names: Vec<_> = (0..22).map(|i| format!("a{i:02}")).collect();
+        let list = |skip: usize| {
+            let agents = names[skip..].iter().map(|n| (n.as_str(), "", "idle"));
+            team(&agents.collect::<Vec<_>>())
+        };
+        let mut v = View {
+            boards: list(2),
+            selected: 12,
+            ..Default::default()
+        };
+        screen(&mut v, 60, 24);
+        v.selected = 9;
+        let place = |text: String| text.lines().position(|l| l.contains("▸")).unwrap();
+        let before = place(screen(&mut v, 60, 24));
+        v.sync(list(0));
+        assert_eq!(selection(&v), "a11");
+        assert_eq!(place(screen(&mut v, 60, 24)), before);
+        // From the top the new rows can be seen.
+        let mut v = View {
+            boards: list(2),
+            ..Default::default()
+        };
+        screen(&mut v, 60, 24);
+        v.sync(list(0));
+        assert_eq!(selection(&v), "a02");
+        assert!(screen(&mut v, 60, 24).contains("a00"));
     }
 
     fn screen(view: &mut View, w: usize, h: usize) -> String {

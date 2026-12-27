@@ -1,7 +1,6 @@
 //! Only the foreground launcher may split its own pane. Never discover a
 //! target by focus, inspect other panes or pass the user's prompt to a shell.
 use anyhow::{Context, Result, ensure};
-use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -12,29 +11,8 @@ fn env(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty() && !s.starts_with('-') && !s.chars().any(char::is_control))
 }
 
-pub fn automatic(host: &str, cli: &[String], exe: &Path, id: &str) {
-    if !io::stdin().is_terminal()
-        || !io::stdout().is_terminal()
-        || cli
-            .iter()
-            .any(|a| matches!(a.as_str(), "-h" | "--help" | "--version" | "-V"))
-        || match host {
-            "codex" => cli.iter().any(|a| {
-                matches!(
-                    a.as_str(),
-                    "exec" | "e" | "app-server" | "mcp-server" | "review" | "login" | "logout"
-                )
-            }),
-            "claude" => cli
-                .iter()
-                .any(|a| matches!(a.as_str(), "-p" | "--print" | "mcp" | "auth" | "--bg")),
-            _ => cli
-                .iter()
-                .any(|a| matches!(a.as_str(), "-p" | "--print" | "--mode" | "--list-models")),
-        }
-    {
-        return;
-    }
+// The launcher has already classified the host's options and terminal.
+pub fn automatic(exe: &Path, id: &str) {
     if let Err(e) = split(exe, id) {
         eprintln!("[parley] Nie udało się otworzyć panelu ({e:#}). Uruchom parley monitor {id}");
     }

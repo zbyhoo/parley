@@ -1,5 +1,7 @@
 //! Project-wide views. Slow views are cached independently of the live tree.
-use super::ui::{BOLD, DIM, Lines, NORMAL, SELECT, fit, limits, tokens};
+use super::groups::{self, Spot};
+use super::ui::keys::{self, Key};
+use super::ui::{BOLD, DIM, Lines, NORMAL, SELECT, fit, limits, step, tokens};
 use super::{Snapshot, now, now_ms};
 use crate::team::{memory, project, quota, stats};
 use serde_json::Value;
@@ -8,6 +10,7 @@ use serde_json::Value;
 pub(super) struct Pages {
     pub(super) tab: u8,
     scroll: usize,
+    room: usize,
     cache: Lines,
     refresh: u64,
     query: Vec<u8>,
@@ -21,7 +24,14 @@ impl Pages {
     pub fn project(&self) -> bool {
         self.tab == 1
     }
-    pub fn key(&mut self, c: u8) -> bool {
+    pub fn press(&mut self, key: Key) -> bool {
+        match key {
+            Key::Nav(_) if self.editing => true,
+            Key::Byte(c) | Key::Nav(c) => self.key(c),
+        }
+    }
+
+    fn key(&mut self, c: u8) -> bool {
         if self.editing {
             match c {
                 13 | 10 => {
@@ -35,15 +45,8 @@ impl Pages {
                     self.query.clear();
                     self.refresh = 0
                 }
-                8 | 127 => {
-                    self.query.pop();
-                    while std::str::from_utf8(&self.query).is_err() {
-                        self.query.pop();
-                    }
-                }
                 3 | 4 => return false,
-                32..=255 if self.query.len() < 160 => self.query.push(c),
-                _ => {}
+                _ => keys::edit(&mut self.query, c),
             }
             return true;
         }
@@ -71,18 +74,14 @@ impl Pages {
                 self.refresh = 0;
                 true
             }
-            b'j' | b'B' | b'k' | b'A' if self.tab >= 1 => {
-                let up = matches!(c, b'k' | b'A');
+            b'j' | b'k' | b'd' | b'u' | b'g' | b'G' if self.tab >= 1 => {
                 if self.tab == 4 && self.detail.is_none() {
-                    self.selected = if up {
-                        self.selected.saturating_sub(1)
-                    } else {
-                        (self.selected + 1).min(self.ids.len().saturating_sub(1))
-                    };
-                } else if up {
-                    self.scroll = self.scroll.saturating_sub(1)
+                    // Each record takes three rows.
+                    let last = self.ids.len().saturating_sub(1);
+                    self.selected = step(c, self.selected, self.room / 3, last);
                 } else {
-                    self.scroll += 1
+                    let last = self.cache.len().saturating_sub(self.room);
+                    self.scroll = step(c, self.scroll, self.room, last);
                 }
                 true
             }
@@ -155,11 +154,14 @@ impl Pages {
     fn project_rows(boards: &[Snapshot], w: usize, t: u64) -> Lines {
         let mut lines = vec![];
         for board in boards {
-            let private = if board.shared { "" } else { "  ·  prywatna" };
-            let inbox = if board.shared && project::flag("mail.sqlite") {
-                project::inbox(&board.id, None)
-                    .map(|v| v.len())
-                    .unwrap_or_default()
+            // A schedule, a demo or a standalone server is not shared either.
+            let private = if board.private == Some(true) {
+                "  ·  prywatna"
+            } else {
+                ""
+            };
+            let inbox = if board.shared {
+                project::inbox_count(&board.id).unwrap_or_default()
             } else {
                 0
             };
@@ -180,7 +182,15 @@ impl Pages {
             if !current.is_empty() {
                 lines.push((NORMAL, format!("  {current}")))
             }
-            for j in &board.agents {
+            for spot in groups::spots(&board.groups, board.agents.len(), |_| true) {
+                let j = match spot {
+                    Spot::Agent(i) => &board.agents[i],
+                    Spot::Group(g, _) => {
+                        let counts = board.counts(g, false).text();
+                        lines.push((BOLD, format!("  {} · {counts}", board.groups[g].name)));
+                        continue;
+                    }
+                };
                 let (mark, attr) = match j.field("status") {
                     _ if j.asks() => ("?", SELECT),
                     "running" => ("●", BOLD),
@@ -293,6 +303,7 @@ impl Pages {
             lines.push((DIM, " Brak zdarzeń.".into()))
         }
         let room = h - 2;
+        self.room = room;
         let select = self.tab == 4 && self.detail.is_none() && !self.ids.is_empty();
         if select {
             self.selected = self.selected.min(self.ids.len() - 1);
@@ -345,7 +356,64 @@ pub(super) fn live(id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ui::keys::Reader;
     use super::*;
+
+    #[test]
+    fn special_keys_scroll_and_never_switch_tabs_or_edit_the_search() {
+        let mut pages = Pages {
+            tab: 2,
+            room: 10,
+            cache: vec![(NORMAL, String::new()); 35],
+            ..Default::default()
+        };
+        let mut reader = Reader::default();
+        for (parts, scroll) in [
+            (["\x1b[6", "~"], 10),
+            (["\x1b[", "3~"], 10),
+            (["\x1b[2~", "\x1b[15~"], 10),
+            (["\x1b[F", ""], 25),
+            (["\x1b[", "5~"], 15),
+            (["\x1b[", "A"], 14),
+            (["\x1bO", "H"], 0),
+        ] {
+            for part in parts {
+                for key in reader.read(part.as_bytes()) {
+                    pages.press(key);
+                }
+                assert!(!reader.timeout());
+            }
+            assert_eq!((pages.tab, pages.scroll), (2, scroll), "{parts:?}");
+        }
+        for key in reader.read(b"5/ab\x1b[3~\x1b[5~\x1b[Ac") {
+            assert!(pages.press(key));
+        }
+        assert!(pages.editing);
+        assert_eq!((pages.tab, pages.query.as_slice()), (4, &b"abc"[..]));
+        pages.press(Key::Byte(27));
+        assert!(!pages.editing && pages.query.is_empty());
+    }
+
+    #[test]
+    fn only_a_private_session_is_labelled_as_private() {
+        for (private, expected) in [(Some(true), true), (Some(false), false), (None, false)] {
+            let board = Snapshot {
+                shared: false,
+                private,
+                id: "test".into(),
+                usage: None,
+                pid: 1,
+                root: "Harmonogram".into(),
+                start: 0,
+                agents: vec![],
+                groups: vec![],
+            };
+            let rows = Pages::project_rows(&[board], 80, 0);
+            assert!(rows[0].1.contains("#test   Harmonogram"));
+            assert_eq!(rows[0].1.contains("prywatna"), expected, "{private:?}");
+        }
+    }
+
     #[test]
     fn unicode_search_does_not_trigger_shortcuts() {
         let mut pages = Pages::default();
@@ -358,6 +426,10 @@ mod tests {
             pages.key(127);
         }
         assert_eq!(pages.query, "żół".as_bytes());
+        for c in format!("{}aż", "ż".repeat(100)).bytes() {
+            pages.key(c);
+        }
+        assert_eq!(pages.query, format!("żół{}", "ż".repeat(77)).as_bytes());
         pages.key(13);
         assert!(!pages.editing);
         pages.key(b'2');

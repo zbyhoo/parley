@@ -44,8 +44,30 @@ struct Envelope {
     request: Request,
 }
 
+// Never forward arbitrary SQLite, filesystem, provider or policy parser errors.
+// In particular, remote callers must not learn which hidden IDs exist.
+#[derive(Debug)]
+pub(super) struct Refusal(pub String);
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Refusal {}
+
+fn reason(req: &Request, mcp: bool) -> &'static str {
+    match req {
+        Request::Submit { .. } if mcp => "Odmowa zlecenia. Sprawdź politykę MCP, zadanie i klucz.",
+        Request::Submit { .. } => "Odmowa zlecenia. Sprawdź policy.json, ścieżkę projektu i klucz.",
+        Request::Cancel { .. } => "Anulować można tylko aktywne zadanie kolejki.",
+        Request::Result { .. } => "Brak dostępnego wyniku dla tego ID.",
+        Request::Events { .. } => "Niedostępne zadanie lub nieprawidłowy kursor.",
+        Request::Status { .. } => "Brak zadania lub uprawnień do jego odczytu.",
+        _ => "Niedostępna operacja usługi.",
+    }
+}
+
 fn handle(e: Envelope) -> Result<Value> {
-    ensure!(e.version == 1, "version");
     let m = e.mcp;
     let db = match e.request {
         Request::Submit { .. } | Request::Cancel { .. } => store::database()?,
@@ -67,12 +89,7 @@ fn handle(e: Envelope) -> Result<Value> {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(json!(rows))
         }
-        Request::Result { id } if !m => {
-            let sql = "SELECT result FROM jobs WHERE id=? AND result IS NOT NULL";
-            Ok(serde_json::from_str(
-                &db.rows(sql, &[&id])?.pop().context("result")?,
-            )?)
-        }
+        Request::Result { id } if !m => store::result(&db, &id),
         Request::Cancel { id } if !m => runner::cancel(&db, &id),
         Request::Status { id } => store::status(&db, &id, m),
         Request::Events { id, cursor } => store::events(&db, &id, cursor, m),
@@ -143,9 +160,16 @@ pub fn call(req: &Request, mcp: bool) -> Result<Value> {
     if let Some(message) = v["choice_error"].as_str() {
         return Err(store::ChoiceError(message.to_owned()).into());
     }
-    Ok(v.get_mut("ok")
-        .context("Odmowa, nieznane ID lub niepoprawne żądanie")?
-        .take())
+    if let Some(value) = v.get_mut("ok").filter(|v| !v.is_null()) {
+        return Ok(value.take());
+    }
+    Err(Refusal(
+        v["reason"]
+            .as_str()
+            .unwrap_or_else(|| reason(req, mcp))
+            .into(),
+    )
+    .into())
 }
 fn connection(mut stream: UnixStream) -> Result<()> {
     stream.set_nonblocking(false)?;
@@ -166,13 +190,20 @@ fn connection(mut stream: UnixStream) -> Result<()> {
         }
     }
     let line = &frame[..used];
-    let out = match serde_json::from_slice::<Envelope>(line)
-        .map_err(anyhow::Error::from)
-        .and_then(handle)
-    {
-        Ok(value) => json!({"ok":value}),
-        Err(e) if e.is::<store::ChoiceError>() => json!({"choice_error":e.to_string()}),
-        Err(_) => json!({"error":"denied"}),
+    let out = match serde_json::from_slice::<Envelope>(line) {
+        Ok(e) if e.version == 1 => {
+            let mcp = e.mcp;
+            let message = reason(&e.request, mcp);
+            match handle(e) {
+                Ok(value) => json!({"ok":value}),
+                Err(e) if e.is::<store::ChoiceError>() => json!({"choice_error":e.to_string()}),
+                Err(e) if !mcp && e.is::<Refusal>() => {
+                    json!({"error":"denied","reason":e.to_string()})
+                }
+                Err(_) => json!({"error":"denied","reason":message}),
+            }
+        }
+        _ => json!({"error":"denied","reason":"Niepoprawne żądanie lub wersja protokołu."}),
     };
     writeln!(stream, "{out}")?;
     Ok(())

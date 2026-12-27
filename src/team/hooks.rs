@@ -1,12 +1,126 @@
 //! Per-launch coordinator hooks. Worker transcripts come from the existing
 //! stream parser; never register a hook in the user's global configuration.
-use super::{mcp, memory, project, session};
+use super::{mcp, memory, monitor, project, session, wake};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::io::Read;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{Read, Write};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
-pub fn attach(cmd: &mut Command, host: &str, id: &str, private: bool) -> Result<()> {
+const SESSION: &str = "PARLEY_HOOK_SESSION";
+const BINDING: &str = "PARLEY_HOOK_BINDING";
+const UNBOUND: &[u8] = b"parley-codex-v1\n";
+
+// Keep hook commands stable across launches (Codex trusts the command).
+// Claude and resume have a known native ID. New Codex chats get theirs
+// from the first hook, not from the launcher or the name of a slash command.
+pub(super) fn bind(cmd: &mut Command, native: Option<&str>) -> Result<()> {
+    cmd.env_remove(SESSION).env_remove(BINDING);
+    if let Some(id) = native {
+        cmd.env(SESSION, id);
+    } else {
+        let dir = monitor::directory()?;
+        let path = dir.join(format!("{}.binding", std::process::id()));
+        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        file.write_all(UNBOUND)?;
+        file.persist(&path)?;
+        cmd.env(BINDING, path);
+    }
+    Ok(())
+}
+
+fn same_session(host: &str, native: &str, event: &str) -> Result<bool> {
+    if host == "pi" {
+        return Ok(true);
+    }
+    if let Ok(expected) = std::env::var(SESSION) {
+        return Ok(expected == native);
+    }
+    let Some(path) = std::env::var_os(BINDING) else {
+        // Hooks already installed by an older running launcher.
+        return Ok(true);
+    };
+    // A runtime marker like PID.host, outside project memory. Only store a
+    // fingerprint, even for private launches. Never rebind on a missing file.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file()
+            && meta.nlink() == 1
+            && meta.uid() == unsafe { libc::geteuid() }
+            && meta.mode() & 0o077 == 0,
+        "unsafe session marker"
+    );
+    let mut hash = DefaultHasher::new();
+    (&path, native).hash(&mut hash);
+    let fingerprint = hash.finish().to_le_bytes();
+    // The fingerprint is appended once. Readers of a complete binding
+    // need no lock, even while the first writer still has the file open.
+    let deadline = Instant::now() + Duration::from_millis(150);
+    let mut locked = false;
+    loop {
+        let mut buf = [0; UNBOUND.len() + 9];
+        let n = file.read_at(&mut buf, 0)?;
+        let marker = &buf[..n];
+        let suffix = marker
+            .strip_prefix(UNBOUND)
+            .context("invalid session marker")?;
+        if suffix.len() == fingerprint.len() {
+            return Ok(suffix == fingerprint);
+        }
+        ensure!(suffix.is_empty(), "incomplete session marker");
+        if locked {
+            file.write_all(&fingerprint)?;
+            return Ok(true);
+        }
+        if matches!(event, "SessionStart" | "UserPromptSubmit") {
+            match file.try_lock() {
+                Ok(()) => {
+                    locked = true;
+                    continue; // recheck under the lock
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+        ensure!(Instant::now() < deadline, "session binding unavailable");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn changed_session(host: &str, event: &str, private: bool) {
+    let mode = if private { " --private" } else { "" };
+    let message = format!(
+        "Parley · Zespół jest przypisany do poprzedniej rozmowy. Zamknij ten czat. Nowy zespół uruchom przez `parley {host}{mode}`. Poprzedni możesz wznowić przez `parley resume ID` po sprawdzeniu ID w `parley sessions`."
+    );
+    match event {
+        "SessionStart" => emit(
+            event,
+            &format!("{} {message}", wake::PREVIOUS),
+            Some(&message),
+        ),
+        "UserPromptSubmit" | "PreToolUse" => {
+            // Both native CLIs treat exit 2 with stderr as a blocking hook.
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+        _ => {}
+    }
+}
+
+pub fn attach(
+    cmd: &mut Command,
+    host: &str,
+    id: &str,
+    private: bool,
+    claude_version: Option<[u32; 3]>,
+) -> Result<()> {
     if !private {
         cmd.env("PARLEY_RUN", id)
             .env("PARLEY_PROJECT", std::env::current_dir()?);
@@ -20,11 +134,28 @@ pub fn attach(cmd: &mut Command, host: &str, id: &str, private: bool) -> Result<
     let mode = if private { " --role-only" } else { "" };
     let command = format!("'{path}' team hook {host}{mode}");
     let mut hooks = json!({});
+    let rewake = host == "claude"
+        && cmd
+            .get_envs()
+            .any(|(key, value)| key == "PARLEY_WAKE" && value.is_some());
     let mut events = vec!["SessionStart", "UserPromptSubmit"];
     if !private {
         events.extend(["PreToolUse", "PostToolUse", "Stop"]);
         if host == "claude" {
-            events.extend(["StopFailure", "PermissionRequest"]);
+            events.push("SessionEnd");
+            // Event support predates safe asyncRewake. Unknown names can
+            // invalidate the entire hook configuration in older clients.
+            for (event, since) in [
+                ("PermissionRequest", [2, 0, 45]),
+                ("PostToolUseFailure", [2, 0, 56]),
+                ("StopFailure", [2, 1, 78]),
+                ("PermissionDenied", [2, 1, 89]),
+                ("PostToolBatch", [2, 1, 118]),
+            ] {
+                if claude_version >= Some(since) {
+                    events.push(event);
+                }
+            }
         }
     }
     for event in events {
@@ -33,6 +164,11 @@ pub fn attach(cmd: &mut Command, host: &str, id: &str, private: bool) -> Result<
                 "hooks.{event}=[{{hooks=[{{type=\"command\",timeout=2,command={}}}]}}]",
                 json!(command)
             ));
+        } else if event == "Stop" && rewake {
+            hooks[event] = json!([{"hooks":[{
+                "type":"command","command":format!("exec {command}"),
+                "asyncRewake":true,"timeout":wake::CLAUDE_STOP_TIMEOUT_SECS
+            }]}]);
         } else {
             hooks[event] = json!([{"hooks":[{"type":"command","command":command,"timeout":2}]}]);
         }
@@ -46,13 +182,18 @@ pub fn attach(cmd: &mut Command, host: &str, id: &str, private: bool) -> Result<
 
 // Pi rebuilds the system prompt before each run, including after compaction.
 // Private launches omit the event bridge and never pass a prompt to a hook.
-pub fn pi_extension(exe: &std::path::Path, id: &str, private: bool) -> String {
+pub fn pi_extension(exe: &std::path::Path, id: &str, private: bool, wake_enabled: bool) -> String {
     let env = if private {
         r#"{PARLEY_PRIVATE:"1"}"#
+    } else if wake_enabled {
+        r#"{PARLEY_RUN:"__PARLEY_ID__",...(process.env.PARLEY_LAUNCH ? {PARLEY_LAUNCH:process.env.PARLEY_LAUNCH} : {}),PARLEY_WAKE:process.env.PARLEY_WAKE}"#
     } else {
         r#"{PARLEY_RUN:"__PARLEY_ID__",...(process.env.PARLEY_LAUNCH ? {PARLEY_LAUNCH:process.env.PARLEY_LAUNCH} : {})}"#
     };
     PI.replace("__PARLEY_EVENTS__", if private { "" } else { PI_EVENTS })
+        .replace("__PARLEY_WAKE__", if wake_enabled { PI_WAKE } else { "" })
+        .replace("__PREVIOUS__", &json!(wake::PREVIOUS).to_string())
+        .replace("__SIGNAL__", &json!(wake::SIGNAL).to_string())
         .replace(
             "__PARLEY_GUIDE__",
             &json!(mcp::team_guide(private)).to_string(),
@@ -65,19 +206,27 @@ pub fn pi_extension(exe: &std::path::Path, id: &str, private: bool) -> String {
 const PI: &str = r#"
 import {randomUUID} from "node:crypto";
 import {execFileSync} from "node:child_process";
+import {createConnection} from "node:net";
 export default function(pi) {
   const exe = __PARLEY_EXE__;
+  let native;
+  const same = ctx => ctx.sessionManager.getSessionId() === native;
   pi.on("session_start",(_,ctx)=>{
-    pi.registerMcpServer("parley_team",{command:exe,env:__PARLEY_ENV__,args:["team","serve","--coordinator","pi",ctx.sessionManager.getSessionId(),"--id","__PARLEY_ID__"],exposure:"direct"});
+    native ??= ctx.sessionManager.getSessionId();
+    if (!same(ctx)) return;
+    pi.registerMcpServer("parley_team",{command:exe,env:__PARLEY_ENV__,args:["team","serve","--coordinator","pi",native,"--id","__PARLEY_ID__"],exposure:"direct"});
   });
-  pi.on("before_agent_start",ev=>({systemPrompt:ev.systemPrompt+"\n"+__PARLEY_GUIDE__}));
+  pi.on("before_agent_start",(ev,ctx)=>({systemPrompt:ev.systemPrompt+"\n"+(same(ctx) ? __PARLEY_GUIDE__ : __PREVIOUS__)}));
   __PARLEY_EVENTS__
 }
 "#;
 
 const PI_EVENTS: &str = r#"
-  let turn="", reason="";
+  let turn="", reason="", listener;
+  const cancel = () => {listener?.destroy(); listener=undefined};
+  pi.on("session_shutdown",cancel);
   const run = (ctx,hook_event_name,data={}) => {
+    if(!same(ctx)) return "";
     try {
       const input = JSON.stringify({hook_event_name,turn_id:turn,session_id:ctx.sessionManager.getSessionId(),model:ctx.model?.id,...data});
       const out = execFileSync(exe,["team","hook","pi"],{input,encoding:"utf8",timeout:1500,stdio:["pipe","pipe","ignore"]});
@@ -85,7 +234,13 @@ const PI_EVENTS: &str = r#"
     } catch {return ""}
   };
   let answer="";
+  pi.on("session_start",(_,ctx)=>{
+    cancel();
+    const text=run(ctx,"SessionStart");
+    if(text) pi.sendMessage({customType:"parley",content:text,display:false},{triggerTurn:false});
+  });
   pi.on("before_agent_start",(ev,ctx)=>{
+    cancel();
     turn=randomUUID(); reason=""; answer="";
     const text=run(ctx,"UserPromptSubmit",{prompt:ev.prompt});
     if(text) return {message:{customType:"parley",content:text,display:false}};
@@ -96,17 +251,42 @@ const PI_EVENTS: &str = r#"
     if(ev.message.role==="assistant") reason=ev.message.stopReason || "";
     if(ev.message.role==="assistant") answer=ev.message.content.filter(b=>b.type==="text").map(b=>b.text).join("\n");
   });
-  pi.on("agent_settled",(_,ctx)=>{run(ctx,"Stop",{last_assistant_message:answer,stop_reason:reason});answer=""});
+  pi.on("agent_settled",(_,ctx)=>{
+    cancel();
+    run(ctx,"Stop",{last_assistant_message:answer,stop_reason:reason}); answer="";
+    __PARLEY_WAKE__
+  });
 "#;
 
-fn emit(event: &str, context: &str) {
-    println!(
-        "{}",
-        json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":context}})
-    );
+const PI_WAKE: &str = r#"
+    const idle = () => same(ctx) && ctx.isIdle() && !ctx.hasPendingMessages();
+    if(!process.env.PARLEY_WAKE || !idle()) return;
+    const socket=listener=createConnection(process.env.PARLEY_WAKE);
+    socket.unref();
+    socket.on("error",()=>socket.destroy());
+    socket.once("connect",()=>socket.write(JSON.stringify(["pi","__PARLEY_ID__",native,"Stop",turn])+"\n"));
+    socket.once("data",data=>{
+      socket.destroy();
+      if(socket!==listener || data.toString()!=="!" || !idle()) return;
+      listener=undefined;
+      pi.sendMessage({customType:"parley",content:__SIGNAL__,display:true},
+                     {triggerTurn:true,deliverAs:"followUp"});
+    });
+"#;
+
+fn emit(event: &str, context: &str, notice: Option<&str>) {
+    let mut output =
+        json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":context}});
+    if let Some(message) = notice {
+        output["systemMessage"] = json!(message);
+    }
+    println!("{output}");
 }
 
 pub fn run(host: &str, role_only: bool) -> Result<()> {
+    if std::env::var_os("PARLEY_WORKER").is_some() {
+        return Ok(());
+    }
     ensure!(super::launcher::HOSTS.contains(&host), "unknown CLI");
     let input: Value = serde_json::from_reader(std::io::stdin().take(4 * 1024 * 1024))?;
     let event = input["hook_event_name"].as_str().unwrap_or("");
@@ -120,25 +300,63 @@ pub fn run(host: &str, role_only: bool) -> Result<()> {
         return Ok(());
     }
     let private = role_only || std::env::var("PARLEY_PRIVATE").as_deref() == Ok("1");
+    if !same_session(host, native, event)? {
+        if !private
+            && let (Ok(id), Some(dir)) = (
+                std::env::var("PARLEY_RUN"),
+                std::env::var_os("PARLEY_PROJECT"),
+            )
+            && std::env::set_current_dir(dir).is_ok()
+        {
+            let _ = wake::hook(host, &id, native, "Detach", turn);
+        }
+        changed_session(host, event, private);
+        return Ok(());
+    }
+    // Some hosts can clear context without allocating a new session ID.
+    let notice = (event == "SessionStart" && input["source"] == "clear").then(|| {
+        let mode = if private { " --private" } else { "" };
+        format!("Parley · Po wyczyszczeniu kontekstu nadal działa ten sam zespół. Nowy uruchom przez `parley {host}{mode}`.")
+    });
     let mut context = match event {
         "SessionStart" => mcp::team_guide(private),
         "UserPromptSubmit" => mcp::reminder(private),
         _ => String::new(),
     };
+    if notice.is_some() {
+        context.push('\n');
+        context.push_str(wake::PREVIOUS);
+    }
     // Exit before touching project data, memory or the service, even on resume.
     if private {
         if !context.is_empty() {
-            emit(event, &context);
+            emit(event, &context, notice.as_deref());
         }
         return Ok(());
     }
     let id = std::env::var("PARLEY_RUN")?;
     ensure!(session::valid_id(&id), "invalid ID");
     std::env::set_current_dir(std::env::var_os("PARLEY_PROJECT").context("missing project")?)?;
+    if event != "Stop" {
+        let phase = if event == "SessionEnd" || notice.is_some() {
+            "Detach"
+        } else {
+            event
+        };
+        let _ = wake::hook(host, &id, native, phase, turn);
+    }
     let _ = super::service::events::hook(host, &id, native, turn, &input);
     let mut activity = json!({"at":project::now(),"status":"working","model":input["model"]});
+    let mut memory_result = Ok(());
     match event {
         "SessionStart" | "UserPromptSubmit" => {
+            context.push_str(&wake::context(&id, native));
+            if event == "SessionStart"
+                && std::env::var("PARLEY_PENDING_REQUESTS").as_deref() == Ok("1")
+            {
+                context
+                    .push_str("\nParley · Check request_list for pending work before continuing.");
+            }
             context.push_str(&project::context(&id, true));
             if event == "SessionStart" {
                 activity["status"] = json!("idle")
@@ -148,16 +366,16 @@ pub fn run(host: &str, role_only: bool) -> Result<()> {
             }
             let prompt = input["prompt"]
                 .as_str()
-                .filter(|_| event == "UserPromptSubmit");
+                .filter(|p| event == "UserPromptSubmit" && !wake::is_signal(host, p));
             if let Some(prompt) = prompt {
                 context.push_str(&memory::hints(prompt, None));
             }
-            emit(event, &context);
+            emit(event, &context, notice.as_deref());
             if let Some(prompt) = prompt {
-                memory::begin(
+                memory_result = memory::begin(
                     &id,
                     &json!({"team":id,"session":native,"turn":turn,"agent":"coordinator","backend":host,"model":input["model"],"ts_ms":project::now(),"question":prompt}),
-                )?;
+                );
             }
         }
         "PreToolUse" => {
@@ -168,18 +386,31 @@ pub fn run(host: &str, role_only: bool) -> Result<()> {
                 activity["file"] = json!(path.chars().take(512).collect::<String>());
             }
         }
-        "PostToolUse" => {}
         "Stop" => {
             activity["status"] = json!("idle");
-            memory::finish(
+            memory_result = memory::finish(
                 &id,
                 native,
                 turn,
                 input["last_assistant_message"].as_str().unwrap_or(""),
                 &input["model"],
-            )?;
+            );
         }
+        // Tool outcomes update the service but do not replace the active file.
         _ => return Ok(()),
     }
-    project::write(&format!("live-{id}.json"), &activity)
+    let presence = project::write(&format!("live-{id}.json"), &activity);
+    if memory_result.is_err() {
+        let warning = format!("Parley · Nie udało się zapisać tury w pamięci projektu ({event}).");
+        if host == "claude" && event == "Stop" && std::env::var_os("PARLEY_WAKE").is_some() {
+            // stderr is reserved for the asyncRewake signal.
+            println!("{}", json!({"systemMessage":warning}));
+        } else {
+            eprintln!("{warning}");
+        }
+    }
+    if event == "Stop" {
+        let _ = wake::hook(host, &id, native, event, turn);
+    }
+    presence
 }

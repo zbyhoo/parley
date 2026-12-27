@@ -1,10 +1,12 @@
 //! Agent metadata for one explicitly opened TUI row. Never deserialize Job,
 //! Activity or an untyped info object here, even for an old team file.
-use super::super::{Sample, Usage, label, open_snapshot, process};
+use super::super::groups::{self, Counts, Group, Kind};
+use super::super::{Sample, Usage, label, open_snapshot, process, trace};
 use super::metrics::Metrics;
 use super::{Board, Catalog, Row, private_dir, project_key, runtime, stamp, state, valid_id};
-use crate::team::{journal, validate_name};
+use crate::team::{diagnostics, journal, validate_name};
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -14,6 +16,8 @@ pub(in crate::team::monitor) struct Roster {
     pub source: Source,
     pub partial: bool,
     pub agents: Vec<Agent>,
+    /// Covers the first agents. The coordinator and the service come after them.
+    pub groups: Vec<Group>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -47,6 +51,27 @@ pub(in crate::team::monitor) struct Agent {
     pub role: String,
     pub state: &'static str,
     pub action: &'static str,
+    /// Levels below the root agent. Set only in a grouped roster.
+    pub depth: usize,
+    pub parent: Option<String>,
+    pub group: Option<String>,
+    pub kind: Option<Kind>,
+    /// Why the last turn failed. Always one of the fixed descriptions.
+    pub cause: Option<&'static str>,
+    /// Zero below the threshold.
+    pub silent_ms: u64,
+}
+
+impl Agent {
+    pub fn repeats(&self) -> usize {
+        let m = &self.metrics;
+        let end = if m.running {
+            super::super::now_ms()
+        } else {
+            m.repeated_at.first().copied().unwrap_or_default()
+        };
+        trace::repeats(&m.repeated_at, end)
+    }
 }
 
 // CLI model IDs may be namespaced.
@@ -75,6 +100,8 @@ fn role_label(role: &str) -> bool {
 #[serde(default)]
 struct Profile {
     name: String,
+    parent: Option<String>,
+    group: Option<String>,
     #[serde(alias = "cli")]
     backend: String,
     role: Option<String>,
@@ -85,6 +112,8 @@ struct Profile {
     effort_supported: Option<bool>,
     choice_required: bool,
     status: Option<String>,
+    code: Option<String>,
+    silent_ms: Option<u64>,
     question: Option<bool>,
     persistent: Option<bool>,
     work_ms: Option<u64>,
@@ -100,6 +129,22 @@ impl Profile {
     fn agent(self, live: bool) -> Option<Agent> {
         validate_name(&self.name).ok()?;
         let asks = self.question == Some(true) && self.status.as_deref() == Some("done");
+        let status = self.status.as_deref().unwrap_or_default();
+        let kind = groups::kind(
+            status,
+            asks || status == "needs_confirmation",
+            self.choice_required,
+            live,
+        );
+        let silent_ms = self
+            .silent_ms
+            .filter(|_| live && status == "running")
+            .unwrap_or_default();
+        let cause = self
+            .code
+            .as_deref()
+            .filter(|_| matches!(status, "failed" | "timeout"))
+            .and_then(diagnostics::cause);
         let (state, fallback) = match self.status.as_deref() {
             Some("running") if !live => ("w toku (niepotwierdzone)", "brak szczegółów"),
             Some("interrupted") => ("przerwany", "przerwana tura"),
@@ -155,7 +200,13 @@ impl Profile {
                 .map(|s| label(&s, 80))
                 .unwrap_or_else(|| "—".into()),
             state,
-            action: self.action.filter(|_| !asks).unwrap_or(fallback),
+            action: cause.or(self.action.filter(|_| !asks)).unwrap_or(fallback),
+            depth: 0,
+            parent: self.parent,
+            group: self.group,
+            kind,
+            cause,
+            silent_ms,
         })
     }
 }
@@ -229,10 +280,23 @@ struct Entry {
     profile: Option<Profile>,
     #[serde(default)]
     activity: ActivityMeta,
+    // Present only in saved teams. The tasks themselves are never read here.
+    paused: Option<bool>,
+    inbox: Option<Vec<IgnoredAny>>,
+    current: Option<IgnoredAny>,
 }
 
 impl Entry {
-    fn agent(self, live: bool, log: &mut History) -> Option<Agent> {
+    /// The saved status can outlive the work it described.
+    fn nothing_paused(&self) -> bool {
+        self.paused == Some(false)
+            || (self.current.is_none() && self.inbox.as_ref().is_some_and(Vec::is_empty))
+    }
+
+    fn agent(mut self, live: bool, log: &mut History) -> Option<Agent> {
+        if !live && self.info.status.as_deref() == Some("paused") && self.nothing_paused() {
+            self.info.status = Some("idle".into());
+        }
         let a = self.activity;
         let running = live && self.info.status.as_deref() == Some("running");
         let mut metrics = Metrics {
@@ -262,6 +326,7 @@ impl Entry {
                 return None;
             }
             profile.status = self.info.status;
+            profile.code = self.info.code;
             profile.question = self.info.question;
             profile.reported_model = self.info.reported_model;
             profile.reported_effort = self.info.reported_effort;
@@ -334,7 +399,63 @@ impl Roster {
             source: if live { Source::Live } else { Source::Team },
             partial: log.partial || agents.len() != count,
             agents,
+            groups: vec![],
         }
+    }
+
+    /// Call before adding the coordinator or the service.
+    pub fn arrange(&mut self) {
+        let nodes: Vec<_> = self
+            .agents
+            .iter()
+            .map(|a| groups::Node {
+                name: &a.name,
+                parent: a.parent.as_deref(),
+                group: a.group.as_deref(),
+            })
+            .collect();
+        let Some((groups, places)) = groups::arrange(&nodes) else {
+            return;
+        };
+        groups::reorder(&mut self.agents, &places);
+        for (a, place) in self.agents.iter_mut().zip(places) {
+            a.depth = place.indent.chars().count() / 2;
+        }
+        self.groups = groups;
+    }
+
+    pub fn counts(&self, group: usize) -> Counts {
+        let agents = &self.agents[groups::range(&self.groups, group)];
+        Counts::of(agents.iter().map(|a| a.kind))
+    }
+
+    /// Groups, failures and warnings for the plain list, never names of agents.
+    fn summary(&self) -> Vec<String> {
+        let line = |(g, group): (usize, &Group)| {
+            let name = trace::clean(&group.name);
+            format!("Grupa {name} · {}", self.counts(g).text())
+        };
+        let mut lines: Vec<_> = self.groups.iter().enumerate().map(line).collect();
+        let mut found: Vec<(&str, usize)> = vec![];
+        for a in &self.agents {
+            let repeats = a.metrics.running && a.repeats() > 0;
+            let alerts = [
+                a.cause,
+                repeats.then_some("możliwa pętla"),
+                (a.silent_ms > 0).then_some("cisza"),
+            ];
+            for what in alerts.into_iter().flatten() {
+                match found.iter_mut().find(|(s, _)| *s == what) {
+                    Some((_, n)) => *n += 1,
+                    None => found.push((what, 1)),
+                }
+            }
+        }
+        if !found.is_empty() {
+            let found: Vec<_> = found.iter().map(|(s, n)| format!("{s} {n}")).collect();
+            lines.push(format!("Uwaga · {}", found.join(" · ")));
+        }
+        lines
     }
 }
 
@@ -400,8 +521,20 @@ impl Row {
 }
 
 impl Catalog {
+    /// Empty for a session that is or may be private.
+    pub(in crate::team::monitor) fn summary(&mut self, row: &Row, history: bool) -> Vec<String> {
+        // Without a listed source nothing says whether the session is private.
+        if row.private || row.unverified || (row.boards.is_empty() && row.saved.is_empty()) {
+            return vec![];
+        }
+        let mut r = self.workers(row, history);
+        r.arrange();
+        r.summary()
+    }
+
     pub(in crate::team::monitor) fn roster(&mut self, row: &Row, history: bool) -> Roster {
         let mut r = self.workers(row, history);
+        r.arrange();
         if !project_key(&row.key) || !valid_id(&row.id) {
             return r;
         }
@@ -427,6 +560,7 @@ impl Catalog {
                         r.agents.push(agent);
                     }
                 }
+                r.arrange();
             }
         } else if matches!(row.host, "codex" | "claude" | "pi")
             || !row.saved.is_empty()
@@ -547,6 +681,7 @@ impl History {
                 .into_values()
                 .filter_map(|p| p.agent(false))
                 .collect(),
+            groups: vec![],
         }
     }
 }
@@ -629,8 +764,12 @@ fn from_log(reader: impl BufRead, id: &str) -> History {
             | "waiting_for_children"
             | "agent_updated"
             | "model_reported"
-            | "task_resumed"
             | "session_attached" => None,
+            // Logged just before the status changes, so it still says paused.
+            "task_resumed" => {
+                ev.status = Some("queued".into());
+                None
+            }
             _ => continue,
         };
         let p = profiles.entry(name.clone()).or_default();
@@ -729,7 +868,7 @@ pub(super) fn known(note: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -745,6 +884,112 @@ mod tests {
             .unwrap();
             let agent = item.agent(true, &mut History::default()).unwrap();
             assert_eq!((agent.state, agent.action), (state, action));
+        }
+    }
+
+    #[test]
+    fn saved_agent_is_paused_only_while_work_is_held() {
+        let turn = json!({"text":"CANARY","from":"coordinator"});
+        for (fields, expected) in [
+            (json!({"paused":true,"inbox":[turn]}), "wstrzymany"),
+            (
+                json!({"paused":true,"inbox":[],"current":turn}),
+                "wstrzymany",
+            ),
+            // Without the fields there is no reason to doubt the status.
+            (json!({}), "wstrzymany"),
+            (json!({"paused":false,"inbox":[]}), "gotowy"),
+            (json!({"paused":true,"inbox":[],"current":null}), "gotowy"),
+        ] {
+            let mut item = fields.clone();
+            item["profile"] = json!({"name":"Alice","backend":"pi"});
+            item["info"] = json!({"status":"paused"});
+            let item: Entry = serde_json::from_value(item).unwrap();
+            let agent = item.agent(false, &mut History::default()).unwrap();
+            assert_eq!(agent.state, expected, "{fields}");
+        }
+    }
+
+    #[test]
+    fn saved_groups_come_from_the_profile_and_hide_unsafe_names() {
+        let job = |name: &str, group: Value, parent: Value, status: &str| {
+            json!({"profile":{"name":name,"backend":"pi","group":group,"parent":parent},
+                "info":{"status":status,"group":"CANARY"}})
+        };
+        let entries: Vec<Entry> = serde_json::from_value(json!([
+            job("Solo", json!(null), json!(null), "running"),
+            job("Kid", json!("inna"), json!("Ada"), "failed"),
+            job("Ada", json!("recenzenci"), json!(null), "done"),
+            job("Bob", json!("api/web"), json!(null), "idle"),
+            job("Eve", json!("token=CANARY"), json!(null), "idle"),
+            job("Max", json!("a\nCANARY"), json!(null), "idle"),
+        ]))
+        .unwrap();
+        let mut r = Roster::snapshot(entries, false, History::default());
+        r.arrange();
+        r.arrange();
+        let names: Vec<_> = r
+            .agents
+            .iter()
+            .map(|a| (a.name.as_str(), a.depth))
+            .collect();
+        let expected = [
+            ("Ada", 0),
+            ("Kid", 1),
+            ("Bob", 0),
+            ("Eve", 0),
+            ("Max", 0),
+            ("Solo", 0),
+        ];
+        assert_eq!(names, expected);
+        let expected = [
+            "Grupa recenzenci · 2 · błędy 1 · gotowe 1",
+            "Grupa api/web · 1 · wolne 1",
+            "Grupa [ukryto] · 1 · wolne 1",
+            "Grupa — · 1 · wolne 1",
+            // Nobody can confirm that a saved agent still runs.
+            "Grupa Pozostali · 1",
+        ];
+        assert_eq!(r.summary(), expected);
+    }
+
+    #[test]
+    fn failures_and_warnings_use_fixed_descriptions_only() {
+        let times: Vec<_> = (0..4).map(|_| super::super::super::now_ms()).collect();
+        let entries = || -> Vec<Entry> {
+            serde_json::from_value(json!([
+                {"info":{"name":"A","backend":"pi","status":"failed","code":"usage_limit","error":"CANARY"},
+                    "activity":{"events":[[1,"czyta CANARY"],[2,"CANARY"]]}},
+                {"info":{"name":"B","backend":"pi","status":"failed","code":"CANARY"}},
+                {"info":{"name":"C","backend":"pi","status":"running","silent_ms":420000,"code":"timeout"},
+                    "repeated_at":times},
+                {"info":{"name":"D","backend":"pi","status":"done","code":"completed","silent_ms":420000}},
+            ]))
+            .unwrap()
+        };
+        let live = Roster::snapshot(entries(), true, History::default());
+        assert_eq!(live.agents[0].action, "wyczerpany limit użycia");
+        assert_eq!(live.agents[1].action, "przerwana tura");
+        assert_eq!(
+            live.summary(),
+            ["Uwaga · wyczerpany limit użycia 1 · możliwa pętla 1 · cisza 1"]
+        );
+        // A saved team says nothing about running work.
+        let saved = Roster::snapshot(entries(), false, History::default());
+        assert_eq!(saved.summary(), ["Uwaga · wyczerpany limit użycia 1"]);
+    }
+
+    #[test]
+    fn journal_does_not_keep_resumed_work_paused() {
+        let mut log = String::new();
+        for (event, expected) in [
+            ("agent_restored", "wstrzymany"),
+            ("task_resumed", "w kolejce"),
+        ] {
+            let record = json!({"event":event,"agent":"A","status":"paused"});
+            log.push_str(&format!("{record}\n"));
+            let roster = from_log(log.as_bytes(), "selected").roster();
+            assert_eq!(roster.agents[0].state, expected);
         }
     }
 

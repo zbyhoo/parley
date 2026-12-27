@@ -1,0 +1,30 @@
+[
+  {
+    "name": "reader",
+    "role": "Reader",
+    "backend": "codex",
+    "model": "fixture-model",
+    "explicit_model": true,
+    "effort": "medium",
+    "parent": null,
+    "permissions": "inherit",
+    "persistent": true,
+    "peers": [
+      "review"
+    ],
+    "delegate": true
+  },
+  {
+    "name": "review",
+    "role": "review",
+    "backend": "claude",
+    "model": "fixture-model",
+    "explicit_model": true,
+    "effort": "high",
+    "parent": "reader",
+    "permissions": "inherit",
+    "persistent": true,
+    "peers": [],
+    "delegate": false
+  }
+]

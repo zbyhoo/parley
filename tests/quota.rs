@@ -85,6 +85,30 @@ echo '{"id":2,"result":{"accountId":"PRIVATE","rateLimits":{"credits":{"balance"
 "#;
 
 #[test]
+fn probes_do_not_inherit_the_coordinators_wake_channel() {
+    let root = tempfile::tempdir().unwrap();
+    let d = root.path();
+    let guard = r#"test -z "${PARLEY_WAKE+x}${PARLEY_COORDINATOR+x}${PARLEY_PENDING_REQUESTS+x}${PARLEY_HOOK_SESSION+x}${PARLEY_HOOK_BINDING+x}""#;
+    for (name, body) in [("agy", AGY), ("codex", CODEX)] {
+        cli(d, name, &format!("{guard}\n{body}"));
+    }
+    let out = parley(d)
+        .env("PARLEY_WAKE", "PRIVATE")
+        .env("PARLEY_COORDINATOR", "1")
+        .env("PARLEY_PENDING_REQUESTS", "1")
+        .env("PARLEY_HOOK_SESSION", "PRIVATE")
+        .env("PARLEY_HOOK_BINDING", "PRIVATE")
+        .args(["quota", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let all: Value = serde_json::from_slice(&out.stdout).unwrap();
+    for name in ["agy", "codex"] {
+        assert_eq!(provider(&all, name)["status"], "ok");
+    }
+}
+
+#[test]
 fn cli_normalizes_limits_and_never_saves_account_data() {
     let root = tempfile::tempdir().unwrap();
     let d = root.path();
@@ -587,14 +611,41 @@ fn wrapped_agy_usage_keeps_named_groups_and_full_windows_without_resets() {
 }
 
 #[test]
+fn agy_optional_nulls_do_not_hide_active_buckets() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut data = wrapped_usage();
+    data["error"] = Value::Null;
+    data["command"]["data"]["error"] = Value::Null;
+    let buckets = &mut data["command"]["data"]["groups"][0]["buckets"];
+    buckets[0]["remaining_amount"] = Value::Null;
+    buckets[0]["reset_time"] = Value::Null;
+    buckets[0]["disabled"] = Value::Null;
+    buckets[1]["remaining_fraction"] = Value::Null;
+    buckets[1]["remaining_amount"] = json!(17);
+    usage_cli(d, data);
+    let all = run(d);
+    let windows = &provider(&all, "agy")["windows"];
+    assert_eq!(windows[0]["remaining_percent"], 89.3);
+    assert_eq!(windows[0]["resets_at_ms"], Value::Null);
+    assert_eq!(windows[1]["label"], "5 h · 17 jedn.");
+    assert_eq!(windows[1]["remaining_percent"], Value::Null);
+}
+
+#[test]
 fn wrapped_agy_rejects_wrong_command_failure_or_one_incomplete_bucket() {
-    for case in 0..3 {
+    for case in 0..4 {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         let mut data = wrapped_usage();
         match case {
             0 => data["command"]["name"] = json!("other"),
             1 => data["status"] = json!("ERROR"),
+            2 => {
+                let bucket = &mut data["command"]["data"]["groups"][1]["buckets"][1];
+                bucket["remaining_fraction"] = Value::Null;
+                bucket["remaining_amount"] = Value::Null;
+            }
             _ => {
                 data["command"]["data"]["groups"][1]["buckets"][1]
                     .as_object_mut()
@@ -672,6 +723,26 @@ fn named_limits_reach_monitor_models_and_both_low_warnings() {
     );
     let answer = call("wait", json!({"name":"c"}));
     let models = call("models", json!({}));
+    // Simulate five minutes with only five-hour updates. The weekly
+    // measurement is still low. Refreshing it must not warn a second time.
+    let path = d.join(CACHE).join("claude.json");
+    let original = fs::read(&path).unwrap();
+    let mut partial: Value = serde_json::from_slice(&original).unwrap();
+    partial["observed"]["seven_day"] = json!(partial["read_at_ms"].as_u64().unwrap() - 300_000);
+    fs::write(&path, partial.to_string()).unwrap();
+    let stale = &call("models", json!({}))["claude"]["quota"];
+    assert_eq!(stale["status"], "stale");
+    assert!(stale["age_seconds"].as_u64().unwrap() >= 300);
+    assert_eq!(stale["windows"], models["claude"]["quota"]["windows"]);
+    assert!(
+        call("wait", json!({"name":"c"}))
+            .get("quota_warning")
+            .is_none()
+    );
+    fs::write(&path, original).unwrap();
+    let same_limit = call("wait", json!({"name":"c"}));
+    assert_eq!(same_limit["backend"], "claude");
+    assert!(same_limit.get("quota_warning").is_none());
     drop(server.stdin.take());
     assert!(server.wait().unwrap().success());
     let agy = &jobs[0]["quota_warning"]["window"];

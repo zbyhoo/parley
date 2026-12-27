@@ -1,0 +1,192 @@
+{
+  "archived_usage": null,
+  "coordinator": "codex",
+  "custom_limits": true,
+  "cwd": "/fixture",
+  "depth": 4,
+  "id": "compatthread",
+  "jobs": [
+    {
+      "activity": {
+        "effort": null,
+        "end": 1798391383,
+        "events": [
+          [
+            1798391383,
+            "start procesu"
+          ],
+          [
+            1798391383,
+            "uruchamia sesję"
+          ],
+          [
+            1798391383,
+            "czeka na model"
+          ],
+          [
+            1798391383,
+            "pisze odpowiedź"
+          ],
+          [
+            1798391383,
+            "wynik gotowy"
+          ]
+        ],
+        "file": null,
+        "last": 1798391383,
+        "model": null,
+        "samples": [
+          {
+            "bucket": 359678276,
+            "output": 22,
+            "report_ms": 108,
+            "tools": 0,
+            "total": 122
+          }
+        ],
+        "start": 1798391383,
+        "task": "fixture input",
+        "tools": 0,
+        "usage": {
+          "cached": 10,
+          "input": 100,
+          "output": 22,
+          "total": 122
+        }
+      },
+      "current": null,
+      "inbox": [],
+      "info": {
+        "backend": "codex",
+        "delegate": true,
+        "duration_ms": 107,
+        "effort": "medium",
+        "exit_code": 0,
+        "model": "fixture-model",
+        "name": "reader",
+        "parent": null,
+        "peers": [
+          "review"
+        ],
+        "permissions": "read-only",
+        "persistent": true,
+        "pid": 26312,
+        "queued": 0,
+        "role": "Reader",
+        "spawn_ms": 0,
+        "status": "done",
+        "work_ms": 107
+      },
+      "memory": [],
+      "next": null,
+      "paused": false,
+      "prior_usage": null,
+      "profile": {
+        "backend": "codex",
+        "delegate": true,
+        "effort": "medium",
+        "model": "fixture-model",
+        "name": "reader",
+        "parent": null,
+        "peers": [
+          "review"
+        ],
+        "permissions": "inherit",
+        "persistent": true,
+        "role": "Reader"
+      },
+      "question": {
+        "id": 0,
+        "seen": false
+      },
+      "reports": [],
+      "result": "fixture answer",
+      "round": null,
+      "session_id": "native-test",
+      "waiting": []
+    },
+    {
+      "activity": {
+        "effort": null,
+        "end": 1798391383,
+        "events": [
+          [
+            1798391383,
+            "start procesu"
+          ],
+          [
+            1798391383,
+            "czeka na model"
+          ],
+          [
+            1798391383,
+            "wynik gotowy"
+          ],
+          [
+            1798391383,
+            "pyta koordynatora"
+          ]
+        ],
+        "file": null,
+        "last": 1798391383,
+        "model": null,
+        "start": 1798391383,
+        "task": "fixture question",
+        "tools": 0,
+        "usage": null
+      },
+      "current": null,
+      "inbox": [],
+      "info": {
+        "backend": "claude",
+        "delegate": false,
+        "duration_ms": 106,
+        "effort": "high",
+        "exit_code": 0,
+        "model": "fixture-model",
+        "name": "review",
+        "parent": "reader",
+        "peers": [],
+        "permissions": "read-only",
+        "persistent": true,
+        "pid": 26313,
+        "question": true,
+        "queued": 0,
+        "role": "review",
+        "spawn_ms": 0,
+        "status": "done",
+        "work_ms": 106
+      },
+      "memory": [],
+      "next": null,
+      "paused": false,
+      "prior_usage": null,
+      "profile": {
+        "backend": "claude",
+        "delegate": false,
+        "effort": "high",
+        "model": "fixture-model",
+        "name": "review",
+        "parent": "reader",
+        "peers": [],
+        "permissions": "inherit",
+        "persistent": true,
+        "role": "review"
+      },
+      "question": {
+        "id": 1798391383932,
+        "seen": false
+      },
+      "reports": [],
+      "result": "Continue test?",
+      "round": null,
+      "session_id": "fixture-claude",
+      "waiting": []
+    }
+  ],
+  "parallel": 2,
+  "parley_id": "compatteam",
+  "private": false,
+  "read_only": true,
+  "version": 1
+}

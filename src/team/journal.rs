@@ -119,8 +119,37 @@ fn read_times(reader: impl BufRead, offset: &mut u64, times: &mut HashMap<String
 #[derive(Default)]
 pub(super) struct Journal {
     started: bool,
+    /// Notifications name neither the agent nor the project.
+    private: bool,
     file: Option<File>,
     base: Value,
+}
+
+// Only an explicit `parley notify on` is a consent to notify at once.
+fn notifications_on() -> bool {
+    monitor::existing_project_dir("projects")
+        .and_then(|dir| open(&dir.join("notify"), false).ok())
+        .is_some_and(|file| serde_json::from_reader::<_, bool>(file).unwrap_or(false))
+}
+
+// A question ends its turn too, but is announced by its own event. Accept only
+// what Team::complete accepts, or nobody announces a broken question.
+fn asks(result: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Question {
+        parley: u8,
+        confirm: String,
+        #[serde(default, rename = "answer")]
+        _answer: String,
+        #[serde(default)]
+        spawn: Vec<Value>,
+        #[serde(default)]
+        send: Vec<Value>,
+    }
+    serde_json::from_str::<Question>(result).is_ok_and(|q| {
+        q.parley == 1 && !q.confirm.trim().is_empty() && q.spawn.is_empty() && q.send.is_empty()
+    })
 }
 
 impl Journal {
@@ -129,11 +158,16 @@ impl Journal {
             return;
         }
         self.started = true;
+        // Other sessions may only see events explicitly marked as shared.
+        let shared = session::shared(id);
+        // A schedule announces its own outcome, `background::notify` skips it.
+        self.private = session::private() && coordinator != "schedule";
         if std::env::var("PARLEY_LOG").as_deref() == Ok("0") {
             return;
         }
         self.base = json!({
-            "version":1, "parley_version":env!("CARGO_PKG_VERSION"), "team_id":id,
+            "version":1, "parley_version":env!("CARGO_PKG_VERSION"), "team_id":id, "shared":shared,
+            "private":session::private(),
             "coordinator":coordinator, "coordinator_session_id":thread, "server_pid":std::process::id()
         });
         match directory().and_then(|d| open(&d.join(format!("{id}.jsonl")), true)) {
@@ -151,14 +185,35 @@ impl Journal {
         );
     }
 
-    pub fn event(&mut self, kind: &str, job: Option<&Job>, extra: Value) {
-        if matches!(kind, "turn_finished" | "agent_question" | "launch_failed") {
-            super::background::notify(
-                kind,
-                job.map(|j| j.profile.name.as_str()).unwrap_or(""),
-                extra["status"].as_str().unwrap_or(""),
-            );
+    /// Returns whether a notification is on its way to the user, not a dropped
+    /// one. The log does not count.
+    pub fn event(&mut self, kind: &str, job: Option<&Job>, extra: Value) -> bool {
+        let name = job.map(|j| j.profile.name.as_str()).unwrap_or("");
+        let notified = self.started
+            && matches!(kind, "turn_finished" | "agent_question" | "launch_failed")
+            && !(kind == "turn_finished"
+                && extra["status"] == "done"
+                && job.is_some_and(|j| asks(&j.result)))
+            && self.announce(kind, name, extra["status"].as_str().unwrap_or(""));
+        self.write(kind, job, extra);
+        notified
+    }
+
+    fn announce(&self, kind: &str, name: &str, status: &str) -> bool {
+        if !self.private {
+            return super::background::notify(kind, name, status);
         }
+        let what = match (kind, status) {
+            ("agent_question", _) => "question",
+            (_, "done") => "done",
+            (_, "stopped" | "interrupted" | "restarted") => "interrupted",
+            _ => "error",
+        };
+        // Unlike `notify`, attention also works without the setting.
+        notifications_on() && super::background::attention("Parley", None, what)
+    }
+
+    fn write(&mut self, kind: &str, job: Option<&Job>, extra: Value) {
         let Some(file) = &mut self.file else { return };
         let mut row = self.base.clone();
         row["ts_ms"] = json!(
@@ -221,13 +276,13 @@ impl Journal {
         }
     }
 
-    pub fn ended(&mut self, job: &Job, status: &str, duration_ms: u128) {
+    pub fn ended(&mut self, job: &Job, status: &str, duration_ms: u128) -> bool {
         self.event(
             "turn_finished",
             Some(job),
             json!({"status":status,"duration_ms":duration_ms,
             "tools":job.activity.tools,"usage":job.activity.usage,"exit_code":job.info["exit_code"]}),
-        );
+        )
     }
 }
 
@@ -360,6 +415,98 @@ fn format_row(row: &Value) -> String {
         text.push_str(&format!("  session={}", get("coordinator_session_id")));
     }
     text.trim_end().replace(char::is_control, " ")
+}
+
+#[test]
+fn a_question_follows_the_rules_of_the_team() {
+    for text in [
+        r#"{"parley":1,"confirm":"Czy kontynuować?"}"#,
+        r#"{"parley":1,"confirm":"Czy kontynuować?","answer":"a","spawn":[],"send":[]}"#,
+    ] {
+        assert!(asks(text), "{text}");
+    }
+    for text in [
+        "Czy kontynuować?",
+        r#"{"parley":1,"answer":"ok"}"#,
+        r#"{"parley":1,"confirm":" "}"#,
+        r#"{"parley":2,"confirm":"a?"}"#,
+        r#"{"parley":1,"confirm":"a?","other":1}"#,
+        r#"{"parley":1,"confirm":"a?","answer":7}"#,
+        r#"{"parley":1,"confirm":"a?","send":[{"to":"b","message":"c"}]}"#,
+        r#"{"parley":1,"confirm":"a?""#,
+    ] {
+        assert!(!asks(text), "{text}");
+    }
+}
+
+#[test]
+fn consent_covers_every_session_but_a_private_one_names_nobody() {
+    use super::project;
+    use std::os::unix::fs::PermissionsExt;
+
+    // The child has its own HOME, notifier and variables of the session.
+    if let Ok(mode) = std::env::var("TEST_PARLEY_JOURNAL") {
+        let mut job = Job::new(Task {
+            name: "CANARY".into(),
+            ..Default::default()
+        });
+        let mut journal = Journal::default();
+        journal.start("test", "codex", None, false);
+        assert_eq!(journal.base["shared"], mode == "shared");
+        assert_eq!(journal.base["private"], mode == "private");
+        assert!(!journal.ended(&job, "done", 1), "no consent yet");
+        project::write("notify", &json!(true)).unwrap();
+        assert!(!journal.event("agent_created", Some(&job), json!({})));
+        for (result, expected) in [
+            // Its own event follows.
+            (r#"{"parley":1,"confirm":"a?"}"#, false),
+            ("ok", true),
+            // Dropped, because the previous one is still on the screen.
+            ("ok", false),
+        ] {
+            job.result = result.into();
+            assert_eq!(journal.ended(&job, "done", 1), expected, "{result}");
+        }
+        assert!(!journal.event("agent_question", Some(&job), json!({})));
+        project::write("notify", &json!(false)).unwrap();
+        assert!(!journal.ended(&job, "failed", 1));
+        return;
+    }
+    for mode in ["shared", "plain", "private", "worker"] {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["osascript", "notify-send"] {
+            let path = dir.path().join(name);
+            fs::write(&path, "#!/bin/sh\necho \"$*\" >> notices\n/bin/sleep 1\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "team::journal::consent_covers_every_session_but_a_private_one_names_nobody",
+            ])
+            .current_dir(dir.path())
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("PATH", dir.path())
+            .env("TEST_PARLEY_NOTIFIER", "on")
+            .env("TEST_PARLEY_JOURNAL", mode);
+        match mode {
+            "shared" => child.env("PARLEY_RUN", "test"),
+            "private" => child.env("PARLEY_RUN", "test").env("PARLEY_PRIVATE", "1"),
+            "worker" => child.env("PARLEY_RUN", "test").env("PARLEY_WORKER", ""),
+            _ => &mut child,
+        };
+        let out = child.output().unwrap();
+        assert!(out.status.success(), "{mode}: {out:?}");
+        let text = fs::read_to_string(dir.path().join("notices")).unwrap();
+        assert_eq!(text.lines().count(), 1, "{mode}: {text}");
+        assert!(text.contains("wynik gotowy"), "{mode}: {text}");
+        let folder = dir.path().file_name().unwrap().to_str().unwrap();
+        for name in ["CANARY", folder] {
+            assert_eq!(text.contains(name), mode != "private", "{mode}: {text}");
+        }
+    }
 }
 
 #[test]

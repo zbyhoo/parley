@@ -6,6 +6,49 @@ use std::path::{Path, PathBuf};
 
 const LEGACY: &str = "The separate parley skill (PARLEY_SELF, PARLEY_DIR) describes a legacy messaging mode. Ignore it here. Its session check says nothing about parley_team.";
 
+// A queued message is only meaningful in a TUI. Check the command before
+// Parley inserts its own flags. In particular, -p is a profile, not print,
+// and its value can itself be the name of a command (e.g. "review").
+pub(super) fn interactive(opts: &[String]) -> bool {
+    let mut args = opts.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let takes_value = matches!(arg, "-p" | "--profile" | "-c" | "--config" | "-C" | "--cd")
+            || matches!(
+                arg,
+                "-m" | "--model" | "-i" | "--image" | "-s" | "--sandbox"
+            )
+            || matches!(
+                arg,
+                "-a" | "--ask-for-approval" | "--enable" | "--disable" | "--add-dir"
+            )
+            || matches!(
+                arg,
+                "--remote" | "--remote-auth-token-env" | "--env" | "--local-provider"
+            );
+        if takes_value {
+            args.next();
+            continue;
+        }
+        match arg {
+            "exec" | "e" | "review" | "queue" | "exec-server" | "app-server" | "mcp-server" => {
+                return false;
+            }
+            "login" | "logout" | "mcp" | "plugin" | "remote-control" | "app" | "completion" => {
+                return false;
+            }
+            "update" | "doctor" | "sandbox" | "debug" | "features" | "help" | "apply" | "cloud" => {
+                return false;
+            }
+            "archive" | "delete" | "migrate-rollouts" | "migrate-nfs-db" | "unarchive" => {
+                return false;
+            }
+            "tcp-tunnel" | "execpolicy" | "git-credential" | "responses-api-proxy" => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
 // Accept simple TOML strings only. Leave more complex syntax to Codex.
 fn string(value: &str) -> Option<String> {
     let value = value.trim();

@@ -61,6 +61,13 @@ pub fn tick(db: &Db, child: &mut Option<Child>) -> Result<()> {
         let stale = "SELECT id FROM jobs WHERE request IS NOT NULL
             AND status IN ('launching','running','cancelling')";
         for id in db.rows(stale, &[])? {
+            db.run(
+                "UPDATE jobs SET result=? WHERE id=?",
+                &[
+                    &json!({"error":"Utracono wykonawcę przed zapisem wyniku."}).to_string(),
+                    &id,
+                ],
+            )?;
             store::transition(db, &id, "uncertain")?;
         }
         let first = "SELECT id FROM jobs WHERE status='queued' ORDER BY rowid LIMIT 1";
@@ -143,12 +150,16 @@ pub fn worker(id: &str) -> Result<()> {
         );
         store::transition(&db, id, "running")
     })?;
-    let (state, result) = execute(id, &db).unwrap_or(("uncertain", Value::Null));
+    let (state, result) = execute(id, &db).unwrap_or_else(|_| {
+        (
+            "uncertain",
+            json!({"error":"Błąd wykonawcy. Sprawdź skutki przed ponowieniem."}),
+        )
+    });
     retry_busy(|| {
         db.transaction(|| {
-            if state != "uncertain" && cancelling(&db, id)? {
-                return store::transition(&db, id, "cancelled");
-            }
+            // Only execute knows whether cancellation actually stopped work.
+            // A request made while committing cannot undo the outcome.
             db.run(
                 "UPDATE jobs SET result=? WHERE id=?",
                 &[&result.to_string(), id],
@@ -172,8 +183,15 @@ pub(super) fn cancelling(db: &Db, id: &str) -> Result<bool> {
 }
 
 fn execute(id: &str, db: &Db) -> Result<(&'static str, Value)> {
-    let Ok(a) = store::lookup(db, id, false) else {
-        return Ok(("denied", Value::Null));
+    let a = match store::lookup(db, id, false) {
+        Ok(a) => a,
+        Err(e) => {
+            let reason = e
+                .downcast_ref::<ipc::Refusal>()
+                .map(|r| r.0.as_str())
+                .unwrap_or("Nie udało się potwierdzić zapisanej specyfikacji zadania.");
+            return Ok(("denied", json!({"error":reason})));
+        }
     };
     std::env::set_current_dir(&a.path)?;
     ensure!(
@@ -187,17 +205,23 @@ fn execute(id: &str, db: &Db) -> Result<(&'static str, Value)> {
     let mut team = Team::new("Parley · usługa")?;
     team.id = id.into();
     team.coordinator = "service".into();
-    if cancelling(db, id)? {
-        return Ok(("cancelled", Value::Null));
+    if retry_busy(|| cancelling(db, id))? {
+        return Ok(("cancelled", json!({"error":"Anulowano zadanie."})));
     }
     // A refusal comes before the first launch, so the outcome is certain.
     if let Err(e) = team.spawn(tasks) {
         return Ok(("failed", json!({"error":e.to_string()})));
     }
     loop {
-        if cancelling(db, id)? {
-            return Ok(("cancelled", Value::Null));
-        }
+        let cancel = match cancelling(db, id) {
+            Ok(cancel) => cancel,
+            Err(e) if e.is::<super::super::db::Busy>() => {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        // Reap completed agents even if cancel arrived between polls.
         team.poll()?;
         if team.jobs.iter().all(|j| j.running.is_none()) {
             let state = if team.jobs.iter().any(|j| j.asked()) {
@@ -212,10 +236,24 @@ fn execute(id: &str, db: &Db) -> Result<(&'static str, Value)> {
             let results = team
                 .jobs
                 .iter()
-                .filter(|j| j.info["status"] == "done" && !j.asked())
-                .map(|j| j.with_selection(json!({"agent":j.profile.name,"answer":j.result})))
+                .filter(|j| j.info["status"] == "done")
+                .map(|j| {
+                    let mut row = json!({"agent":j.profile.name});
+                    row[if j.asked() { "question" } else { "answer" }] = json!(j.result);
+                    j.with_selection(row)
+                })
                 .collect::<Vec<_>>();
-            return Ok((state, json!(results)));
+            let result = if !results.is_empty() {
+                Value::Array(results)
+            } else if state == "limit" {
+                json!({"error":"Osiągnięto limit agenta."})
+            } else {
+                json!({"error":"Żaden agent nie zwrócił pełnej odpowiedzi."})
+            };
+            return Ok((state, result));
+        }
+        if cancel {
+            return Ok(("cancelled", json!({"error":"Anulowano zadanie."})));
         }
         std::thread::sleep(Duration::from_millis(100));
     }

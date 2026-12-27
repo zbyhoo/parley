@@ -51,6 +51,8 @@ pub(super) struct Row {
     log_stamp: Option<Stamp>,
     queue: bool,
     private: bool,
+    /// A running server too old to say whether the session is private.
+    unverified: bool,
     closed: bool,
     awaiting_prompt: bool,
 }
@@ -71,6 +73,12 @@ impl Row {
             && self.saved == previous.saved
             && self.log_stamp == previous.log_stamp
             && (self.log_stamp.is_some() || !self.saved.is_empty())
+    }
+
+    /// Whether a plain list may name the session. Private ones are only in the
+    /// terminal of the owner. Jobs of the service come from its own database.
+    pub fn listed(&self) -> bool {
+        self.queue || !(self.private || self.unverified)
     }
 
     pub fn status(&self) -> &str {
@@ -239,7 +247,10 @@ impl Index {
                 continue;
             }
             r.live = true;
-            r.private |= board.private;
+            match board.private {
+                Some(private) => r.private |= private,
+                None => r.unverified = true,
+            }
             if !r.queue {
                 r.source = match board.root.as_str() {
                     "Harmonogram" => "harmonogram",
@@ -332,8 +343,8 @@ struct Board<A = serde::de::IgnoredAny> {
     root: String,
     project: Option<String>,
     agents: Option<Vec<A>>,
-    #[serde(default)]
-    private: bool,
+    /// None from a server too old to tell.
+    private: Option<bool>,
 }
 
 impl<A> Board<A> {
@@ -343,6 +354,31 @@ impl<A> Board<A> {
             .filter(|id| !id.is_empty())
             .unwrap_or_else(|| format!("pid-{}", self.pid))
     }
+}
+
+/// Running service jobs with a coordinator. Only their marker tells them apart
+/// from private sessions, because both have the same kind of MCP server.
+pub(super) fn service_jobs(dir: &Path) -> Result<Vec<String>> {
+    let mut ids = vec![];
+    if !private_dir(dir)? {
+        return Ok(ids);
+    }
+    for item in fs::read_dir(dir)?.flatten() {
+        let path = item.path();
+        if path.extension().is_some_and(|s| s == "host")
+            && super::process::candidate(&path)
+            && let Ok(file) = super::open_snapshot(&path)
+            && let Ok(board) = serde_json::from_reader::<_, Board>(BufReader::new(file))
+            && board.root == "service-codex"
+            && super::process::matches(&path, board.pid, board.start)
+            && valid_id(&board.session())
+        {
+            ids.push(board.session());
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
 }
 
 #[derive(Deserialize)]
@@ -381,6 +417,7 @@ pub(in crate::team) fn existing_project_dir(kind: &str) -> Option<PathBuf> {
 fn state() -> Result<Option<PathBuf>> {
     let mut path = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     ensure!(path.is_absolute(), "HOME");
+    // User-owned XDG parents may be group-writable under umask 002.
     for part in [".local", "state", "parley"] {
         path.push(part);
         let m = match fs::symlink_metadata(&path) {
@@ -453,6 +490,7 @@ struct Log {
     updated: u64,
     host: &'static str,
     native: Option<String>,
+    private: bool,
     closed: bool,
     turns: usize,
     failures: usize,
@@ -464,6 +502,9 @@ struct Event {
     team_id: Option<String>,
     coordinator: Option<String>,
     coordinator_session_id: Option<String>,
+    /// Missing in journals of earlier versions.
+    #[serde(default)]
+    private: bool,
     event: String,
     status: Option<String>,
     ts_ms: Option<u64>,
@@ -500,6 +541,7 @@ fn read_log(file: File, id: &str) -> Result<Log> {
         if ev.coordinator_session_id.is_some() {
             log.native = ev.coordinator_session_id;
         }
+        log.private |= ev.private;
         match ev.event.as_str() {
             "team_closed" => log.closed = true,
             "team_started" | "team_resumed" => log.closed = false,
@@ -572,6 +614,7 @@ impl Catalog {
                 let r = index.row(&key, id);
                 r.source = "dziennik";
                 r.log_stamp = Some(signature);
+                r.private |= log.private;
                 r.closed = log.closed;
                 r.host = log.host;
                 r.turns = log.turns;
@@ -645,6 +688,24 @@ impl Catalog {
 }
 
 #[test]
+fn plain_list_skips_private_and_unknown_sessions_but_keeps_service_jobs() {
+    for (private, unverified, expected) in [
+        (false, false, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        let mut row = Row {
+            private,
+            unverified,
+            ..Row::default()
+        };
+        assert_eq!(row.listed(), expected);
+        row.queue = true;
+        assert!(row.listed());
+    }
+}
+
+#[test]
 fn runtime_discovery_rejects_stale_and_unsafe_snapshots_without_removing_them() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let temp = tempfile::tempdir().unwrap();
@@ -677,6 +738,18 @@ fn runtime_discovery_rejects_stale_and_unsafe_snapshots_without_removing_them() 
     let r = index.rows.values().next().unwrap();
     assert_eq!(r.id, format!("pid-{pid}"));
     assert_eq!(r.agents, Some(1));
+    // It does not say whether it is private, but a job of the service always is.
+    assert!(!r.listed());
+    let mut index = Index::default();
+    index.row(key, &format!("pid-{pid}")).queue = true;
+    index.rows.values_mut().next().unwrap().jobs.push(JobState {
+        id: "job".into(),
+        status: "running".into(),
+        ms: 1,
+    });
+    index.live(key, &dir).unwrap();
+    let r = index.rows.values().next().unwrap();
+    assert!(r.unverified && r.listed());
     let marker = dir.join(format!("{pid}.host"));
     fs::rename(&file, &marker).unwrap();
     symlink(&marker, &file).unwrap();

@@ -72,8 +72,8 @@ def permissions(path):
     try:
         policy = read_json(path, 1024 * 1024)
     except FileNotFoundError:
-        return set(), {}
-    tasks = set()
+        return {}, {}
+    tasks = {}
     observed = {}
     for name, project in policy.items():
         cwd = project["path"]
@@ -83,8 +83,16 @@ def permissions(path):
             # Nie wybieraj przypadkowej nazwy przy kilku aliasach tego samego katalogu.
             observed[cwd] = name if cwd not in observed else None
         for key, plan in project.get("tasks", {}).items():
-            if NAME.fullmatch(key) and plan.get("agents"):
-                tasks.add((name, key))
+            if not NAME.fullmatch(key):
+                continue
+            coordinator = plan.get("coordinator")
+            if plan.get("agents") and "coordinator" not in plan:
+                tasks[name, key] = "done"
+            elif ("agents" not in plan and isinstance(coordinator, dict)
+                  and coordinator.get("write") is True
+                  and isinstance(coordinator.get("prompt"), str)
+                  and coordinator["prompt"].strip()):
+                tasks[name, key] = "coordinator_finished"
     return tasks, observed
 
 
@@ -109,7 +117,8 @@ def notifications(db, after, end, policy):
         if status not in MESSAGES or not JOB.fullmatch(job):
             continue
         if queued:
-            if status == "coordinator_finished" or (project, task) not in tasks:
+            success = tasks.get((project, task))
+            if not success or (status in ("done", "coordinator_finished") and status != success):
                 continue
         else:
             project = observed.get(cwd)

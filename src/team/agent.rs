@@ -84,6 +84,8 @@ fn remember() -> bool {
 pub(super) struct Task {
     pub name: String,
     pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     #[serde(alias = "cli")]
     pub backend: String,
     pub model: Option<String>,
@@ -138,6 +140,14 @@ impl Task {
     }
     pub fn validate(&mut self, reg: &Registry) -> Result<()> {
         super::validate_name(&self.name)?;
+        if let Some(group) = &mut self.group {
+            ensure!(!group.chars().any(|c| c.is_control() || matches!(c, '\u{61c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')), "group must be one line without control or bidi characters");
+            *group = group.trim().to_owned();
+            ensure!(
+                (1..=64).contains(&group.chars().count()),
+                "group must contain 1–64 characters"
+            );
+        }
         let role = self.role.get_or_insert_with(|| self.name.clone());
         ensure!(
             !role.trim().is_empty() && !role.chars().any(char::is_control),
@@ -197,9 +207,14 @@ impl Task {
         Ok(())
     }
 
-    fn command(&self, prompt: &str, reg: &Registry, session: Option<&str>) -> Result<Command> {
+    fn command(
+        &self,
+        mut cmd: Command,
+        prompt: &str,
+        reg: &Registry,
+        session: Option<&str>,
+    ) -> Result<Command> {
         let backend = self.backend.as_str();
-        let mut cmd = Command::new(backend);
         let mut input = tempfile::tempfile()?;
         let write = self.writable();
         if let Some(adapter) = reg.get(backend) {
@@ -235,6 +250,10 @@ impl Task {
                 cmd.args([
                     "--no-daemon",
                     "exec",
+                    "--disable",
+                    "plugins",
+                    "--disable",
+                    "apps",
                     "--json",
                     // --no-subagents is rejected by codex exec resume.
                     "--disable",
@@ -362,16 +381,30 @@ impl Task {
         background: bool,
         session: Option<&str>,
     ) -> Result<Worker> {
-        let mut cmd = self.command(prompt, reg, session)?;
+        let mut cmd = Command::new(&self.backend);
+        if self.backend == "codex" && !reg.contains_key("codex") {
+            super::config::disable_codex_servers(&mut cmd)?;
+        }
+        let mut cmd = self.command(cmd, prompt, reg, session)?;
         let out = tempfile::tempfile()?;
         let err = tempfile::tempfile()?;
         if background {
             cmd.process_group(0);
         }
         super::service::inherit_slot(&mut cmd);
+        super::background::inherit_runner_lock(&mut cmd);
+        for (key, _) in std::env::vars_os() {
+            if key.as_encoded_bytes().starts_with(b"PARLEY_HOOK_") {
+                cmd.env_remove(key);
+            }
+        }
         let launching = Instant::now();
         let child = cmd
             .env("PARLEY_WORKER", "1")
+            .env_remove("PARLEY_WAKE")
+            .env_remove("PARLEY_COORDINATOR")
+            .env_remove("PARLEY_SCREEN")
+            .env_remove("PARLEY_PENDING_REQUESTS")
             .env_remove("PARLEY_DIR")
             .env_remove("PARLEY_SELF")
             .env_remove("PARLEY_LAUNCH")
@@ -391,5 +424,58 @@ impl Task {
             spawn_ms: launching.elapsed().as_millis(),
             plain: reg.contains_key(&self.backend),
         })
+    }
+}
+
+#[test]
+fn legacy_and_grouped_profiles_round_trip() {
+    let reg = Registry::new();
+    let mut profile: Task = serde_json::from_value(
+        serde_json::json!({"name":"tester","backend":"codex","model":"fixture","effort":"high"}),
+    )
+    .unwrap();
+    profile.validate(&reg).unwrap();
+    assert!(
+        serde_json::to_value(&profile)
+            .unwrap()
+            .get("group")
+            .is_none()
+    );
+    for name in ["   ", "a\nb", "x\u{202e}y", "a\u{2067}b", &"x".repeat(65)] {
+        profile.group = Some(name.to_owned());
+        assert!(profile.validate(&reg).is_err());
+    }
+    let label = "ą".repeat(64);
+    profile.group = Some(format!(" {label} "));
+    profile.validate(&reg).unwrap();
+    let loaded: Task = serde_json::from_value(serde_json::to_value(profile).unwrap()).unwrap();
+    assert_eq!(loaded.group, Some(label));
+}
+
+#[test]
+fn codex_resume_isolates_user_servers_with_both_sandboxes() {
+    let registry = Registry::new();
+    for sandbox in ["read-only", "workspace-write"] {
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "name":"test","backend":"codex","model":"fixture","effort":"high",
+            "permissions":sandbox,"persistent":true
+        }))
+        .unwrap();
+        for session in [None, Some("abc")] {
+            let cmd = task
+                .command(Command::new("codex"), "check", &registry, session)
+                .unwrap();
+            let args = cmd
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect::<Vec<_>>();
+            assert!(!args.contains(&"--ignore-user-config"));
+            assert!(args.windows(2).any(|pair| pair == ["--disable", "plugins"]));
+            assert!(args.windows(2).any(|pair| pair == ["--disable", "apps"]));
+            assert!(args.windows(2).any(|pair| pair == ["--sandbox", sandbox]));
+            assert!(args.windows(2).any(|pair| pair == ["--model", "fixture"]));
+            assert_eq!(args.contains(&"resume"), session.is_some());
+            assert!(!cmd.get_envs().any(|(key, _)| key == "CODEX_HOME"));
+        }
     }
 }

@@ -1,13 +1,15 @@
 //! Session state and scheduling. Only the MCP loop mutates a team. Each CLI
 //! gets a prompt on stdin and returns one public answer per turn.
 use super::agent::Permissions;
-use super::{Task, Usage, Worker, agent, config, journal::Journal, monitor, session};
+use super::events::{Events, TurnSummary};
+use super::{Task, Usage, Worker, agent, config, diagnostics, journal::Journal, monitor, session};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashSet, VecDeque},
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -74,8 +76,27 @@ struct Question {
     panel: bool,
 }
 
+fn is_zero(turn: &u64) -> bool {
+    *turn == 0
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Job {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub turn: u64,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub history: VecDeque<TurnSummary>,
+    #[serde(skip)]
+    pub denied: bool,
+    #[serde(skip)]
+    warned_denied: bool,
+    #[serde(skip)]
+    warned_loop: bool,
+    #[serde(skip)]
+    warned_silence: bool,
+    /// Journal reports process exit before complete() classifies its result.
+    #[serde(skip)]
+    outcome_notified: bool,
     #[serde(skip, default = "next_generation")]
     pub generation: u64,
     pub profile: Task,
@@ -129,6 +150,13 @@ impl Job {
         info["status"] = json!("idle");
         info["work_ms"] = json!(0);
         Self {
+            turn: 0,
+            history: VecDeque::new(),
+            denied: false,
+            warned_denied: false,
+            warned_loop: false,
+            warned_silence: false,
+            outcome_notified: false,
             generation: next_generation(),
             access: Permissions::ReadOnly,
             profile,
@@ -177,6 +205,11 @@ impl Job {
     }
 
     fn check_choice(&self, registry: &config::Registry) -> Result<()> {
+        ensure!(
+            self.info["unavailable"].is_null(),
+            "{}: unavailable backend, check models and update",
+            self.profile.name
+        );
         if self.needs_choice() {
             let catalog = config::catalog(registry)?;
             config::require_choice(&mut self.next_profile().clone(), &catalog)?;
@@ -220,6 +253,20 @@ impl Job {
         self.next.as_ref().unwrap_or(&self.profile)
     }
 
+    fn set_group(&mut self, group: Option<String>) {
+        if let Some(name) = &group {
+            self.info["group"] = json!(name);
+        } else {
+            self.info.as_object_mut().unwrap().remove("group");
+        }
+        if let Some(next) = &mut self.next {
+            next.group = group.clone();
+            self.info["next"] = json!(next);
+        }
+        self.profile.group = group;
+        self.activity.dirty = true;
+    }
+
     fn apply_pending(&mut self, journal: &mut Journal, keep_dependency: bool) {
         let Some(mut profile) = self.next.take() else {
             return;
@@ -239,6 +286,10 @@ impl Job {
             self.session_usage = None;
             self.memory.clear();
         }
+        // Enabling persistence must not write a prior ephemeral turn's history.
+        if !self.profile.persistent && profile.persistent {
+            self.history.clear();
+        }
         let previous = std::mem::replace(&mut self.profile, profile);
         if self.session_id.is_none() || previous.model != self.profile.model {
             self.activity.model = None;
@@ -249,6 +300,13 @@ impl Job {
         journal.change("agent_updated", self, &previous, &self.profile);
         let info = self.info.as_object_mut().unwrap();
         info.remove("effort_supported");
+        info.remove("group");
+        if info
+            .get("code")
+            .is_some_and(|code| code == "model_required")
+        {
+            info.remove("code");
+        }
         info.extend(json!(self.profile).as_object().unwrap().clone());
         if let Some(next) = &self.next {
             info.insert("next".into(), json!(next));
@@ -258,14 +316,14 @@ impl Job {
         self.activity.dirty = true;
     }
 
-    fn enqueue(&mut self, mut turn: Turn) {
+    fn enqueue(&mut self, mut turn: Turn, events: &mut Events) {
         // Only the coordinator can answer, once it knows the question. Other work waits.
         if self.asked() && self.question.seen && turn.from == "coordinator" {
             turn.panel = self.question.panel;
             // Old open questions do not record the originating process rights.
             turn.read_only = Some(self.question.read_only.unwrap_or(true));
             turn.process_read_only = self.question.process_read_only;
-            self.close_question();
+            self.close_question(events);
             self.inbox.push_front(turn);
         } else {
             self.inbox.push_back(turn);
@@ -285,6 +343,10 @@ impl Job {
         can_delegate: bool,
         shared_id: Option<&str>,
     ) {
+        self.denied = false;
+        self.warned_denied = false;
+        self.warned_silence = false;
+        self.warned_loop = false;
         self.prior_usage = self.usage();
         let mut turn = self.inbox.pop_front().unwrap();
         // Another completion can refresh profile access before we route this result.
@@ -295,6 +357,7 @@ impl Job {
         let work_ms = self.info["work_ms"].take();
         self.info = json!(p);
         self.info["work_ms"] = work_ms;
+        self.info["turn"] = json!(self.turn);
         self.info["queued"] = json!(self.inbox.len());
         self.result.clear();
         let rights = if p.writable() {
@@ -379,9 +442,83 @@ impl Job {
             }
             Err(e) => {
                 let error = format!("{e:#}");
+                self.info["code"] = json!("launch_failed");
                 self.info["error"] = json!(error);
                 self.finish("failed", error);
             }
+        }
+    }
+
+    fn warnings(&mut self, events: &mut Events, metrics: &diagnostics::Metrics) {
+        if self.denied && !self.warned_denied {
+            self.warned_denied = true;
+            events.push(Some(self), "permission_denied", "permission_denied");
+        }
+        if !self.warned_loop && metrics.repeats > 0 {
+            self.warned_loop = true;
+            events.push(Some(self), "loop", "repeated_tool");
+        }
+        if !self.warned_silence && metrics.stalled() {
+            self.warned_silence = true;
+            events.push(Some(self), "silence", "no_progress");
+        }
+    }
+
+    fn remember_turn(&mut self, code: &str) {
+        if self.turn == 0 || self.history.back().is_some_and(|t| t.turn == self.turn) {
+            return;
+        }
+        let usage = self.activity.usage;
+        self.history.push_back(TurnSummary {
+            turn: self.turn,
+            status: match code {
+                "restarted" | "stopped" => code,
+                _ => self.info["status"].as_str().unwrap_or("failed"),
+            }
+            .into(),
+            code: code.into(),
+            duration_ms: self.info["duration_ms"].as_u64().unwrap_or_default(),
+            tools: self.activity.tools,
+            total: usage.map(|u| u.total),
+            output: usage.map(|u| u.output),
+        });
+        if self.history.len() > 20 {
+            self.history.pop_front();
+        }
+    }
+
+    fn record_outcome(&mut self, events: &mut Events, awaited: bool) {
+        let (kind, code) = match self.info["status"].as_str() {
+            Some("stopped") => return,
+            Some("waiting") => {
+                self.remember_turn("completed");
+                return;
+            }
+            Some("done") if self.asked() => ("question", "confirmation_required"),
+            Some("done") => ("result", "completed"),
+            _ => {
+                let code = self.info["code"].as_str().unwrap_or("worker_error");
+                let limited = matches!(
+                    code,
+                    "rate_limit"
+                        | "usage_limit"
+                        | "output_limit"
+                        | "budget_limit"
+                        | "turn_limit"
+                        | "timeout"
+                        | "provider_limit"
+                );
+                (if limited { "limit" } else { "error" }, code)
+            }
+        };
+        let code = code.to_owned();
+        self.info["code"] = json!(code);
+        if kind == "limit" {
+            self.info["limit"] = json!(true);
+        }
+        self.remember_turn(&code);
+        if !awaited || !matches!(kind, "result" | "question") {
+            events.push_with_notification(Some(self), kind, &code, self.outcome_notified);
         }
     }
 
@@ -390,7 +527,30 @@ impl Job {
         self.info["status"] == "done" && self.info["question"] == true
     }
 
-    fn close_question(&mut self) {
+    fn ensure_question_event(&self, events: &mut Events) {
+        if self.asked()
+            && !events
+                .pending
+                .iter()
+                .any(|p| p.event.kind == "question" && p.matches(self))
+        {
+            events.push_with_notification(
+                Some(self),
+                "question",
+                "confirmation_required",
+                self.outcome_notified,
+            );
+        }
+    }
+
+    fn close_question(&mut self, events: &mut Events) {
+        // A resume or a delayed child report can recreate the alarm after
+        // the coordinator has already read the question.
+        if self.asked() {
+            events
+                .pending
+                .retain(|p| p.event.kind != "question" || !p.matches(self));
+        }
         self.info.as_object_mut().unwrap().remove("question");
         self.activity.dirty = true;
     }
@@ -405,10 +565,18 @@ impl Job {
     }
 }
 
+struct SaveFailure {
+    since: Instant,
+    last_attempt: Instant,
+}
+
+#[cfg_attr(test, derive(Default))]
 pub(super) struct Team {
     pub coordinator: String,
     pub id: String,
     pub jobs: Vec<Job>,
+    pub events: Events,
+    save_failure: Option<SaveFailure>,
     pub registry: config::Registry,
     pub background: bool,
     /// Set only for interactive sessions. Background work never gets write access.
@@ -429,6 +597,8 @@ impl Team {
             coordinator: "codex".into(),
             id: super::launcher::short_id()?,
             jobs: vec![],
+            events: Events::default(),
+            save_failure: None,
             registry: config::adapters()?,
             background: true,
             write: false,
@@ -461,7 +631,7 @@ impl Team {
     }
 
     pub fn shared(&self) -> bool {
-        std::env::var("PARLEY_RUN").as_deref() == Ok(&self.id)
+        session::shared(&self.id)
     }
     pub fn publish(&mut self) {
         let usage = self.usage();
@@ -484,6 +654,7 @@ impl Team {
     pub fn poll(&mut self) -> Result<bool> {
         let mut changed = false;
         let mut finished = false;
+        let event_id = self.events.next_id;
         for j in &mut self.jobs {
             let Some(worker) = &j.running else { continue };
             let started = worker.started;
@@ -493,6 +664,8 @@ impl Team {
             if let Err(e) = j.poll() {
                 j.finish("failed", format!("{e:#}"));
             }
+            let metrics = diagnostics::metrics(j, super::project::now());
+            j.warnings(&mut self.events, &metrics);
             if previous != j.session_id {
                 self.journal.event("session_attached", Some(j), json!({}));
             }
@@ -506,8 +679,9 @@ impl Team {
             if j.running.is_none() {
                 finished = true;
                 let elapsed = j.finish_clock(started);
-                self.journal
-                    .ended(j, j.info["status"].as_str().unwrap_or("failed"), elapsed);
+                j.outcome_notified =
+                    self.journal
+                        .ended(j, j.info["status"].as_str().unwrap_or("failed"), elapsed);
             }
             changed |= usage != j.activity.usage
                 || previous != j.session_id
@@ -517,7 +691,15 @@ impl Team {
         self.schedule();
         if changed {
             self.refresh_access();
-            self.checkpoint()?;
+        }
+        if changed
+            || event_id != self.events.next_id
+            || self
+                .save_failure
+                .as_ref()
+                .is_some_and(|f| f.last_attempt.elapsed() >= Duration::from_secs(5))
+        {
+            self.checkpoint();
         }
         self.publish();
         Ok(finished)
@@ -541,7 +723,7 @@ impl Team {
         }
     }
 
-    fn writable(&self) -> bool {
+    pub(super) fn writable(&self) -> bool {
         self.write && !self.read_only
     }
 
@@ -606,11 +788,15 @@ impl Team {
                 break;
             };
             // Includes delayed summaries, queued messages and interrupted work.
-            if self.jobs[i].needs_choice() {
+            if self.jobs[i].needs_choice() || !self.jobs[i].info["unavailable"].is_null() {
                 let j = &mut self.jobs[i];
                 j.paused = true;
                 j.info["status"] = json!("paused");
-                j.activity.note("wymaga wyboru modelu");
+                if j.info["unavailable"].is_null() {
+                    j.info["code"] = json!("model_required");
+                    self.events.push(Some(j), "unavailable", "model_required");
+                }
+                j.activity.note("wymaga zmiany ustawień");
                 continue;
             }
             let can_delegate =
@@ -623,6 +809,14 @@ impl Team {
             };
             let job = &mut self.jobs[i];
             job.access = access;
+            let Some(next) = self.events.next_turn.checked_add(1) else {
+                job.paused = true;
+                job.info["status"] = json!("paused");
+                job.activity.note("wyczerpano licznik tur");
+                continue;
+            };
+            job.turn = self.events.next_turn;
+            self.events.next_turn = next;
             job.start(
                 &self.registry,
                 self.background,
@@ -633,7 +827,11 @@ impl Team {
                 Some("running") => "turn_started",
                 _ => "launch_failed",
             };
-            self.journal.event(event,Some(job),json!({"from":job.current.as_ref().map(|t|&t.from),"spawn_ms":job.info["spawn_ms"],"effective_permissions":job.access}));
+            job.outcome_notified = self.journal.event(
+                event,
+                Some(job),
+                json!({"from":job.current.as_ref().map(|t|&t.from),"spawn_ms":job.info["spawn_ms"],"effective_permissions":job.access}),
+            );
         }
     }
 
@@ -725,7 +923,7 @@ impl Team {
                     turn.from = from.into();
                     turn.read_only = Some(read_only);
                 }
-                j.enqueue(turn);
+                j.enqueue(turn, &mut self.events);
             }
             self.journal.agent("agent_created", &j);
             self.jobs.push(j);
@@ -837,7 +1035,7 @@ impl Team {
             j.info["round"] = json!(phase);
             let mut turn = Turn::new(text.clone(), None);
             turn.panel = true;
-            j.enqueue(turn);
+            j.enqueue(turn, &mut self.events);
             self.journal.event(
                 "task_queued",
                 Some(j),
@@ -891,7 +1089,7 @@ impl Team {
         } else {
             None
         };
-        j.enqueue(Turn::new(text, patch));
+        j.enqueue(Turn::new(text, patch), &mut self.events);
         self.journal.event(
             "task_queued",
             Some(j),
@@ -912,7 +1110,7 @@ impl Team {
         let j = &mut self.jobs[i];
         if j.asked() && !j.question.seen {
             j.question.seen = true;
-            self.checkpoint()?;
+            self.checkpoint();
         }
         Ok(())
     }
@@ -981,6 +1179,26 @@ impl Team {
             return Ok(self.settings());
         }
         let i = self.index(args["name"].as_str().context("missing name")?)?;
+        // Group is display metadata. It must remain editable even when an
+        // adapter is gone, without applying the pending profile or memory reset.
+        if let Some(value) = args.get("group")
+            && args.as_object().unwrap().iter().all(|(key, value)| {
+                matches!(key.as_str(), "name" | "group")
+                    || (matches!(key.as_str(), "restart" | "clear_memory") && value == false)
+            })
+        {
+            let mut group: Option<String> = serde_json::from_value(value.clone())?;
+            if let Some(name) = &mut group {
+                ensure!(!name.chars().any(|c| c.is_control() || matches!(c, '\u{61c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')), "group must be one line without control or bidi characters");
+                *name = name.trim().to_owned();
+                ensure!(
+                    (1..=64).contains(&name.chars().count()),
+                    "group must contain 1–64 characters"
+                );
+            }
+            self.jobs[i].set_group(group);
+            return Ok(self.jobs[i].status());
+        }
         let j = &self.jobs[i];
         let changing_cli = args
             .get("backend")
@@ -1022,7 +1240,7 @@ impl Team {
             }
             ensure!(
                 !matches!(k.as_str(), "effort_supported" | "explicit_model")
-                    && values.get(k).is_some(),
+                    && (k == "group" || values.get(k).is_some()),
                 "unknown agent setting {k}"
             );
             values[k] = v.clone();
@@ -1086,9 +1304,13 @@ impl Team {
                 "stop before changing links"
             );
         }
+        if args.get("group").is_some() {
+            j.set_group(p.group.clone());
+        }
         if restart && let Some(w) = &j.running {
             let elapsed = j.finish_clock(w.started);
             self.journal.ended(j, "restarted", elapsed);
+            j.remember_turn("restarted");
         }
         if args["clear_memory"] == true {
             self.journal.event("memory_cleared", Some(j), json!({}));
@@ -1109,6 +1331,17 @@ impl Team {
         j.next = Some(p);
         if j.running.is_none() {
             j.apply_pending(&mut self.journal, keep_dependency);
+            // An incomplete profile skips adapter validation until a model is chosen.
+            if !j.info["unavailable"].is_null()
+                && !missing_edits(&j.profile, &self.registry)
+                && config::installed(&j.profile.backend, &self.registry)
+            {
+                let info = j.info.as_object_mut().unwrap();
+                if info.get("code") == info.get("unavailable") {
+                    info.remove("code");
+                }
+                info.remove("unavailable");
+            }
         }
         j.activity.dirty = true;
         self.refresh_access();
@@ -1145,11 +1378,35 @@ impl Team {
         if !recursive && !all {
             names.truncate(1);
         }
+        // Stopping a suspended dependency is not consent to run the
+        // parent's synthesis. Keep this latch even if other children finish later.
+        let mut suspended: HashSet<_> = self
+            .jobs
+            .iter()
+            .filter(|j| j.paused && names.contains(&j.profile.name))
+            .map(|j| j.profile.name.clone())
+            .collect();
+        // Compute the whole chain before recursive stop clears waiting lists.
+        loop {
+            let before = suspended.len();
+            for j in &self.jobs {
+                if j.waiting.iter().any(|name| suspended.contains(name)) {
+                    suspended.insert(j.profile.name.clone());
+                }
+            }
+            if suspended.len() == before {
+                break;
+            }
+        }
         for j in &mut self.jobs {
+            if suspended.contains(&j.profile.name) {
+                j.paused = true;
+            }
             if names.contains(&j.profile.name) {
                 if let Some(w) = &j.running {
                     let elapsed = j.finish_clock(w.started);
                     self.journal.ended(j, "stopped", elapsed);
+                    j.remember_turn("stopped");
                 }
                 if j.current.is_none() {
                     j.current = j.inbox.pop_front();
@@ -1160,7 +1417,7 @@ impl Team {
                 j.reports.clear();
                 j.info["queued"] = json!(0);
                 if j.current.is_some() || j.info["status"] == "queued" || j.asked() {
-                    j.close_question();
+                    j.close_question(&mut self.events);
                     j.finish("stopped", String::new());
                     self.journal.event("agent_stopped", Some(j), json!({}));
                 }
@@ -1217,13 +1474,17 @@ impl Job {
         original.from = "team".into();
         self.reports.clear();
         self.inbox.push_front(original);
-        self.info["status"] = json!("queued");
+        self.info["status"] = json!(if self.paused { "paused" } else { "queued" });
         self.info["queued"] = json!(self.inbox.len());
     }
 
     fn busy(&self) -> bool {
         self.current.is_some() || !self.inbox.is_empty() || self.asked()
     }
+}
+
+fn missing_edits(profile: &Task, registry: &config::Registry) -> bool {
+    profile.writable() && registry.get(&profile.backend).is_some_and(|a| !a.edits())
 }
 
 fn check_text(text: &str) -> Result<()> {
@@ -1307,15 +1568,18 @@ impl Team {
         for (msg, target) in actions.send.into_iter().zip(recipients) {
             self.journal
                 .event("message_sent", Some(&self.jobs[i]), json!({"to":msg.to}));
-            self.jobs[target].enqueue(Turn {
-                text: msg.message,
-                from: p.name.clone(),
-                panel: false,
-                patch: None,
-                read_only: Some(read_only),
-                process_read_only: false,
-                asked_children: vec![],
-            });
+            self.jobs[target].enqueue(
+                Turn {
+                    text: msg.message,
+                    from: p.name.clone(),
+                    panel: false,
+                    patch: None,
+                    read_only: Some(read_only),
+                    process_read_only: false,
+                    asked_children: vec![],
+                },
+                &mut self.events,
+            );
             self.jobs[i]
                 .activity
                 .note(&format!("wysłano do {}", msg.to));
@@ -1357,28 +1621,47 @@ impl Team {
                         panel: turn.panel,
                     };
                     j.activity.note("pyta koordynatora");
-                    self.journal.event("agent_question", Some(j), json!({}));
-                    // Now this agent asks for the children that reported a question.
-                    // Keep one if other work would start without an answer.
-                    for (name, id) in &turn.asked_children {
-                        if let Some(c) = self.jobs.iter_mut().find(|c| &c.profile.name == name)
-                            && c.asked()
-                            && c.question.id == *id
-                            && c.inbox.is_empty()
-                        {
-                            c.close_question();
-                        }
-                    }
+                    j.outcome_notified |= self.journal.event("agent_question", Some(j), json!({}));
                 }
             } else if let Err(e) = self.route(i, actions, turn.read_only()) {
                 self.jobs[i].finish("failed", format!("Parley: {e:#}"));
             }
             if self.jobs[i].info["status"] == "failed" {
+                self.jobs[i].info["code"] = json!("invalid_action");
                 self.journal
                     .event("action_rejected", Some(&self.jobs[i]), json!({}));
             }
         }
+        // A parent can take over a child's question only when closing it
+        // would not start queued work without the user's answer.
+        if self.jobs[i].waiting.is_empty() {
+            let parent_asked = self.jobs[i].asked();
+            for (name, id) in &turn.asked_children {
+                if let Some(child) = self
+                    .jobs
+                    .iter_mut()
+                    .find(|c| &c.profile.name == name && c.question.id == *id && c.asked())
+                {
+                    if parent_asked && child.inbox.is_empty() {
+                        child.close_question(&mut self.events);
+                    } else {
+                        child.ensure_question_event(&mut self.events);
+                    }
+                }
+            }
+        }
+        let awaited = self.jobs[i]
+            .profile
+            .parent
+            .as_deref()
+            .and_then(|p| self.index(p).ok())
+            .is_some_and(|parent| {
+                self.jobs[parent]
+                    .waiting
+                    .contains(&self.jobs[i].profile.name)
+            });
         let j = &mut self.jobs[i];
+        j.record_outcome(&mut self.events, awaited);
         if shared && j.profile.persistent && j.info["status"] == "done" && super::memory::enabled()
         {
             let p = &j.profile;
@@ -1449,8 +1732,17 @@ impl Team {
         let (store, state) = session::Store::open(thread, existing)?;
         let resumed = state.is_some();
         if let Some(mut state) = state {
+            // Codex can select another thread before its first MCP call.
+            // The launch owns the team lock, even before the thread is bound.
+            if let Some(id) = state.parley_id.as_deref() {
+                ensure!(session::valid_id(id), "invalid saved Parley ID");
+                ensure!(
+                    std::env::var_os("PARLEY_RUN").is_none_or(|run| run == id),
+                    "Ten wątek należy do zespołu {id}. Zamknij czat i uruchom: parley resume {id}"
+                );
+            }
             ensure!(
-                !state.private || std::env::var("PARLEY_PRIVATE").as_deref() == Ok("1"),
+                !state.private || session::private(),
                 "private session, use parley resume [id]"
             );
             ensure!(
@@ -1476,11 +1768,35 @@ impl Team {
                 .iter()
                 .flat_map(|j| j.waiting.iter().cloned())
                 .collect();
+            // A child leaves waiting as soon as its report is delivered.
+            // Its parent's current turn or queued synthesis still owns that question.
+            let reported: HashSet<_> = state
+                .jobs
+                .iter()
+                .flat_map(|j| j.current.iter().chain(&j.inbox))
+                .flat_map(|t| t.asked_children.iter().cloned())
+                .collect();
             for j in &mut state.jobs {
                 let resuming = j.session_id.is_some() && !j.clear_after_turn;
                 for p in std::iter::once(&mut j.profile).chain(&mut j.next) {
-                    config::restore(p, &catalog, resuming);
-                    p.validate(&self.registry)?;
+                    p.normalize_backend();
+                    if catalog.get(&p.backend).is_none() {
+                        // This profile is inert until the adapter comes back
+                        // or a validated update supplies another backend.
+                        super::validate_name(&p.name)?;
+                        super::validate_name(&p.backend)?;
+                        ensure!(p.name != "coordinator", "reserved name");
+                    } else {
+                        config::restore(p, &catalog, resuming);
+                        if missing_edits(p, &self.registry) {
+                            // Validate the remaining fields without silently downgrading the role.
+                            p.permissions = Permissions::ReadOnly;
+                            p.validate(&self.registry)?;
+                            p.permissions = Permissions::WorkspaceWrite;
+                        } else {
+                            p.validate(&self.registry)?;
+                        }
+                    }
                 }
                 ensure!(
                     j.session_id.as_deref().is_none_or(session::valid_id),
@@ -1500,11 +1816,51 @@ impl Team {
                 // it could apply its pending settings or clear its conversation.
                 let keep_dependency =
                     !j.waiting.is_empty() || (awaited.contains(&j.profile.name) && j.busy());
+                if j.turn != 0 {
+                    j.info["turn"] = json!(j.turn);
+                }
+                let previous = j.info["unavailable"].take();
+                // Pending settings belong to the next launch. Record the
+                // interrupted process with its actual backend and access.
+                if j.info["status"] == "running"
+                    && j.waiting.is_empty()
+                    && (j.current.is_some() || !j.inbox.is_empty())
+                {
+                    state
+                        .events
+                        .push(Some(j), "interrupted", "session_interrupted");
+                }
                 j.apply_pending(&mut self.journal, keep_dependency);
+                let info = j.info.as_object_mut().unwrap();
+                info.remove("unavailable");
+                info.remove("group");
+                if let Some(group) = &j.profile.group {
+                    info.insert("group".into(), json!(group));
+                }
+                if matches!(
+                    j.info["code"].as_str(),
+                    Some("missing_adapter" | "missing_cli")
+                ) {
+                    j.info.as_object_mut().unwrap().remove("code");
+                }
+                let problem = match catalog.get(&j.profile.backend) {
+                    None => Some("missing_adapter"),
+                    Some(_) if missing_edits(&j.profile, &self.registry) => Some("missing_adapter"),
+                    Some(entry) if entry["installed"] == false => Some("missing_cli"),
+                    _ => None,
+                };
+                if let Some(code) = problem {
+                    j.info["unavailable"] = json!(code);
+                    j.info["code"] = json!(code);
+                    if previous != code {
+                        state.events.push(Some(j), "unavailable", code);
+                    }
+                }
                 profiles.push(j.profile.clone());
             }
             self.validate_tree(&profiles, None, state.depth)?;
             for j in &mut state.jobs {
+                let running = j.info["status"] == "running";
                 let info = j.info.as_object_mut().unwrap();
                 if let Some(pid) = info.remove("pid")
                     && j.profile.backend == "agy"
@@ -1535,8 +1891,13 @@ impl Team {
                     }
                     j.queue_summary();
                 }
-                // An answer from the coordinator will release the queue.
+                // Reading an event never consumes the question itself.
                 if j.asked() {
+                    if !awaited.contains(&j.profile.name)
+                        && !reported.contains(&(j.profile.name.clone(), j.question.id))
+                    {
+                        j.ensure_question_event(&mut state.events);
+                    }
                     continue;
                 }
                 // Replaying a running or queued edit requires an explicit new instruction.
@@ -1545,20 +1906,29 @@ impl Team {
                     j.inbox.push_front(turn);
                 }
                 if !j.inbox.is_empty() {
+                    // Losing the last ephemeral child also queues a synthesis.
+                    if j.info["status"] == "queued" {
+                        state
+                            .events
+                            .push(Some(j), "interrupted", "session_interrupted");
+                    }
                     j.paused = true;
                     j.info["status"] = json!("paused");
                     j.info["queued"] = json!(j.inbox.len());
                     j.activity.note("wstrzymano po wznowieniu sesji");
+                    if running {
+                        j.remember_turn("session_interrupted");
+                    }
                 }
             }
             if let Some(id) = state.parley_id {
-                ensure!(session::valid_id(&id), "invalid saved Parley ID");
                 self.id = id;
             }
             self.archived_usage = state.archived_usage;
             self.parallel = state.parallel;
             self.depth = state.depth;
             self.read_only = state.read_only;
+            self.events = state.events;
             self.jobs = state.jobs;
         }
         for i in 0..self.jobs.len() {
@@ -1585,19 +1955,52 @@ impl Team {
         for j in &self.jobs {
             self.journal.agent("agent_restored", j);
         }
+        if resumed {
+            self.checkpoint();
+        }
         self.publish();
         Ok(())
     }
 
-    pub fn checkpoint(&self) -> Result<()> {
+    /// Start of the current outage, independent of retries and unacknowledged alarms.
+    pub fn save_failed(&self) -> Option<Instant> {
+        self.save_failure.as_ref().map(|f| f.since)
+    }
+
+    pub fn checkpoint(&mut self) -> bool {
+        match self.save() {
+            Ok(()) => {
+                self.save_failure = None;
+                true
+            }
+            Err(error) => {
+                let now = Instant::now();
+                if let Some(failure) = &mut self.save_failure {
+                    failure.last_attempt = now;
+                } else {
+                    self.save_failure = Some(SaveFailure {
+                        since: now,
+                        last_attempt: now,
+                    });
+                    eprintln!("parley: {error:#}");
+                    self.events
+                        .push(None, "save_error", "snapshot_write_failed");
+                }
+                false
+            }
+        }
+    }
+
+    fn save(&self) -> Result<()> {
         if let Some(store) = &self.store {
+            let mut data = json!({"parley_id":self.id,"coordinator":self.coordinator,
+                "parallel":self.parallel,"depth":self.depth,"read_only":self.read_only,
+                "archived_usage":self.archived_usage});
+            if !self.events.is_default() {
+                data["events"] = json!(self.events);
+            }
             store
-                .save(
-                    &self.jobs,
-                    json!({"parley_id":self.id,"coordinator":self.coordinator,
-                        "parallel":self.parallel,"depth":self.depth,"read_only":self.read_only,
-                        "archived_usage":self.archived_usage}),
-                )
+                .save(&self.jobs, data)
                 .context("cannot save Parley team")?;
         }
         Ok(())
@@ -1606,7 +2009,10 @@ impl Team {
     pub fn resume_pending(&mut self, name: &str) -> Result<Value> {
         let i = self.index(name)?;
         let job = &mut self.jobs[i];
-        ensure!(job.paused, "no suspended task for this agent");
+        ensure!(
+            job.paused && job.waiting.is_empty(),
+            "no suspended task for this agent"
+        );
         job.check_choice(&self.registry)?;
         job.paused = false;
         self.journal.event("task_resumed", Some(job), json!({}));
@@ -1627,7 +2033,7 @@ impl Drop for Team {
                 self.journal.ended(j, "interrupted", elapsed);
             }
         }
-        if interrupted {
+        if interrupted || self.save_failed().is_some() {
             let _ = self.checkpoint();
         }
         if self.shared()
@@ -1637,5 +2043,275 @@ impl Drop for Team {
         }
         self.journal
             .event("team_closed", None, json!({"usage":self.usage()}));
+    }
+}
+
+#[test]
+fn acknowledged_warnings_do_not_repeat_within_the_same_turn() {
+    let mut job = Job::new(Task {
+        name: "reader".into(),
+        ..Default::default()
+    });
+    job.turn = 1;
+    let mut events = Events::default();
+    let mut sample = diagnostics::metrics(&job, 0);
+    sample.open = true;
+    sample.silent_ms = Some(300_000);
+    job.warnings(&mut events, &sample);
+    assert!(events.pending.is_empty());
+    job.denied = true;
+    sample.silent_ms = Some(1_800_000);
+    sample.repeats = 4;
+    job.warnings(&mut events, &sample);
+    assert_eq!(events.pending.len(), 3);
+    events.pending.clear();
+    job.warnings(&mut events, &sample);
+    assert!(events.pending.is_empty());
+}
+
+#[test]
+fn closing_a_question_keeps_warnings_and_questions_of_other_turns() {
+    let mut job = Job::new(Task {
+        name: "long".repeat(18),
+        ..Default::default()
+    });
+    let mut events = Events::default();
+    job.turn = 1;
+    events.push(Some(&job), "question", "confirmation_required");
+    job.turn = 2;
+    job.info["status"] = json!("done");
+    job.info["question"] = json!(true);
+    events.push(Some(&job), "permission_denied", "permission_denied");
+    events.push(Some(&job), "question", "confirmation_required");
+    job.close_question(&mut events);
+    assert!(!job.asked());
+    assert_eq!(events.pending.len(), 2);
+    assert_eq!(events.pending[0].event.id, 1);
+    assert_eq!(events.pending[1].event.id, 2);
+}
+
+#[test]
+fn notifying_a_result_leaves_the_same_turn_warning_pending() {
+    let mut job = Job::new(Task {
+        name: "worker".into(),
+        ..Default::default()
+    });
+    job.turn = 1;
+    let mut events = Events::default();
+    events.push(Some(&job), "permission_denied", "permission_denied");
+    job.finish("done", "ok".into());
+    job.outcome_notified = true;
+    job.record_outcome(&mut events, false);
+    assert!(!events.pending[0].notified);
+    assert!(events.pending[1].notified);
+    assert!(!events.pending[1].woken);
+}
+
+#[test]
+fn journal_and_attention_notify_once_per_outcome() -> Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    // Isolate HOME, PATH and the process-wide notifier. Its exit handler
+    // drains the last notification before the parent counts calls.
+    if let Ok(kind) = std::env::var("TEST_PARLEY_OUTCOME") {
+        let mode = std::env::var("TEST_PARLEY_NOTIFIER")?;
+        if mode != "unset" {
+            super::project::write("notify", &json!(mode == "on"))?;
+        }
+        let mut team = Team::default();
+        team.id = "host".into();
+        team.coordinator = "codex".into();
+        team.bind("thread", false)?;
+        let mut job = Job::new(Task {
+            name: "worker".into(),
+            backend: "claude".into(),
+            model: Some("test".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        });
+        job.enqueue(Turn::new("check".into(), None), &mut team.events);
+        team.jobs.push(job);
+        team.schedule();
+        let start = Instant::now();
+        while team.jobs[0].running.is_some() {
+            ensure!(start.elapsed() < Duration::from_secs(5), "worker timeout");
+            team.poll()?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(team.checkpoint());
+        drop(team.store.take());
+        let (store, snapshot) = session::Store::open("thread", true)?;
+        team.store = Some(store);
+        team.events = snapshot.unwrap().events;
+        assert_eq!(team.events.pending.len(), 1);
+        let p = &team.events.pending[0];
+        assert_eq!(p.event.kind, kind, "{}", json!(p.event));
+        assert_eq!(p.notified, mode == "on", "{kind} {mode}");
+        let now = p.event.ts_ms + 60_000;
+        assert!(team.due_events(now - 1, true).is_empty());
+        assert_eq!(team.due_events(now, true).is_empty(), mode == "on");
+        // Advance the event age without sleeping for a minute.
+        team.events.pending[0].event.ts_ms = super::project::now() - 60_000;
+        super::wake::tick(&mut team, &[], false)?;
+        super::wake::tick(&mut team, &[], false)?;
+        if mode == "unset" {
+            let start = Instant::now();
+            while !std::path::Path::new("notices").exists() {
+                ensure!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "missing attention"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(team.due_events(now + 60_000, true).is_empty());
+        return Ok(());
+    }
+
+    for mode in ["unset", "off", "on"] {
+        for (kind, answer) in [
+            ("result", "done"),
+            ("question", r#"{"parley":1,"confirm":"Continue?"}"#),
+            ("error", ""),
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let script = |name: &str, body: &str| -> Result<()> {
+                let path = tmp.path().join(name);
+                fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+                Ok(())
+            };
+            script(
+                if cfg!(target_os = "macos") {
+                    "osascript"
+                } else {
+                    "notify-send"
+                },
+                "echo \"$*\" >> notices",
+            )?;
+            if kind != "error" {
+                let result = json!({"type":"result","is_error":false,"result":answer});
+                script(
+                    "claude",
+                    &format!("/bin/cat >/dev/null\nprintf '%s\\n' '{result}'"),
+                )?;
+            }
+            let output = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "team::manager::journal_and_attention_notify_once_per_outcome",
+                ])
+                .current_dir(tmp.path())
+                .env_clear()
+                .env("HOME", tmp.path())
+                .env("PATH", tmp.path())
+                .env("PARLEY_RUN", "host")
+                .env("TEST_PARLEY_OUTCOME", kind)
+                .env("TEST_PARLEY_NOTIFIER", mode)
+                .output()?;
+            assert!(output.status.success(), "{kind} {mode}: {output:?}");
+            let notices = fs::read_to_string(tmp.path().join("notices")).unwrap_or_default();
+            assert_eq!(
+                notices.lines().count(),
+                usize::from(mode != "off"),
+                "{kind} {mode}: {notices}"
+            );
+            assert_eq!(notices.contains("wróć do sesji"), mode == "unset");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn model_selection_blocks_before_allocating_another_turn() {
+    let mut team = Team::default();
+    let mut job = Job::new(Task {
+        name: "model".into(),
+        backend: "codex".into(),
+        ..Default::default()
+    });
+    job.turn = 5;
+    job.info["permissions"] = json!("workspace-write");
+    job.enqueue(Turn::new("next".into(), None), &mut team.events);
+    team.jobs.push(job);
+    team.schedule();
+    let e = &team.events.pending[0].event;
+    assert_eq!(e.code, "model_required");
+    assert_eq!(e.turn, 0);
+    assert!(!e.may_have_changed_files);
+    assert_eq!(team.jobs[0].turn, 5);
+}
+
+#[test]
+fn a_paused_delegation_does_not_hold_back_result_wakes() {
+    let mut team = Team::default();
+    let mut parent = Job::new(Task {
+        name: "parent".into(),
+        ..Default::default()
+    });
+    parent.waiting.push("child".into());
+    parent.info["status"] = json!("waiting");
+    let mut child = Job::new(Task {
+        name: "child".into(),
+        ..Default::default()
+    });
+    child.info["status"] = json!("paused");
+    child.paused = true;
+    team.jobs.extend([parent, child]);
+    team.events.push(None, "result", "completed");
+    assert_eq!(team.due_events(u64::MAX, false), [1]);
+    team.jobs[1].info["status"] = json!("queued");
+    assert!(team.due_events(u64::MAX, false).is_empty());
+}
+
+#[test]
+fn parent_without_confirmation_returns_each_unresolved_child_question_once() {
+    for (status, code) in [
+        ("failed", "exit_nonzero"),
+        ("failed", "rate_limit"),
+        ("done", "completed"),
+        ("stopped", ""),
+    ] {
+        let mut team = Team::default();
+        let mut parent = Job::new(Task {
+            name: "parent".into(),
+            ..Default::default()
+        });
+        let mut summary = Turn::new("summary".into(), None);
+        summary.asked_children = vec![("kid".into(), 9), ("kid".into(), 9), ("other".into(), 8)];
+        parent.current = Some(summary);
+        parent.turn = 3;
+        parent.info["status"] = json!(status);
+        parent.info["code"] = json!(code);
+        parent.result = "no confirm".into();
+        team.jobs.push(parent);
+        for (name, turn) in [("kid", 1), ("other", 2)] {
+            let mut child = Job::new(Task {
+                name: name.into(),
+                parent: Some("parent".into()),
+                ..Default::default()
+            });
+            child.turn = turn;
+            child.info["status"] = json!("done");
+            child.info["question"] = json!(true);
+            child.question.id = 9;
+            team.jobs.push(child);
+        }
+        if status == "stopped" {
+            team.stop("parent", false, false).unwrap();
+        } else {
+            team.complete(0);
+        }
+        let page = team.event_block();
+        let questions: Vec<_> = page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "question")
+            .collect();
+        assert_eq!(questions.len(), 1, "{status} {code} {page}");
+        assert_eq!(questions[0]["agent"], "kid");
+        assert_eq!(questions[0]["turn"], 1);
+        assert!(team.jobs[1].asked() && !team.jobs[1].question.seen);
     }
 }

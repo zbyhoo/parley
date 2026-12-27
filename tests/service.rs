@@ -2,7 +2,7 @@
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -15,6 +15,16 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
+
+// Match session::private_dir for every new component, including parley itself.
+fn create_private_dir(path: &Path) {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .unwrap();
+}
+
 struct Fixture(tempfile::TempDir, PathBuf);
 impl Fixture {
     fn new() -> Self {
@@ -22,8 +32,7 @@ impl Fixture {
         let tmp = tempfile::tempdir_in("target").unwrap();
         let d = tmp.path().canonicalize().unwrap();
         let f = Self(tmp, d);
-        fs::create_dir_all(f.state()).unwrap();
-        fs::set_permissions(f.state(), fs::Permissions::from_mode(0o700)).unwrap();
+        create_private_dir(&f.state());
         f.policy();
         f.script("curl", "exit 1");
         f
@@ -34,6 +43,13 @@ impl Fixture {
     }
     fn state(&self) -> PathBuf {
         self.dir().join(".local/state/parley/service")
+    }
+    fn write_snapshot(&self, snapshot: &Value) {
+        let teams = self.state().parent().unwrap().join("teams");
+        create_private_dir(&teams);
+        let path = teams.join(format!("{}.json", snapshot["id"].as_str().unwrap()));
+        fs::write(&path, snapshot.to_string()).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
     }
     fn policy(&self) {
         let p = self.state().join("policy.json");
@@ -83,6 +99,61 @@ impl Fixture {
         let s = String::from_utf8(r.stdout).unwrap();
         assert!(!s.contains("SECRET"));
         serde_json::from_str(&s).unwrap()
+    }
+    fn result(&self, id: &str) -> Value {
+        let out = self.service(&["result", id]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(!result.is_null(), "null result for {id}");
+        result
+    }
+    fn sql(&self, sql: &str) {
+        let out = Command::new("sqlite3")
+            .arg(self.state().join("state.sqlite"))
+            .arg(sql)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    fn sqlite_session(&self, sql: &str) -> Process {
+        let mut p = Process(
+            Command::new("sqlite3")
+                .arg(self.state().join("state.sqlite"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        writeln!(p.0.stdin.as_mut().unwrap(), "{sql}; SELECT 1;").unwrap();
+        let mut line = String::new();
+        BufReader::new(p.0.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "1");
+        p
+    }
+    fn hook(&self, token: &str, body: Value) {
+        let mut event = json!({"session_id":"cli","turn_id":"one"});
+        event
+            .as_object_mut()
+            .unwrap()
+            .extend(body.as_object().unwrap().clone());
+        let mut p = self
+            .cmd()
+            .args(["team", "hook", "codex"])
+            .env("PARLEY_LAUNCH", token)
+            .env("PARLEY_RUN", "chat")
+            .env("PARLEY_PROJECT", self.dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        writeln!(p.stdin.take().unwrap(), "{event}").unwrap();
+        assert!(p.wait().unwrap().success());
+    }
+    fn observed_turn(&self) {
+        self.sql(&format!("INSERT INTO launches(token,team,host,native,cwd,workers) VALUES('tok','chat','codex','cli','{}','idle');
+            INSERT INTO jobs(id,team,status,updated,launch,turn) VALUES('turn','chat','running',1,'tok','one')",self.dir().display()));
     }
     fn deny(&self, args: &[&str]) {
         assert!(!self.service(args).output().unwrap().status.success())
@@ -139,13 +210,10 @@ fn until(mut f: impl FnMut() -> bool) {
 fn resumed_coordinator_finishes_while_open_and_replays() {
     let f = Fixture::new();
     let daemon = f.daemon();
-    let teams = f.state().parent().unwrap().join("teams");
-    fs::create_dir(&teams).unwrap();
-    fs::set_permissions(&teams, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::write(teams.join("native.json"),json!({"version":1,"id":"native","parley_id":"short","coordinator":"codex","cwd":f.dir(),"jobs":[]}).to_string()).unwrap();
+    f.write_snapshot(&json!({"version":1,"id":"native","parley_id":"short","coordinator":"codex","cwd":f.dir(),"jobs":[]}));
     f.script(
         "codex",
-        r#"case "$*" in *"exec --json"*)
+        r#"case " $* " in *" exec "*"--json "*)
  test -z "${PARLEY_RUN:-}${PARLEY_LAUNCH:-}"
  if test -f hold; then
  n=0
@@ -226,7 +294,8 @@ done"#,
         "spawn",
         json!({"agents":[{"name":"worker","backend":"codex","model":"test-gpt","effort":"high","task":"fake","persistent":false}]}),
     );
-    assert!(call("wait", json!({"name":"worker"})).contains("worker reply"));
+    let reply = call("wait", json!({"name":"worker"}));
+    assert!(reply.contains("worker reply"), "{reply}");
     assert_eq!(f.events(id, cursor)["events"], json!([]));
     drop(daemon);
     for _ in 0..2 {
@@ -278,8 +347,18 @@ done"#,
         assert_eq!(f.events("short", 0)["status"], expected);
     }
     hook("UserPromptSubmit", "three", json!({}));
-    hook("PermissionRequest", "three", json!({}));
+    hook(
+        "PermissionRequest",
+        "three",
+        json!({"question":"SECRET_ALLOW?","tool_input":{"command":"SECRET_CMD"}}),
+    );
+    let permission = f.run(&["status", "short"]);
+    hook("Stop", "three", json!({}));
     assert_eq!(f.run(&["status", "short"])["status"], "needs_decision");
+    assert_eq!(
+        f.result(permission["id"].as_str().unwrap()),
+        json!([{"agent":"codex","question":"SECRET_ALLOW?"}])
+    );
     hook(
         "StopFailure",
         "three",
@@ -337,6 +416,25 @@ done"#,
     assert!(server.0.try_wait().unwrap().is_none());
     drop(server.0.stdin.take());
     until(|| server.0.try_wait().unwrap().is_some());
+    hook("UserPromptSubmit", "ask", json!({}));
+    hook(
+        "PermissionRequest",
+        "ask",
+        json!({"question":"SECRET_RESUME?"}),
+    );
+    let pending = f.run(&["status", "short"]);
+    assert_eq!(pending["status"], "needs_decision");
+    drop(input);
+    until(|| host.0.try_wait().unwrap().is_some());
+    let resumed = f
+        .cmd()
+        .args(["resume", "short", "--no-monitor"])
+        .output()
+        .unwrap();
+    assert!(resumed.status.success(), "{resumed:?}");
+    assert_eq!(f.run(&["status", "short"]), pending);
+    let question = pending["id"].as_str().unwrap();
+    assert_eq!(f.result(question)[0]["question"], "SECRET_RESUME?");
 }
 #[test]
 fn durable_queue_detach_reconnect_and_policy() {
@@ -499,7 +597,24 @@ fn ipc_fails_closed() {
         let _ = c.write_all(&bytes);
     }
     f.deny(&["submit", "../bad", "audit", "key"]);
-    f.deny(&["submit", "demo", "other", "key"]);
+    let denied = f
+        .service(&["submit", "demo", "other", "key"])
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("Brak zadania w policy.json"));
+    let rejected = f.mcp(
+        true,
+        "submit",
+        json!({"project":"demo","task":"other","key":"key"}),
+    );
+    assert_eq!(rejected["isError"], true);
+    assert!(
+        rejected["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("polityk")
+    );
     fs::set_permissions(
         f.state().join("policy.json"),
         fs::Permissions::from_mode(0o644),
@@ -595,6 +710,7 @@ fn abandoned_claim_is_never_replayed() {
     let _again = f.daemon();
     assert_eq!(f.run(&args), job);
     assert_eq!(f.run(&["status", id])["status"], "uncertain");
+    assert!(f.result(id)["error"].is_string());
     assert_eq!(
         fs::read_to_string(f.dir().join("calls")).unwrap(),
         "attempt\n"
@@ -608,9 +724,11 @@ fn unkeyed_prompts_do_not_swallow_next_task_and_private_is_unobserved() {
     f.script("claude",r#"
  if test "${PARLEY_PRIVATE:-}" = 1; then test -z "${PARLEY_LAUNCH:-}"; exit; fi
  case "$*" in *"$PARLEY_LAUNCH"*) ;; *) exit 8;; esac
- echo '{"hook_event_name":"UserPromptSubmit","session_id":"cli","prompt":"one"}' | "$EXE" team hook claude >/dev/null
- echo '{"hook_event_name":"UserPromptSubmit","session_id":"cli","prompt":"two"}' | "$EXE" team hook claude >/dev/null
- echo '{"hook_event_name":"StopFailure","session_id":"cli","error":"rate_limit"}' | "$EXE" team hook claude >/dev/null
+ while test "$1" != --session-id; do shift; done
+ for prompt in one two; do
+     printf '{"hook_event_name":"UserPromptSubmit","session_id":"%s","prompt":"%s"}\n' "$2" "$prompt" | "$EXE" team hook claude >/dev/null
+ done
+ printf '{"hook_event_name":"StopFailure","session_id":"%s","error":"rate_limit"}\n' "$2" | "$EXE" team hook claude >/dev/null
  "#);
     assert!(
         f.cmd()
@@ -758,6 +876,12 @@ echo '{"type":"turn.completed"}'"#);
     );
     until(|| daemon.0.try_wait().unwrap().is_some());
     assert!(!f.state().join("s").exists());
+    let _again = f.daemon();
+    let key = id["id"].as_str().unwrap();
+    assert_eq!(f.terminal(key), "needs_decision");
+    assert_eq!(f.result(key)[0]["question"], "SECRET?");
+    assert_eq!(f.remote("status", id.clone())["status"], "needs_decision");
+    assert_eq!(f.remote("events", id)["terminal"], true);
 }
 
 impl Fixture {
@@ -925,6 +1049,12 @@ fn coordinator_rejects_overrides_and_revalidates_queued_spec() {
     assert_eq!(f.mcp(false, "events", json!({"id":id}))["isError"], true);
     drop(lock);
     assert_eq!(f.terminal(&id), "denied");
+    assert!(
+        f.result(&id)["error"]
+            .as_str()
+            .unwrap()
+            .contains("Zmiana polityki")
+    );
     assert!(!f.repo().join("calls").exists());
 }
 
@@ -981,16 +1111,17 @@ fn coordinator_never_accepts_partial_or_failed_turn() {
         ("partial", "failed"),
         ("error", "failed"),
         ("nonzero", "failed"),
+        ("denied", "denied"),
         ("limit", "limit"),
-        ("question", "needs_decision"),
         ("missing_team", "uncertain"),
         ("busy", "uncertain"),
     ] {
         fs::write(f.repo().join("mode"), mode).unwrap();
         let id = f.edit(mode);
         assert_eq!(f.terminal(&id), expected, "{mode}");
-        let result = f.service(&["result", &id]).output().unwrap();
-        assert!(!String::from_utf8_lossy(&result.stdout).contains("SECRET"));
+        let result = f.result(&id);
+        assert!(result["error"].is_string(), "{result}");
+        assert!(!result.to_string().contains("SECRET"));
     }
 }
 
@@ -1007,7 +1138,14 @@ fn coordinator_excludes_interactive_parley_in_both_directions() {
     };
     let other = Process(interactive().stdin(Stdio::piped()).spawn().unwrap());
     until(|| f.repo().join("interactive").exists());
-    assert_eq!(f.terminal(&f.edit("occupied")), "denied");
+    let occupied = f.edit("occupied");
+    assert_eq!(f.terminal(&occupied), "denied");
+    assert!(
+        f.result(&occupied)["error"]
+            .as_str()
+            .unwrap()
+            .contains("Katalog zajęty")
+    );
     assert!(!f.repo().join("calls").exists());
     drop(other);
 
@@ -1134,7 +1272,19 @@ fn coordinator_probe_cannot_hide_a_later_decision() {
     let f = Fixture::coordinator();
     fs::write(f.repo().join("mode"), "probe").unwrap();
     let _daemon = f.daemon();
-    assert_eq!(f.terminal(&f.edit("probe")), "needs_decision");
+    let id = f.edit("probe");
+    assert_eq!(f.terminal(&id), "needs_decision");
+    drop(_daemon);
+    let _again = f.daemon();
+    assert_eq!(f.edit("probe"), id);
+    assert_eq!(
+        f.result(&id),
+        json!([{"agent":"request","question":"SECRET?"}])
+    );
+    assert_eq!(
+        f.remote("events", json!({"id":id}))["status"],
+        "needs_decision"
+    );
 }
 
 #[test]
@@ -1171,21 +1321,8 @@ fn coordinator_retries_busy_final_write_without_replaying() {
     let _daemon = f.daemon();
     let id = f.edit("busy");
     until(|| f.repo().join("pid").exists());
-    let mut blocker = Process(
-        Command::new("sqlite3")
-            .arg(f.state().join("state.sqlite"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
+    let mut blocker = f.sqlite_session("BEGIN IMMEDIATE");
     let input = blocker.0.stdin.as_mut().unwrap();
-    writeln!(input, "BEGIN IMMEDIATE; SELECT 1;").unwrap();
-    let mut line = String::new();
-    BufReader::new(blocker.0.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    assert_eq!(line.trim(), "1");
     fs::write(f.repo().join("release"), "").unwrap();
     // Hold the writer past SQLite's first 1 s busy timeout.
     std::thread::sleep(Duration::from_millis(1500));
@@ -1230,10 +1367,7 @@ fn monitor_offline_all_jobs_and_old_journals_are_read_only() {
     );
     let logs = f.state().parent().unwrap().join("logs");
     let project = logs.join("1234567890abcdef");
-    fs::create_dir_all(&project).unwrap();
-    for dir in [&logs, &project] {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    create_private_dir(&project);
     let log = project.join("older.jsonl");
     fs::write(
         &log,
@@ -1271,4 +1405,463 @@ fn monitor_offline_all_jobs_and_old_journals_are_read_only() {
     assert!(log.exists());
     fs::write(path, "broken SECRET").unwrap();
     assert!(f.monitor(&["--history"]).contains("older"));
+}
+
+#[test]
+fn legacy_null_results_are_explained_without_rewriting_history() {
+    let f = Fixture::new();
+    drop(f.daemon());
+    f.sql(
+        "INSERT INTO jobs(id,team,status,updated,request,result) VALUES
+         ('old','old','denied',1,'one','null'),
+         ('lost','lost','uncertain',2,'two',NULL),
+         ('ask','ask','needs_decision',3,'three','[]'),
+         ('limited','limited','limit',4,'four','null'),
+         ('failed','failed','failed',5,'five','null')",
+    );
+    let _again = f.daemon();
+    for id in ["old", "lost", "ask", "limited", "failed"] {
+        assert!(f.result(id)["error"].is_string());
+        assert_eq!(f.events(id, 0)["events"], json!([]));
+    }
+}
+
+#[test]
+fn newer_schema_refuses_wait_worker_and_startup_without_writing() {
+    for wal in [false, true] {
+        check_future_database(wal);
+    }
+}
+
+fn check_future_database(wal: bool) {
+    let f = Fixture::new();
+    let path = f.state().join("state.sqlite");
+    let log = f.state().join("state.sqlite-wal");
+    f.sql("CREATE TABLE jobs(id TEXT,team TEXT,status TEXT,updated INTEGER,request TEXT,project TEXT,task TEXT,spec TEXT,result TEXT);
+        CREATE TABLE events(seq INTEGER PRIMARY KEY,id TEXT,team TEXT,status TEXT,ms INTEGER);
+        INSERT INTO jobs(id,team,status,updated,request) VALUES('future','future','launching',1,'key');
+        PRAGMA user_version=1");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    if wal {
+        f.sql("PRAGMA journal_mode=WAL");
+        // Kill without closing SQLite so version 2 exists only in the WAL.
+        drop(f.sqlite_session("PRAGMA user_version=2"));
+        assert!(log.metadata().unwrap().len() > 32);
+        fs::remove_file(f.state().join("state.sqlite-shm")).unwrap();
+    } else {
+        f.sql("PRAGMA user_version=2");
+    }
+    let before = fs::read(&path).unwrap();
+    let before_log = fs::read(&log).ok();
+    for args in [
+        &["worker", "future"][..],
+        &["wait", "--id", "future", "--json", "--timeout", "0"],
+        &["run"],
+    ] {
+        let out = f.service(args).output().unwrap();
+        assert!(fs::read(&path).unwrap() == before, "{args:?}");
+        assert!(fs::read(&log).ok() == before_log, "{args:?}");
+        assert!(!out.status.success(), "{args:?}");
+    }
+}
+
+#[test]
+fn coordinator_question_survives_restart_and_stays_local() {
+    let f = Fixture::coordinator();
+    fs::write(f.repo().join("mode"), "question").unwrap();
+    let daemon = f.daemon();
+    let id = f.edit("ask");
+    assert_eq!(f.terminal(&id), "needs_decision");
+    drop(daemon);
+    let _again = f.daemon();
+    assert_eq!(f.edit("ask"), id);
+    assert_eq!(f.terminal(&id), "needs_decision");
+    assert_eq!(
+        f.remote("status", json!({"id":id}))["status"],
+        "needs_decision"
+    );
+    assert_eq!(
+        f.result(&id),
+        json!([{"agent":"codex","question":"SECRET?"}])
+    );
+    fs::write(f.repo().join("mode"), "direct_question").unwrap();
+    let direct = f.edit("direct");
+    assert_eq!(f.terminal(&direct), "needs_decision");
+    assert_eq!(f.result(&direct), f.result(&id));
+}
+
+#[test]
+fn first_call_after_bind_reconciles_worker_questions() {
+    let f = Fixture::new();
+    let _daemon = f.daemon();
+    f.observed_turn();
+    let mut snapshot: Value =
+        serde_json::from_str(include_str!("fixtures/0.18.1/team.json")).unwrap();
+    snapshot["cwd"] = json!(f.dir());
+    snapshot["id"] = json!("cli");
+    snapshot["parley_id"] = json!("chat");
+    for op in ["stop", "remove"] {
+        f.write_snapshot(&snapshot);
+        f.sql(
+            r#"UPDATE jobs SET status='needs_decision',
+            result='[{"agent":"review","question":"Continue test?","_source":"worker"}]';
+            UPDATE launches SET workers='disconnected'"#,
+        );
+        let parallel = op == "stop";
+        if parallel {
+            f.hook(
+                "tok",
+                json!({"hook_event_name":"PermissionRequest","tool_use_id":"a","question":"Allow?"}),
+            );
+        }
+        let mut server = Process(
+            f.cmd()
+                .args(["team", "serve", "--id", "chat"])
+                .env("PARLEY_LAUNCH", "tok")
+                .env("PARLEY_RUN", "chat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut replies = BufReader::new(server.0.stdout.take().unwrap());
+        let mut send = |method: &str, params: Value| {
+            let msg = json!({"jsonrpc":"2.0","id":9,"method":method,"params":params});
+            writeln!(server.0.stdin.as_mut().unwrap(), "{msg}").unwrap();
+            let mut line = String::new();
+            replies.read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        // The MCP handshake must leave the previous server's questions alone.
+        assert!(send("ping", json!({}))["result"].is_object());
+        assert_eq!(
+            f.result("turn").as_array().unwrap().len(),
+            if parallel { 2 } else { 1 }
+        );
+        let reply = send(
+            "tools/call",
+            json!({"_meta":{"threadId":"cli"},"name":op,"arguments":{"name":"review"}}),
+        );
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        if parallel {
+            assert_eq!(
+                f.result("turn"),
+                json!([{"agent":"codex","question":"Allow?"}])
+            );
+            f.hook(
+                "tok",
+                json!({"hook_event_name":"PostToolUse","tool_use_id":"a"}),
+            );
+        }
+        assert_eq!(f.events("turn", 0)["status"], "running");
+        f.deny(&["result", "turn"]);
+        drop(server.0.stdin.take());
+        until(|| server.0.try_wait().unwrap().is_some());
+    }
+}
+
+#[test]
+fn observed_agent_question_survives_stop_and_disconnect() {
+    let f = Fixture::new();
+    let daemon = f.daemon();
+    f.observed_turn();
+    f.script("codex", include_str!("service_codex.sh"));
+    let mut server = Process(
+        f.cmd()
+            .args(["team", "serve", "--id", "chat", "--read-only"])
+            .env("PARLEY_LAUNCH", "tok")
+            .env("PARLEY_RUN", "chat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut replies = BufReader::new(server.0.stdout.take().unwrap());
+    let mut call = |name: &str, args: Value| {
+        let msg = json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":name,"_meta":{"threadId":"cli"},"arguments":args}});
+        writeln!(server.0.stdin.as_mut().unwrap(), "{msg}").unwrap();
+        let mut line = String::new();
+        replies.read_line(&mut line).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap()["result"]["isError"],
+            false,
+            "{line}"
+        );
+    };
+    call(
+        "spawn",
+        json!({"agents":[{"name":"reader","backend":"codex","model":"test-gpt","effort":"high","task":"ask_the_user","persistent":false}]}),
+    );
+    call("wait", json!({"name":"reader"}));
+    f.hook(
+        "tok",
+        json!({"hook_event_name":"PermissionRequest","tool_use_id":"a","question":"Allow?"}),
+    );
+    assert_eq!(f.result("turn").as_array().unwrap().len(), 2);
+    call("send", json!({"name":"reader","message":"yes"}));
+    call("wait", json!({"name":"reader"}));
+    assert_eq!(
+        f.result("turn"),
+        json!([{"agent":"codex","question":"Allow?"}])
+    );
+    f.hook(
+        "tok",
+        json!({"hook_event_name":"PermissionDenied","tool_use_id":"a"}),
+    );
+    assert_eq!(f.events("turn", 0)["status"], "running");
+    call("send", json!({"name":"reader","message":"ask_the_user"}));
+    call("wait", json!({"name":"reader"}));
+    assert_eq!(f.events("turn", 0)["status"], "needs_decision");
+    f.hook(
+        "tok",
+        json!({"hook_event_name":"Stop","last_assistant_message":"done"}),
+    );
+    drop(server.0.stdin.take());
+    until(|| server.0.try_wait().unwrap().is_some());
+    f.hook(
+        "tok",
+        json!({"hook_event_name":"PostToolUse","tool_use_id":"other"}),
+    );
+    drop(daemon);
+    let _again = f.daemon();
+    assert_eq!(f.events("turn", 0)["status"], "needs_decision");
+    assert_eq!(f.events("turn", 0)["terminal"], false);
+    assert_eq!(
+        f.result("turn"),
+        json!([{"agent":"reader","question":"SECRET?"}])
+    );
+}
+
+#[test]
+fn consultation_and_coordinator_questions_are_published_together() {
+    let f = Fixture::coordinator();
+    fs::write(f.repo().join("mode"), "combined").unwrap();
+    fs::write(f.repo().join("hold"), "").unwrap();
+    let daemon = f.daemon();
+    let id = f.edit("both");
+    until(|| f.repo().join("consulted").exists());
+    drop(daemon);
+    let _again = f.daemon();
+    assert_eq!(f.run(&["status", &id])["status"], "running");
+    f.deny(&["result", &id]);
+    fs::write(f.repo().join("release"), "").unwrap();
+    assert_eq!(f.terminal(&id), "needs_decision");
+    assert_eq!(
+        f.result(&id),
+        json!([
+            {"agent":"codex","question":"SECRET_COORDINATOR?"},
+            {"agent":"request","question":"SECRET?"}
+        ])
+    );
+    assert_eq!(f.run(&["history"]).as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn parallel_tool_does_not_answer_another_question() {
+    let f = Fixture::new();
+    let _daemon = f.daemon();
+    f.observed_turn();
+    let hook = |body| f.hook("tok", body);
+    hook(
+        json!({"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_use_id":"a",
+        "tool_input":{"questions":[{"question":"First?"},{"question":"Second?"}]}}),
+    );
+    hook(json!({"hook_event_name":"PreToolUse","tool_name":"Read","tool_use_id":"b"}));
+    assert_eq!(f.events("turn", 0)["status"], "needs_decision");
+    hook(
+        json!({"hook_event_name":"PermissionRequest","tool_name":"Read","tool_use_id":"b","question":"Allow?"}),
+    );
+    hook(json!({"hook_event_name":"PostToolUse","tool_name":"Read","tool_use_id":"c"}));
+    assert_eq!(f.result("turn").as_array().unwrap().len(), 3);
+    hook(json!({"hook_event_name":"PostToolUse","tool_name":"AskUserQuestion","tool_use_id":"a"}));
+    assert_eq!(
+        f.result("turn"),
+        json!([{"agent":"codex","question":"Allow?"}])
+    );
+    hook(
+        json!({"hook_event_name":"PostToolUseFailure","tool_name":"Read","tool_use_id":"b","is_interrupt":true}),
+    );
+    assert_eq!(f.events("turn", 0)["status"], "running");
+    f.deny(&["result", "turn"]);
+}
+
+#[test]
+fn permission_matches_shared_keys_when_tool_id_is_missing() {
+    let f = Fixture::new();
+    let _daemon = f.daemon();
+    f.observed_turn();
+    for (request_id, end_id) in [(true, false), (false, true), (false, false)] {
+        let mut request = json!({"hook_event_name":"PermissionRequest","tool_name":"Bash",
+            "tool_input":{"command":"SECRET_CMD"},"question":"Allow?"});
+        if request_id {
+            request["tool_use_id"] = json!("a");
+        }
+        f.hook("tok", request);
+        let mut end = json!({"hook_event_name":"PostToolUse","tool_name":"Bash",
+            "tool_input":{"command":"SECRET_CMD"}});
+        if request_id {
+            end["tool_use_id"] = json!("b");
+            f.hook("tok", end.clone());
+            end.as_object_mut().unwrap().remove("tool_use_id");
+        }
+        assert_eq!(
+            f.result("turn"),
+            json!([{"agent":"codex","question":"Allow?"}])
+        );
+        if end_id {
+            end["tool_use_id"] = json!("a");
+        }
+        f.hook("tok", end);
+        assert_eq!(
+            f.events("turn", 0)["status"],
+            "running",
+            "{request_id} / {end_id}"
+        );
+    }
+}
+
+#[test]
+fn parallel_permission_without_id_matches_only_its_tool_input() {
+    let f = Fixture::new();
+    let _daemon = f.daemon();
+    f.observed_turn();
+    f.hook("tok", json!({"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"SECRET_CMD"}}));
+    f.hook("tok", json!({"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"other"},"tool_use_id":"b"}));
+    assert_eq!(f.events("turn", 0)["status"], "needs_decision");
+    assert!(!f.result("turn").to_string().contains("SECRET_CMD"));
+    // An exact ID must win over a second request with identical arguments.
+    f.hook("tok", json!({"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"SECRET_CMD"},"tool_use_id":"c","question":"Another?"}));
+    f.hook("tok", json!({"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"SECRET_CMD"},"tool_use_id":"d","question":"Third?"}));
+    f.hook("tok", json!({"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"SECRET_CMD"}}));
+    assert_eq!(f.result("turn").as_array().unwrap().len(), 3);
+    f.hook(
+        "tok",
+        json!({"hook_event_name":"PermissionDenied","tool_use_id":"d"}),
+    );
+    assert_eq!(f.result("turn").as_array().unwrap().len(), 2);
+    f.hook("tok", json!({"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"SECRET_CMD"},"tool_use_id":"c"}));
+    assert_eq!(f.events("turn", 0)["status"], "needs_decision");
+    f.hook("tok", json!({"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"SECRET_CMD"},"tool_use_id":"a"}));
+    assert_eq!(f.events("turn", 0)["status"], "running");
+}
+
+#[test]
+fn tool_batch_and_terminal_refusal_clear_pending_questions() {
+    let f = Fixture::new();
+    let _daemon = f.daemon();
+    f.observed_turn();
+    let hook = |body| f.hook("tok", body);
+    hook(json!({"hook_event_name":"PermissionRequest","tool_use_id":"a","question":"A?"}));
+    hook(json!({"hook_event_name":"PostToolBatch","tool_calls":[{"tool_use_id":"b"}]}));
+    assert_eq!(f.events("turn", 0)["status"], "needs_decision");
+    hook(json!({"hook_event_name":"PostToolBatch","tool_calls":[{"tool_use_id":"a"}]}));
+    assert_eq!(f.events("turn", 0)["status"], "running");
+    hook(json!({"hook_event_name":"PermissionRequest","question":"C?"}));
+    hook(json!({"hook_event_name":"Stop","status":"permission_denied"}));
+    assert_eq!(f.events("turn", 0)["status"], "denied");
+    f.deny(&["result", "turn"]);
+}
+
+#[test]
+fn late_cancel_preserves_completed_coordinator_answer() {
+    let f = Fixture::coordinator();
+    // The coordinator has exited, but its process group still holds the lock.
+    f.script(
+        "codex",
+        &include_str!("service_codex.sh").replace("/bin/sleep 4; echo late > late", "/bin/sleep 1"),
+    );
+    fs::write(f.repo().join("mode"), "lingering").unwrap();
+    let _daemon = f.daemon();
+    let id = f.edit("late-cancel");
+    until(|| {
+        let Ok(pid) = fs::read_to_string(f.repo().join("pid")) else {
+            return false;
+        };
+        pid.trim()
+            .parse::<i32>()
+            .is_ok_and(|pid| unsafe { libc::kill(pid, 0) } == -1)
+    });
+    assert_eq!(f.run(&["cancel", &id])["status"], "cancelling");
+    assert_eq!(f.terminal(&id), "coordinator_finished");
+    assert_eq!(f.result(&id)[0]["answer"], "SECRET_RESULT");
+}
+
+#[test]
+fn busy_cancel_check_keeps_running_agents() {
+    let f = Fixture::new();
+    let daemon = f.daemon();
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(f.state().join("runner.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let job = f.run(&["submit", "demo", "audit", "busy"]);
+    let id = job["id"].as_str().unwrap();
+    drop(daemon);
+    drop(lock);
+    // In WAL a normal writer does not block SELECT. Use rollback mode to
+    // force a real SQLITE_BUSY on the already running worker's read.
+    f.sql("PRAGMA journal_mode=DELETE; UPDATE jobs SET status='launching'");
+    f.script(
+        "codex",
+        r#"echo start >> calls
+n=0
+while ! test -f release; do /bin/sleep 0.05; n=$((n+1)); test "$n" -lt 200; done
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
+echo '{"type":"turn.completed"}'"#,
+    );
+    let mut worker = Process(f.service(&["worker", id]).spawn().unwrap());
+    until(|| f.dir().join("calls").exists());
+    let blocker = f.sqlite_session("BEGIN EXCLUSIVE");
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(blocker);
+    fs::write(f.dir().join("release"), "").unwrap();
+    until(|| worker.0.try_wait().unwrap().is_some());
+    let _daemon = f.daemon();
+    assert_eq!(f.terminal(id), "done");
+    assert_eq!(f.result(id)[0]["answer"], "ok");
+    assert_eq!(
+        fs::read_to_string(f.dir().join("calls")).unwrap(),
+        "start\n"
+    );
+}
+
+#[test]
+fn resumed_worker_question_survives_new_hook_token_until_next_turn() {
+    let f = Fixture::new();
+    let _daemon = f.daemon();
+    f.observed_turn();
+    // A previous Parley instance stored just agent and question.
+    f.sql(r#"UPDATE jobs SET status='needs_decision', result='[{"agent":"reader","question":"Continue?"}]';
+             UPDATE launches SET workers='disconnected'"#);
+    f.write_snapshot(&json!({"version":1,"id":"cli","parley_id":"chat","coordinator":"codex","cwd":f.dir(),"jobs":[]}));
+    f.script("codex", r#"echo "$PARLEY_LAUNCH" > launched"#);
+    assert!(
+        f.cmd()
+            .args(["resume", "chat", "--no-monitor"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let token = fs::read_to_string(f.dir().join("launched")).unwrap();
+    let token = token.trim();
+    f.hook(
+        token,
+        json!({"hook_event_name":"PostToolUse","tool_use_id":"other"}),
+    );
+    assert_eq!(f.events("turn", 0)["status"], "needs_decision");
+    f.sql("UPDATE launches SET workers='idle'");
+    f.hook(
+        token,
+        json!({"hook_event_name":"Stop","last_assistant_message":"done"}),
+    );
+    assert_eq!(f.result("turn")[0]["question"], "Continue?");
+    f.hook(
+        token,
+        json!({"hook_event_name":"UserPromptSubmit","turn_id":"two"}),
+    );
+    assert_eq!(f.events("turn", 0)["status"], "superseded");
+    assert_eq!(f.events("chat", 0)["status"], "running");
 }

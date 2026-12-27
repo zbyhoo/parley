@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn parley(root: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_parley"));
@@ -99,6 +100,39 @@ fn catalog_uses_local_sources_and_refreshes_missing_agy() {
 }
 
 #[test]
+fn claude_registers_tool_outcomes_only_for_public_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    cli(d, "claude", r#"printf '%s\n' "$@""#);
+    cli(d, "codex", r#"printf '%s\n' "$@""#);
+    version_link(d, "2.1.333");
+    let hooks = |args: &[&str]| {
+        let text = run(d, args);
+        let mut lines = text.lines();
+        lines.find(|arg| *arg == "--settings").unwrap();
+        let settings: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        settings["hooks"].clone()
+    };
+    let public = hooks(&["claude", "--no-monitor"]);
+    let private = hooks(&["claude", "--no-monitor", "--private"]);
+    let codex = run(d, &["codex", "--no-monitor"]);
+    let command = &public["PostToolUse"][0]["hooks"][0];
+    assert_eq!(command["type"], "command");
+    assert_eq!(command["timeout"], 2);
+    assert!(
+        command["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" team hook claude")
+    );
+    for event in ["PostToolUseFailure", "PostToolBatch", "PermissionDenied"] {
+        assert_eq!(public[event], public["PostToolUse"], "{event}");
+        assert!(private.get(event).is_none(), "{event}");
+        assert!(!codex.contains(&format!("hooks.{event}=")), "{event}");
+    }
+}
+
+#[test]
 fn direct_coordinators_get_process_local_mcp_and_preserve_arguments() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
@@ -189,6 +223,23 @@ fn saved_team_selects_the_same_coordinator_and_rejects_another() {
 // Use real terminal descriptors and isolated stand-ins for the two terminal
 // CLIs. No test can split a pane in the user's desktop.
 fn interactive(d: &Path, args: &[&str], env: &[(&str, &str)]) {
+    let (_master, slave) = pty();
+    let result = parley(d)
+        .args(args)
+        .envs(env.iter().copied())
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave)
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+fn pty() -> (fs::File, fs::File) {
     use std::os::fd::FromRawFd;
     let (mut master, mut slave) = (-1, -1);
     unsafe {
@@ -205,19 +256,7 @@ fn interactive(d: &Path, args: &[&str], env: &[(&str, &str)]) {
     }
     let _master = unsafe { fs::File::from_raw_fd(master) };
     let slave = unsafe { fs::File::from_raw_fd(slave) };
-    let result = parley(d)
-        .args(args)
-        .envs(env.iter().copied())
-        .stdin(slave.try_clone().unwrap())
-        .stdout(slave)
-        .stderr(Stdio::piped())
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    (_master, slave)
 }
 
 #[test]
@@ -342,6 +381,215 @@ fn only_an_explicit_read_only_launch_limits_the_team() {
 }
 
 #[test]
+fn pi_signals_remove_extension_and_stop_the_entire_group() {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        cli(
+            d,
+            "pi",
+            r#"
+            trap '' INT TERM HUP
+            test "$1" = --extension && test -f "$2" || exit 3
+            /bin/sleep 8 &
+            printf '%s\n%s\n%s\n' "$2" "$$" "$!" > ready
+            wait
+        "#,
+        );
+        let mut launcher = parley(d)
+            .env("TMPDIR", d)
+            .args(["pi", "--no-monitor"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let ready = loop {
+            if let Ok(s) = fs::read_to_string(d.join("ready"))
+                && s.ends_with('\n')
+            {
+                break s;
+            }
+            assert!(
+                launcher.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(5)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut lines = ready.lines();
+        let extension = Path::new(lines.next().unwrap());
+        assert!(extension.exists());
+        assert_eq!(unsafe { libc::kill(launcher.id() as i32, signal) }, 0);
+        let start = Instant::now();
+        while launcher.try_wait().unwrap().is_none() {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "launcher stuck after {signal}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!launcher.wait().unwrap().success());
+        assert!(!extension.exists(), "extension left after {signal}");
+        for pid in lines {
+            let pid = pid.parse::<i32>().unwrap();
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                assert!(
+                    start.elapsed() < Duration::from_secs(3),
+                    "{pid} survived {signal}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+        }
+    }
+}
+
+#[test]
+fn fresh_native_session_cannot_reuse_the_launch_team() {
+    for host in ["claude", "codex"] {
+        for private in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = tmp.path();
+            cli(
+                d,
+                host,
+                r#"
+                old=first
+                if test "$HOST" = claude; then old=$4; fi
+                hook() {
+                    printf '{"session_id":"%s","hook_event_name":"%s","source":"%s","prompt":"PRIVATE_CANARY"}\n' "$1" "$2" "$3" |
+                        "$EXE" team hook "$HOST" $MODE
+                }
+                hook "$old" SessionStart startup > first
+                hook "$old" SessionStart compact > compact
+                hook "$old" SessionStart clear > same
+                hook second SessionStart "$SOURCE" > next
+                hook second UserPromptSubmit '' > blocked 2> reason
+                echo "$?" > status
+                if test -z "$MODE"; then
+                    hook second PreToolUse '' > tool 2> toolreason
+                    echo "$?" > toolstatus
+                    hook second Stop '' > stop
+                fi
+                hook "$old" UserPromptSubmit '' > original
+            "#,
+            );
+            let mut cmd = parley(d);
+            cmd.env("HOST", host)
+                .env("EXE", env!("CARGO_BIN_EXE_parley"))
+                .env("MODE", if private { "--role-only" } else { "" })
+                .env("SOURCE", if host == "claude" { "clear" } else { "startup" })
+                .args([host, "--no-monitor"]);
+            if private {
+                cmd.arg("--private");
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{:?}", out.stderr);
+            let read = |file| fs::read_to_string(d.join(file)).unwrap();
+            for file in ["first", "compact", "original"] {
+                assert!(
+                    read(file).contains("Parley manager"),
+                    "{file}: {}",
+                    read(file)
+                );
+            }
+            assert_eq!(read("status").trim(), "2", "{host} private={private}");
+            let same: Value = serde_json::from_str(&read("same")).unwrap();
+            assert!(
+                same["systemMessage"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("parley {host}"))
+            );
+            assert!(read("same").contains("Parley manager"));
+            if !private {
+                assert_eq!(read("toolstatus").trim(), "2");
+                assert!(read("tool").is_empty() && read("stop").is_empty());
+                assert!(read("toolreason").contains("parley resume"));
+            }
+            assert!(read("blocked").is_empty());
+            for file in ["next", "reason"] {
+                let text = read(file);
+                assert!(
+                    text.contains(&format!("parley {host}")) && text.contains("parley resume"),
+                    "{text}"
+                );
+                assert!(!text.contains("PRIVATE_CANARY") && !text.contains("Parley manager"));
+            }
+        }
+    }
+}
+
+fn write_saved(d: &Path, text: String) -> std::io::Result<()> {
+    let path = d.join(".local/state/parley/teams/saved.json");
+    fs::write(&path, text)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+#[test]
+fn resume_prefers_saved_team_over_inherited_screen_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    run(d, &["sessions"]);
+    cli(d, "codex", r#"printf '%s\n' "$PARLEY_RUN" "$@""#);
+    for (team, selector, expected) in [
+        (Some("team-y"), "team-y", "team-y"),
+        (Some("team-y"), "saved", "team-y"),
+        (None, "saved", "screen-x"),
+    ] {
+        let mut saved = json!({"version":1,"id":"saved","coordinator":"codex",
+            "cwd":d.canonicalize().unwrap(),"jobs":[]});
+        if let Some(team) = team {
+            saved["parley_id"] = json!(team);
+        }
+        write_saved(d, saved.to_string()).unwrap();
+        let out = parley(d)
+            .env("PARLEY_SCREEN", "screen-x")
+            .args(["resume", selector, "--no-monitor"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(text.lines().next(), Some(expected));
+        let args = json!(["team", "serve", "--session", "saved", "--id", expected]);
+        assert!(text.contains(&format!("args={args}")), "{text}");
+        assert!(text.ends_with("resume\nsaved\n"), "{text}");
+    }
+}
+
+#[test]
+fn resumed_codex_never_binds_to_a_different_first_prompt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    run(d, &["sessions"]);
+    write_saved(d,
+        json!({"version":1,"id":"saved","coordinator":"codex","cwd":d.canonicalize().unwrap(),"jobs":[]}).to_string()).unwrap();
+    cli(
+        d,
+        "codex",
+        r#"
+        echo '{"session_id":"other","hook_event_name":"UserPromptSubmit"}' | "$EXE" team hook codex 2> reason
+        test "$?" = 2 || exit 1
+        echo '{"session_id":"saved","hook_event_name":"UserPromptSubmit"}' | "$EXE" team hook codex
+    "#,
+    );
+    let out = parley(d)
+        .args(["resume", "saved"])
+        .env("EXE", env!("CARGO_BIN_EXE_parley"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Parley manager"));
+    assert!(
+        fs::read_to_string(d.join("reason"))
+            .unwrap()
+            .contains("parley resume")
+    );
+}
+
+#[test]
 fn pi_rejects_native_session_selection() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
@@ -381,6 +629,7 @@ fn private_snapshots_require_a_private_server_for_every_host() {
         let path = d.join(format!(".local/state/parley/teams/{host}.json"));
         let saved = json!({"version":1,"id":host,"coordinator":host,"cwd":d.canonicalize().unwrap(),"jobs":[],"private":true});
         fs::write(&path, saved.to_string()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let mut cmd = parley(d);
         cmd.args(["team", "serve"]);
         if host == "codex" {
@@ -530,7 +779,7 @@ fn manager_role_reaches_mcp_and_resumed_coordinators_in_both_modes() {
                 assert!(!guide.contains("memory_search"));
             }
             run(d, &["sessions"]);
-            fs::write(d.join(".local/state/parley/teams/saved.json"),json!({"version":1,"id":"saved","coordinator":host,"cwd":d.canonicalize().unwrap(),"jobs":[],"private":private}).to_string()).unwrap();
+            write_saved(d,json!({"version":1,"id":"saved","coordinator":host,"cwd":d.canonicalize().unwrap(),"jobs":[],"private":private}).to_string()).unwrap();
             cli(
                 d,
                 host,
@@ -921,7 +1170,7 @@ fn demo_does_not_pick_a_model_from_the_catalog() {
         d,
         "pi",
         r#"printf '%s\n' "$@" > pi.args
-echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}'"#,
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"ok"}]}}'"#,
     );
     fs::create_dir_all(d.join(".pi/agent")).unwrap();
     fs::write(
@@ -961,4 +1210,680 @@ fn codex_array_rows_cannot_hide_a_later_profile() {
         fs::read_to_string(home.join("work.config.toml")).unwrap(),
         profile
     );
+}
+
+#[test]
+fn locked_codex_binding_is_not_a_change_of_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    cli(d, "codex", r#"printf %s "$PARLEY_HOOK_BINDING""#);
+    let path = run(d, &["codex", "--no-monitor"]);
+    let hook = |event: &str, native: &str| {
+        let mut child = parley(d)
+            .args(["team", "hook", "codex"])
+            .env("PARLEY_PROJECT", d)
+            .env("PARLEY_RUN", "host")
+            .env("PARLEY_HOOK_BINDING", &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            child.stdin.take().unwrap(),
+            "{}",
+            json!({"session_id":native,"hook_event_name":event})
+        )
+        .unwrap();
+        child
+    };
+    let lock = fs::File::open(&path).unwrap();
+    lock.lock().unwrap();
+    let first = hook("SessionStart", "one");
+    let concurrent = hook("UserPromptSubmit", "one");
+    let tool = hook("PreToolUse", "one");
+    std::thread::sleep(Duration::from_millis(40));
+    lock.unlock().unwrap();
+    let out = first.wait_with_output().unwrap();
+    assert!(
+        out.status.success()
+            && !String::from_utf8_lossy(&out.stdout).contains("poprzedniej rozmowy")
+    );
+    let prompt = concurrent.wait_with_output().unwrap();
+    assert!(
+        prompt.status.success() && !prompt.stdout.is_empty(),
+        "{prompt:?}"
+    );
+    let out = tool.wait_with_output().unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    lock.lock().unwrap();
+    assert!(hook("PreToolUse", "one").wait().unwrap().success());
+    assert_eq!(hook("PreToolUse", "two").wait().unwrap().code(), Some(2));
+    fs::write(&path, "corrupt").unwrap();
+    let out = hook("PreToolUse", "one").wait_with_output().unwrap();
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("poprzedniej rozmowy"));
+}
+
+fn interactive_claude(d: &Path) -> String {
+    interactive(d, &["claude", "--no-monitor"], &[]);
+    fs::read_to_string(d.join("capture")).unwrap()
+}
+
+#[test]
+fn wake_requires_an_interactive_mode_and_both_terminal_descriptors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    cli(d, "rex", r#"test "$1" = split && echo split > pane"#);
+    for host in ["claude", "codex", "pi"] {
+        cli(
+            d,
+            host,
+            r#"
+            printf %s "${PARLEY_WAKE:-}" > channel
+            if test "$1" = --extension; then
+                /bin/cat "$2" > config
+            else
+                printf '%s\n' "$@" > config
+            fi
+        "#,
+        );
+    }
+    version_link(d, "2.1.358");
+    let check = |host: &str, args: &[&str], input: bool, output: bool, expected: bool| {
+        let (_master, slave) = pty();
+        let mut cmd = parley(d);
+        fs::write(d.join("pane"), "").unwrap();
+        cmd.env("PARLEY_WAKE", "inherited")
+            .env("REX_BLOCK", "test")
+            .arg(host)
+            .args(args);
+        if input {
+            cmd.stdin(slave.try_clone().unwrap());
+        }
+        if output {
+            cmd.stdout(slave);
+        }
+        let result = cmd.output().unwrap();
+        assert!(result.status.success(), "{host} {args:?} {result:?}");
+        let channel = fs::read_to_string(d.join("channel")).unwrap();
+        assert_ne!(channel, "inherited");
+        assert_eq!(
+            !channel.is_empty(),
+            expected,
+            "{host} {args:?} stdin={input} stdout={output}"
+        );
+        assert_eq!(
+            fs::read_to_string(d.join("pane")).unwrap().trim() == "split",
+            expected,
+            "monitor: {host} {args:?} stdin={input} stdout={output}"
+        );
+        let config = fs::read_to_string(d.join("config")).unwrap();
+        assert_eq!(config.contains("PARLEY_WAKE"), expected, "{host} {args:?}");
+        if host == "claude" {
+            let settings: Value = serde_json::from_str(config.lines().nth(5).unwrap()).unwrap();
+            let hooks = &settings["hooks"];
+            let stop = &hooks["Stop"][0]["hooks"][0];
+            assert_eq!(stop["timeout"], if expected { 3600 } else { 2 });
+            assert_eq!(stop.get("asyncRewake").is_some(), expected);
+            for name in [
+                "PostToolUseFailure",
+                "PostToolBatch",
+                "PermissionDenied",
+                "StopFailure",
+            ] {
+                assert!(hooks.get(name).is_some(), "{name}");
+            }
+        } else if host == "pi" {
+            assert!(config.contains("agent_settled"));
+            assert_eq!(config.contains("triggerTurn:true"), expected);
+        }
+    };
+    for host in ["claude", "codex", "pi"] {
+        check(host, &[], false, true, false);
+        check(host, &[], true, false, false);
+        check(host, &[], true, true, true);
+        check(host, &["--", "-p", "exec"], true, true, true);
+    }
+    for args in [
+        &["--print", "--output-format=json", "--", "Napisz ok"][..],
+        &["-p"],
+        &["--print"],
+        &["--print=ok"],
+        &["-pok"],
+        &["-pd"],
+        &["--debug", "-p"],
+        &["-w", "--print"],
+        &["--append-system-prompt", "mcp", "-p"],
+        &["--agent=doctor", "--print"],
+        &["-dmcp", "-p"],
+        &["--model", "example", "mcp", "list"],
+        &["--name", "team", "doctor"],
+        &["--tools", "Read", "Write", "-p"],
+        &["--init-only"],
+    ] {
+        check("claude", args, true, true, false);
+    }
+    for args in [
+        &["--append-system-prompt", "- pisz zwięźle"][..],
+        &["--debug", "mcp"],
+        &["-dmcp"],
+        &["-dp"],
+        &["-n", "update"],
+        &["-nproject"],
+        &["-wproject"],
+        &["--agent", "doctor"],
+        &["--name", "--help"],
+        &["--debug=mcp"],
+        &["--tools", "Read", "mcp"],
+        &["--verbose", "pytanie", "mcp"],
+    ] {
+        check("claude", args, true, true, true);
+    }
+    for args in [
+        &["exec", "--json"][..],
+        &["-p", "work", "e"],
+        &["--model", "example", "review"],
+        &["app-server"],
+        &["queue"],
+        &["mcp", "list"],
+        &["exec-server"],
+    ] {
+        check("codex", args, true, true, false);
+    }
+    check("codex", &["-p", "review"], true, true, true);
+    for args in [
+        &["-p"][..],
+        &["--print"],
+        &["--mode", "json"],
+        &["--mode=rpc"],
+        &["--mode", "rpc"],
+        &["--model", "example", "mcp", "list"],
+        &["--append-system-prompt", "-p", "--print"],
+        &["--append-system-prompt=-p", "--mode=json"],
+        &["-np", "-p"],
+    ] {
+        check("pi", args, true, true, false);
+    }
+    check("pi", &["-np", "--mode", "text"], true, true, true);
+    for args in [
+        &["--append-system-prompt", "-p"][..],
+        &["--system-prompt", "--mode=json"],
+        &["--name", "--help"],
+        &["-xt", "--print"],
+        &["-e", "mcp"],
+        &["--model", "update", "pytanie"],
+    ] {
+        check("pi", args, true, true, true);
+    }
+}
+
+#[test]
+fn interactive_resume_and_screen_keep_wake_enabled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    run(d, &["sessions"]);
+    cli(
+        d,
+        "screen",
+        r#"
+        if test "$1" = -ls; then
+            if test -f screen-name; then /bin/cat screen-name; fi
+            exit 0
+        fi
+        test "$3" = -dmS || exit 1
+        echo "123.$4 (Detached)" > screen-name
+        shift 4
+        exec "$@"
+    "#,
+    );
+    for host in ["claude", "codex", "pi"] {
+        cli(
+            d,
+            host,
+            r#"test -n "${PARLEY_WAKE:-}" || exit 1
+            printf %s "$PARLEY_WAKE" > channel"#,
+        );
+        if host == "claude" {
+            version_link(d, "2.1.358");
+        }
+        write_saved(
+            d,
+            json!({"version":1,"id":"saved","coordinator":host,"parley_id":host,
+            "cwd":d.canonicalize().unwrap(),"jobs":[]})
+            .to_string(),
+        )
+        .unwrap();
+        interactive(d, &["resume", "saved", "--no-monitor"], &[]);
+        let foreground = fs::read_to_string(d.join("channel")).unwrap();
+        interactive(d, &["resume", "saved", "--background"], &[]);
+        assert_ne!(foreground, fs::read_to_string(d.join("channel")).unwrap());
+    }
+}
+
+#[test]
+fn claude_hook_names_have_independent_version_gates() {
+    for (version, gates) in [
+        (None, [false; 6]),
+        (Some("2.1.333-rc"), [false; 6]),
+        (Some("2.0.43"), [false; 6]),
+        (Some("2.0.45"), [true, false, false, false, false, false]),
+        (Some("2.0.55"), [true, false, false, false, false, false]),
+        (Some("2.0.56"), [true, true, false, false, false, false]),
+        (Some("2.1.78"), [true, true, true, false, false, false]),
+        (Some("2.1.87"), [true, true, true, false, false, false]),
+        (Some("2.1.89"), [true, true, true, true, false, false]),
+        (Some("2.1.117"), [true, true, true, true, false, false]),
+        (Some("2.1.118"), [true, true, true, true, true, false]),
+        (Some("2.1.332"), [true, true, true, true, true, false]),
+        (Some("2.1.333"), [true; 6]),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        cli(
+            d,
+            "claude",
+            r#"test "$1" != --version || { echo probe > probed; exit 1; }
+        exec > capture
+        test -z "${PARLEY_WAKE:-}" || echo wake-enabled
+        printf '%s\n' "$@""#,
+        );
+        if let Some(version) = version {
+            version_link(d, version);
+        }
+        let output = interactive_claude(d);
+        if version.is_some_and(|v| !v.contains('-')) {
+            assert!(!d.join("probed").exists());
+        }
+        let mut lines = output.lines();
+        lines.find(|v| *v == "--settings").unwrap();
+        let settings: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        let hooks = &settings["hooks"];
+        for event in ["PostToolUse", "Stop", "SessionEnd"] {
+            assert!(hooks.get(event).is_some());
+        }
+        for (event, expected) in [
+            "PermissionRequest",
+            "PostToolUseFailure",
+            "StopFailure",
+            "PermissionDenied",
+            "PostToolBatch",
+        ]
+        .into_iter()
+        .zip(gates)
+        {
+            assert_eq!(hooks.get(event).is_some(), expected, "{version:?} {event}");
+        }
+        let stop = &hooks["Stop"][0]["hooks"][0];
+        assert_eq!(stop.get("asyncRewake").is_some(), gates[5]);
+        assert_eq!(output.contains("wake-enabled"), gates[5]);
+        if !gates[5] {
+            assert_eq!(stop["timeout"], 2);
+        }
+    }
+}
+
+#[test]
+fn claude_nested_links_and_cask_need_no_probe() {
+    for dest in ["versions/2.1.358", "Caskroom/claude-code/2.1.358/claude"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let path = d.join(dest);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        cli(
+            d,
+            "binary",
+            r#"test "$1" != --version || { echo bad > probed; exit 1; }
+        printf '%s\n' "$@" > capture"#,
+        );
+        fs::rename(d.join("binary"), &path).unwrap();
+        std::os::unix::fs::symlink(dest, d.join("intermediate")).unwrap();
+        std::os::unix::fs::symlink("intermediate", d.join("claude")).unwrap();
+        let output = interactive_claude(d);
+        assert!(output.contains("asyncRewake"), "{dest}");
+        assert!(!d.join("probed").exists());
+    }
+}
+
+#[test]
+fn claude_path_skips_an_inaccessible_installation() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let first = d.join("older");
+    fs::create_dir(&first).unwrap();
+    cli(&first, "claude", "exit 1");
+    version_link(&first, "2.0.55");
+    // A non-owner execute bit alone does not grant the owner execution.
+    let mode = if unsafe { libc::geteuid() } == 0 {
+        0o600
+    } else {
+        0o601
+    };
+    fs::set_permissions(first.join("claude"), fs::Permissions::from_mode(mode)).unwrap();
+    cli(d, "claude", r#"printf '%s\n' "$@" > capture"#);
+    version_link(d, "2.1.333");
+    let path = std::env::join_paths([first.as_path(), d]).unwrap();
+    interactive(
+        d,
+        &["claude", "--no-monitor"],
+        &[("PATH", path.to_str().unwrap())],
+    );
+    assert!(
+        fs::read_to_string(d.join("capture"))
+            .unwrap()
+            .contains("asyncRewake")
+    );
+}
+
+#[test]
+fn claude_shim_probe_is_bounded_cached_and_invalidated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let shim = |reply: &str| {
+        cli(
+            d,
+            "claude",
+            &format!(
+                r#"
+        if test "$1" = --version; then
+          echo probe >> probes
+          {reply}
+          exit 0
+        fi
+        printf '%s\n' "$@" > capture"#
+            ),
+        )
+    };
+    let launch = || interactive_claude(d);
+    shim("echo '2.1.358 (Claude Code)'");
+    run(d, &["claude", "--private", "--no-monitor"]);
+    assert!(!d.join("probes").exists());
+    assert!(launch().contains("asyncRewake"));
+    assert!(launch().contains("asyncRewake"));
+    assert_eq!(fs::read_to_string(d.join("probes")).unwrap(), "probe\n");
+    shim("echo 2.1.117");
+    let output = launch();
+    assert!(output.contains("PermissionDenied"));
+    assert!(!output.contains("PostToolBatch") && !output.contains("asyncRewake"));
+    shim("exec /bin/sleep 8");
+    let start = Instant::now();
+    for _ in 0..2 {
+        let output = launch();
+        assert!(!output.contains("PermissionDenied") && !output.contains("asyncRewake"));
+    }
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert_eq!(
+        fs::read_to_string(d.join("probes"))
+            .unwrap()
+            .lines()
+            .count(),
+        3
+    );
+}
+
+fn version_link(d: &Path, version: &str) {
+    fs::create_dir(d.join("versions")).unwrap();
+    let path = d.join("versions").join(version);
+    fs::rename(d.join("claude"), &path).unwrap();
+    std::os::unix::fs::symlink(path, d.join("claude")).unwrap();
+}
+
+#[test]
+fn claude_npm_version_gates_rewake_without_a_probe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let package = d.join("node_modules/@anthropic-ai/claude-code");
+    fs::create_dir_all(&package).unwrap();
+    cli(
+        &package,
+        "cli.js",
+        r#"test "$1" != --version || { echo bad > probed; exit 1; }
+        printf '%s\n' "$@" > capture"#,
+    );
+    std::os::unix::fs::symlink(package.join("cli.js"), d.join("claude")).unwrap();
+    for (version, enabled) in [("2.1.332", false), ("2.1.333", true), ("2.2.0", true)] {
+        fs::write(
+            package.join("package.json"),
+            json!({"version":version}).to_string(),
+        )
+        .unwrap();
+        let output = interactive_claude(d);
+        assert!(!d.join("probed").exists());
+        assert_eq!(output.contains("asyncRewake"), enabled);
+        assert!(output.contains("PermissionDenied"));
+    }
+}
+
+#[test]
+fn pi_starts_with_piped_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    cli(dir.path(), "pi", r#"read -r line && test "$line" = piped"#);
+    let mut child = parley(dir.path())
+        .args(["pi", "--no-monitor"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"piped\n").unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+// The inner test is the controlling shell, isolated from the test runner.
+#[test]
+fn pi_background_start_waits_for_foreground() {
+    use std::os::unix::process::CommandExt;
+    if let Some(dir) = std::env::var_os("PARLEY_TEST_PTY_SHELL") {
+        let d = Path::new(&dir);
+        let mut job = parley(d)
+            .args(["pi", "--no-monitor"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = job.id() as i32;
+        let start = Instant::now();
+        let pause = || {
+            if start.elapsed() > Duration::from_secs(6) {
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                    libc::kill(pid, libc::SIGCONT);
+                }
+                panic!("background Pi did not change state")
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut status = 0;
+        while unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::WUNTRACED) } == 0 {
+            pause();
+        }
+        assert!(libc::WIFSTOPPED(status));
+        assert!(!d.join("started").exists());
+        unsafe {
+            assert_eq!(libc::tcgetpgrp(0), libc::getpgrp());
+            assert_eq!(libc::tcsetpgrp(0, pid), 0);
+            assert_eq!(libc::kill(pid, libc::SIGCONT), 0);
+        }
+        while job.try_wait().unwrap().is_none() {
+            pause();
+        }
+        assert!(job.wait().unwrap().success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    cli(dir.path(), "pi", "echo started > started; /bin/stty -echo");
+    let (_master, slave) = pty();
+    let mut shell = Command::new(std::env::current_exe().unwrap());
+    shell
+        .args(["--exact", "pi_background_start_waits_for_foreground"])
+        .env("PARLEY_TEST_PTY_SHELL", dir.path())
+        .stdin(slave);
+    unsafe {
+        shell.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let result = shell.output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(dir.path().join("started").exists());
+}
+
+#[test]
+fn pi_ctrl_z_yields_the_terminal_then_resumes_in_foreground() {
+    stopped_pi(None);
+}
+
+#[test]
+fn pi_stopped_server_can_save_on_shutdown() {
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        stopped_pi(Some(signal));
+    }
+}
+
+fn stopped_pi(signal: Option<i32>) {
+    use std::os::unix::process::CommandExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    cli(
+        d,
+        "pi",
+        r#"
+        /bin/stty -echo || exit 1
+        (
+            trap '/bin/sleep 0.06; echo saved > saved; exit 0' TERM
+            echo $$ > ready
+            while :; do /bin/sleep 0.05; done
+        ) &
+        read -r line
+        test "$line" = resumed || exit 2
+        echo ok > finished
+    "#,
+    );
+    let (mut master, slave) = pty();
+    let mut cmd = parley(d);
+    cmd.args(["pi", "--no-monitor"])
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave)
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    let pid = child.id() as i32;
+    let start = Instant::now();
+    let pause = || {
+        if start.elapsed() > Duration::from_secs(5) {
+            unsafe {
+                libc::kill(pid, libc::SIGCONT);
+                libc::kill(pid, libc::SIGTERM);
+            }
+            panic!("Pi job control timed out")
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    while !d.join("ready").exists() {
+        assert!(child.try_wait().unwrap().is_none());
+        pause();
+    }
+    master.write_all(&[26]).unwrap();
+    let mut status = 0;
+    while unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::WUNTRACED) } == 0 {
+        pause();
+    }
+    assert!(libc::WIFSTOPPED(status), "{status}");
+    let echo = || unsafe {
+        use std::os::fd::AsRawFd;
+        let mut mode = std::mem::zeroed();
+        assert_eq!(libc::tcgetattr(master.as_raw_fd(), &mut mode), 0);
+        mode.c_lflag & libc::ECHO != 0
+    };
+    assert!(echo());
+    if let Some(signal) = signal {
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+        while child.try_wait().unwrap().is_none() {
+            pause();
+        }
+        assert!(!child.wait().unwrap().success());
+        assert!(
+            d.join("saved").exists(),
+            "server killed before saving after {signal}"
+        );
+        return;
+    }
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+    while echo() {
+        pause();
+    }
+    master.write_all(b"resumed\n").unwrap();
+    while child.try_wait().unwrap().is_none() {
+        pause();
+    }
+    assert!(child.wait().unwrap().success());
+    assert!(d.join("finished").exists());
+}
+
+#[test]
+fn repeated_claude_settings_warn_without_echoing_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    cli(d, "claude", r#"printf '%s\n' "$@""#);
+    for args in [
+        vec!["--settings", "PRIVATE_CANARY"],
+        vec!["--settings=PRIVATE_CANARY"],
+        vec!["--", "--settings", "PRIVATE_CANARY"],
+    ] {
+        let out = parley(d)
+            .args(["claude", "--no-monitor"])
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(err.contains("--settings"), args[0] != "--");
+        assert!(!err.contains("PRIVATE_CANARY"));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("PRIVATE_CANARY"));
+    }
+}
+
+#[test]
+fn nested_launch_never_inherits_a_parent_observer_or_run_id() {
+    for name in ["claude", "codex", "pi"] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        cli(
+            d,
+            name,
+            r#"test "$PARLEY_WORKER" = 1 || exit 1
+        test -z "${PARLEY_LAUNCH:-}${PARLEY_WAKE:-}${PARLEY_SCREEN:-}${PARLEY_PENDING_REQUESTS:-}" || exit 2
+        test "${PARLEY_RUN:-}" != parent || exit 3
+        test "${PARLEY_HOOK_SESSION:-}" != parent || exit 4
+        test "${PARLEY_HOOK_BINDING:-}" != parent || exit 5
+        printf '%s\n' "$@""#,
+        );
+        let mut command = parley(d);
+        for key in [
+            "PARLEY_RUN",
+            "PARLEY_SCREEN",
+            "PARLEY_LAUNCH",
+            "PARLEY_PROJECT",
+            "PARLEY_WAKE",
+            "PARLEY_PENDING_REQUESTS",
+            "PARLEY_HOOK_SESSION",
+            "PARLEY_HOOK_BINDING",
+        ] {
+            command.env(key, "parent");
+        }
+        let out = command
+            .env("PARLEY_WORKER", "1")
+            .args([name, "--no-monitor"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{name}: {out:?}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("\"parent\""));
+    }
 }

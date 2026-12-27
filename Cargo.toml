@@ -16,3 +16,4 @@ libc = "0.2"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = "1.0.150"
 tempfile = "3.27.0"
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }

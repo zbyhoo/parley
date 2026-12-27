@@ -5,11 +5,19 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::{fs, path::Path};
 
+// A previous server may still have a quota probe or worker using this executable.
+fn install_cli(path: impl AsRef<Path>, script: &str) -> std::io::Result<()> {
+    let path = path.as_ref();
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    file.write_all(script.as_bytes())?;
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o700))?;
+    file.into_temp_path().persist(path)?;
+    Ok(())
+}
+
 fn command(dir: &Path) -> Command {
-    let pi = dir.join("pi");
-    fs::write(
-        &pi,
-        r#"#!/bin/sh
+    let pi = r#"#!/bin/sh
 input=$(cat)
 case "$0" in
   *claude) echo '{"type":"system","subtype":"init","session_id":"claude-native"}' ;;
@@ -21,15 +29,17 @@ case "$input" in
   *watch*) echo '{"type":"message_end","message":{"role":"assistant","usage":{"input":321,"output":45,"cacheRead":20}}}'; echo '{"type":"tool_execution_start","toolName":"read","args":{"path":"src/team.rs"}}'; exec sleep 15 ;;
   *) printf '%s\n' "$@" > "$0.args"
      printf '%s' "$input" > "$0.in"
-     echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}' ;;
+     case "$0" in
+       *claude) echo '{"type":"result","is_error":false,"result":"ok"}' ;;
+       *) echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"ok"}]}}' ;;
+     esac ;;
 esac
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&pi, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::copy(&pi, dir.join("claude")).unwrap();
+"#;
+    for name in ["pi", "claude"] {
+        install_cli(dir.join(name), pi).unwrap();
+    }
     let codex = dir.join("codex");
-    fs::write(&codex,r#"#!/bin/sh
+    install_cli(&codex,r#"#!/bin/sh
 if test "$1" = app-server; then exit 1; fi
 printf '%s\n' "$@" > "$0.args"
 cat > "$0.in"
@@ -43,9 +53,8 @@ case " $* " in
   *) echo '{"type":"turn.completed","usage":{"input_tokens":1000,"output_tokens":123,"cached_input_tokens":200}}' ;;
 esac
 "#).unwrap();
-    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
     let agy = dir.join("agy");
-    fs::write(
+    install_cli(
         &agy,
         r#"#!/bin/sh
 if test "$1" = models; then echo 'orbit-4-wave-high'; exit 0; fi
@@ -63,7 +72,6 @@ fi
 "#,
     )
     .unwrap();
-    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(
         dir.join("settings.json"),
         r#"{"defaultProvider":"lmstudio","defaultModel":"sample/local"}"#,
@@ -83,6 +91,7 @@ fi
 struct Client {
     child: Child,
     out: BufReader<ChildStdout>,
+    killed: bool,
 }
 
 impl Client {
@@ -101,7 +110,11 @@ impl Client {
             .spawn()
             .unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
-        Self { child, out }
+        Self {
+            child,
+            out,
+            killed: false,
+        }
     }
     fn send(&mut self, id: u32, method: &str, params: Value) {
         writeln!(
@@ -125,11 +138,42 @@ impl Client {
         assert_eq!(result["isError"], false, "{r}");
         serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
     }
+
+    // These fixtures have one possible alarm racing the requested result.
+    fn wait_with_alarm(&mut self, tool: &str, name: &str, source: &str, kind: &str) -> Value {
+        self.send(
+            1,
+            "tools/call",
+            json!({"name":tool,"arguments":{"name":name}}),
+        );
+        let reply = self.read();
+        let result = &reply["result"];
+        assert_eq!(result["isError"], false, "{reply}");
+        let block = |i: usize| -> Value {
+            serde_json::from_str(result["content"][i]["text"].as_str().unwrap()).unwrap()
+        };
+        let first = block(0);
+        if first["interrupted"] != true {
+            return first;
+        }
+        assert_eq!(first["name"], name);
+        let page = block(1);
+        let alarm = &page["events"][0];
+        assert_eq!(alarm["agent"], source, "{page}");
+        assert_eq!(alarm["kind"], kind, "{page}");
+        self.call(tool, json!({"name":name,"ack":[alarm["id"]]}))
+    }
 }
 impl Drop for Client {
     fn drop(&mut self) {
+        use std::os::unix::process::ExitStatusExt;
         drop(self.child.stdin.take());
-        assert!(self.child.wait().unwrap().success());
+        let status = self.child.wait().unwrap();
+        if self.killed {
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+        } else {
+            assert!(status.success(), "{status}");
+        }
     }
 }
 
@@ -191,7 +235,10 @@ fn parallel_wait_stop_and_collect() {
     c.send(1, "initialize", json!({"protocolVersion":"2025-06-18"}));
     assert_eq!(c.read()["result"]["protocolVersion"], "2025-06-18");
     c.send(2, "tools/list", json!({}));
-    assert_eq!(c.read()["result"]["tools"].as_array().unwrap().len(), 10);
+    let response = c.read();
+    let tools = response["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 11);
+    assert!(tools.iter().any(|tool| tool["name"] == "inspect"));
     for name in ["one", "two"] {
         let job = c.call(
             "spawn_agent",
@@ -331,7 +378,7 @@ fn live_tree_is_scoped_to_project_and_shows_changes_before_completion() {
         tree.contains("386 tok.") && tree.contains("wejście 341 (cache 20)"),
         "{tree}"
     );
-    let progress = c.call("list", json!({}));
+    let progress = c.call("list", json!({"detail":true}));
     assert_eq!(progress["agents"][0]["status"], "running");
     assert_eq!(progress["agents"][0]["usage"]["total"], 386);
     assert_eq!(progress["usage"]["total"], 386);
@@ -418,7 +465,7 @@ fn dynamic_agent_roles_are_idle_until_assigned_and_reusable() {
     }
     let args = fs::read_to_string(d.join("codex.args")).unwrap();
     assert!(args.contains(
-        "exec\n--json\n--disable\nmulti_agent\n--disable\nmulti_agent_v2\n--sandbox\nworkspace-write"
+        "exec\n--disable\nplugins\n--disable\napps\n--json\n--disable\nmulti_agent\n--disable\nmulti_agent_v2\n--sandbox\nworkspace-write"
     ));
     assert!(args.contains("--model\ntest-gpt\n--effort\nxhigh\nresume\ntest\n-"));
 }
@@ -546,8 +593,12 @@ fn missing_cli_is_visible_alongside_successful_workers() {
     );
     assert_eq!(jobs[0]["status"], "failed");
     assert_eq!(
-        c.call("wait_agent", json!({"name":"kod"}))["status"],
+        c.wait_with_alarm("wait_agent", "kod", "mapa", "error")["status"],
         "done"
+    );
+    assert_eq!(
+        c.call("wait", json!({"name":"mapa"}))["code"],
+        "launch_failed"
     );
     let tree = snapshot(dir.path());
     assert!(
@@ -584,7 +635,7 @@ delegate"*) echo '{"parley":1,"spawn":[{"name":"branch","role":"Specialist","tas
   *"Current task from chief:
 split"*) echo '{"parley":1,"spawn":[{"name":"leaf","role":"Researcher","task":"think"}]}';;
   *"Current task from branch:
-think"*) echo leaf-report;;
+think"*) if test -f block-leaf; then exec sleep 15; fi; echo leaf-report;;
   *"Current task from coordinator:
 notify"*) echo '{"parley":1,"answer":"sent","send":[{"to":"receiver","message":"note-to-reader"}]}';;
   *"Current task from coordinator:
@@ -607,7 +658,7 @@ peer-slow"*) while ! test -f peer-release; do sleep 0.02; done; echo ready;;
   *"Current task from coordinator:
 many-notes"*) echo '{"parley":1,"send":[{"to":"receiver","message":"peer-slow"},{"to":"receiver","message":"two"},{"to":"locked","message":"one"}],"answer":"sent"}';;
   *"Current task from parent:
-child-question"*) echo '{"parley":1,"confirm":"Use option A?"}';;
+child-question"*) while test -f hold-question; do sleep 0.02; done; echo '{"parley":1,"confirm":"Use option A?"}';;
   *"Current task from coordinator:
 forbidden"*) echo '{"parley":1,"send":[{"to":"wrong","message":"unauthorized"}]}';;
   *"Current task from coordinator:
@@ -900,7 +951,7 @@ impl Client {
         self.send(
             98,
             "tools/call",
-            json!({"_meta":{"threadId":thread},"name":"list","arguments":{}}),
+            json!({"_meta":{"threadId":thread},"name":"list","arguments":{"detail":true}}),
         );
         let reply = self.read();
         let result = &reply["result"];
@@ -911,7 +962,7 @@ impl Client {
         self.send(
             99,
             "tools/call",
-            json!({"_meta":{"threadId":thread},"name":"list","arguments":{}}),
+            json!({"_meta":{"threadId":thread},"name":"list","arguments":{"detail":true}}),
         );
         assert_eq!(self.read()["result"]["isError"], true);
     }
@@ -984,12 +1035,12 @@ fn team_restores_actual_cli_threads_and_links_without_replaying_prompts() {
         );
     }
     c.call("update", json!({"name":"a","clear_memory":true}));
-    assert!(c.call("list", json!({}))["agents"][0]["session_id"].is_null());
+    assert!(c.call("list", json!({"detail":true}))["agents"][0]["session_id"].is_null());
     c.call(
         "update",
         json!({"name":"c","backend":"codex","model":"test-gpt","effort":"high"}),
     );
-    assert!(c.call("list", json!({}))["agents"][2]["session_id"].is_null());
+    assert!(c.call("list", json!({"detail":true}))["agents"][2]["session_id"].is_null());
     drop(c);
     let mut c = Client::new(d);
     assert!(c.bind("coordinator-A")["agents"][0]["session_id"].is_null());
@@ -1047,6 +1098,100 @@ fn standalone_adapter_history_outlives_six_turns_and_restart() {
 }
 
 #[test]
+fn codex_first_bind_rejects_another_launch_without_switching_teams() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let start = |id: &str| {
+        let mut cmd = command(d);
+        cmd.args(["serve", "--id", id])
+            .env("PARLEY_RUN", id)
+            .env_remove("PARLEY_PRIVATE")
+            .env_remove("PARLEY_WORKER");
+        Client::start(cmd)
+    };
+    let mut previous = start("Y");
+    previous.bind("old-thread");
+    previous.call("update", json!({"max_parallel":7}));
+    drop(previous);
+    let saved = d.join(".local/state/parley/teams/old-thread.json");
+    let before = fs::read(&saved).unwrap();
+    let mut current = start("X");
+    current.send(
+        1,
+        "tools/call",
+        json!({
+            "_meta":{"threadId":"old-thread"},"name":"list","arguments":{}
+        }),
+    );
+    let reply = current.read();
+    let result = &reply["result"];
+    assert_eq!(result["isError"], true, "{reply}");
+    assert_eq!(result["content"].as_array().unwrap().len(), 1);
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Ten wątek należy do zespołu Y. Zamknij czat i uruchom: parley resume Y"),
+        "{reply}"
+    );
+    assert_eq!(fs::read(&saved).unwrap(), before);
+    current.call("request_list", json!({}));
+    let fresh = current.bind("new-thread");
+    assert_eq!(fresh["settings"]["id"], "X");
+    assert_ne!(fresh["settings"]["max_parallel"], 7);
+    // Both servers remain live. X must have released the native thread lock.
+    let mut resumed = start("Y");
+    let old = resumed.bind("old-thread");
+    assert_eq!(old["settings"]["id"], "Y");
+    assert_eq!(old["settings"]["max_parallel"], 7);
+    resumed.call("request_list", json!({}));
+}
+
+#[test]
+fn standalone_bind_without_launch_restores_the_saved_team_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = |id: &str| {
+        let mut cmd = command(dir.path());
+        cmd.args(["serve", "--id", id]).env_remove("PARLEY_RUN");
+        Client::start(cmd)
+    };
+    let mut original = start("Y");
+    original.bind("saved-thread");
+    original.call("update", json!({"max_parallel":7}));
+    drop(original);
+    let mut standalone = start("X");
+    let restored = standalone.bind("saved-thread");
+    assert_eq!(restored["settings"]["id"], "Y");
+    assert_eq!(restored["settings"]["max_parallel"], 7);
+}
+
+#[test]
+fn resume_waits_for_the_previous_server_to_release_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut previous = Client::new(d);
+    previous.bind("closing");
+    previous.call("update", json!({"max_depth":4}));
+    let mut resume = command(d);
+    install_cli(d.join("codex"), "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+    let next = resume
+        .args(["resume", "closing"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    drop(previous);
+    let out = next.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).ends_with("resume\nclosing\n"));
+}
+
+#[test]
 fn team_resume_launches_the_exact_saved_coordinator_only_in_its_project() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
@@ -1059,7 +1204,7 @@ fn team_resume_launches_the_exact_saved_coordinator_only_in_its_project() {
     );
     drop(c);
     let mut resume = command(d);
-    fs::write(d.join("codex"), "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+    install_cli(d.join("codex"), "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
     let result = resume.arg("resume").output().unwrap();
     assert!(result.status.success(), "{:?}", result.stderr);
     let args = String::from_utf8(result.stdout).unwrap();
@@ -1117,7 +1262,7 @@ fn nonpersistent_role_restores_only_profile() {
 
 fn usage_client(d: &Path, backend: &str) -> Client {
     let mut cmd = command(d);
-    fs::write(
+    install_cli(
         d.join(backend),
         r#"#!/bin/sh
 case "$1" in app-server|usage|models) exit 1 ;; esac
@@ -1539,13 +1684,13 @@ echo '{"type":"session","id":"pi-session"}'
 echo '{"type":"model_change","modelId":"first"}'
 echo '{"type":"model_change","modelId":"second"}'
 echo '{"type":"model_change","modelId":"second"}'
-echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"HIDDEN_OUTPUT"}]}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"HIDDEN_OUTPUT"}]}}'
 "#).unwrap();
     c.call("spawn",json!({"agents":[{"name":"pi-agent","backend":"pi","effort":"high","model":"chosen","task":"HIDDEN_REQUEST"}]}));
     assert_eq!(c.call("wait", json!({"name":"pi-agent"}))["status"], "done");
     fs::write(d.join("pi"),r#"#!/bin/sh
 echo '{"type":"session","id":"pi-session"}'
-echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"parley\":1,\"confirm\":\"HIDDEN_QUESTION?\"}"}]}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"parley\":1,\"confirm\":\"HIDDEN_QUESTION?\"}"}]}}'
 "#).unwrap();
     c.call(
         "send",
@@ -1590,7 +1735,11 @@ fn logging_is_optional_and_failure_does_not_stop_a_team() {
             .spawn()
             .unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
-        let mut c = Client { child, out };
+        let mut c = Client {
+            child,
+            out,
+            killed: false,
+        };
         c.bind("test");
         c.call(
             "spawn",
@@ -1662,7 +1811,7 @@ fn setting_a_roster_validates_all_members_before_replacing_idle_sessions() {
     request["replace"] = json!(["old", "other"]);
     request["agents"][1]["parent"] = json!("missing");
     c.reject("set_team", request.clone());
-    let before = c.call("list", json!({}));
+    let before = c.call("list", json!({"detail":true}));
     assert_eq!(before["agents"][0]["session_id"], "test");
     assert_eq!(before["agents"][1]["name"], "other");
     request["agents"][1]
@@ -1673,8 +1822,17 @@ fn setting_a_roster_validates_all_members_before_replacing_idle_sessions() {
     assert_eq!(actual["removed"], json!(["old", "other"]));
     assert_eq!(actual["agents"][0]["session_id"], Value::Null);
     assert_eq!(actual["agents"][1]["name"], "new");
-    assert_eq!(actual["agents"], c.call("list", json!({}))["agents"]);
-    assert_eq!(before["usage"], c.call("list", json!({}))["usage"]);
+    let mut list = c.call("list", json!({"detail":true}));
+    // Only list adds turn diagnostics to these idle profiles.
+    for row in list["agents"].as_array_mut().unwrap() {
+        let fields = row.as_object_mut().unwrap();
+        assert_eq!(fields.remove("silent_ms"), Some(Value::Null));
+        for key in ["turn", "tools", "repeats"] {
+            assert_eq!(fields.remove(key), Some(json!(0)), "{key}");
+        }
+    }
+    assert_eq!(actual["agents"], list["agents"]);
+    assert_eq!(before["usage"], list["usage"]);
     c.reject("set_team", request);
     assert!(!dir.path().join("claude.in").exists());
 }
@@ -2366,7 +2524,44 @@ fn a_parent_passes_on_a_childs_question() {
     assert!(input.contains(r#""question":true"#), "{input}");
     let kid = &c.call("list", json!({}))["agents"][1];
     assert_eq!(kid["name"], "kid");
-    assert!(kid["question"].is_null(), "only one agent asks the user");
+    assert_eq!(kid["question"], false, "only one agent asks the user");
+}
+
+#[test]
+fn a_parent_confirmation_reports_the_child_question_blocking_queued_work_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    fs::write(d.join("hold-question"), "").unwrap();
+    let mut parent = profile("parent");
+    parent["delegate"] = json!(true);
+    parent["task"] = json!("ask-child");
+    c.call("spawn", json!({"agents":[parent]}));
+    until(|| d.join("kid.last").exists());
+    let queued = c.call("send", json!({"name":"kid","message":"later"}));
+    assert_eq!(queued["status"], "running");
+    assert_eq!(queued["queued"], 1);
+    fs::remove_file(d.join("hold-question")).unwrap();
+
+    let page = c.event_page(json!({}));
+    let events = page["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2, "{page}");
+    for name in ["parent", "kid"] {
+        assert!(
+            events
+                .iter()
+                .any(|e| e["agent"] == name && e["kind"] == "question"),
+            "{page}"
+        );
+    }
+    asked(&c.call("wait", json!({"name":"parent"})), 0);
+    let pending = c.event_page(json!({}));
+    assert_eq!(pending["events"].as_array().unwrap().len(), 1);
+    assert_eq!(pending["events"][0]["agent"], "kid");
+    let kid = c.call("wait", json!({"name":"kid"}));
+    asked(&kid, 1);
+    assert_eq!(kid["result"], "Use option A?");
+    assert_eq!(c.call("wait", json!({}))["status"], "idle");
 }
 
 #[test]
@@ -2394,19 +2589,22 @@ fn work_from_a_read_only_agent_never_gains_write_access() {
         );
     }
     fs::write(d.join("release"), "").unwrap();
-    assert_eq!(c.call("wait", json!({"name":"sender"}))["result"], "sent");
+    assert_eq!(
+        c.wait_with_alarm("wait", "sender", "parent", "question")["result"],
+        "sent"
+    );
     let receiver = &c.call("list", json!({}))["agents"][1];
     assert_eq!(receiver["queued"], 1);
     fs::write(d.join("finish"), "").unwrap();
     let flags = |name: &str| fs::read_to_string(d.join(format!("{name}.flags"))).unwrap();
     assert_eq!(
-        c.call("wait", json!({"name":"receiver"}))["result"],
+        c.wait_with_alarm("wait", "receiver", "parent", "question")["result"],
         "response-receiver"
     );
     let input = fs::read_to_string(d.join("receiver.last")).unwrap();
     assert!(input.contains("from sender") && input.contains("Read-only."));
     assert!(flags("receiver").starts_with("read\n"));
-    c.call("wait", json!({"name":"parent"}));
+    assert_eq!(c.call("wait", json!({"name":"parent"}))["question"], true);
     assert!(flags("kid").starts_with("read\n"));
     // The coordinator's own work uses the new access.
     c.call("send", json!({"name":"receiver","message":"edit"}));
@@ -2474,7 +2672,11 @@ fn a_message_sent_before_reading_a_question_is_not_an_answer() {
     let state = c.call("send", json!({"name":"editor","message":"the-answer"}));
     assert_eq!(state["status"], "running");
     assert!(state["question"].is_null() && state["note"].is_null());
-    c.call("wait", json!({"name":"editor"}));
+    // The restored question can interrupt this wait while queued turns run.
+    assert_eq!(
+        c.wait_with_alarm("wait", "editor", "editor", "question")["status"],
+        "done"
+    );
     let input = fs::read_to_string(d.join("editor.last")).unwrap();
     let place = |text: &str| input.find(text).unwrap();
     assert!(place("the-answer") < place("early-one"));
@@ -2598,7 +2800,7 @@ fn clear_memory_keeps_the_live_answer_and_forgets_the_session() {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         let mut c = Client::new(d);
-        fs::write(
+        install_cli(
             d.join(backend),
             r#"#!/bin/sh
 echo "$*" > args
@@ -2619,7 +2821,7 @@ esac
             "spawn",
             json!({"agents":[{"name":"a","backend":backend,"model":"test","effort":"high","task":"first"}]}),
         );
-        until(|| c.call("list", json!({}))["agents"][0]["session_id"] == "old");
+        until(|| c.call("list", json!({"detail":true}))["agents"][0]["session_id"] == "old");
         c.call("update", json!({"name":"a","clear_memory":true}));
         fs::write(d.join("release"), "").unwrap();
         let r = c.call("wait", json!({"name":"a"}));
@@ -2646,6 +2848,7 @@ fn clear_memory_applies_at_the_next_adapter_process() {
             drop(c);
             c = fixture(d);
             c.bind("clear");
+            c.ack_restored();
             c.call("send", json!({"name":"a","resume_pending":true}));
         } else if mode == "restart" {
             c.call("update", json!({"name":"a","restart":true}));
@@ -2682,7 +2885,7 @@ fn clear_memory_survives_a_late_session_id_and_restore() {
     let d = dir.path();
     let mut c = Client::new(d);
     c.bind("late");
-    fs::write(
+    install_cli(
         d.join("codex"),
         r#"#!/bin/sh
 while ! test -f release; do sleep 0.02; done
@@ -2697,10 +2900,11 @@ exec sleep 15
     );
     c.call("update", json!({"name":"a","clear_memory":true}));
     fs::write(d.join("release"), "").unwrap();
-    until(|| c.call("list", json!({}))["agents"][0]["session_id"] == "old");
+    until(|| c.call("list", json!({"detail":true}))["agents"][0]["session_id"] == "old");
     drop(c);
     let mut c = Client::new(d);
     assert_eq!(c.bind("late")["agents"][0]["status"], "paused");
+    c.ack_restored();
     c.call("send", json!({"name":"a","resume_pending":true}));
     assert_eq!(c.call("wait", json!({"name":"a"}))["status"], "done");
     assert!(
@@ -2785,6 +2989,7 @@ fn legacy_pending_persistence_keeps_the_saved_child_attached_until_resumed() {
 
     let mut c = fixture(d);
     c.bind("waiting");
+    c.ack_restored();
     c.call("send", json!({"name":"slow","resume_pending":true}));
     assert_eq!(c.call("wait", json!({"name":"parent"}))["status"], "done");
     let summary = fs::read_to_string(d.join("parent.last")).unwrap();
@@ -2792,7 +2997,10 @@ fn legacy_pending_persistence_keeps_the_saved_child_attached_until_resumed() {
         summary.contains("ready") && !summary.contains("child task was not saved"),
         "{summary}"
     );
-    assert_eq!(c.call("list", json!({}))["agents"][2]["persistent"], false);
+    assert_eq!(
+        c.call("list", json!({"detail":true}))["agents"][2]["persistent"],
+        false
+    );
     drop(c);
     let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert!(!saved["jobs"][2].to_string().contains("child-slow"));
@@ -2810,11 +3018,21 @@ fn legacy_lost_dependency_pauses_without_replay() {
     child["current"] = Value::Null;
     child["info"]["status"] = json!("idle");
     fs::write(&path, data.to_string()).unwrap();
-    for _ in 0..2 {
+    for pass in 0..2 {
         let mut c = fixture(d);
         let state = c.bind("waiting");
         assert_eq!(state["agents"][0]["status"], "paused");
         assert_eq!(state["agents"][2]["status"], "idle");
+        if pass == 0 {
+            let page = c.event_page(json!({}));
+            assert_eq!(page["events"].as_array().unwrap().len(), 1, "{page}");
+            let event = &page["events"][0];
+            assert_eq!(event["agent"], "parent");
+            assert_eq!(event["code"], "session_interrupted");
+            c.call("wait", json!({"ack":[event["id"]]}));
+        } else {
+            assert_eq!(c.call("wait", json!({}))["status"], "idle");
+        }
         c.call("update", json!({"max_parallel":1}));
         assert_eq!(c.call("list", json!({}))["agents"][0]["status"], "paused");
     }
@@ -2863,6 +3081,7 @@ fn pending_profile_and_clear_apply_before_explicit_resume() {
     drop(c);
     let mut c = fixture(d);
     c.bind("changes");
+    c.ack_restored();
     fs::write(d.join("finish"), "").unwrap();
     c.call("send", json!({"name":"a","resume_pending":true}));
     c.call("wait", json!({"name":"a"}));
@@ -2882,7 +3101,7 @@ fn codex_requires_successful_completion_and_keeps_partial_text() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let mut c = Client::new(d);
-    fs::write(
+    install_cli(
         d.join("codex"),
         r#"#!/bin/sh
 cat > input
@@ -3222,7 +3441,7 @@ fn pi_catalog_without_reasoning_and_codex_reports_are_honored() {
             .unwrap()
             .contains("--thinking")
     );
-    fs::write(
+    install_cli(
         d.join("codex"),
         r#"#!/bin/sh
 echo '{"type":"thread.started","thread_id":"test"}'
@@ -3452,7 +3671,7 @@ fn consultation_server_does_not_assign_the_interactive_manager_role() {
     assert!(
         Command::new("sqlite3")
             .arg(&db)
-            .arg("CREATE TABLE consultations(id,server,state);")
+            .arg("PRAGMA user_version=1; CREATE TABLE consultations(id,server,state);")
             .status()
             .unwrap()
             .success()
@@ -3561,6 +3780,7 @@ fn check_restricted_resume(question: bool) {
     drop(c);
     let mut c = fixture(d);
     c.bind("restricted");
+    c.ack_restored();
     if question {
         c.call("send", json!({"name":"review","message":"yes"}));
     } else {
@@ -3775,7 +3995,7 @@ fn switching_from_fixed_to_reasoning_model_requires_effort_even_in_a_native_sess
     ] {
         assert!(msg.contains(phrase), "{msg}");
     }
-    let before = c.call("list", json!({}));
+    let before = c.call("list", json!({"detail":true}));
     assert_eq!(before["agents"][0]["model"], "fixed");
     assert_eq!(before["agents"][0]["effort_supported"], false);
     c.call(
@@ -3892,7 +4112,7 @@ fn legacy_agy_delegation_uses_reported_variant() {
     fs::write(&path, saved.to_string()).unwrap();
     let mut c = Client::new(d);
     c.bind("legacy");
-    fs::write(d.join("agy"),r#"#!/bin/sh
+    install_cli(d.join("agy"),r#"#!/bin/sh
 input=$(cat)
 echo '{"event":"init","conversation_id":"agy-native","init":{"model":"orbit-4-wave-high"}}'
 case "$input" in
@@ -4326,4 +4546,650 @@ echo '{{"type":"result","is_error":false,"result":"done"}}'
             state
         );
     }
+}
+
+impl Client {
+    fn ack_restored(&mut self) {
+        let page = self.event_page(json!({}));
+        let rows = page["events"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .all(|e| matches!(e["kind"].as_str(), Some("interrupted" | "question"))),
+            "{page}"
+        );
+        let ids: Vec<_> = rows.iter().map(|e| &e["id"]).collect();
+        self.call("wait", json!({"name":rows[0]["agent"],"ack":ids}));
+    }
+    fn event_page(&mut self, args: Value) -> Value {
+        self.send(58, "tools/call", json!({"name":"wait","arguments":args}));
+        let reply = self.read();
+        let result = &reply["result"];
+        assert_eq!(result["isError"], false, "{reply}");
+        serde_json::from_str(result["content"][1]["text"].as_str().expect("event page")).unwrap()
+    }
+}
+
+#[test]
+fn events_interrupt_another_agent_survive_resume_and_do_not_repeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.bind("alarms");
+    fs::write(d.join("pi"), r#"#!/bin/sh
+cat >/dev/null
+echo '{"type":"session","id":"worker"}'
+for i in 1 2 3 4; do
+  echo '{"type":"tool_execution_start","toolCallId":"'$i'","toolName":"read","args":{"path":"secret-path"}}'
+done
+exec sleep 15
+"#).unwrap();
+    fs::write(
+        d.join("fixture"),
+        r#"#!/bin/sh
+case "$(tail -1)" in
+ hold) exec sleep 15 ;;
+ fail) exit 1 ;;
+ ask) echo '{"parley":1,"confirm":"private question?"}' ;;
+esac
+"#,
+    )
+    .unwrap();
+    let mut roles = vec![];
+    for (name, task) in [("A", "hold"), ("B", "fail"), ("C", "ask")] {
+        let mut p = profile(name);
+        p["task"] = json!(task);
+        roles.push(p);
+    }
+    roles.push(
+        json!({"name":"D","backend":"pi","model":"sample/local","effort":"high","task":"repeat"}),
+    );
+    c.call("spawn", json!({"agents":roles}));
+    until(|| {
+        let rows = c.call("list", json!({}));
+        let a = &rows["agents"];
+        a[1]["status"] == "failed" && a[2]["question"] == true && a[3]["repeats"] == 4
+    });
+    let page = c.event_page(json!({"name":"A"}));
+    let events = page["events"].as_array().unwrap();
+    assert_eq!(events.len(), 3, "{page}");
+    assert!(
+        !page.to_string().contains("secret-path") && !page.to_string().contains("private question")
+    );
+    for (agent, kind) in [("B", "error"), ("C", "question"), ("D", "loop")] {
+        assert!(
+            events
+                .iter()
+                .any(|e| e["agent"] == agent && e["kind"] == kind),
+            "{page}"
+        );
+    }
+    drop(c);
+    let mut c = fixture(d);
+    let restored = c.bind("alarms");
+    assert_eq!(restored["agents"][0]["status"], "paused");
+    assert_eq!(restored["agents"][3]["status"], "paused");
+    let again = c.event_page(json!({}));
+    let all = again["events"].as_array().unwrap();
+    assert_eq!(&all[..3], events);
+    assert_eq!(all.len(), 5);
+    assert!(all[3..].iter().all(|e| e["code"] == "session_interrupted"));
+    let ids: Vec<_> = all.iter().map(|e| &e["id"]).collect();
+    for _ in 0..2 {
+        assert_eq!(c.call("wait", json!({"ack":ids}))["status"], "idle");
+    }
+    drop(c);
+    let mut c = fixture(d);
+    c.bind("alarms");
+    let reopened = c.event_page(json!({}));
+    assert_eq!(reopened["events"].as_array().unwrap().len(), 1);
+    assert_eq!(reopened["events"][0]["kind"], "question");
+    assert_eq!(
+        c.call("wait", json!({"name":"C"}))["result"],
+        "private question?"
+    );
+    assert_eq!(c.call("wait", json!({}))["status"], "idle");
+}
+
+#[test]
+fn events_snapshot_failure_keeps_spawn_question_and_unacknowledged_alarm() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.bind("fault");
+    let teams = d.join(".local/state/parley/teams");
+    fs::rename(&teams, d.join("backup")).unwrap();
+    let mut p = profile("ask");
+    p["task"] = json!("question");
+    c.call("spawn", json!({"agents":[p]}));
+    until(|| c.call("list", json!({}))["agents"][0]["question"] == true);
+    let page = c.event_page(json!({}));
+    assert_eq!(page["events"][0]["kind"], "save_error");
+    assert_eq!(page["events"].as_array().unwrap().len(), 2);
+    c.reject("wait", json!({"ack":[1,2]}));
+    assert_eq!(c.event_page(json!({})), page);
+    assert_eq!(c.call("wait", json!({"name":"ask"}))["question"], true);
+    assert_eq!(c.event_page(json!({})), page);
+    fs::rename(d.join("backup"), &teams).unwrap();
+    c.call("update", json!({"max_depth":3}));
+    let saved: Value =
+        serde_json::from_slice(&fs::read(teams.join("fault.json")).unwrap()).unwrap();
+    assert_eq!(saved["jobs"][0]["question"]["seen"], true);
+    assert_eq!(saved["events"]["pending"].as_array().unwrap().len(), 2);
+    assert_eq!(c.call("wait", json!({"ack":[1,2]}))["status"], "idle");
+}
+
+#[test]
+fn events_group_is_immediate_even_with_pending_profile_and_queued_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.bind("groups");
+    c.call("update", json!({"max_parallel":1}));
+    let mut a = profile("a");
+    a["task"] = json!("hold");
+    let mut b = profile("b");
+    b["task"] = json!("hold");
+    let pid = c.call("spawn", json!({"agents":[a,b]}))[0]["pid"].clone();
+    c.call("update", json!({"name":"a","effort":"fast"}));
+    let change = c.call("update", json!({"name":"a","group":"  żółci "}));
+    assert_eq!(change["pid"], pid);
+    assert_eq!(change["group"], "żółci");
+    assert_eq!(change["next"]["group"], "żółci");
+    assert_eq!(change["next"]["effort"], "fast");
+    let data: Value =
+        serde_json::from_slice(&fs::read(d.join(".local/state/parley/teams/groups.json")).unwrap())
+            .unwrap();
+    assert_eq!(data["jobs"][0]["info"]["group"], "żółci");
+    drop(c);
+    let mut c = fixture(d);
+    let state = c.bind("groups");
+    assert_eq!(state["agents"][0]["group"], "żółci");
+    assert!(
+        state["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["status"] == "paused")
+    );
+    assert_eq!(
+        c.event_page(json!({}))["events"].as_array().unwrap().len(),
+        2
+    );
+    assert!(c.call("update", json!({"name":"a","group":null}))["group"].is_null());
+}
+
+#[test]
+fn events_stop_restored_child_never_starts_its_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    drop(waiting_team(d));
+    let mut c = fixture(d);
+    c.bind("waiting");
+    c.call("stop", json!({"name":"slow"}));
+    let rows = c.call("list", json!({}));
+    assert_eq!(rows["agents"][0]["status"], "paused");
+    assert_eq!(rows["agents"][2]["status"], "stopped");
+    assert!(
+        !fs::read_to_string(d.join("parent.last"))
+            .unwrap()
+            .contains("Child results")
+    );
+}
+
+#[test]
+fn events_missing_adapter_disables_only_its_role_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.bind("adapter");
+    c.call("spawn",json!({"agents":[profile("custom"),{"name":"ok","backend":"codex","model":"test-gpt","effort":"high"}]}));
+    drop(c);
+    fs::remove_file(d.join(".config/parley/adapters.json")).unwrap();
+    let mut c = Client::new(d);
+    c.bind("adapter");
+    let page = c.event_page(json!({}));
+    assert_eq!(page["events"][0]["code"], "missing_adapter");
+    for flags in [
+        json!({}),
+        json!({"restart":false}),
+        json!({"clear_memory":false}),
+    ] {
+        let mut args = json!({"name":"custom","group":"  offline "});
+        args.as_object_mut()
+            .unwrap()
+            .extend(flags.as_object().unwrap().clone());
+        let updated = c.call("update", args);
+        assert_eq!(updated["group"], "offline");
+        assert_eq!(updated["code"], "missing_adapter");
+        assert!(updated["next"].is_null());
+    }
+    c.reject("update", json!({"name":"custom","group":"bad\nname"}));
+    c.reject(
+        "update",
+        json!({"name":"custom","group":"ok","restart":true}),
+    );
+    c.reject("send", json!({"name":"custom","message":"no"}));
+    assert_eq!(c.call("wait", json!({"ack":[1]}))["status"], "idle");
+    drop(c);
+    let mut c = Client::new(d);
+    assert_eq!(c.bind("adapter")["agents"][0]["group"], "offline");
+    assert_eq!(c.call("wait", json!({}))["status"], "idle");
+    c.call("send", json!({"name":"ok","message":"yes"}));
+    assert_eq!(c.call("wait", json!({"name":"ok"}))["result"], "codex ok");
+}
+
+#[test]
+fn events_migrate_open_questions_from_both_releases() {
+    for data in [
+        include_str!("fixtures/0.18.1/team.json"),
+        include_str!("fixtures/0.19.0/team.json"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let mut c = Client::new(d);
+        let teams = d.join(".local/state/parley/teams");
+        fs::create_dir_all(&teams).unwrap();
+        fs::set_permissions(&teams, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut old: Value = serde_json::from_str(data).unwrap();
+        old["cwd"] = json!(d.canonicalize().unwrap());
+        fs::write(teams.join("compatthread.json"), old.to_string()).unwrap();
+        fs::set_permissions(
+            teams.join("compatthread.json"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        c.bind("compatthread");
+        let page = c.event_page(json!({}));
+        assert_eq!(page["events"].as_array().unwrap().len(), 1);
+        assert_eq!(page["events"][0]["code"], "confirmation_required");
+        drop(c);
+        let mut c = Client::new(d);
+        c.bind("compatthread");
+        assert_eq!(c.event_page(json!({})), page);
+    }
+}
+
+#[test]
+fn events_history_is_bounded_and_survives_reuse_and_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.bind("turns");
+    c.call("spawn", json!({"agents":[profile("role")]}));
+    for _ in 0..21 {
+        c.call("send", json!({"name":"role","message":"hello"}));
+    }
+    until(|| c.call("list", json!({}))["agents"][0]["status"] == "done");
+    let last = c.call("wait", json!({"name":"role"}));
+    assert_eq!(last["turn"], 21);
+    drop(c);
+    let mut c = fixture(d);
+    c.bind("turns");
+    let history = c.call(
+        "inspect",
+        json!({"name":"role","section":"turns","limit":20}),
+    );
+    let items = history["items"].as_array().unwrap();
+    assert_eq!(items.len(), 20);
+    assert_eq!(items[0]["turn"], 21);
+    assert_eq!(items[19]["turn"], 2);
+    let page = c.event_page(json!({}));
+    assert_eq!(page["remaining"], 10);
+    assert_eq!(page["events"][0]["turn"], 1);
+    c.call("remove", json!({"name":"role"}));
+    let mut p = profile("role");
+    p["task"] = json!("forbidden");
+    c.call("spawn", json!({"agents":[p]}));
+    let failed = c.call("wait", json!({"name":"role"}));
+    assert_eq!(failed["turn"], 22);
+    assert_eq!(failed["code"], "invalid_action");
+    assert_eq!(c.event_page(json!({})), page);
+}
+
+#[test]
+fn events_denial_is_separate_from_completion_and_acked_only_explicitly() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    fs::write(
+        d.join("claude"),
+        r#"#!/bin/sh
+echo '{"type":"system","subtype":"init","session_id":"fixture"}'
+echo '{"type":"result","permission_denials":[{},{}],"result":"ok"}'
+echo '{"type":"result","permission_denials":[{}],"result":"ok"}'
+"#,
+    )
+    .unwrap();
+    c.call(
+        "spawn_agent",
+        json!({"name":"reader","backend":"claude","model":"sonnet","effort":"high","task":"work"}),
+    );
+    until(|| c.call("list", json!({}))["agents"][0]["status"] == "done");
+    let page = c.event_page(json!({}));
+    assert_eq!(page["events"].as_array().unwrap().len(), 2);
+    assert_eq!(page["events"][0]["kind"], "permission_denied");
+    assert_eq!(page["events"][1]["kind"], "result");
+    assert_eq!(c.call("wait", json!({"name":"reader"}))["result"], "ok");
+    let alarm = c.event_page(json!({}));
+    assert_eq!(alarm["events"], json!([page["events"][0]]));
+    assert_eq!(c.call("wait", json!({"ack":[1]}))["status"], "idle");
+}
+
+#[test]
+fn events_changing_backend_clears_missing_adapter_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.bind("custom");
+    c.call("spawn", json!({"agents":[profile("role")]}));
+    drop(c);
+    fs::remove_file(d.join(".config/parley/adapters.json")).unwrap();
+    let mut c = Client::new(d);
+    assert_eq!(c.bind("custom")["agents"][0]["code"], "missing_adapter");
+    c.call(
+        "update",
+        json!({"name":"role","backend":"codex","model":"test-gpt","effort":"high"}),
+    );
+    let row = &c.call("list", json!({}))["agents"][0];
+    assert!(row["code"].is_null(), "{row}");
+}
+
+#[test]
+fn events_missing_cli_survives_role_update_until_program_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.bind("missing");
+    c.call("spawn", json!({"agents":[profile("reader")]}));
+    drop(c);
+    fs::rename(d.join("fixture"), d.join("absent")).unwrap();
+    let mut c = Client::new(d);
+    assert_eq!(c.bind("missing")["agents"][0]["code"], "missing_cli");
+    c.call("wait", json!({"ack":[1]}));
+    let change = c.call("update", json!({"name":"reader","role":"new"}));
+    assert_eq!(change["code"], "missing_cli", "{change}");
+    c.reject("send", json!({"name":"reader","message":"not ready"}));
+    drop(c);
+    let mut c = Client::new(d);
+    assert_eq!(c.bind("missing")["agents"][0]["role"], "new");
+    assert_eq!(c.call("wait", json!({}))["status"], "idle");
+    fs::rename(d.join("absent"), d.join("fixture")).unwrap();
+    let ready = c.call("update", json!({"name":"reader","role":"ready"}));
+    assert!(ready["code"].is_null() && ready["unavailable"].is_null());
+    c.call("send", json!({"name":"reader","message":"ok"}));
+    assert_eq!(c.call("wait", json!({"name":"reader"}))["status"], "done");
+}
+
+#[test]
+fn events_stopping_restored_branch_keeps_root_paused() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(d.join("block-leaf"), "").unwrap();
+    let mut c = fixture(d);
+    c.bind("three");
+    let mut root = profile("chief");
+    root["task"] = json!("delegate");
+    root["delegate"] = json!(true);
+    c.call("spawn", json!({"agents":[root]}));
+    until(|| d.join("leaf.flags").exists());
+    drop(c);
+    let mut c = fixture(d);
+    let state = c.bind("three");
+    assert_eq!(state["agents"][2]["status"], "paused");
+    c.ack_restored();
+    c.call("stop", json!({"name":"branch","recursive":true}));
+    let list = c.call("list", json!({}));
+    assert_eq!(list["agents"][0]["status"], "paused", "{list}");
+    assert_eq!(list["agents"][1]["status"], "stopped");
+    assert_eq!(list["agents"][2]["status"], "stopped");
+    assert!(
+        !fs::read_to_string(d.join("chief.last"))
+            .unwrap()
+            .contains("Child results")
+    );
+    c.call("send", json!({"name":"chief","resume_pending":true}));
+    assert_eq!(c.call("wait", json!({"name":"chief"}))["status"], "done");
+}
+
+#[test]
+fn answering_a_child_read_before_its_alarm_keeps_only_the_parent_question() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = waiting_team(d);
+    c.call("send", json!({"name":"kid","message":"later"}));
+    asked(&c.call("wait", json!({"name":"kid"})), 1);
+    // The parent synthesizes both reports only after the slow sibling finishes.
+    fs::write(d.join("release"), "").unwrap();
+    let before = c.event_page(json!({}));
+    assert_eq!(before["events"].as_array().unwrap().len(), 2, "{before}");
+    let answer = c.call("send", json!({"name":"kid","message":"hold"}));
+    assert_eq!(answer["status"], "running");
+    let after = c.event_page(json!({}));
+    assert_eq!(after["events"].as_array().unwrap().len(), 1, "{after}");
+    assert_eq!(after["events"][0]["agent"], "parent");
+    assert_eq!(after["events"][0]["kind"], "question");
+}
+
+#[test]
+fn closing_a_restored_question_clears_its_alarm_without_rereading() {
+    for action in ["send", "stop", "remove"] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let mut c = fixture(d);
+        c.bind("seen");
+        let mut a = profile("reader");
+        a["task"] = json!("question");
+        c.call("spawn", json!({"agents":[a]}));
+        asked(&c.call("wait", json!({"name":"reader"})), 0);
+        drop(c);
+        let mut c = fixture(d);
+        c.bind("seen");
+        let page = c.event_page(json!({}));
+        assert_eq!(page["events"][0]["kind"], "question");
+        if action == "send" {
+            c.call("send", json!({"name":"reader","message":"answer"}));
+            let reply = c.call("wait", json!({"name":"reader"}));
+            assert_eq!(reply["result"], "response-reader", "{reply}");
+        } else {
+            c.call(action, json!({"name":"reader"}));
+        }
+        assert_eq!(c.call("wait", json!({}))["status"], "idle", "{action}");
+    }
+}
+
+#[test]
+fn events_restored_child_question_stays_with_its_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    drop(waiting_team(d));
+    let mut c = fixture(d);
+    c.bind("waiting");
+    let page = c.event_page(json!({}));
+    assert_eq!(page["events"].as_array().unwrap().len(), 1, "{page}");
+    assert_eq!(page["events"][0]["agent"], "slow");
+    c.ack_restored();
+    let idle = c.call("wait", json!({}));
+    assert_eq!(idle["status"], "idle");
+    assert_eq!(idle["paused"], json!(["slow"]));
+    c.call("stop", json!({"name":"slow"}));
+    drop(c);
+    // The parent's current turn has now moved to its inbox.
+    let mut c = fixture(d);
+    assert_eq!(c.bind("waiting")["agents"][0]["status"], "paused");
+    assert_eq!(c.call("wait", json!({}))["status"], "idle");
+    c.call("send", json!({"name":"parent","resume_pending":true}));
+    assert_eq!(c.call("wait", json!({"name":"parent"}))["question"], true);
+}
+
+#[test]
+fn events_coordinator_actions_do_not_emit_worker_outcomes() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.bind("actions");
+    let mut a = profile("active");
+    a["task"] = json!("hold");
+    let mut b = a.clone();
+    b["name"] = json!("removed");
+    c.call("spawn", json!({"agents":[a,b]}));
+    let restarted = c.call("update", json!({"name":"active","restart":true}));
+    assert_eq!(restarted["status"], "running");
+    c.call("remove", json!({"name":"removed"}));
+    c.call("stop", json!({"name":"active"}));
+    assert_eq!(c.call("wait", json!({}))["status"], "idle");
+    let saved: Value = serde_json::from_slice(
+        &fs::read(d.join(".local/state/parley/teams/actions.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(saved["events"].get("next_id").is_none());
+    assert_eq!(saved["events"]["next_turn"], 4);
+    drop(c);
+    let mut c = fixture(d);
+    c.bind("actions");
+    let history = c.call("inspect", json!({"name":"active","section":"turns"}));
+    let turns = history["items"].as_array().unwrap();
+    assert_eq!(turns.len(), 2, "{history}");
+    for (row, turn, status) in [(&turns[0], 3, "stopped"), (&turns[1], 1, "restarted")] {
+        assert_eq!(row["turn"], turn);
+        assert_eq!(row["status"], status);
+        assert_eq!(row["code"], status);
+        assert!(row["duration_ms"].is_u64());
+    }
+}
+
+#[test]
+fn events_restore_uses_launched_permissions_and_no_turn_for_queued_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    c.bind("rights");
+    c.call("update", json!({"max_parallel":2}));
+    c.call("spawn",json!({"agents":[{"name":"later","backend":"codex","model":"test-gpt","effort":"high","task":"first"}]}));
+    assert_eq!(c.call("wait", json!({"name":"later"}))["turn"], 1);
+    let running = c.call("spawn",json!({"agents":[
+        {"name":"write","backend":"codex","model":"test-gpt","effort":"high","permissions":"workspace-write","task":"watch"},
+        {"name":"ephemeral","backend":"pi","model":"sample/local","effort":"high","task":"block","persistent":false}
+    ]}));
+    assert_eq!(running[0]["permissions"], "workspace-write");
+    assert_eq!(running[1]["status"], "running");
+    c.call("update", json!({"name":"write","permissions":"read-only"}));
+    assert_eq!(
+        c.call("send", json!({"name":"later","message":"next"}))["status"],
+        "queued"
+    );
+    drop(c);
+    let mut c = Client::new(d);
+    let list = c.bind("rights");
+    assert_eq!(list["agents"][1]["permissions"], "read-only");
+    assert_eq!(list["agents"][2]["status"], "idle");
+    let page = c.event_page(json!({}));
+    let rows = page["events"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{page}");
+    for (name, turn, changed) in [("write", 2, true), ("later", 0, false)] {
+        let e = rows.iter().find(|e| e["agent"] == name).unwrap();
+        assert_eq!(e["kind"], "interrupted");
+        assert_eq!(e["turn"], turn, "{e}");
+        assert_eq!(e["may_have_changed_files"], changed, "{e}");
+    }
+}
+
+fn remove_fixture_write_args(d: &Path) {
+    let path = d.join(".config/parley/adapters.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    data["fixture"]
+        .as_object_mut()
+        .unwrap()
+        .remove("write_args");
+    fs::write(&path, data.to_string()).unwrap();
+}
+
+#[test]
+fn events_incomplete_writer_keeps_missing_adapter_after_role_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.bind("legacy");
+    let templates = d.join(".config/parley/teams");
+    fs::create_dir_all(&templates).unwrap();
+    fs::write(
+        templates.join("writer.json"),
+        r#"[{"name":"writer","backend":"fixture","permissions":"workspace-write"}]"#,
+    )
+    .unwrap();
+    let added = c.call("spawn", json!({"template":"writer"}));
+    assert_eq!(added[0]["choice_required"], true);
+    drop(c);
+    remove_fixture_write_args(d);
+    let mut c = Client::new(d);
+    c.bind("legacy");
+    let page = c.event_page(json!({}));
+    let event = &page["events"][0];
+    assert_eq!(event["code"], "missing_adapter");
+    c.call("wait", json!({"ack":[event["id"]]}));
+    let changed = c.call("update", json!({"name":"writer","role":"new"}));
+    drop(c);
+    let mut c = Client::new(d);
+    let restored = c.bind("legacy");
+    assert_eq!(restored["agents"][0]["role"], "new");
+    assert_eq!(restored["agents"][0]["code"], "missing_adapter");
+    assert_eq!(c.call("wait", json!({}))["status"], "idle");
+    assert_eq!(changed["unavailable"], "missing_adapter", "{changed}");
+    assert_eq!(changed["code"], "missing_adapter");
+}
+
+#[test]
+fn events_lost_adapter_write_support_disables_only_the_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.bind("edits");
+    let mut writer = profile("writer");
+    writer["permissions"] = json!("workspace-write");
+    let mut reader = profile("reader");
+    reader["permissions"] = json!("read-only");
+    c.call("spawn", json!({"agents":[writer,reader]}));
+    drop(c);
+    remove_fixture_write_args(d);
+    let mut c = Client::new(d);
+    let list = c.bind("edits");
+    assert_eq!(list["agents"][0]["code"], "missing_adapter", "{list}");
+    assert!(list["agents"][1]["code"].is_null());
+    let page = c.event_page(json!({}));
+    assert_eq!(page["events"].as_array().unwrap().len(), 1);
+    assert_eq!(page["events"][0]["agent"], "writer");
+    c.call("wait", json!({"ack":[1]}));
+    drop(c);
+    let mut c = Client::new(d);
+    c.bind("edits");
+    assert_eq!(c.call("wait", json!({}))["status"], "idle");
+    c.reject("send", json!({"name":"writer","message":"edit"}));
+    c.call("send", json!({"name":"reader","message":"read"}));
+    assert_eq!(c.call("wait", json!({"name":"reader"}))["status"], "done");
+    c.call("update", json!({"name":"writer","permissions":"read-only"}));
+    c.call("send", json!({"name":"writer","message":"read"}));
+    assert_eq!(c.call("wait", json!({"name":"writer"}))["status"], "done");
+}
+
+#[test]
+fn events_unacknowledged_alarm_survives_server_sigkill() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.bind("crash");
+    let mut a = profile("reader");
+    a["task"] = json!("question");
+    c.call("spawn", json!({"agents":[a]}));
+    let before = c.event_page(json!({}));
+    assert_eq!(before["events"][0]["kind"], "question");
+    c.child.kill().unwrap();
+    c.killed = true;
+    drop(c);
+    let mut c = fixture(d);
+    c.bind("crash");
+    assert_eq!(c.event_page(json!({})), before);
+    assert_eq!(
+        c.call("wait", json!({"name":"reader"}))["result"],
+        "Use option A?"
+    );
+    assert_eq!(c.call("wait", json!({}))["status"], "idle");
 }

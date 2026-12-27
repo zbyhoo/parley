@@ -76,21 +76,41 @@ fn model_label(a: &Agent) -> String {
 }
 
 fn warning(agent: &Agent) -> String {
-    let m = &agent.metrics;
-    let end = if m.running {
-        super::super::now_ms()
-    } else {
-        m.repeated_at.first().copied().unwrap_or_default()
-    };
-    let n = super::super::trace::repeats(&m.repeated_at, end);
-    if n >= 4 {
-        format!("⚠ możliwa pętla ×{n} · ")
-    } else {
-        String::new()
-    }
+    let text = super::super::warning(agent.repeats(), agent.silent_ms);
+    if text.is_empty() { text } else { text + " · " }
 }
 
-fn details(r: &Row, roster: &Roster, width: usize, selected: usize) -> (Vec<Line>, Vec<usize>) {
+// A row has at most one saved team. Its file stamp changes with every write and
+// does not make the agents different.
+type Id = (String, String, Option<Origin>);
+
+fn identity(a: &Agent) -> Id {
+    let origin = Some(a.origin.clone()).filter(|o| !matches!(o, Origin::Saved(..)));
+    (a.name.clone(), a.cli.clone(), origin)
+}
+
+fn marks(roster: &Roster, spots: &[Spot]) -> Vec<Mark<(), Id>> {
+    let mark = |spot: &Spot| {
+        let (group, agent) = match *spot {
+            Spot::Group(g, _) => (Some(roster.groups[g].name.as_str()), None),
+            Spot::Agent(i) => (groups::of(&roster.groups, i), roster.agents.get(i)),
+        };
+        Mark {
+            scope: (),
+            group: group.map(str::to_owned),
+            agent: agent.map(identity),
+        }
+    };
+    spots.iter().map(mark).collect()
+}
+
+fn details(
+    r: &Row,
+    roster: &Roster,
+    spots: &[Spot],
+    width: usize,
+    selected: usize,
+) -> (Vec<Line>, Vec<usize>) {
     let mut rows = Vec::new();
     let mut positions = Vec::new();
     if roster
@@ -107,13 +127,27 @@ fn details(r: &Row, roster: &Roster, width: usize, selected: usize) -> (Vec<Line
             },
         ));
     }
-    for (i, a) in roster.agents.iter().enumerate() {
+    for (i, spot) in spots.iter().enumerate() {
         positions.push(rows.len());
+        let a = match *spot {
+            Spot::Agent(n) => &roster.agents[n],
+            Spot::Group(g, open) => {
+                let name = clean(&roster.groups[g].name);
+                let counts = roster.counts(g);
+                rows.push(heading::row(&name, &counts, width, i == selected, open));
+                continue;
+            }
+        };
         let mark = if i == selected { "▸" } else { " " };
+        let branch = if a.depth > 0 {
+            "  ".repeat(a.depth.min(4) - 1) + "└ "
+        } else {
+            String::new()
+        };
         let m = &a.metrics;
         let alert = warning(a);
         let id = format!(
-            "{mark} {} · {} / {} · {}",
+            "{mark} {branch}{} · {} / {} · {}",
             clean(&a.name),
             clean(&a.cli),
             model_label(a),
@@ -144,7 +178,11 @@ fn details(r: &Row, roster: &Roster, width: usize, selected: usize) -> (Vec<Line
                 a.action
             )
         };
-        let style = if alert.is_empty() { NORMAL } else { WARN };
+        let style = match a.cause {
+            _ if !alert.is_empty() => WARN,
+            Some(_) => ERROR,
+            None => NORMAL,
+        };
         if len(&summary) > width {
             for line in super::details::wrap(&summary, width - 2, 3) {
                 rows.push(Line::new(style, format!("  {line}")));
@@ -230,6 +268,9 @@ fn drill(r: &Row, a: &Agent, detail: &Content, w: usize, limits: &[Provider]) ->
             number(m.exit)
         ),
     );
+    if let Some(cause) = a.cause {
+        add(ERROR, format!("Przyczyna · {cause}"));
+    }
     if !detail.error.is_empty() {
         add(ERROR, format!("Błąd · {}", detail.error));
     }
@@ -282,7 +323,7 @@ fn drill(r: &Row, a: &Agent, detail: &Content, w: usize, limits: &[Provider]) ->
     lines
 }
 
-fn print(page: Page, history: bool, limits: &[Provider]) -> io::Result<()> {
+fn print(catalog: &mut Catalog, page: Page, history: bool, limits: &[Provider]) -> io::Result<()> {
     let mut out = io::stdout().lock();
     writeln!(
         out,
@@ -313,6 +354,9 @@ fn print(page: Page, history: bool, limits: &[Provider]) -> io::Result<()> {
         if let Some(n) = r.agents {
             writeln!(out, "  Podagenci {n}")?;
         }
+        for line in catalog.summary(&r, history) {
+            writeln!(out, "  {line}")?;
+        }
         if history {
             for j in r.jobs.iter().rev().filter(|j| j.id != r.id) {
                 writeln!(out, "  {}  {}  {}", date(j.ms), j.id, j.status)?;
@@ -339,13 +383,18 @@ struct ViewState {
     room: usize,
     history: bool,
     details: Option<Roster>,
+    /// Position among the visible rows of the roster, headings included.
     agent: usize,
+    /// Project key, session ID and group name.
+    folded: HashSet<(String, String, String)>,
+    /// Row of the selected agent before a refresh.
+    anchor: Option<usize>,
     content: Option<Content>,
     inner_scroll: usize,
     focus: bool,
     editing: bool,
     query: Vec<u8>,
-    escape: Vec<u8>,
+    reader: keys::Reader,
     refresh: bool,
     limits: Vec<Provider>,
 }
@@ -412,27 +461,89 @@ impl ViewState {
     fn reload(&mut self, catalog: &mut Catalog) {
         let Some(row) = self.row() else { return };
         let roster = catalog.roster(row, self.history);
-        let previous = self.details.as_ref().and_then(|r| r.agents.get(self.agent));
-        let pos = previous.and_then(|old| {
-            roster
-                .agents
-                .iter()
-                .position(|a| a.name == old.name && a.cli == old.cli && a.origin == old.origin)
-        });
-        let next = pos.unwrap_or_default();
-        let content = if self.content.is_some() {
-            pos.map(|i| row.content(&roster.agents[i]))
-        } else {
-            None
+        let found = self.show(roster);
+        if self.content.is_some() {
+            self.content = if found
+                && let Some(row) = self.row()
+                && let Some(agent) = self.current()
+            {
+                Some(row.content(agent))
+            } else {
+                None
+            };
+            self.focus |= self.content.is_none();
+        }
+    }
+
+    /// Replace the roster and keep the selection. False if the agent is gone.
+    fn show(&mut self, roster: Roster) -> bool {
+        let old = match &self.details {
+            Some(r) => marks(r, &self.list(r)),
+            None => vec![],
         };
-        self.focus |= next != self.agent;
+        let all = groups::spots(&roster.groups, roster.agents.len(), |_| true);
+        let all = marks(&roster, &all);
+        let now = old
+            .get(self.agent)
+            .filter(|m| m.agent.is_some())
+            .and_then(|was| all.iter().find(|m| m.same(was)));
+        // An open agent stays open, even after moving to a folded group.
+        if self.content.is_some()
+            && let Some(name) = now.and_then(|m| m.group.as_deref())
+            && let Some(key) = self.fold_key(name)
+        {
+            self.folded.remove(&key);
+        }
+        let new = marks(&roster, &self.list(&roster));
+        let next = groups::follow(&old, self.agent, &new, &all);
+        // Rows added or removed above must not move the selected one on screen.
+        if self.content.is_none() {
+            self.anchor = self.positions.get(self.agent).copied();
+        }
         self.agent = next;
-        self.content = content;
         self.details = Some(roster);
+        now.is_some()
+    }
+
+    fn fold_key(&self, name: &str) -> Option<(String, String, String)> {
+        self.row()
+            .map(|r| (r.key.clone(), r.id.clone(), name.to_owned()))
+    }
+
+    fn list(&self, r: &Roster) -> Vec<Spot> {
+        groups::spots(&r.groups, r.agents.len(), |name| {
+            self.fold_key(name)
+                .is_none_or(|key| !self.folded.contains(&key))
+        })
+    }
+
+    fn spots(&self) -> Vec<Spot> {
+        self.details
+            .as_ref()
+            .map(|r| self.list(r))
+            .unwrap_or_default()
+    }
+
+    fn current(&self) -> Option<&Agent> {
+        match *self.spots().get(self.agent)? {
+            Spot::Agent(i) => self.details.as_ref()?.agents.get(i),
+            Spot::Group(..) => None,
+        }
+    }
+
+    fn fold(&mut self, group: usize, open: bool) {
+        let name = self.details.as_ref().map(|r| r.groups[group].name.clone());
+        if let Some(key) = name.and_then(|name| self.fold_key(&name)) {
+            if open {
+                self.folded.insert(key);
+            } else {
+                self.folded.remove(&key);
+            }
+            self.focus = true;
+        }
     }
 
     fn cancel(&mut self) {
-        self.escape.clear();
         if self.content.take().is_some() {
             self.focus = true;
             return;
@@ -446,67 +557,27 @@ impl ViewState {
     }
 
     fn keys(&mut self, bytes: &[u8]) -> bool {
-        for &c in bytes {
-            if matches!(c, 3 | 4) {
-                return true;
-            }
-            if self.escape == [27] && !matches!(c, b'[' | b'O') {
-                self.cancel();
-            }
-            if c == 27 {
-                self.escape = vec![27];
-                continue;
-            }
-            let key = if !self.escape.is_empty() {
-                if self.escape.len() >= 32 {
-                    if (0x40..=0x7e).contains(&c) {
-                        self.escape.clear();
-                    }
+        for key in self.reader.read(bytes) {
+            let key = match key {
+                Key::Byte(3 | 4) => return true,
+                Key::Byte(27) => {
+                    self.cancel();
                     continue;
                 }
-                self.escape.push(c);
-                if self.escape.len() == 2 && matches!(c, b'[' | b'O') {
-                    continue;
-                }
-                if (0x20..=0x3f).contains(&c) {
-                    continue;
-                }
-                let seq = std::mem::take(&mut self.escape);
-                if self.editing {
-                    continue;
-                }
-                match seq.as_slice() {
-                    b"\x1b[A" => b'k',
-                    b"\x1b[B" => b'j',
-                    b"\x1b[5~" => b'u',
-                    b"\x1b[6~" => b'd',
-                    b"\x1b[H" | b"\x1bOH" => b'g',
-                    b"\x1b[F" | b"\x1bOF" => b'G',
-                    _ => continue,
-                }
-            } else {
-                c
+                Key::Nav(_) if self.editing => continue,
+                Key::Byte(c) | Key::Nav(c) => c,
             };
             if self.editing {
                 match key {
                     10 | 13 => self.editing = false,
-                    8 | 127 => {
-                        self.query.pop();
-                        while std::str::from_utf8(&self.query).is_err() {
-                            self.query.pop();
-                        }
-                    }
-                    32..=255 if self.query.len() < 160 => self.query.push(key),
-                    _ => {}
+                    _ => keys::edit(&mut self.query, key),
                 }
                 self.selected = 0;
                 self.filter();
                 continue;
             }
-            if self.content.is_none()
-                && let Some(r) = &self.details
-            {
-                let last = r.agents.len().saturating_sub(1);
+            if self.content.is_none() && self.details.is_some() {
+                let last = self.spots().len().saturating_sub(1);
                 match key {
                     b'j' if self.agent < last => {
                         self.agent += 1;
@@ -594,16 +665,16 @@ impl ViewState {
                 }
                 b'r' => self.refresh = true,
                 10 | 13 if self.details.is_some() => {
-                    if self.content.is_none()
-                        && self
-                            .details
-                            .as_ref()
-                            .is_some_and(|r| r.agents.get(self.agent).is_some())
-                    {
-                        self.content = Some(Content::default());
-                        self.refresh = true;
-                        self.inner_scroll = 0;
-                        self.inner_max = usize::MAX;
+                    let spot = self.spots().get(self.agent).copied();
+                    match spot.filter(|_| self.content.is_none()) {
+                        Some(Spot::Agent(_)) => {
+                            self.content = Some(Content::default());
+                            self.refresh = true;
+                            self.inner_scroll = 0;
+                            self.inner_max = usize::MAX;
+                        }
+                        Some(Spot::Group(g, open)) => self.fold(g, open),
+                        None => {}
                     }
                 }
                 10 | 13 if self.row().is_some() => {
@@ -679,6 +750,8 @@ impl ViewState {
         let mut tag = format!("{pos}/{}", self.visible.len());
         let mut title = "Sesje";
         self.room = h - 5 - usize::from(tall);
+        let anchor = self.anchor.take();
+        let spots = self.spots();
         if let (Some(roster), Some(r)) = (&self.details, self.row()) {
             title = match roster.source {
                 Source::Missing => "Agenci",
@@ -688,7 +761,7 @@ impl ViewState {
                 Source::Journal => "Agenci · ostatni zapis z dziennika",
             };
             let (lines, positions) =
-                if let (Some(detail), Some(a)) = (&self.content, roster.agents.get(self.agent)) {
+                if let (Some(detail), Some(a)) = (&self.content, self.current()) {
                     title = if matches!(a.origin, Origin::Board(..))
                         || (r.live
                             && matches!(
@@ -705,7 +778,7 @@ impl ViewState {
                     );
                     (drill(r, a, detail, w - 4, &self.limits), vec![])
                 } else {
-                    details(r, roster, w - 4, self.agent)
+                    details(r, roster, &spots, w - 4, self.agent)
                 };
             let max = lines.len().saturating_sub(self.room);
             let scroll = if self.content.is_some() {
@@ -714,6 +787,14 @@ impl ViewState {
             } else {
                 self.max_scroll = max;
                 self.positions = positions;
+                if let (Some(old), Some(new)) = (anchor, self.positions.get(self.agent)) {
+                    if self.scroll > 0 {
+                        self.scroll = self.scroll.saturating_add(*new).saturating_sub(old);
+                    } else {
+                        // At the top new rows stay visible, if the selection fits too.
+                        self.focus = true;
+                    }
+                }
                 &mut self.scroll
             };
             if self.focus
@@ -803,7 +884,15 @@ impl ViewState {
             } else if self.content.is_some() {
                 " ↑↓ przewiń  Esc wróć  r odśwież  q wyjście"
             } else if self.details.is_some() {
-                " ↑↓ wybór  ↵ szczegóły  Esc wróć  r odśwież  q wyjście"
+                match spots.get(self.agent) {
+                    Some(Spot::Group(_, true)) => {
+                        " ↑↓ wybór  ↵ zwiń  Esc wróć  r odśwież  q wyjście"
+                    }
+                    Some(Spot::Group(_, false)) => {
+                        " ↑↓ wybór  ↵ rozwiń  Esc wróć  r odśwież  q wyjście"
+                    }
+                    _ => " ↑↓ wybór  ↵ szczegóły  Esc wróć  r odśwież  q wyjście",
+                }
             } else if self.history {
                 " h aktywne  ↵ agenci  q wyjście  ↑↓ wybór  PgUp/PgDn strona"
             } else {
@@ -819,25 +908,12 @@ impl ViewState {
     }
 }
 
-fn owner_terminal() -> bool {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return false;
-    }
-    unsafe {
-        let mut input: libc::stat = std::mem::zeroed();
-        let mut output: libc::stat = std::mem::zeroed();
-        libc::fstat(0, &mut input) == 0
-            && libc::fstat(1, &mut output) == 0
-            && input.st_uid == libc::geteuid()
-            && output.st_uid == input.st_uid
-            && input.st_rdev == output.st_rdev
-    }
-}
-
 pub(in crate::team::monitor) fn run(once: bool, history: bool, project: String) -> Result<()> {
     let mut catalog = Catalog::default();
-    if once || std::env::var_os("PARLEY_WORKER").is_some() || !owner_terminal() {
-        if let Err(e) = print(catalog.read(history, &project), history, &quota::cached())
+    if once || !owner_terminal() {
+        let mut page = catalog.read(history, &project);
+        page.rows.retain(Row::listed);
+        if let Err(e) = print(&mut catalog, page, history, &quota::cached())
             && e.kind() != io::ErrorKind::BrokenPipe
         {
             return Err(e.into());
@@ -873,7 +949,7 @@ pub(in crate::team::monitor) fn run(once: bool, history: bool, project: String) 
             if n == 0 || view.keys(&buf[..n]) {
                 break;
             }
-        } else if !view.escape.is_empty() {
+        } else if view.reader.timeout() {
             view.cancel();
         }
     }
@@ -887,6 +963,10 @@ mod tests {
         let mut v = ViewState::default();
         v.keys(b"/test\x1b[1;5A");
         assert_eq!(v.query, b"test");
+        v.keys("ż".repeat(100).as_bytes());
+        assert_eq!(v.query, format!("test{}", "ż".repeat(78)).as_bytes());
+        v.keys("aż".as_bytes());
+        assert_eq!(v.query.len(), 160);
         assert!(v.keys(b"\x1bq"));
         assert!(!v.editing);
     }
@@ -920,6 +1000,109 @@ mod tests {
             .join("\n");
         assert!(text.contains("Limit codex") && text.contains("zostało 3% mało"));
         assert!(!text.contains("Limit claude"), "{text}");
+    }
+
+    #[test]
+    fn global_groups_fold_and_keep_the_selection_across_refreshes() {
+        let roster = |agents: &[(&str, &str, Kind)]| {
+            let mut r = Roster {
+                source: Source::Live,
+                ..Default::default()
+            };
+            for &(name, group, kind) in agents {
+                r.agents.push(Agent {
+                    name: name.into(),
+                    cli: "pi".into(),
+                    group: Some(group.into()),
+                    kind: Some(kind),
+                    ..Default::default()
+                });
+            }
+            r.arrange();
+            r.agents.push(Agent {
+                name: "Koordynator".into(),
+                origin: Origin::Coordinator,
+                ..Default::default()
+            });
+            r
+        };
+        let mut team = [
+            ("Ada", "recenzenci", Kind::Question),
+            ("Jan", "wykonawcy", Kind::Running),
+            ("Ewa", "recenzenci", Kind::Error),
+        ];
+        let mut row = Row::default();
+        row.key = "one".into();
+        row.id = "same".into();
+        let mut v = ViewState::default();
+        v.sync(Page {
+            rows: vec![row],
+            incomplete: false,
+        });
+        v.keys(b"\r");
+        v.show(roster(&team));
+        let screen = |v: &mut ViewState, w: usize| {
+            let rows = v.draw(w, 28);
+            assert!(rows.iter().all(|r| r.cells <= w));
+            rows.iter().map(Line::plain).collect::<Vec<_>>().join("\n")
+        };
+        for w in [38, 57, 80, 132] {
+            let text = screen(&mut v, w);
+            assert!(text.contains("▸▾ recenzenci  2") && text.contains("Ada"));
+            v.keys(b"\r");
+            v.show(roster(&team));
+            let text = screen(&mut v, w);
+            assert!(text.contains("▸▸ recenzenci  2"), "{text}");
+            assert!(!text.contains("Ada") && !text.contains("Ewa"), "{text}");
+            assert!(text.contains("Jan") && text.contains("Koordynator"));
+            assert!(text.contains("?1  !1") || text.contains("? pytania 1   ! błędy 1"));
+            v.keys(b"\r");
+        }
+        // Fold the first group and select the only agent of the second one.
+        v.keys(b"\rjj");
+        assert_eq!(v.current().unwrap().name, "Jan");
+        team[1].1 = "recenzenci";
+        v.content = Some(Content::default());
+        assert!(v.show(roster(&team)));
+        assert_eq!(v.current().unwrap().name, "Jan");
+        v.content = None;
+        // Gone: the next agent of the same group.
+        assert!(!v.show(roster(&[team[0], team[2]])));
+        assert_eq!(v.current().unwrap().name, "Ewa");
+    }
+
+    #[test]
+    fn agents_added_above_the_selection_are_visible_from_the_top() {
+        let roster = |saved: usize| {
+            let mut r = Roster::default();
+            for i in 0..saved {
+                r.agents.push(Agent {
+                    name: format!("Old{i}"),
+                    ..Default::default()
+                });
+            }
+            r.agents.push(Agent {
+                name: "Koordynator".into(),
+                origin: Origin::Coordinator,
+                ..Default::default()
+            });
+            r
+        };
+        let mut v = ViewState::default();
+        v.sync(Page {
+            rows: vec![Row::default()],
+            incomplete: false,
+        });
+        v.keys(b"\r");
+        for (saved, first) in [(0, true), (1, true), (9, false)] {
+            v.show(roster(saved));
+            let lines = v.draw(80, 12);
+            let text = lines.iter().map(Line::plain).collect::<Vec<_>>().join("\n");
+            assert_eq!(v.current().unwrap().name, "Koordynator");
+            assert!(text.contains("▸ Koordynator"), "{text}");
+            assert_eq!(v.scroll == 0, first, "{text}");
+            assert_eq!(text.contains("Old0"), saved == 1, "{text}");
+        }
     }
 
     #[test]

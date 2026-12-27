@@ -2,7 +2,7 @@
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
 
@@ -105,6 +105,271 @@ impl Drop for Client {
         drop(self.0.stdin.take());
         let _ = self.0.wait();
     }
+}
+
+fn create_private_dir(path: &Path) {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .unwrap();
+}
+
+fn project_state(home: &Path) -> std::path::PathBuf {
+    let mut projects = fs::read_dir(home.join(".local/state/parley/projects")).unwrap();
+    let dir = projects.next().unwrap().unwrap().path();
+    assert!(projects.next().is_none());
+    dir
+}
+
+fn sqlite(path: &Path, sql: &str) -> String {
+    let output = Command::new("sqlite3").arg(path).arg(sql).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+fn hook_updates_presence_when_memory_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    hook(
+        home,
+        "host",
+        json!({"session_id":"cli","hook_event_name":"SessionStart"}),
+    );
+    let dir = project_state(home);
+    fs::create_dir(dir.join("memory.sqlite")).unwrap();
+    for (event, status) in [("UserPromptSubmit", "working"), ("Stop", "idle")] {
+        hook(
+            home,
+            "host",
+            json!({"session_id":"cli","hook_event_name":event,"prompt":"hello"}),
+        );
+        let live: Value =
+            serde_json::from_slice(&fs::read(dir.join("live-host.json")).unwrap()).unwrap();
+        assert_eq!(live["status"], status, "{event}");
+    }
+}
+
+#[test]
+fn post_tool_use_preserves_the_active_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let mut client = Client::new(home, "host", true);
+    hook(
+        home,
+        "host",
+        json!({"session_id":"cli","hook_event_name":"PreToolUse","tool_name":"edit","tool_input":{"path":"src/a.rs"}}),
+    );
+    for event in [None, Some("PostToolUse")] {
+        if let Some(event) = event {
+            hook(
+                home,
+                "host",
+                json!({"session_id":"cli","hook_event_name":event}),
+            );
+        }
+        let teams = client.call("activity", json!({"file":"src/a.rs"}))["teams"].clone();
+        assert_eq!(teams[0]["team"], "host", "{event:?}: {teams}");
+    }
+}
+
+fn interrupt_writer(path: &Path, update: &str) {
+    // Force dirty pages out of SQLite's small cache before the process dies.
+    let script = r#"
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA journal_mode=DELETE")
+db.execute("PRAGMA cache_size=2")
+db.execute("PRAGMA cache_spill=2")
+db.execute("PRAGMA synchronous=FULL")
+db.execute("BEGIN IMMEDIATE")
+db.execute(sys.argv[2])
+db.execute("CREATE TABLE spill(data BLOB)")
+db.executemany("INSERT INTO spill VALUES(zeroblob(8000))", [()] * 150)
+os._exit(0)
+"#;
+    assert!(
+        Command::new("python3")
+            .args(["-c", script])
+            .arg(path)
+            .arg(update)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut journal = path.as_os_str().to_owned();
+    journal.push("-journal");
+    assert!(
+        fs::read(journal)
+            .unwrap()
+            .starts_with(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7])
+    );
+}
+
+fn legacy_words(home: &Path) -> std::path::PathBuf {
+    let dir = home.join(".local/state/parley/models/potion-38ebd7f");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(dir.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+    let header = br#"{"embeddings":{"dtype":"F32","shape":[1,1],"data_offsets":[0,4]}}"#;
+    let mut tensor = (header.len() as u64).to_le_bytes().to_vec();
+    tensor.extend_from_slice(header);
+    tensor.extend_from_slice(&1f32.to_le_bytes());
+    fs::write(dir.join("model.safetensors"), tensor).unwrap();
+    let path = dir.join("words.db");
+    sqlite(
+        &path,
+        "CREATE TABLE words(word TEXT PRIMARY KEY, idx INTEGER NOT NULL) WITHOUT ROWID;
+                   INSERT INTO words VALUES('▁legacy',0)",
+    );
+    path
+}
+
+#[test]
+fn index_recovers_an_interrupted_legacy_vocabulary() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let path = legacy_words(home);
+    interrupt_writer(&path, "DELETE FROM words");
+    run(home, &["memory", "index"]);
+    assert_eq!(sqlite(&path, "SELECT word FROM words"), "▁legacy");
+    assert_eq!(sqlite(&path, "PRAGMA user_version"), "1");
+}
+
+#[test]
+fn two_project_indexers_migrate_one_legacy_vocabulary() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let path = legacy_words(home);
+    let projects = [home.join("one"), home.join("two")];
+    for project in &projects {
+        fs::create_dir(project).unwrap();
+        let init = cmd(project)
+            .env("HOME", home)
+            .args(["memory", "recent"])
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+    }
+    let databases: Vec<_> = fs::read_dir(home.join(".local/state/parley/projects"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("memory.sqlite"))
+        .collect();
+    assert_eq!(databases.len(), 2);
+    for db in &databases {
+        sqlite(
+            db,
+            "INSERT INTO turns(team,agent,data) VALUES('team','agent','{}');
+                    INSERT INTO parts(body,turn,side) VALUES('legacy','1','question')",
+        );
+    }
+    // Keep both indexers waiting at the migration instead of starting one
+    // after the other has already committed.
+    let mut locker = Command::new("sqlite3")
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        locker.stdin.as_mut().unwrap(),
+        "BEGIN IMMEDIATE; SELECT 'ready';"
+    )
+    .unwrap();
+    let mut ready = String::new();
+    BufReader::new(locker.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert_eq!(ready.trim(), "ready");
+    let mut indexers = Vec::new();
+    for project in &projects {
+        let process = cmd(project)
+            .env("HOME", home)
+            .args(["memory", "index"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        indexers.push(process);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    drop(locker.stdin.take());
+    assert!(locker.wait().unwrap().success());
+    for process in indexers {
+        let out = process.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(sqlite(&path, "PRAGMA user_version"), "1");
+    assert_eq!(sqlite(&path, "SELECT word FROM words"), "▁legacy");
+    for db in &databases {
+        assert_eq!(sqlite(db, "SELECT count(*) FROM vectors"), "1");
+    }
+}
+
+#[test]
+fn mail_migrates_legacy_messages_and_refuses_future_schema() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let mut client = Client::new(home, "host", true);
+    let path = project_state(home).join("mail.sqlite");
+    sqlite(&path, "CREATE TABLE mail(id INTEGER PRIMARY KEY AUTOINCREMENT, dst TEXT, created INTEGER, data TEXT);
+                   INSERT INTO mail VALUES(17,'host',0,'{\"message\":\"old\"}')");
+    interrupt_writer(&path, "DELETE FROM mail");
+    let messages = client.call("inbox", json!({}));
+    assert_eq!(messages["messages"][0]["id"], 17);
+    assert_eq!(messages["messages"][0]["message"], "old");
+    assert_eq!(sqlite(&path, "PRAGMA user_version"), "1");
+    sqlite(&path, "PRAGMA user_version=9");
+    let before = fs::read(&path).unwrap();
+    assert_eq!(client.call("inbox", json!({"ack":17}))["isError"], true);
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn memory_refuses_future_schema_before_clearing_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    run(home, &["memory", "enable", "--no-semantic"]);
+    hook(
+        home,
+        "host",
+        json!({"session_id":"cli","hook_event_name":"UserPromptSubmit","prompt":"keep"}),
+    );
+    hook(
+        home,
+        "host",
+        json!({"session_id":"cli","hook_event_name":"Stop","last_assistant_message":"stored"}),
+    );
+    let path = project_state(home).join("memory.sqlite");
+    sqlite(&path, "PRAGMA user_version=0");
+    let restored: Value = serde_json::from_str(&run(home, &["memory", "read", "1"])).unwrap();
+    assert_eq!(restored["answer"], "stored");
+    assert_eq!(restored["id"], 1);
+    assert_eq!(sqlite(&path, "PRAGMA user_version"), "1");
+    // Simulate a newer process exiting after committing, before its WAL is
+    // checkpointed. Opening and closing a writable handle can change both files.
+    let update = Command::new("python3")
+        .args(["-c", "import os, sqlite3, sys\nc = sqlite3.connect(sys.argv[1])\nc.execute('PRAGMA user_version=9')\nos._exit(0)"])
+        .arg(&path).status().unwrap();
+    assert!(update.success());
+    let wal = path.with_extension("sqlite-wal");
+    let before = fs::read(&path).unwrap();
+    let pending = fs::read(&wal).unwrap();
+    let output = cmd(home)
+        .args(["memory", "clear", "--yes"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("schema version 9"));
+    assert_eq!(fs::read(path).unwrap(), before);
+    assert_eq!(fs::read(wal).unwrap(), pending);
 }
 
 #[test]
@@ -371,7 +636,7 @@ fn out_of_order_stops_and_local_only_recall() {
     cli(
         p,
         "pi",
-        r#"cat > "$HOME/pi-prompt"; echo '{"type":"session","id":"local"}'; echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}'"#,
+        r#"cat > "$HOME/pi-prompt"; echo '{"type":"session","id":"local"}'; echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"ok"}]}}'"#,
     );
     cli(
         p,
@@ -546,6 +811,8 @@ fn cross_project_recall_needs_a_link_and_consent_on_both_ends() {
     for msg in [
         json!({"hook_event_name":"UserPromptSubmit","session_id":"cli","prompt":"hyperlinked"}),
         json!({"hook_event_name":"Stop","session_id":"cli","last_assistant_message":"linkedanswer"}),
+        json!({"hook_event_name":"UserPromptSubmit","session_id":"cli","prompt":"another question"}),
+        json!({"hook_event_name":"Stop","session_id":"cli","last_assistant_message":"another answer"}),
     ] {
         let mut c = cmd(&src)
             .env("HOME", dest)
@@ -571,11 +838,35 @@ fn cross_project_recall_needs_a_link_and_consent_on_both_ends() {
     let hits = c.call("memory_search", query.clone());
     let id = hits[0]["id"].clone();
     assert_eq!(id, format!("{key}:1"));
-    assert_eq!(
-        c.call("memory_read", json!({"id":id}))["answer"],
-        "linkedanswer"
-    );
+    let output: Value = serde_json::from_str(&hook(
+        dest,
+        "root",
+        json!({"session_id":"cli","hook_event_name":"UserPromptSubmit","prompt":"hyperlinked"}),
+    ))
+    .unwrap();
+    let hint = output["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    let history = hint
+        .lines()
+        .find(|line| line.starts_with("Related history"))
+        .unwrap();
+    let rows: Value = serde_json::from_str(history.split_once(": ").unwrap().1).unwrap();
+    assert_eq!(rows[0]["id"], id);
+    assert_eq!(rows[0]["project"], "other");
+    let read = c.call("memory_read", json!({"id":id}));
+    assert_eq!(read["answer"], "linkedanswer");
+    assert_eq!(read["id"], id);
+    let context = c.call("memory_context", json!({"id":read["id"]}));
+    assert_eq!(context.as_array().unwrap().len(), 2);
+    for (i, turn) in context.as_array().unwrap().iter().enumerate() {
+        assert_eq!(turn["id"], format!("{key}:{}", i + 1));
+        let again = c.call("memory_read", json!({"id":turn["id"]}));
+        assert_eq!(again["id"], turn["id"]);
+        assert_eq!(again["answer"], turn["answer"]);
+    }
     run(dest, &["memory", "unlink", key]);
+    assert_eq!(c.call("memory_context", json!({"id":id}))["isError"], true);
     assert_eq!(c.call("memory_read", json!({"id":id}))["isError"], true);
     assert_eq!(c.call("memory_search", query), json!([]));
 }
@@ -818,11 +1109,8 @@ fn monitor_legacy_team_links_by_native_id_even_after_worktree_removal() {
     let state = home.join(".local/state/parley");
     let logs = state.join(format!("logs/{:016x}", hash.finish()));
     let teams = state.join("teams");
-    fs::create_dir_all(&logs).unwrap();
-    fs::create_dir(&teams).unwrap();
-    for dir in [&logs, logs.parent().unwrap(), &teams] {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    create_private_dir(&logs);
+    create_private_dir(&teams);
     let file = |path: std::path::PathBuf, body: Value| {
         fs::write(&path, body.to_string()).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -830,7 +1118,7 @@ fn monitor_legacy_team_links_by_native_id_even_after_worktree_removal() {
     for id in ["CANARY1", "CANARY2"] {
         file(
             teams.join(format!("{id}.json")),
-            json!({"version":1,"private":true,"id":id,"cwd":cwd,
+            json!({"version":1,"private":false,"id":id,"cwd":cwd,
             "jobs":[{"result":"CANARY","approval":{"question":"CANARY"}}]}),
         );
     }
@@ -872,37 +1160,45 @@ fn private_host_without_mcp_disappears_on_exit() {
         .read_line(&mut ready)
         .unwrap();
     assert_eq!(ready, "ready\n");
-    let live = || {
-        let r = cmd(d)
-            .env("PARLEY_MONITOR_DIRS", d)
-            .args(["monitor", "--once"])
-            .output()
-            .unwrap();
-        assert!(r.status.success());
-        String::from_utf8(r.stdout).unwrap()
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    d.canonicalize().unwrap().hash(&mut hash);
+    let uid = unsafe { libc::geteuid() };
+    let runtime = format!("/tmp/parley-team-{uid}-{:016x}", hash.finish());
+    let marker = Path::new(&runtime).join(format!("{}.host", p.id()));
+    let host: Value = serde_json::from_slice(&fs::read(marker).unwrap()).unwrap();
+    assert_eq!(host["pid"], p.id());
+    assert_eq!(host["private"], true);
+    assert_eq!(host["root"], "codex");
+    let id = host["id"].as_str().filter(|s| !s.is_empty()).unwrap();
+    let check_plain = || {
+        for args in [&[][..], &["--once"], &["--history", "--once"]] {
+            let r = cmd(d)
+                .env("PARLEY_MONITOR_DIRS", d)
+                .arg("monitor")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(r.status.success());
+            let text = String::from_utf8(r.stdout).unwrap();
+            assert!(text.starts_with("PARLEY · "), "{text}");
+            assert!(!text.contains(id) && !text.contains("codex"), "{text}");
+        }
     };
-    let s = live();
-    assert!(s.contains("aktywna") && s.contains("codex"), "{s}");
+    check_plain();
     let mut view = Monitor::open(d, &[d], &[]);
-    view.input(b"", "Sesje");
+    let active = view.input(b"", id);
+    assert!(active.contains("active"), "{active}");
     let empty = view.input(b"\r", "Brak danych o agentach");
     assert!(!empty.contains("na żywo"));
 
     // A live coordinator alone doesn't make a saved agent live.
-    let id = s
-        .split_once('#')
-        .unwrap()
-        .1
-        .split_whitespace()
-        .next()
-        .unwrap();
     let teams = d.join(".local/state/parley/teams");
-    fs::create_dir_all(&teams).unwrap();
-    fs::set_permissions(&teams, fs::Permissions::from_mode(0o700)).unwrap();
+    create_private_dir(&teams);
     let file = teams.join("native.json");
     fs::write(
         &file,
-        json!({"version":1,"id":"native","cwd":d.canonicalize().unwrap(),"parley_id":id,
+        json!({"version":1,"private":true,"id":"native","cwd":d.canonicalize().unwrap(),"parley_id":id,
         "jobs":[{"profile":{"name":"OldAgent","backend":"pi"},"info":{"status":"running"}}]})
         .to_string(),
     )
@@ -914,10 +1210,13 @@ fn private_host_without_mcp_disappears_on_exit() {
             && saved.contains("niepotwierdzone")
             && !saved.contains("na żywo")
     );
-    view.quit();
+    view.input(b"\x1b", id);
     writeln!(p.stdin.take().unwrap(), "bye").unwrap();
     assert!(p.wait().unwrap().success());
-    assert!(!live().contains("codex"));
+    let gone = view.input(b"", "Brak pasujących sesji");
+    assert!(!gone.contains(id), "{gone}");
+    view.quit();
+    check_plain();
 }
 
 // Capture only the rows repainted after each input. A complete screen is
@@ -944,7 +1243,7 @@ impl Monitor {
                     &mut slave,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
-                    &mut size
+                    &raw mut size
                 ),
                 0
             );
@@ -1069,11 +1368,8 @@ fn global_enter_history_uses_saved_profiles_and_journal_without_raw_events() {
     let root = home.join(".local/state/parley");
     let logs = root.join(format!("logs/{:016x}", hash.finish()));
     let teams = root.join("teams");
-    fs::create_dir_all(&logs).unwrap();
-    fs::create_dir(&teams).unwrap();
-    for dir in [&logs, logs.parent().unwrap(), &teams] {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    create_private_dir(&logs);
+    create_private_dir(&teams);
     let save = |path: std::path::PathBuf, body: String| {
         fs::write(&path, body).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1173,7 +1469,7 @@ for n in 1 2 3 4; do
 echo '{"type":"tool_execution_start","toolCallId":"t'$n'","toolName":"bash","args":{"command":"cargo test example.rs --token CANARY"}}'
 echo '{"type":"tool_execution_end","toolCallId":"t'$n'","result":{"content":[{"type":"text","text":"passed-fixture \u001b]52;CANARY\u0007"},{"type":"thinking","text":"CANARY"}]}}'
 done
-echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"CANARY"},{"type":"text","text":"public-answer"}],"usage":{"input":70,"output":15,"cacheRead":20}}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"thinking","thinking":"CANARY"},{"type":"text","text":"public-answer"}],"usage":{"input":70,"output":15,"cacheRead":20}}}'
 "#,
     );
     let mut client = Client::new(d, "trace", false);
@@ -1181,7 +1477,29 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"th
         "spawn",
         json!({"agents":[{"name":"Ada","backend":"pi","effort":"high","model":"test","task":"check-fixture"}]}),
     );
-    let done = client.call("wait", json!({"name":"Ada"}));
+    let wait_for_ada = |client: &mut Client| {
+        let reply = client.request(
+            "tools/call",
+            json!({"name":"wait","arguments":{"name":"Ada"}}),
+        );
+        let result: Value =
+            serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        if let Some(raw) = reply["content"][1]["text"].as_str() {
+            let page: Value = serde_json::from_str(raw).unwrap();
+            let ids: Vec<_> = page["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["kind"] == "loop" && e["agent"] == "Ada")
+                .map(|e| e["id"].as_u64().unwrap())
+                .collect();
+            if !ids.is_empty() {
+                return client.call("wait", json!({"name":"Ada","ack":ids}));
+            }
+        }
+        result
+    };
+    let done = wait_for_ada(&mut client);
     assert_eq!(done["result"], "public-answer");
     let list = client.call("list", json!({})).to_string();
     for args in [
@@ -1243,7 +1561,7 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"th
     view.input(b"\x1b", "Agenci");
     view.input(b"\x1b", "Sesje");
     client.call("send", json!({"name":"Ada","message":"follow-up"}));
-    assert_eq!(client.call("wait", json!({"name":"Ada"}))["status"], "done");
+    assert_eq!(wait_for_ada(&mut client)["status"], "done");
     let next = view.input(b"\r", "Δ60s 210");
     assert!(next.contains("×4") && !next.contains("×8"));
     view.input(b"\r", "Δ 60 s 210");
@@ -1321,8 +1639,7 @@ fn archived_agent_and_coordinator_are_separate_and_read_only() {
         json!({"hook_event_name":"Stop","session_id":"native","last_assistant_message":"coord-reply"}),
     );
     let teams = d.join(".local/state/parley/teams");
-    fs::create_dir_all(&teams).unwrap();
-    fs::set_permissions(&teams, fs::Permissions::from_mode(0o700)).unwrap();
+    create_private_dir(&teams);
     let file = teams.join("native.json");
     fs::write(&file,json!({"version":1,"id":"native","cwd":d.canonicalize().unwrap(),"parley_id":"past","coordinator":"codex","jobs":[
         {"profile":{"name":"A","backend":"pi"},"info":{"status":"done"},"activity":{"task":"A-task","events":[[13,"czyta src/main.rs"],[14,"CANARY"]]},"result":"A-reply"},
@@ -1386,8 +1703,7 @@ fn service_queue_details_are_scoped_to_job_and_agent() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().canonicalize().unwrap();
     let service = d.join(".local/state/parley/service");
-    fs::create_dir_all(&service).unwrap();
-    fs::set_permissions(&service, fs::Permissions::from_mode(0o700)).unwrap();
+    create_private_dir(&service);
     let db = service.join("state.sqlite");
     let schema = format!(
         r#"PRAGMA user_version=1;

@@ -1,7 +1,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub(super) fn strip(text: &str) -> String {
     let mut out = String::new();
@@ -42,106 +46,273 @@ pub(super) fn strip(text: &str) -> String {
     out
 }
 
-// Suppress the rest of the field at a credential marker, including multiline
-// values. Keep a useful command prefix. Never try to reconstruct hidden text.
-pub(in crate::team) fn clean(text: &str) -> String {
-    let capped = &text[..text.floor_char_boundary(text.len().min(32768))];
-    let mut s = strip(capped);
-    let lower = s.to_ascii_lowercase();
-    let marker = [
-        "authorization",
-        "bearer ",
-        "basic ",
+/// True for something that looks like a secret value, not for a sentence about
+/// tokens or passwords. Checks also the parts that a terminal would hide.
+pub(in crate::team) fn contains_secret(text: &str) -> bool {
+    !secrets(text).is_empty() || !secrets(&strip(text)).is_empty()
+}
+
+/// First word of a value.
+struct Word<'a> {
+    text: &'a str,
+    end: usize,
+    quoted: bool,
+}
+
+impl<'a> Word<'a> {
+    fn first(rest: &'a str) -> Self {
+        let value =
+            rest.trim_start_matches(|c: char| c.is_whitespace() || "\"'`\\*|>=".contains(c));
+        let start = rest.len() - value.len();
+        let mut text = value
+            .split(|c: char| c.is_whitespace() || "\"'`\\,;".contains(c))
+            .next()
+            .unwrap_or_default();
+        // A value below its name stands alone. Otherwise it is the next sentence.
+        if rest[..start].contains('\n') {
+            let line = value.lines().next().unwrap_or_default();
+            let tail = |c: char| c.is_whitespace() || "\"'`\\,;}".contains(c);
+            if text.ends_with(':') || !line[text.len()..].trim_matches(tail).is_empty() {
+                text = "";
+            }
+        }
+        Self {
+            text,
+            end: start + text.len(),
+            quoted: rest[..start].ends_with(['"', '\'', '`']),
+        }
+    }
+
+    /// Code that gives a value, a placeholder or a path.
+    fn code(&self) -> bool {
+        let s = self.text;
+        s.starts_with(['{', '<'])
+            || s.strip_prefix('$')
+                .is_some_and(|s| !s.starts_with(|c: char| c.is_ascii_digit()))
+            || (s.contains('/') && (s.contains('.') || s.starts_with(['/', '~'])))
+            || (!self.quoted
+                && (s.starts_with('&') || s.contains("::") || s.contains(['(', '[', '<', '{'])))
+    }
+
+    /// Letters with digits. Also capitals, but only if they are not in a sentence.
+    fn secret(&self, tight: bool) -> bool {
+        let s = self.text;
+        s.chars().count() >= 6
+            && !self.code()
+            && ((s.contains(char::is_alphabetic) && s.contains(|c: char| c.is_ascii_digit()))
+                || ((tight || self.quoted) && s.chars().all(|c| c.is_ascii_uppercase())))
+    }
+
+    /// Long and not a plain word, enough after `Bearer`.
+    fn long(&self) -> bool {
+        let s = self.text.trim_matches(|c: char| !c.is_alphanumeric());
+        !self.code() && s.len() >= 12 && s.chars().skip(1).any(|c| !c.is_lowercase())
+    }
+
+    /// `user:password`
+    fn login(&self) -> bool {
+        !self.code()
+            && self
+                .text
+                .split_once(':')
+                .is_some_and(|(_, s)| !s.is_empty() && !s.starts_with(['$', '{', '<']))
+    }
+}
+
+/// Places of secret values, each with its name. The look of the value decides.
+fn secrets(s: &str) -> Vec<Range<usize>> {
+    const NAMES: [&str; 25] = [
+        "token",
+        "password",
+        "passwd",
+        "pwd",
+        "pass",
+        "secret",
         "api_key",
         "api-key",
         "apikey",
+        "api key",
         "access_key",
         "access-key",
-        "private key",
-        "-----begin",
-        "password",
-        "passwd",
-        "pwd=",
-        "--pass",
-        "token=",
-        "token:",
-        r#"token""#,
-        "token'",
-        "token ",
-        "--token",
-        "secret",
+        "secret_key",
+        "secret-key",
+        "private_key",
+        "private-key",
+        "--key",
+        "credential",
+        "credentials",
         "cookie",
         "x-auth",
-        "credential",
-        "--key ",
-        "--key=",
-        "pass=",
-        "pass:",
-        "token\t",
-        "token\n",
-        "auth=",
-        "auth:",
-        "client_secret",
-        "x-api-key",
-        "x-goog-api-key",
-        "x-amz-signature",
-        "signature=",
-        "key=",
-        "ghs_",
-        "ghr_",
-        "npm_",
-        "hf_",
-        "xoxs-",
-        "xoxa-",
+        "authorization",
+        "hasło",
+        "sekret",
+        "klucz api",
+    ];
+    const FLAGS: [&str; 6] = [
+        "bearer",
+        "--token",
+        "--password",
+        "--pass",
+        "--api-key",
+        "--key",
+    ];
+    const PREFIXES: [&str; 21] = [
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "AGE-SECRET-KEY-",
+        "sk-",
         "ghp_",
         "gho_",
+        "ghs_",
+        "ghr_",
         "github_pat_",
         "glpat-",
         "xoxb-",
         "xoxp-",
-        "<analysis",
-        "<think",
-        "<reasoning",
-        "\"thinking\"",
-        "\"reasoning\"",
-        "\"encrypted_content\"",
-    ]
-    .iter()
-    .filter_map(|m| lower.find(m))
-    .min();
-    let prefix = ["sk-", "asia", "akia", "aiza", "eyj"]
-        .into_iter()
-        .filter_map(|prefix| {
-            lower.match_indices(prefix).find_map(|(i, _)| {
-                let boundary = i == 0 || !lower.as_bytes()[i - 1].is_ascii_alphanumeric();
-                (boundary && (prefix == "sk-" || lower[i..].split_whitespace().next()?.len() >= 12))
-                    .then_some(i)
-            })
-        })
-        .min();
-    let user = lower
-        .contains("curl")
-        .then(|| lower.find("-u ").or_else(|| lower.find("--user ")))
-        .flatten();
-    let url = lower
-        .match_indices("://")
-        .find(|(i, _)| {
-            lower[*i + 3..]
-                .split(['/', '?', '#', ' ', '\n'])
-                .next()
-                .is_some_and(|p| p.contains('@'))
-        })
-        .map(|(i, _)| i + 3);
-    if let Some(i) = marker
-        .into_iter()
-        .chain(url)
-        .chain(prefix)
-        .chain(user)
-        .min()
-    {
-        s.truncate(i);
-        s.push_str("[ukryto]");
+        "xoxs-",
+        "xoxa-",
+        "npm_",
+        "hf_",
+        "AKIA",
+        "ASIA",
+        "AIza",
+        "eyJ",
+    ];
+
+    // Both forms of each letter take the same bytes, so positions stay valid.
+    let lower = s.to_ascii_lowercase().replace('Ł', "ł");
+    let offset = |part: &str| part.as_ptr() as usize - s.as_ptr() as usize;
+    let line = |at: usize| s[at..].lines().next().unwrap_or_default();
+    let mut found = Vec::new();
+
+    // `name = value` or `name: value`, but not `token::new` or `token == x`.
+    for (i, sep) in s.match_indices(['=', ':']) {
+        let mut at = i + 1;
+        let name = lower[..i].trim_end_matches([' ', '\t', '"', '\'', '`', '\\', '*']);
+        let known = NAMES.iter().filter(|n| name.ends_with(**n));
+        let Some(len) = known.map(|n| n.len()).max() else {
+            continue;
+        };
+        if s[at..].starts_with(sep) {
+            continue;
+        }
+        let tight = !s[at..].starts_with(char::is_whitespace);
+        // `API_KEY=value`, as in a shell or an .env file.
+        let env = sep == "=" && tight && s[..i].ends_with(char::is_uppercase);
+        // Only YAML and JSON put a value below its name.
+        let value = |at: usize| Word::first(if sep == ":" { &s[at..] } else { line(at) });
+        let mut word = value(at);
+        let scheme = name.ends_with("authorization")
+            && ["basic", "bearer", "digest", "token"]
+                .contains(&word.text.to_ascii_lowercase().as_str());
+        if scheme {
+            at += word.end;
+            word = value(at);
+        }
+        if word.secret(tight || scheme)
+            || (scheme && word.long())
+            || (env && word.text.len() >= 12 && !word.code())
+        {
+            found.push(name.len() - len..at + word.end);
+        }
     }
+
+    let mut curl = false;
+    for word in s.split_whitespace() {
+        curl |= word.ends_with("curl");
+        let end = offset(word) + word.len();
+        let marker = &lower[end - word.len()..end];
+        let flag = FLAGS.iter().find(|f| marker.ends_with(**f));
+        let user = curl && matches!(word, "-u" | "--user");
+        if flag.is_none() && !user {
+            continue;
+        }
+        let value = Word::first(line(end));
+        if value.secret(true)
+            || (flag == Some(&"bearer") && value.long())
+            || (user && value.login())
+        {
+            let start = end - flag.map_or(word.len(), |f| f.len());
+            found.push(start..end + value.end);
+        }
+    }
+
+    for word in s.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_')) {
+        let mut known = PREFIXES.iter().filter_map(|p| word.strip_prefix(*p));
+        if word.len() >= 12
+            && known
+                .any(|rest| rest.contains(|c: char| c.is_ascii_digit() || c.is_ascii_uppercase()))
+        {
+            found.push(offset(word)..offset(word) + word.len());
+        }
+    }
+
+    for (i, _) in s.match_indices("://") {
+        let host = s[i + 3..].split(['/', '?', '#', ' ', '\n']).next();
+        if let Some((text, _)) = host.and_then(|host| host.rsplit_once('@')) {
+            let user = Word {
+                text,
+                end: text.len(),
+                quoted: false,
+            };
+            if user.login() {
+                found.push(i + 3..i + 3 + user.end);
+            }
+        }
+    }
+
+    for (i, _) in lower.match_indices("-----begin") {
+        let title = lower[i..].lines().next().unwrap_or_default();
+        if title.contains("private key") {
+            found.push(i..s.len());
+            break;
+        }
+    }
+    found
+}
+
+/// Blocks with private reasoning. Not secrets, but nobody should read them.
+fn reasoning(s: &str) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    for tag in ["analysis", "think", "reasoning"] {
+        for (i, _) in s.match_indices(&format!("<{tag}")) {
+            let end = s[i..].find(&format!("</{tag}"));
+            found.push(i..end.map_or(s.len(), |n| i + n));
+            if end.is_none() {
+                break;
+            }
+        }
+    }
+    for field in ["\"thinking\"", "\"reasoning\"", "\"encrypted_content\""] {
+        found.extend(s.match_indices(field).map(|(i, _)| i..i + field.len()));
+    }
+    found
+}
+
+// Hide a secret with its name up to the end of the line. Text before it and the
+// next lines stay readable. Never try to reconstruct hidden text.
+pub(in crate::team) fn clean(text: &str) -> String {
+    let capped = &text[..text.floor_char_boundary(text.len().min(32768))];
+    let full = strip(capped);
+    let mut hidden = secrets(&full);
+    hidden.extend(reasoning(&full));
+    hidden.sort_by_key(|range| range.start);
+    let mut s = String::new();
+    let mut at = 0;
+    for range in hidden {
+        if range.end <= at {
+            continue;
+        }
+        if range.start >= at {
+            s.push_str(&full[at..range.start]);
+            s.push_str("[ukryto]");
+        }
+        at = full[range.end..]
+            .find('\n')
+            .map_or(full.len(), |n| range.end + n);
+    }
+    s.push_str(&full[at..]);
     if s.len() > 4096 || capped.len() != text.len() {
         s.truncate(s.floor_char_boundary(s.len().min(4096)));
         s.push_str("… [ucięto]");
@@ -150,22 +321,53 @@ pub(in crate::team) fn clean(text: &str) -> String {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-pub(in crate::team::monitor) struct Operation {
+pub(in crate::team) struct Operation {
     pub ms: u64,
+    /// With arguments, only for the owner's terminal.
     pub what: String,
     pub end: Option<u64>,
     pub result: String,
+    /// Safe for a model: the kind of work and a file, program or tool name.
+    #[serde(skip)]
+    pub brief: String,
+    #[serde(skip)]
+    pub failed: bool,
     #[serde(skip)]
     id: Option<u64>,
     #[serde(skip)]
     call: bool,
     #[serde(skip)]
     signature: Option<u64>,
+    /// Becomes the signature if the call ends without any arguments.
+    #[serde(skip)]
+    bare: Option<u64>,
+}
+
+/// Time since the last CLI event and the moment of the last look at it.
+struct Silence(Cell<Duration>, Cell<Instant>);
+
+impl Default for Silence {
+    fn default() -> Self {
+        Self(Cell::default(), Cell::new(Instant::now()))
+    }
+}
+
+impl Silence {
+    // The team looks many times per second. After a longer gap the computer was
+    // probably asleep, so nobody can blame the CLI for it.
+    fn until(&self, now: Instant) -> Duration {
+        let gap = now.saturating_duration_since(self.1.replace(now));
+        if gap <= Duration::from_secs(10) {
+            self.0.set(self.0.get() + gap);
+        }
+        self.0.get()
+    }
 }
 
 #[derive(Default)]
 pub(in crate::team) struct Trace {
-    pub(super) ops: VecDeque<Operation>,
+    pub(in crate::team) ops: VecDeque<Operation>,
+    silence: Silence,
     pub total: u32,
     recent: VecDeque<u64>,
     pub(super) clipped: bool,
@@ -251,12 +453,73 @@ fn describe(name: &str, args: &Value) -> String {
     clean(&fields.join(" "))
 }
 
-pub(super) fn repeats(times: &[u64], now: u64) -> usize {
+fn brief(name: &str, args: &Value) -> String {
+    let first = |keys: &[&str]| keys.iter().find_map(|k| args[*k].as_str());
+    let path = first(&[
+        "file_path",
+        "path",
+        "file",
+        "target_file",
+        "TargetFile",
+        "AbsolutePath",
+    ])
+    .or(args["changes"][0]["path"].as_str())
+    .unwrap_or_default();
+    let path = std::env::current_dir()
+        .ok()
+        .and_then(|dir| Path::new(path).strip_prefix(dir).ok()?.to_str())
+        .unwrap_or(path);
+    let what = match name.to_lowercase().as_str() {
+        "read" | "read_file" | "view_file" => format!("czyta {path}"),
+        "write" | "write_file" | "write_to_file" => format!("zapisuje {path}"),
+        "edit" | "multiedit" | "edit_file" | "replace_file_content" | "edycja" => {
+            format!("edytuje {path}")
+        }
+        "ls" | "list_dir" | "find" | "find_by_name" | "glob" | "grep" | "grep_search" => {
+            format!("przeszukuje {path}")
+        }
+        "szukanie" | "websearch" | "web_search" | "webfetch" => "korzysta z sieci".into(),
+        "terminal" | "bash" | "run_command" => {
+            let cmd = first(&["command", "cmd", "CommandLine"]).unwrap_or_default();
+            let program = cmd
+                .split_once(" -lc ")
+                .map_or(cmd, |(_, s)| s)
+                .trim_start_matches(['\'', '"'])
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.rsplit('/').next())
+                .unwrap_or_default();
+            // A variable set before the program may hold a secret.
+            let plain = |c: u8| c.is_ascii_alphanumeric() || b"-_.+".contains(&c);
+            if !program.is_empty() && program.bytes().all(plain) {
+                format!("terminal · {program}")
+            } else {
+                "terminal".into()
+            }
+        }
+        "mcp" => format!("MCP · {}", args["tool"].as_str().unwrap_or("narzędzie")),
+        "?" => "wywołuje narzędzie".into(),
+        "wynik bez wywołania" => "wynik narzędzia".into(),
+        _ => format!("wywołuje {name}"),
+    };
+    clean(what.trim()).replace('\n', " ")
+}
+
+pub(in crate::team) fn repeats(times: &[u64], now: u64) -> usize {
     let count = times
         .iter()
         .filter(|&&ms| now.checked_sub(ms).is_some_and(|age| age <= 60000))
         .count();
     if count >= 4 { count } else { 0 }
+}
+
+// Asking for news again and again is how an agent waits, not a loop.
+fn waits(name: &str, args: &Value) -> bool {
+    let tool = match name {
+        "MCP" => args["tool"].as_str().unwrap_or_default(),
+        _ => name,
+    };
+    tool == "wait" || tool.ends_with("_wait") || tool.ends_with("wait_agent")
 }
 
 fn meaningful(v: &Value) -> bool {
@@ -270,13 +533,24 @@ fn meaningful(v: &Value) -> bool {
 }
 
 impl Trace {
-    pub(super) fn repeated_at(&self) -> Vec<u64> {
+    pub(in crate::team) fn silent(&self) -> Duration {
+        self.silence.until(Instant::now())
+    }
+
+    /// Whether an operation has started and not reported its end.
+    pub(in crate::team) fn open(&self) -> bool {
+        self.ops.iter().any(|op| op.end.is_none())
+    }
+
+    pub(in crate::team) fn repeated_at(&self) -> Vec<u64> {
         let mut calls = self.ops.iter().rev().filter(|o| o.call).peekable();
-        let Some(key) = calls.peek().and_then(|op| op.signature) else {
+        let Some(last) = calls.peek().and_then(|op| op.signature.or(op.bare)) else {
             return Vec::new();
         };
         calls
-            .take_while(|op| op.signature == Some(key))
+            .take_while(|op| op.signature.or(op.bare) == Some(last))
+            // Without arguments only a finished call counts.
+            .filter(|op| op.signature.is_some())
             .map(|op| op.ms)
             .collect()
     }
@@ -292,7 +566,8 @@ impl Trace {
         id: Option<u64>,
         name: &str,
         args: &Value,
-        done: Option<String>,
+        // Whether it failed and the text of the result.
+        done: Option<(bool, String)>,
         count: bool,
     ) {
         let existing = id.and_then(|id| self.ops.iter_mut().find(|op| op.id == Some(id)));
@@ -302,14 +577,26 @@ impl Trace {
             "?" => false,
             _ => meaningful(args),
         };
-        let signature = complete.then(|| hash((name, args)));
+        // Codex lists edited files, but not the changes, so edits of one file
+        // look the same.
+        let key = (name != "edycja" && !waits(name, args)).then(|| hash((name, args)));
+        let signature = key.filter(|_| complete);
+        let bare = key.filter(|_| {
+            !complete
+                && match name {
+                    "terminal" | "szukanie" | "?" | "wynik bez wywołania" => false,
+                    "MCP" => meaningful(&args["tool"]),
+                    _ => true,
+                }
+        });
         let op = if let Some(op) = existing {
             if op.end.is_some() {
                 return;
             }
-            if signature.is_some() && (op.signature.is_none() || done.is_none()) {
+            if complete && (op.signature.is_none() || done.is_none()) {
                 op.signature = signature;
                 op.what = describe(name, args);
+                op.brief = brief(name, args);
             }
             op
         } else {
@@ -336,26 +623,35 @@ impl Trace {
                 ms,
                 id,
                 what: describe(name, args),
+                brief: brief(name, args),
                 call: count,
                 signature,
+                bare,
                 ..Default::default()
             });
             self.ops.back_mut().unwrap()
         };
-        if let Some(result) = done {
+        if let Some((failed, result)) = done {
+            op.signature = op.signature.or(op.bare);
             op.end = Some(ms);
+            op.failed = failed;
             op.result = clean(&result);
         }
     }
 
     pub fn observe(&mut self, v: &Value, ms: u64) {
+        // Any CLI event is progress, also private reasoning. Its text stays here.
+        if v["type"].is_string() || v["event"].is_string() {
+            self.silence = Silence::default();
+        }
         let key = |cli: &str, id: &Value| match id {
             Value::String(s) if !s.is_empty() => Some(hash((cli, s))),
             Value::Number(n) => Some(hash((cli, n))),
             _ => None,
         };
         let result = |bad: bool, data: &Value| {
-            format!("{} {}", if bad { "błąd" } else { "koniec" }, output(data))
+            let word = if bad { "błąd" } else { "koniec" };
+            (bad, format!("{word} {}", output(data)))
         };
         let content = || v["message"]["content"].as_array().into_iter().flatten();
         match v["type"].as_str().unwrap_or("") {
@@ -391,7 +687,10 @@ impl Trace {
                             r.push_str(&s)
                         }
                     }
-                    r
+                    let failed = matches!(i["status"].as_str(), Some("failed" | "declined"))
+                        || i["exit_code"].as_i64().is_some_and(|code| code != 0)
+                        || !i["error"].is_null();
+                    (failed, r)
                 });
                 self.call(
                     ms,
@@ -449,7 +748,12 @@ impl Trace {
                 let s = &v["step_update"];
                 let id = key("agy", &s["step_index"]);
                 let info = &s["tool_info"];
-                let done = matches!(s["state"].as_str(), Some("DONE" | "FAILED" | "ERROR"));
+                let done = matches!(
+                    s["state"].as_str(),
+                    Some(
+                        "DONE" | "FAILED" | "ERROR" | "PERMISSION_DENIED" | "CANCELLED" | "SKIPPED"
+                    )
+                );
                 let end = done.then(|| {
                     result(
                         s["state"] != "DONE",
@@ -539,14 +843,156 @@ mod tests {
     }
 
     #[test]
+    fn silence_ignores_sleep_and_ends_with_any_cli_event() {
+        let s = Silence::default();
+        let start = s.1.get();
+        for (at, expected) in [(4, 4), (13, 13), (3600, 13), (3605, 18)] {
+            let now = start + Duration::from_secs(at);
+            assert_eq!(s.until(now), Duration::from_secs(expected));
+        }
+        let mut t = Trace::default();
+        for (event, silent) in [
+            (json!({"unknown":"CANARY"}), true),
+            (json!(7), true),
+            (
+                json!({"type":"stream_event","event":{"delta":{"type":"thinking_delta"}}}),
+                false,
+            ),
+            (json!({"event":"step_update"}), false),
+        ] {
+            t.silence.0.set(Duration::from_secs(400));
+            t.observe(&event, 10);
+            assert_eq!(t.silent() >= Duration::from_secs(400), silent, "{event}");
+        }
+    }
+
+    #[test]
+    fn briefs_name_the_work_without_arguments() {
+        let inside = std::env::current_dir().unwrap().join("src/lib.rs");
+        for (name, args, expected) in [
+            ("Read", json!({"file_path":inside}), "czyta src/lib.rs"),
+            (
+                "edycja",
+                json!({"changes":[{"path":"a.rs"}]}),
+                "edytuje a.rs",
+            ),
+            (
+                "Grep",
+                json!({"pattern":"CANARY","path":"src"}),
+                "przeszukuje src",
+            ),
+            (
+                "terminal",
+                json!({"command":"/bin/zsh -lc 'cargo test CANARY'"}),
+                "terminal · cargo",
+            ),
+            (
+                "Bash",
+                json!({"command":"KEY_FILE=CANARY make"}),
+                "terminal",
+            ),
+            ("szukanie", json!("CANARY"), "korzysta z sieci"),
+            (
+                "MCP",
+                json!({"tool":"list","arguments":{"q":"CANARY"}}),
+                "MCP · list",
+            ),
+            ("Task", json!({"prompt":"CANARY"}), "wywołuje Task"),
+        ] {
+            assert_eq!(brief(name, &args), expected);
+        }
+        assert!(!brief("read", &json!({"path":"a\npassword=CANARY"})).contains("CANARY"));
+    }
+
+    #[test]
+    fn secret_value_differs_from_a_sentence_about_secrets() {
+        for s in [
+            "token counter shows 0",
+            "Password prompt appears twice",
+            "API key is not saved after restart",
+            "Bearer authentication fails",
+            "The secret scanner hides sk- and ghp_ prefixes",
+            "npm_config_registry is ignored",
+            "let next = token::read(); if token == next {}",
+            r#"{"password":""}"#,
+            "Clone from https://git@host/repo",
+            "licznik tokenów pokazuje 0",
+            "Błąd tokenu: licznik pokazuje 0",
+            "Hasło znika po restarcie",
+            "Klucz projektu: niepoprawny",
+            "Nagłówek Authorization znika w src/team/service/ipc.rs",
+            "Bearer: uwierzytelnianie nie działa",
+            "pierwszy token: brak nawiasu",
+            "Błędne hasło: zwróć 401",
+            "Token: 0",
+            "Popraw token:\nsrc/team2.rs gubi go po restarcie",
+            "fn parse(token: &str)",
+            "token: String",
+            "let pwd = env::current_dir()?",
+            "let token = read(items[0])?;",
+            "f(token=access_token)",
+            "max_token: 100",
+            "TOKEN=$(cat file1)",
+            "Authorization: Bearer ${ACCESS_TOKEN_1}",
+            "deploy --token <TOKEN1234> --key KEY",
+            "tests pass: 124/124",
+        ] {
+            assert!(!contains_secret(s), "{s}");
+        }
+        for s in [
+            "token=CANARY",
+            "TOKEN = CANARY1",
+            "DB_PASS=CANARY",
+            "API_KEY=hidden_test_value",
+            "password:\n  hunter2\n",
+            "token: |\n  abc123def",
+            "{\"password\":\n  \"hunter2\"\n}",
+            "secret-key: abc123def",
+            "private-key = abc123def",
+            "X-Auth: abc123def",
+            "sk_live_CANARY012345",
+            "sk_test_CANARY012345",
+            "rk_live_CANARY012345",
+            "AGE-SECRET-KEY-1CANARY",
+            "deploy --pass hunter2",
+            "deploy --key abc123def",
+            "deploy --key=abc123def",
+            "password: hunter2",
+            r#"{"access_token": "CANARY"}"#,
+            "Authorization: Basic dXNlcjpwYXNz",
+            "Bearer confidential-canary",
+            "parley --token abcd-1234-efgh",
+            "my key is sk-CANARY-012345",
+            "https://u:CANARY@host",
+            "curl -u login:CANARY https://host",
+            "a\n-----BEGIN PRIVATE KEY-----\nCANARY",
+            "hasło: tajne123",
+            "HASŁO = kanarek1",
+            "Klucz API: abc123",
+            "sekret=kanarek1",
+            "Użyłem ghp_0123456789abcdef i nie działa",
+        ] {
+            assert!(contains_secret(s), "{s}");
+        }
+    }
+
+    #[test]
     fn sanitize_before_truncating() {
         for s in ["task-1", "Kasia", "sort -u plik", "https://host/@scope/pkg"] {
-            assert_eq!(clean(s), s)
+            assert_eq!(clean(s), s);
+            assert!(!contains_secret(s));
+        }
+        // Hidden characters neither split a marker nor hide a value.
+        for s in [
+            "pass\u{200b}word: hunter2",
+            "a\u{1b}]52;sk-CANARY-012345\u{7}b",
+        ] {
+            assert!(contains_secret(s), "{s:?}");
         }
         for s in [
             r#"{"access_token":"CANARY"}"#,
             "DB_PASS=CANARY",
-            "TOKEN = CANARY",
+            "TOKEN = CANARY1",
             "curl -u login:CANARY",
         ] {
             assert!(!clean(s).contains("CANARY"))
@@ -558,12 +1004,159 @@ mod tests {
             "https://u:CANARY@host",
             "Authorization: Bearer CANARY",
             r#"{"password":"CANARY"}"#,
-            "sk-CANARY",
+            "sk-CANARY-012345",
             "<think>CANARY</think>",
             "a\n-----BEGIN PRIVATE KEY-----\nCANARY",
         ] {
             assert!(!clean(s).contains("CANARY"), "{s}");
         }
+        for s in [
+            "Łódź hasło: CANARY1",
+            "Łódź HASŁO=CANARY",
+            "Łódź Sekret = CANARY1",
+            "Łódź SEKRET=CANARY",
+            "Łódź klucz API: CANARY1",
+            "Łódź KLUCZ API=CANARY",
+            r#"Łódź "hasło": "CANARY""#,
+        ] {
+            let shown = clean(s);
+            assert!(shown.starts_with("Łódź "), "{s}");
+            assert!(shown.ends_with("[ukryto]"), "{s}");
+            assert!(!shown.contains("CANARY"), "{s}");
+        }
+        for s in [
+            "Hasło znika po restarcie",
+            "Sekret nie jest zapisany",
+            "Klucz API nie działa",
+        ] {
+            assert_eq!(clean(s), s);
+        }
         assert_eq!(clean("\x1b[31mhello\x1b[0m\u{202e}"), "hello");
+    }
+
+    #[test]
+    fn only_the_line_with_a_secret_is_hidden() {
+        for (s, expected) in [
+            (
+                "Pierwszy token jest pusty.\npassword nie działa\nThe secret is out\nAsia/Warsaw 12:00",
+                "Pierwszy token jest pusty.\npassword nie działa\nThe secret is out\nAsia/Warsaw 12:00",
+            ),
+            (
+                "a\ntoken=CANARY, reszta CANARY\nb\n--pass hunter2 c\nd",
+                "a\n[ukryto]\nb\n[ukryto]\nd",
+            ),
+            ("password:\n  hunter2\nb", "[ukryto]\nb"),
+            // Two secrets in one line, the second one ends in the next line.
+            ("token=CANARY password:\nhunter2\nb", "[ukryto]\nb"),
+            ("a <think>x\ny</think> z\nb", "a [ukryto]\nb"),
+            (
+                "a\n-----BEGIN RSA PRIVATE KEY-----\nx\n-----END RSA PRIVATE KEY-----\nb",
+                "a\n[ukryto]",
+            ),
+        ] {
+            assert_eq!(clean(s), expected);
+        }
+    }
+
+    #[test]
+    fn edits_without_content_and_waiting_are_not_a_loop() {
+        let mut t = Trace::default();
+        for n in 1..=4 {
+            for kind in ["item.started", "item.completed"] {
+                t.observe(
+                    &json!({"type":kind,"item":{"id":n,"type":"file_change","status":"completed",
+                    "changes":[{"path":"a.rs","kind":"update"}]}}),
+                    n,
+                );
+            }
+        }
+        assert_eq!((t.total, t.repeats(5)), (4, 0));
+        assert_eq!(t.ops[3].brief, "edytuje a.rs");
+        for args in [json!({}), json!({"name":"A"})] {
+            for n in 0..4 {
+                let id = format!("{n}{args}");
+                t.observe(
+                    &json!({"type":"item.completed","item":{"id":id,"type":"mcp_tool_call",
+                    "server":"parley_team","tool":"wait","arguments":args}}),
+                    6,
+                );
+                t.observe(
+                    &json!({"type":"assistant","message":{"content":[{"type":"tool_use",
+                    "id":id,"name":"mcp__parley_team__wait_agent","input":args}]}}),
+                    6,
+                );
+                t.observe(
+                    &json!({"type":"user","message":{"content":[{"type":"tool_result",
+                    "tool_use_id":id,"content":"ok"}]}}),
+                    6,
+                );
+            }
+        }
+        assert_eq!(t.repeats(7), 0);
+    }
+
+    #[test]
+    fn finished_calls_without_arguments_count() {
+        for args in [json!({}), json!(null)] {
+            let (mut codex, mut claude, mut pi) =
+                (Trace::default(), Trace::default(), Trace::default());
+            for n in 1..=4 {
+                let item = json!({"id":n,"type":"mcp_tool_call","server":"s","tool":"list","arguments":args});
+                codex.observe(&json!({"type":"item.started","item":item}), n);
+                claude.observe(
+                    &json!({"type":"assistant","message":{"content":[{"type":"tool_use",
+                    "id":n,"name":"List","input":args}]}}),
+                    n,
+                );
+                pi.observe(&json!({"type":"tool_execution_start","toolCallId":n,"toolName":"list","args":args}), n);
+                for t in [&codex, &claude, &pi] {
+                    assert_eq!(t.repeats(5), 0, "the last call still runs");
+                }
+                codex.observe(&json!({"type":"item.completed","item":item}), n);
+                claude.observe(
+                    &json!({"type":"user","message":{"content":[{"type":"tool_result",
+                    "tool_use_id":n,"content":"ok"}]}}),
+                    n,
+                );
+                pi.observe(
+                    &json!({"type":"tool_execution_end","toolCallId":n,"result":"ok"}),
+                    n,
+                );
+            }
+            for t in [&codex, &claude, &pi] {
+                assert_eq!(t.repeats(5), 4, "{args}");
+            }
+            // The next call does not hide the finished ones.
+            pi.observe(&json!({"type":"tool_execution_start","toolCallId":5,"toolName":"list","args":args}), 5);
+            assert_eq!(pi.repeats(6), 4);
+        }
+        // A search without its query says nothing.
+        let mut t = Trace::default();
+        for n in 1..=4 {
+            t.observe(
+                &json!({"type":"item.completed","item":{"id":n,"type":"web_search","query":""}}),
+                n,
+            );
+        }
+        assert_eq!(t.repeats(5), 0);
+    }
+
+    #[test]
+    fn refused_and_cancelled_operations_end_with_an_error() {
+        for (state, open, failed) in [
+            ("STARTED", true, false),
+            ("DONE", false, false),
+            ("ERROR", false, true),
+            ("PERMISSION_DENIED", false, true),
+            ("CANCELLED", false, true),
+            ("SKIPPED", false, true),
+        ] {
+            let mut t = Trace::default();
+            for state in ["STARTED", state] {
+                t.observe(&json!({"event":"step_update","step_update":{"step_type":"tool","step_index":1,
+                    "state":state,"tool_name":"view_file","tool_info":{"parameters":{"AbsolutePath":"a"}}}}), 1);
+            }
+            assert_eq!((t.open(), t.ops[0].failed), (open, failed), "{state}");
+        }
     }
 }

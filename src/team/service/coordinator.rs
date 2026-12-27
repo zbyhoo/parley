@@ -61,9 +61,18 @@ pub(in crate::team) fn begin_consultations(id: &str) -> Result<String> {
     Ok(server)
 }
 
+pub(super) fn questions(team: &Team) -> Vec<Value> {
+    team.jobs
+        .iter()
+        .filter(|j| j.asked())
+        .map(|j| json!({"agent":j.profile.name,"question":j.result}))
+        .collect()
+}
+
 pub(in crate::team) fn finish_consultations(team: Team, server: &str) -> Result<()> {
     let id = team.id.clone();
-    let state = if team.jobs.iter().any(|j| j.asked()) {
+    let questions = questions(&team);
+    let state = if !questions.is_empty() {
         "needs_decision"
     } else if team
         .jobs
@@ -76,10 +85,22 @@ pub(in crate::team) fn finish_consultations(team: Team, server: &str) -> Result<
     };
     drop(team);
     runner::retry_busy(|| {
-        store::database()?.run(
-            "UPDATE consultations SET state=? WHERE id=? AND server=?",
-            &[state, &id, server],
-        )
+        let db = store::database()?;
+        db.transaction(|| {
+            // Multiple servers may report questions. Append in the same commit
+            // as the attestation. IPC hides this staging area until completion.
+            for question in &questions {
+                db.run(
+                    "UPDATE jobs SET result=json_insert(coalesce(result,'[]'),'$[#]',json(?))
+                    WHERE id=? AND request IS NOT NULL AND status IN ('running','cancelling')",
+                    &[&question.to_string(), &id],
+                )?;
+            }
+            db.run(
+                "UPDATE consultations SET state=? WHERE id=? AND server=?",
+                &[state, &id, server],
+            )
+        })
     })
 }
 
@@ -99,7 +120,10 @@ fn stop(child: &mut Child) -> Result<()> {
 
 pub(super) fn run(db: &Db, id: &str, prompt: &str) -> Result<(&'static str, Value)> {
     let Ok(lock) = worktree_lock(true) else {
-        return Ok(("denied", Value::Null));
+        return Ok((
+            "denied",
+            json!({"error":"Katalog zajęty lub nie można uzyskać wyłącznej blokady Parley."}),
+        ));
     };
     let dir = store::dir()?;
     let mut input = tempfile::tempfile_in(&dir)?;
@@ -131,11 +155,11 @@ pub(super) fn run(db: &Db, id: &str, prompt: &str) -> Result<(&'static str, Valu
     .process_group(0);
     runner::inherit_slot(&mut cmd);
     runner::inherit_lock(&mut cmd, &lock);
-    if runner::cancelling(db, id)? {
-        return Ok(("cancelled", Value::Null));
+    if runner::retry_busy(|| runner::cancelling(db, id))? {
+        return Ok(("cancelled", json!({"error":"Anulowano zadanie."})));
     }
     let Ok(mut child) = cmd.spawn() else {
-        return Ok(("failed", Value::Null));
+        return Ok(("failed", json!({"error":"Nie udało się uruchomić Codexa."})));
     };
     let mut preview = super::super::monitor::Preview::new().ok();
     let exit = loop {
@@ -144,21 +168,23 @@ pub(super) fn run(db: &Db, id: &str, prompt: &str) -> Result<(&'static str, Valu
         {
             preview = None;
         }
-        match runner::cancelling(db, id) {
-            Ok(false) => (),
+        let cancel = match runner::cancelling(db, id) {
             Err(e) if e.is::<super::super::db::Busy>() => {
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
-            cancel => {
+            result => result,
+        };
+        match child.try_wait() {
+            Ok(Some(exit)) => break Some(exit),
+            Ok(None) if matches!(cancel, Ok(false)) => {
+                std::thread::sleep(Duration::from_millis(100))
+            }
+            Ok(None) => {
                 stop(&mut child)?;
                 cancel?;
                 break None;
             }
-        }
-        match child.try_wait() {
-            Ok(Some(exit)) => break Some(exit),
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
             Err(e) => {
                 stop(&mut child)?;
                 return Err(e.into());
@@ -174,7 +200,10 @@ pub(super) fn run(db: &Db, id: &str, prompt: &str) -> Result<(&'static str, Valu
         || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
     {
         if Instant::now() >= deadline {
-            return Ok(("uncertain", Value::Null));
+            return Ok((
+                "uncertain",
+                json!({"error":"Nie potwierdzono zakończenia grupy procesów Codexa."}),
+            ));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -183,28 +212,72 @@ pub(super) fn run(db: &Db, id: &str, prompt: &str) -> Result<(&'static str, Valu
         match worktree_lock(true) {
             Ok(lock) => break lock,
             Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-            Err(_) => return Ok(("uncertain", Value::Null)),
+            Err(_) => {
+                return Ok((
+                    "uncertain",
+                    json!({"error":"Nie potwierdzono zwolnienia blokady projektu."}),
+                ));
+            }
         }
     };
     let Some(exit) = exit else {
-        return Ok(("cancelled", Value::Null));
+        return Ok(("cancelled", json!({"error":"Anulowano zadanie."})));
     };
     output.rewind()?;
     let answer = match final_answer(BufReader::new(output), exit) {
         Ok(answer) => answer,
-        Err(state) => return Ok((state, Value::Null)),
+        Err(state) => {
+            let reason = match state {
+                "limit" => "Osiągnięto limit Codexa.",
+                "denied" => "Codex zgłosił odmowę uprawnień.",
+                "uncertain" => "Przerwano proces Codexa.",
+                _ => "Codex nie zakończył poprawnie tury z pełną odpowiedzią.",
+            };
+            return Ok((state, json!({"error":reason})));
+        }
     };
+    let mut questions = Vec::new();
+    if let Ok(v) = serde_json::from_str::<Value>(&answer)
+        && v["parley"] == 1
+        && let Some(confirm) = v.get("confirm")
+    {
+        let Some(question) = confirm.as_str().filter(|q| !q.trim().is_empty()) else {
+            return Ok((
+                "failed",
+                json!({"error":"Niepoprawne pytanie koordynatora."}),
+            ));
+        };
+        questions.push(json!({"agent":"codex","question":question}));
+    }
+    // Codex can ask before opening the team server. A successful answer,
+    // however, still requires a clean shutdown of every consultation.
     let states =
         runner::retry_busy(|| db.rows("SELECT state FROM consultations WHERE id=?", &[id]))?;
-    if states.is_empty()
+    if (states.is_empty() && questions.is_empty())
         || states
             .iter()
             .any(|s| !matches!(s.as_str(), "finished" | "needs_decision"))
     {
-        return Ok(("uncertain", Value::Null));
+        return Ok((
+            "uncertain",
+            json!({"error":"Brak potwierdzenia zakończenia konsultacji."}),
+        ));
     }
-    if states.iter().any(|s| s == "needs_decision") {
-        return Ok(("needs_decision", Value::Null));
+    let pending = states.iter().any(|s| s == "needs_decision");
+    if pending {
+        let sql = "SELECT result FROM jobs WHERE id=? AND result IS NOT NULL";
+        if let Some(raw) = runner::retry_busy(|| db.rows(sql, &[id]))?.pop() {
+            questions.extend(serde_json::from_str::<Vec<Value>>(&raw)?);
+        }
+    }
+    if !questions.is_empty() {
+        return Ok(("needs_decision", Value::Array(questions)));
+    }
+    if pending {
+        return Ok((
+            "needs_decision",
+            json!({"error":"Konsultant nie zapisał treści pytania."}),
+        ));
     }
     Ok((
         "coordinator_finished",
@@ -226,6 +299,15 @@ fn final_answer(
             serde_json::from_str(&line.map_err(|_| "failed")?).map_err(|_| "failed")?;
         if completed {
             return Err("failed");
+        }
+        if matches!(
+            event["type"].as_str(),
+            Some("error" | "turn.failed" | "turn.completed")
+        ) && [&event["status"], &event["code"], &event["error"]["code"]]
+            .iter()
+            .any(|code| matches!(code.as_str(), Some("denied" | "permission_denied")))
+        {
+            return Err("denied");
         }
         match event["type"].as_str() {
             Some("error" | "turn.failed") => {
@@ -265,12 +347,6 @@ fn final_answer(
     let answer = answer.filter(|s| !s.trim().is_empty()).ok_or("failed")?;
     if !completed || !exit.success() {
         return Err("failed");
-    }
-    if let Ok(v) = serde_json::from_str::<Value>(&answer)
-        && v["parley"] == 1
-        && v.get("confirm").is_some()
-    {
-        return Err("needs_decision");
     }
     Ok(answer)
 }

@@ -139,14 +139,21 @@ impl Record {
 
     fn provider(mut self, backend: &str, source: &str, at: u64) -> Provider {
         if backend == "claude" {
+            let observed = |w: &Window| self.observed.get(&w.scope).copied().or(self.read_at_ms);
             let fresh = |w: &Window| {
-                let ts = self.observed.get(&w.scope).copied().or(self.read_at_ms);
-                ts.is_some_and(|t| recent(t, at)) && w.resets_at_ms.is_none_or(|t| t > at)
+                observed(w).is_some_and(|t| recent(t, at)) && w.resets_at_ms.is_none_or(|t| t > at)
             };
-            // Show stale data only when there is no current measurement.
+            // A partial event cannot establish recovery of a low sibling.
+            // Freshness belongs to the provider in the public API, so date
+            // a mixed result by its oldest retained measurement.
             if self.windows.iter().any(fresh) {
-                self.windows.retain(fresh);
+                self.windows.retain(|w| {
+                    fresh(w)
+                        || (w.remaining_percent.is_some_and(is_low)
+                            && w.resets_at_ms.is_none_or(|t| t > at))
+                });
             }
+            self.read_at_ms = self.windows.iter().filter_map(observed).min();
         }
         let status = match self.read_at_ms {
             _ if backend == "pi" => Status::Local,
@@ -223,6 +230,10 @@ fn read_path_never_creates_a_directory_or_follows_a_link() {
     assert!(existing_dir(root).is_none());
 }
 
+fn is_low(left: f64) -> bool {
+    (0.0..=10.0).contains(&left)
+}
+
 pub fn low(p: &Provider) -> Option<&Window> {
     if p.status != Status::Ok {
         return None;
@@ -230,7 +241,7 @@ pub fn low(p: &Provider) -> Option<&Window> {
     p.windows
         .iter()
         .filter_map(|w| Some((w, w.remaining_percent?)))
-        .filter(|(_, left)| (0.0..=10.0).contains(left))
+        .filter(|(_, left)| is_low(*left))
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(w, _)| w)
 }
@@ -292,6 +303,10 @@ pub fn refresh_in_background() {
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
+pub(super) fn interrupted() -> bool {
+    STOP.load(Ordering::Relaxed)
+}
+
 extern "C" fn interrupt(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
@@ -313,7 +328,7 @@ pub(super) fn guarded<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
             }
         }
     }
-    ensure!(!STOP.load(Ordering::Relaxed), "Przerwano odczyt danych CLI");
+    ensure!(!interrupted(), "Przerwano działanie CLI");
     result
 }
 
@@ -325,9 +340,7 @@ struct Budget {
 
 impl Budget {
     fn check(self) -> io::Result<()> {
-        if STOP.load(Ordering::Relaxed)
-            || self.parent.is_some_and(|p| unsafe { libc::getppid() } != p)
-        {
+        if interrupted() || self.parent.is_some_and(|p| unsafe { libc::getppid() } != p) {
             return Err(io::Error::other("cancelled"));
         }
         if Instant::now() >= self.deadline {
@@ -431,7 +444,9 @@ impl Record {
                 if ts > at {
                     continue;
                 }
-                if recent(ts, at) && old.resets_at_ms.is_none_or(|t| t > at) {
+                if old.resets_at_ms.is_none_or(|t| t > at)
+                    && (recent(ts, at) || old.remaining_percent.is_some_and(is_low))
+                {
                     // A reset-only notification is not a new percentage.
                     if new.resets_at_ms.is_some_and(|t| t <= at)
                         || (new.remaining_percent.is_none() && old.remaining_percent.is_some())
@@ -456,27 +471,39 @@ fn seconds(value: &Value) -> Option<u64> {
     value.as_u64()?.checked_mul(1000).filter(|&t| t > 0)
 }
 
+fn optional<'a>(object: &'a Value, key: &str) -> Option<&'a Value> {
+    object.get(key).filter(|v| !v.is_null())
+}
+
 fn claude(info: &Value) -> Vec<Window> {
-    if let Some(unified) = info.get("unifiedWindows").filter(|v| !v.is_null()) {
-        // Never copy arbitrary keys or usageScopes from the account envelope.
-        return ["five_hour", "seven_day"]
-            .into_iter()
-            .filter_map(|scope| claude_window(scope, &unified[scope], true))
-            .collect();
+    let scope = info["rateLimitType"].as_str().unwrap_or_default();
+    let Some(unified) = optional(info, "unifiedWindows") else {
+        return claude_window(scope, info, false).into_iter().collect();
+    };
+    // Never copy arbitrary keys or usageScopes from the account envelope.
+    let mut windows: Vec<_> = ["five_hour", "seven_day"]
+        .into_iter()
+        .filter_map(|scope| claude_window(scope, &unified[scope], true))
+        .collect();
+    // A rejected request is authoritative for the named window only.
+    // overageStatus describes a separate allowance.
+    if info["status"] == "rejected"
+        && let Some(rejected) = claude_window(scope, info, false)
+    {
+        if let Some(w) = windows.iter_mut().find(|w| w.scope == rejected.scope) {
+            w.remaining_percent = Some(0.0);
+            w.resets_at_ms = rejected.resets_at_ms.or(w.resets_at_ms);
+        } else {
+            windows.push(rejected);
+        }
     }
-    claude_window(
-        info["rateLimitType"].as_str().unwrap_or_default(),
-        info,
-        false,
-    )
-    .into_iter()
-    .collect()
+    windows
 }
 
 fn claude_window(scope: &str, info: &Value, unified: bool) -> Option<Window> {
     let status = info["status"].as_str();
     if !matches!(status, Some("allowed" | "allowed_warning" | "rejected"))
-        && !(unified && info.get("status").is_none())
+        && !(unified && info["status"].is_null())
     {
         return None;
     }
@@ -485,18 +512,15 @@ fn claude_window(scope: &str, info: &Value, unified: bool) -> Option<Window> {
         "seven_day" => ("seven_day", "7 dni"),
         _ => ("current", "bieżący limit"),
     };
-    // Top-level utilization may exceed one during overage.
-    let remaining_percent = if let Some(value) = info.get("utilization") {
-        let used = value
-            .as_f64()
-            .filter(|&n| n >= 0.0 && (!unified || n <= 1.0))?;
-        Some(((1.0 - used).max(0.0) * 10000.0).round() / 100.0)
-    } else if status == Some("rejected") {
+    let remaining_percent = if status == Some("rejected") {
         Some(0.0)
+    } else if let Some(value) = optional(info, "utilization") {
+        let used = value.as_f64().filter(|&n| n >= 0.0)?;
+        Some(((1.0 - used).max(0.0) * 10000.0).round() / 100.0)
     } else {
         None
     };
-    let resets_at_ms = match info.get("resetsAt") {
+    let resets_at_ms = match optional(info, "resetsAt") {
         Some(v) => Some(seconds(v)?),
         None => None,
     };
@@ -568,12 +592,12 @@ fn digits(s: &str, width: usize) -> Option<i32> {
 }
 
 fn agy(data: &Value) -> Option<Vec<Window>> {
-    let data = match data.get("command") {
+    let data = match optional(data, "command") {
         Some(cmd) if cmd["name"] == "usage" && data["status"] == "SUCCESS" => &cmd["data"],
         Some(_) => return None,
         None => data, // Older CLI versions return the usage data directly.
     };
-    if data.get("error").is_some() {
+    if !data["error"].is_null() {
         return None;
     }
     let mut windows = Vec::new();
@@ -592,7 +616,7 @@ fn agy(data: &Value) -> Option<Vec<Window>> {
             .map(str::to_owned)
             .unwrap_or_else(|| format!("grupa {}", i + 1));
         for (j, bucket) in group["buckets"].as_array()?.iter().enumerate() {
-            if let Some(disabled) = bucket.get("disabled")
+            if let Some(disabled) = optional(bucket, "disabled")
                 && disabled.as_bool()?
             {
                 continue;
@@ -602,18 +626,18 @@ fn agy(data: &Value) -> Option<Vec<Window>> {
                 Some("5h") => "5 h".into(),
                 _ => format!("limit {}.{}", i + 1, j + 1),
             };
-            let remaining_percent = if let Some(v) = bucket.get("remaining_fraction") {
+            let remaining_percent = if let Some(v) = optional(bucket, "remaining_fraction") {
                 let fraction = v.as_f64().filter(|n| (0.0..=1.0).contains(n))?;
                 Some((fraction * 10000.0).round() / 100.0)
             } else {
                 None
             };
-            if let Some(v) = bucket.get("remaining_amount") {
+            if let Some(v) = optional(bucket, "remaining_amount") {
                 label.push_str(&format!(" · {} jedn.", v.as_u64()?));
             } else if remaining_percent.is_none() {
                 return None;
             }
-            let resets_at_ms = match bucket.get("reset_time") {
+            let resets_at_ms = match optional(bucket, "reset_time") {
                 Some(v) => Some(timestamp(v.as_str()?)?),
                 None => None,
             };
@@ -667,27 +691,55 @@ fn codex(data: &Value) -> Option<Vec<Window>> {
 }
 
 // Never reap the leader before killing its group: its PID pins the group ID.
-struct Probe(Child);
+pub(super) struct ChildGroup(Child);
 
-impl Drop for Probe {
+impl Drop for ChildGroup {
     fn drop(&mut self) {
         self.0.stdin.take();
-        unsafe {
-            libc::kill(-(self.0.id() as i32), libc::SIGKILL);
-        }
+        self.signal(libc::SIGKILL);
         let _ = self.0.wait();
     }
 }
 
-impl Probe {
+impl ChildGroup {
+    pub(super) fn group(&self) -> libc::pid_t {
+        self.0.id() as libc::pid_t
+    }
+
+    pub(super) fn spawn(cmd: &mut Command) -> io::Result<Self> {
+        cmd.process_group(0).spawn().map(Self)
+    }
+
+    pub(super) fn signal(&self, signal: libc::c_int) {
+        unsafe {
+            libc::kill(-self.group(), signal);
+        }
+    }
+
+    pub(super) fn exited(&self) -> io::Result<Option<libc::siginfo_t>> {
+        self.status(libc::WEXITED)
+    }
+
+    pub(super) fn terminal_status(&self) -> io::Result<Option<libc::siginfo_t>> {
+        self.status(libc::WEXITED | libc::WSTOPPED)
+    }
+
+    fn status(&self, events: libc::c_int) -> io::Result<Option<libc::siginfo_t>> {
+        let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+        let flags = events | libc::WNOHANG | libc::WNOWAIT;
+        if unsafe { libc::waitid(libc::P_PID, self.0.id() as libc::id_t, &mut info, flags) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        Ok((unsafe { info.si_pid() } != 0).then_some(info))
+    }
+
     fn start(cmd: &mut Command, budget: Budget) -> Result<(Self, BufReader<Output>)> {
         budget.check()?;
-        let mut child = Self(
-            cmd.process_group(0)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()?,
-        );
+        let mut child = Self::spawn(cmd.stdout(Stdio::piped()).stderr(Stdio::null()))?;
         let reader = BufReader::new(Output {
             pipe: child.0.stdout.take().context("missing stdout")?,
             budget,
@@ -701,14 +753,7 @@ impl Probe {
         let grace = Instant::now() + Duration::from_millis(150);
         loop {
             budget.check()?;
-            let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
-            let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-            if unsafe { libc::waitid(libc::P_PID, self.0.id() as libc::id_t, &mut info, flags) }
-                != 0
-            {
-                return Err(io::Error::last_os_error().into());
-            }
-            if unsafe { info.si_pid() } != 0 {
+            if let Some(info) = self.exited()? {
                 ensure!(
                     info.si_code == libc::CLD_EXITED && unsafe { info.si_status() } == 0,
                     "CLI failed"
@@ -787,7 +832,7 @@ pub(super) fn read_catalog(cmd: &mut Command, timeout: Duration) -> Result<Vec<u
 }
 
 fn capture(cmd: &mut Command, budget: Budget) -> Result<Vec<u8>> {
-    let (mut child, mut reader) = Probe::start(cmd.stdin(Stdio::null()), budget)?;
+    let (mut child, mut reader) = ChildGroup::start(cmd.stdin(Stdio::null()), budget)?;
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes)?;
     child.finish(budget, false)?;
@@ -802,6 +847,11 @@ fn fetch(backend: &str, budget: Budget) -> Result<Vec<Window>> {
         "PARLEY_RUN",
         "PARLEY_PROJECT",
         "PARLEY_LAUNCH",
+        "PARLEY_WAKE",
+        "PARLEY_COORDINATOR",
+        "PARLEY_PENDING_REQUESTS",
+        "PARLEY_HOOK_SESSION",
+        "PARLEY_HOOK_BINDING",
         "PARLEY_LOG",
         "PARLEY_WORKER",
     ] {
@@ -811,13 +861,13 @@ fn fetch(backend: &str, budget: Budget) -> Result<Vec<Window>> {
         let bytes = capture(cmd.args(["usage", "--json"]), budget)?;
         let data: Value = serde_json::from_slice(&bytes)?;
         ensure!(
-            data.get("error").is_none() && data.get("status").is_none_or(|s| s == "SUCCESS"),
+            data["error"].is_null() && optional(&data, "status").is_none_or(|s| s == "SUCCESS"),
             "usage failed"
         );
         return agy(&data).context(io::Error::from(io::ErrorKind::InvalidData));
     }
     cmd.arg("app-server").stdin(Stdio::piped());
-    let (mut child, mut reader) = Probe::start(&mut cmd, budget)?;
+    let (mut child, mut reader) = ChildGroup::start(&mut cmd, budget)?;
     let input = child.0.stdin.as_mut().context("missing stdin")?;
     let mut send = |msg: Value| writeln!(input, "{msg}");
     let info = json!({"name":"parley","version":env!("CARGO_PKG_VERSION")});
@@ -836,6 +886,71 @@ fn fetch(backend: &str, budget: Budget) -> Result<Vec<Window>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_overage_and_rejection_are_exhausted_limits() {
+        for info in [
+            json!({"unifiedWindows":{"seven_day":{"utilization":1.12}}}),
+            json!({"status":"rejected","rateLimitType":"seven_day","utilization":0.65}),
+            json!({"status":"rejected","rateLimitType":"seven_day","unifiedWindows":{
+                "five_hour":{"utilization":0.5},"seven_day":{"utilization":0.65}}}),
+            json!({"status":"rejected","rateLimitType":"seven_day","unifiedWindows":{
+                "five_hour":{"utilization":0.5}}}),
+        ] {
+            let windows = claude(&info);
+            assert!(
+                windows
+                    .iter()
+                    .any(|w| w.scope == "seven_day" && w.remaining_percent == Some(0.0)),
+                "{info}"
+            );
+            if !info["unifiedWindows"]["five_hour"].is_null() {
+                assert_eq!(windows.len(), 2);
+                assert_eq!(windows[0].remaining_percent, Some(50.0));
+            }
+        }
+    }
+
+    #[test]
+    fn claude_optional_nulls_are_absent() {
+        let windows = claude(&json!({"unifiedWindows":{
+            "five_hour":{"utilization":0.95,"status":null,"resetsAt":null},
+            "seven_day":{"utilization":null,"resetsAt":1798830000}
+        }}));
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].remaining_percent, Some(5.0));
+        assert_eq!(windows[1].remaining_percent, None);
+        assert_eq!(windows[1].resets_at_ms, Some(1798830000000));
+        let old = claude(
+            &json!({"unifiedWindows":null,"status":"rejected","resetsAt":null,"utilization":null}),
+        );
+        assert_eq!(old[0].remaining_percent, Some(0.0));
+    }
+
+    #[test]
+    fn partial_updates_do_not_imply_weekly_recovery() {
+        let mut record = Record::default();
+        let start = 1_798_400_000_000;
+        record.merge_claude(
+            claude(&json!({"unifiedWindows":{
+                "seven_day":{"utilization":0.98,"resetsAt":1798830000}
+            }})),
+            start,
+        );
+        record.merge_claude(
+            claude(&json!({"unifiedWindows":{
+                "five_hour":{"utilization":0.2}
+            }})),
+            start + INTERVAL_MS,
+        );
+        let p = record.provider("claude", "rate_limit_event", start + INTERVAL_MS);
+        assert_eq!(p.windows.len(), 2);
+        assert_eq!(p.windows[0].remaining_percent, Some(2.0));
+        assert_eq!(p.windows[1].remaining_percent, Some(80.0));
+        assert!(p.status == Status::Stale);
+        assert_eq!(p.read_at_ms, Some(start));
+        assert!(low(&p).is_none());
+    }
 
     #[test]
     fn reset_time_uses_days_hours_and_minutes() {

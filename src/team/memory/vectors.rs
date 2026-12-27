@@ -73,8 +73,8 @@ fn build(dir: &Path) -> Result<()> {
         !rows.is_empty() && rows.iter().all(|(_, i)| *i < n),
         "model and tokenizer mismatch"
     );
-    let db = Db::open(&dir.join("words.db"), 1000)?;
-    db.transaction(|| {
+    let db = Db::open_v1(&dir.join("words.db"), 1000, true)?;
+    db.init_v1(|| {
         db.run(
             "CREATE TABLE words(word TEXT PRIMARY KEY, idx INTEGER NOT NULL) WITHOUT ROWID",
             &[],
@@ -190,11 +190,28 @@ fn download(home: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) enum Access {
+    Search,
+    Index,
+}
+
 impl Model {
-    fn at(path: &Path) -> Result<Self> {
+    fn at(path: &Path, access: Access) -> Result<Self> {
         let file = File::open(path.join("model.safetensors"))?;
         let (offset, dim, _) = layout(&file)?;
-        let db = Db::open(&path.join("words.db"), 5)?;
+        let path = path.join("words.db");
+        let db = match access {
+            Access::Search => {
+                let db = Db::read_only(&path, 5)?;
+                db.version_v1()?;
+                db
+            }
+            Access::Index => {
+                let db = Db::open_v1(&path, 1000, false)?;
+                db.init_v1(|| db.run("SELECT word,idx FROM words LIMIT 0", &[]))?;
+                db
+            }
+        };
         Ok(Self {
             db,
             file,
@@ -202,8 +219,8 @@ impl Model {
             dim,
         })
     }
-    pub fn open() -> Result<Self> {
-        Self::at(&session::private_dir("models")?.join(MODEL))
+    pub fn open(access: Access) -> Result<Self> {
+        Self::at(&session::private_dir("models")?.join(MODEL), access)
     }
 
     // Static embeddings need no attention pass. Approximate the original
@@ -294,9 +311,26 @@ mod tests {
         )
         .unwrap();
         build(d.path()).unwrap();
-        let m = Model::at(d.path()).unwrap();
+        let m = Model::at(d.path(), Access::Index).unwrap();
         let q = m.encode("BŁĄD").unwrap();
         assert!(cosine(&q, &pack(&m.encode("error").unwrap())) > 0.98);
         assert!(cosine(&q, &pack(&m.encode("rain").unwrap())) < 0.1);
+        assert_eq!(m.db.rows("PRAGMA user_version", &[]).unwrap(), ["1"]);
+        m.db.run("PRAGMA user_version=0", &[]).unwrap();
+        drop(m);
+        let search = Model::at(d.path(), Access::Search).unwrap();
+        assert_eq!(search.encode("BŁĄD").unwrap(), q);
+        assert_eq!(search.db.version_v1().unwrap(), 0);
+        drop(search);
+        let legacy = Model::at(d.path(), Access::Index).unwrap();
+        assert_eq!(legacy.encode("BŁĄD").unwrap(), q);
+        assert_eq!(legacy.db.rows("PRAGMA user_version", &[]).unwrap(), ["1"]);
+        legacy.db.run("PRAGMA user_version=9", &[]).unwrap();
+        drop(legacy);
+        let path = d.path().join("words.db");
+        let before = std::fs::read(&path).unwrap();
+        assert!(Model::at(d.path(), Access::Index).is_err());
+        assert!(Model::at(d.path(), Access::Search).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), before);
     }
 }

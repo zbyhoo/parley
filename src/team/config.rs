@@ -71,6 +71,147 @@ fn home() -> Result<PathBuf> {
     Ok(path)
 }
 
+// Do not run codex mcp list here: it can contact every configured HTTP
+// endpoint synchronously while the manager is servicing an MCP call.
+fn codex_layer(path: &Path) -> Result<toml::Table> {
+    match path.metadata() {
+        Ok(meta) => ensure!(
+            meta.is_file(),
+            "Expected a regular Codex configuration file: {}",
+            path.display()
+        ),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(Default::default());
+        }
+        Err(_) => anyhow::bail!("Cannot inspect Codex configuration: {}", path.display()),
+    }
+    let source = fs::read_to_string(path)
+        .map_err(|_| anyhow::anyhow!("Cannot read Codex configuration: {}", path.display()))?;
+    // A parse error may quote a line containing credentials.
+    source
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Invalid TOML in Codex configuration: {}", path.display()))
+}
+
+fn codex_server_keys(user: &Path, system: &Path, cwd: &Path) -> Result<Option<String>> {
+    let cwd = cwd
+        .canonicalize()
+        .context("Cannot resolve Codex project directory")?;
+    let base = codex_layer(user)?;
+    let global = if system.exists() {
+        codex_layer(system)?
+    } else {
+        Default::default()
+    };
+    // A known transport takes precedence over any optional project layer.
+    // Codex merges overrides, so inserting a command over an HTTP URL
+    // would otherwise make even a disabled server invalid.
+    #[derive(PartialEq)]
+    enum Transport {
+        Known,
+        Unknown,
+        Stdio,
+        Http,
+    }
+    let mut names = std::collections::BTreeMap::new();
+    let mut collect = |layer: &toml::Table, project: bool| {
+        if let Some(servers) = layer.get("mcp_servers").and_then(toml::Value::as_table) {
+            for (name, server) in servers {
+                // A closer layer may set only a timeout. Keep looking until
+                // the first explicit transport, from the cwd upwards.
+                let slot = names.entry(name.clone()).or_insert(Transport::Unknown);
+                if *slot != Transport::Unknown {
+                    continue;
+                }
+                if !project {
+                    *slot = Transport::Known;
+                } else if server.get("url").is_some() {
+                    *slot = Transport::Http;
+                } else if server.get("command").is_some() {
+                    *slot = Transport::Stdio;
+                }
+            }
+        }
+    };
+    collect(&base, false);
+    collect(&global, false);
+    // Compatibility with CLIs that accepted the legacy selector.
+    if let Some(name) = base
+        .get("profile")
+        .or_else(|| global.get("profile"))
+        .and_then(toml::Value::as_str)
+    {
+        ensure!(
+            !name.trim().is_empty()
+                && !name.contains(['/', '\\'])
+                && !name.chars().any(char::is_control),
+            "Invalid profile in {}",
+            user.display()
+        );
+        for source in [&base, &global] {
+            if let Some(layer) = source
+                .get("profiles")
+                .and_then(|v| v.get(name))
+                .and_then(toml::Value::as_table)
+            {
+                collect(layer, false);
+            }
+        }
+        let profile = user.with_file_name(format!("{name}.config.toml"));
+        collect(&codex_layer(&profile)?, false);
+    }
+    // Let Codex decide trust and root boundaries. A disabled project-only
+    // entry needs an inert transport even when Codex ignores the layer.
+    for dir in cwd.ancestors() {
+        let path = dir.join(".codex/config.toml");
+        if path != user
+            && let Ok(layer) = codex_layer(&path)
+        {
+            collect(&layer, true);
+        }
+    }
+    let mut entries = Vec::new();
+    for (name, transport) in names {
+        // Codex splits even quoted dotted -c paths and retains only the
+        // last override of a key. Merge every literal key in one inline table.
+        // Codex accepts empty and control-containing names. JSON quotes
+        // C0 controls, but TOML also requires DEL to be escaped.
+        let key = serde_json::to_string(&name)?
+            .replace('\u{7f}', "\\u007F")
+            .replace('\u{85}', "\\u0085");
+        entries.push(format!("{key}.enabled=false"));
+        match transport {
+            Transport::Known => {}
+            Transport::Http => entries.push(format!(r#"{key}.url="http://127.0.0.1:1""#)),
+            Transport::Stdio | Transport::Unknown => {
+                entries.push(format!(r#"{key}.command="false""#))
+            }
+        }
+    }
+    Ok((!entries.is_empty()).then(|| format!("mcp_servers={{{}}}", entries.join(","))))
+}
+
+pub(super) fn disable_codex_servers(cmd: &mut Command) -> Result<()> {
+    let dir = match std::env::var_os("CODEX_HOME").filter(|p| !p.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => home()?.join(".codex"),
+    };
+    let cwd = std::env::current_dir()?;
+    if let Some(flags) = codex_server_keys(
+        &dir.join("config.toml"),
+        Path::new("/etc/codex/config.toml"),
+        &cwd,
+    )? {
+        cmd.arg("-c").arg(flags);
+    }
+    Ok(())
+}
+
 fn dir() -> Result<PathBuf> {
     Ok(home()?.join(".config/parley"))
 }
@@ -499,6 +640,9 @@ pub fn catalog(reg: &Registry) -> Result<Value> {
     if !fixed.is_empty() {
         out["pi"]["without_effort"] = json!(fixed);
     }
+    out["agy"]["file_access"] = json!(
+        "AGY may request files outside the project. Its CLI can automatically deny access even for read-only tasks."
+    );
     for backend in BUILTINS {
         out[backend]["installed"] = json!(installed(backend, reg));
         out[backend]["coordinator"] = json!(super::launcher::HOSTS.contains(&backend));
@@ -815,7 +959,8 @@ mod agy_tests {
     fn only_a_complete_catalog_replaces_good_data() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("agy-models.json");
-        let update = |script| update_agy_catalog(fake(script), dir.path(), AGY_LOOKUP_TIMEOUT);
+        // This tests catalog validation, not the interactive startup deadline.
+        let update = |script| update_agy_catalog(fake(script), dir.path(), AGY_REFRESH_TIMEOUT);
         update(r#"printf 'test-1\tName with-hyphen\ntest-2    Another name\ntest-1\n'"#).unwrap();
         let good = fs::read(&path).unwrap();
         assert_eq!(cache(path.clone()), json!(["test-1", "test-2"]));
@@ -876,4 +1021,172 @@ mod agy_tests {
         assert!(legacy("unit", None, &ids, false).model.is_none());
         assert!(legacy("unit", Some("medium"), &ids, false).model.is_none());
     }
+}
+
+#[test]
+fn codex_reads_local_layers_without_disclosing_values() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let canonical = dir.path().canonicalize()?;
+    let root = canonical.as_path();
+    let cwd = root.join("src");
+    fs::create_dir_all(cwd.join(".codex"))?;
+    fs::create_dir(root.join(".git"))?;
+    let system = root.join("system.toml");
+    let user = root.join("user.toml");
+    let keys = || codex_server_keys(&user, &system, &cwd);
+    assert_eq!(keys()?, None);
+    fs::write(&system, "[mcp_servers.system]\ncommand='true'")?;
+    let project = cwd.join(".codex/config.toml");
+    fs::write(
+        &project,
+        r#"[mcp_servers.'s."ą']
+command='PRIVATE_MARKER'"#,
+    )?;
+    fs::write(&user, "[mcp_servers.user]\ncommand='PRIVATE_MARKER'")?;
+    let flags = keys()?.unwrap();
+    assert!(flags.contains(r#""s.\"ą".enabled=false"#), "{flags}");
+    assert!(flags.contains("user") && !flags.contains("PRIVATE_MARKER"));
+    fs::write(&project, "private = [ 'PRIVATE_MARKER'")?;
+    assert!(!keys()?.unwrap().contains("PRIVATE_MARKER"));
+    fs::remove_file(&project)?;
+    fs::create_dir(&project)?;
+    assert!(!keys()?.unwrap().contains("PRIVATE_MARKER"));
+    fs::write(&user, "bad = [ 'PRIVATE_MARKER'")?;
+    let error = keys().unwrap_err().to_string();
+    assert!(error.contains(user.to_str().unwrap()) && !error.contains("PRIVATE_MARKER"));
+    Ok(())
+}
+
+#[test]
+fn codex_profile_and_project_layers() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let sub = root.join("src");
+    let user = root.join("config.toml");
+    let system = root.join("system.toml");
+    let alias = root.join("alias");
+    fs::create_dir(root.join(".git"))?;
+    fs::create_dir(root.join(".codex"))?;
+    fs::create_dir_all(sub.join(".codex"))?;
+    std::os::unix::fs::symlink(&sub, &alias)?;
+    let parent = root.join(".codex/config.toml");
+    let child = sub.join(".codex/config.toml");
+    fs::write(&parent, "[mcp_servers.parent]\ncommand='true'")?;
+    fs::write(&child, "[mcp_servers.child]\ncommand='true'")?;
+    let keys = || codex_server_keys(&user, &system, &alias);
+    let flags = keys()?.unwrap();
+    assert!(flags.contains("parent") && flags.contains("child"));
+    fs::write(&child, "bad = [")?;
+    let flags = keys()?.unwrap();
+    assert!(flags.contains("parent") && !flags.contains("child"));
+    fs::remove_file(child)?;
+    fs::remove_file(&parent)?;
+    std::os::unix::fs::symlink(root.join("missing"), parent)?;
+    std::os::unix::fs::symlink(root.join("missing"), &system)?;
+    fs::write(
+        &user,
+        "profile='work'\n[profiles.work.mcp_servers.legacy]\ncommand='false'\n[profiles.other.mcp_servers.inactive]\ncommand='false'",
+    )?;
+    fs::write(
+        root.join("work.config.toml"),
+        "[mcp_servers.active]\ncommand='false'",
+    )?;
+    let flags = keys()?.unwrap();
+    assert!(flags.contains("legacy") && flags.contains("active") && !flags.contains("inactive"));
+    Ok(())
+}
+
+#[test]
+fn codex_literal_server_names_and_shadowed_transports() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let user = dir.join("user.toml");
+    let child = dir.join(".codex");
+    fs::create_dir_all(&child)?;
+    let special = "m.\"\\,=}ą\t";
+    let key = serde_json::to_string(special)?;
+    fs::write(&user, "[mcp_servers.shared]\nurl='http://127.0.0.1:1'")?;
+    fs::write(
+        child.join("config.toml"),
+        format!(
+            "[mcp_servers.{key}]\nurl='http://example.invalid'\n[mcp_servers.shared]\ncommand='do-not-copy'\n[mcp_servers.other]\ncommand='private'"
+        ),
+    )?;
+    let flags = codex_server_keys(&user, &dir.join("missing"), dir)?.unwrap();
+    let data: toml::Table = flags.parse()?;
+    let servers = data["mcp_servers"].as_table().unwrap();
+    assert_eq!(servers.len(), 3);
+    for value in servers.values() {
+        assert_eq!(value["enabled"].as_bool(), Some(false));
+    }
+    assert!(servers[special].get("url").is_some());
+    assert!(servers["shared"].get("command").is_none());
+    assert!(servers["other"].get("command").is_some());
+    assert!(
+        !flags.contains("example.invalid")
+            && !flags.contains("private")
+            && !flags.contains("do-not-copy")
+    );
+    Ok(())
+}
+
+#[test]
+fn codex_transport_is_inherited_through_partial_layers() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let child = root.join("src");
+    fs::create_dir_all(root.join(".codex"))?;
+    fs::create_dir_all(child.join(".codex"))?;
+    let user = root.join("user.toml");
+    let system = root.join("global.toml");
+    fs::write(
+        &system,
+        "profile='work'\n[profiles.work.mcp_servers.legacy]\ncommand='true'\n[profiles.other.mcp_servers.unused]\ncommand='true'",
+    )?;
+    fs::write(
+        root.join("work.config.toml"),
+        "[mcp_servers.active]\ncommand='true'",
+    )?;
+    fs::write(
+        root.join(".codex/config.toml"),
+        "[mcp_servers.web]\nurl='http://127.0.0.1:1'\n[mcp_servers.pipe]\ncommand='private'",
+    )?;
+    fs::write(
+        child.join(".codex/config.toml"),
+        "[mcp_servers.web]\ntool_timeout_sec=5\n[mcp_servers.pipe]\nenabled=true\n[mcp_servers.partial]\nenabled=false",
+    )?;
+    let flags = codex_server_keys(&user, &system, &child)?.unwrap();
+    let data: toml::Table = flags.parse()?;
+    let servers = &data["mcp_servers"];
+    assert!(servers["web"].get("url").is_some() && servers["web"].get("command").is_none());
+    assert!(
+        servers["pipe"].get("command").is_some() && servers["partial"].get("command").is_some()
+    );
+    assert!(
+        servers.get("active").is_some()
+            && servers.get("legacy").is_some()
+            && servers.get("unused").is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn codex_disables_empty_and_control_keys() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::create_dir(root.join(".codex"))?;
+    fs::write(
+        root.join(".codex/config.toml"),
+        r#"[mcp_servers.""]
+command='private'
+[mcp_servers."a\nb\u0001\u007f\u0085"]
+command='private'"#,
+    )?;
+    let flags = codex_server_keys(&root.join("user"), &root.join("system"), root)?.unwrap();
+    assert!(!flags.chars().any(char::is_control));
+    let data: toml::Table = flags.parse()?;
+    for name in ["", "a\nb\u{1}\u{7f}\u{85}"] {
+        assert_eq!(data["mcp_servers"][name]["enabled"].as_bool(), Some(false));
+    }
+    Ok(())
 }

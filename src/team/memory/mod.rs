@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -106,33 +106,15 @@ fn open(wait: i32) -> Result<Db> {
 
 fn open_at(dir: &std::path::Path, wait: i32) -> Result<Db> {
     let path = dir.join(DB);
-    // SQLite derives WAL and SHM permissions from the database. Publish a
-    // closed 0600 file before opening it: closing another descriptor later
-    // could release a concurrent SQLite connection's POSIX locks.
-    let meta = match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let empty = tempfile::NamedTempFile::new_in(dir)?.into_temp_path();
-            if let Err(e) = empty.persist_noclobber(&path)
-                && e.error.kind() != std::io::ErrorKind::AlreadyExists
-            {
-                return Err(e.error.into());
-            }
-            fs::symlink_metadata(&path)?
-        }
-        result => result?,
-    };
-    ensure!(
-        meta.is_file() && meta.nlink() == 1 && meta.uid() == unsafe { libc::geteuid() },
-        "unsafe memory database"
-    );
-    let db = Db::open_existing(&path, wait)?;
-    if db.rows("PRAGMA user_version", &[])? == ["0"] {
+    Db::private_file(&path, true)?;
+    let db = Db::open_v1(&path, wait, false)?;
+    if db.version_v1()? == 0 {
         // Hooks, MCP and the indexer can all arrive at the first turn together.
         let lock = lock_file(&dir.join("schema.lock"))?;
         lock.lock()?;
-        if db.rows("PRAGMA user_version", &[])? == ["0"] {
-            setup(&db)?;
-            db.run("PRAGMA user_version=1", &[])?;
+        if db.version_v1()? == 0 {
+            db.run("PRAGMA journal_mode=WAL", &[])?;
+            db.init_v1(|| setup(&db))?;
         }
     }
     Ok(db)
@@ -149,7 +131,6 @@ fn lock_file(path: &std::path::Path) -> std::io::Result<fs::File> {
 
 fn setup(db: &Db) -> Result<()> {
     for sql in [
-        "PRAGMA journal_mode=WAL",
         "CREATE TABLE IF NOT EXISTS turns (id INTEGER PRIMARY KEY AUTOINCREMENT,team TEXT NOT NULL, agent TEXT NOT NULL, data TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS pending (team TEXT, native TEXT, turn TEXT, data TEXT NOT NULL, PRIMARY KEY(team,native,turn))",
         "CREATE VIRTUAL TABLE IF NOT EXISTS parts USING fts5(body,turn UNINDEXED,side UNINDEXED,tokenize='unicode61 remove_diacritics 2')",
@@ -274,7 +255,7 @@ fn index(auto: bool) -> Result<()> {
         return Ok(());
     }
     let db = open(1000)?;
-    let model = vectors::Model::open()?;
+    let model = vectors::Model::open(vectors::Access::Index)?;
     while semantic() {
         let batch=db.rows("SELECT json_array(rowid,body) FROM parts WHERE rowid NOT IN (SELECT part FROM vectors) LIMIT 64",&[])?;
         if batch.is_empty() {
@@ -363,7 +344,7 @@ fn search(db: &Db, query: &str, quick: bool, use_vectors: bool) -> Result<Vec<Va
     }
     if !expired()
         && use_vectors
-        && let Ok(model) = vectors::Model::open()
+        && let Ok(model) = vectors::Model::open(vectors::Access::Search)
         && let Ok(q) = model.encode(query)
         && !expired()
     {
@@ -419,6 +400,12 @@ fn search(db: &Db, query: &str, quick: bool, use_vectors: bool) -> Result<Vec<Va
     Ok(out)
 }
 
+fn linked_turn(mut turn: Value, key: &str, project: &str) -> Value {
+    turn["id"] = json!(format!("{key}:{}", turn["id"]));
+    turn["project"] = json!(project);
+    turn
+}
+
 fn combined(query: &str, quick: bool, through_model: bool) -> Result<Vec<Value>> {
     let mut hits = search(&open(5)?, query, quick, semantic())?;
     if let Some(cfg) = policy()
@@ -431,11 +418,7 @@ fn combined(query: &str, quick: bool, through_model: bool) -> Result<Vec<Value>>
             if let Ok((db, name, use_vectors)) = source(key, through_model)
                 && let Ok(rows) = search(&db, query, quick, use_vectors)
             {
-                for mut row in rows {
-                    row["project"] = json!(name);
-                    row["id"] = json!(format!("{key}:{}", row["id"]));
-                    hits.push(row);
-                }
+                hits.extend(rows.into_iter().map(|row| linked_turn(row, key, &name)));
             }
         }
     }
@@ -454,7 +437,9 @@ pub fn hints(query: &str, pi_model: Option<&str>) -> String {
     std::thread::spawn(move || {
         let _ = send.send(combined(&query, true, true));
     });
-    let Ok(Ok(items)) = recv.recv_timeout(Duration::from_millis(45)) else {
+    // Allow scheduling and disk reads under load. A ready result returns
+    // immediately; optional vector search still has its shorter budget.
+    let Ok(Ok(items)) = recv.recv_timeout(Duration::from_millis(500)) else {
         return String::new();
     };
     if items.is_empty() || !share(pi_model) {
@@ -490,16 +475,23 @@ pub fn lookup(op: &str, arg: &str) -> Result<Value> {
 }
 pub fn query(op: &str, arg: &str, through_model: bool) -> Result<Value> {
     ensure!(enabled(), "Pamięć wyłączona · parley memory enable");
-    if op == "search" {
-        return Ok(json!(combined(arg, false, through_model)?));
+    match op {
+        "search" => return Ok(json!(combined(arg, false, through_model)?)),
+        "recent" => return Ok(json!(recent(&open(50)?)?)),
+        _ => {}
     }
-    let (db, arg) = if let Some((key, id)) = arg.split_once(':') {
-        (source(key, through_model)?.0, id)
+    let (db, arg, origin) = if let Some((key, id)) = arg.split_once(':') {
+        let (db, name, _) = source(key, through_model)?;
+        (db, id, Some((key, name)))
     } else {
-        (open(50)?, arg)
+        (open(50)?, arg, None)
+    };
+    let qualify = |turn| match &origin {
+        Some((key, name)) => linked_turn(turn, key, name),
+        None => turn,
     };
     match op {
-        "read" => read(&db, arg),
+        "read" => Ok(qualify(read(&db, arg)?)),
         "context" => {
             let turn = read(&db, arg)?;
             let team = turn["team"].as_str().context("missing team")?;
@@ -509,12 +501,10 @@ pub fn query(op: &str, arg: &str, through_model: bool) -> Result<Value> {
             rows.extend(db.rows("SELECT json_set(data,'$.id',id) FROM turns WHERE team=? AND agent=? AND id>=? ORDER BY id LIMIT 3",&[team,agent,arg])?);
             let turns: Result<Vec<_>> = rows
                 .iter()
-                .map(|r| Ok(brief(serde_json::from_str(r)?)))
+                .map(|r| Ok(qualify(brief(serde_json::from_str(r)?))))
                 .collect();
             Ok(json!(turns?))
         }
-        "recent" => Ok(json!(recent(&db)?)),
-
         _ => bail!(HELP),
     }
 }

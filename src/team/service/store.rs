@@ -36,27 +36,26 @@ fn database_path() -> Result<PathBuf> {
     );
     Ok(path)
 }
+// Both 0.18.1 and 0.19.0 use schema 1. Only the daemon initializes version 0.
 pub fn reader() -> Result<Db> {
-    Db::read_only(&database_path()?, 1000)
+    let db = Db::read_only(&database_path()?, 1000)?;
+    ensure!(db.version_v1()? == 1, "Niezainicjowana baza usługi");
+    Ok(db)
+}
+fn writer() -> Result<Db> {
+    let db = Db::open_v1(&database_path()?, 1000, false)?;
+    db.run("PRAGMA synchronous=FULL", &[])?;
+    Ok(db)
 }
 pub fn database() -> Result<Db> {
-    let db = Db::open(&database_path()?, 1000)?;
-    db.run("PRAGMA synchronous=FULL", &[])?;
+    let db = writer()?;
+    ensure!(db.version_v1()? == 1, "Niezainicjowana baza usługi");
     Ok(db)
 }
 pub fn init() -> Result<Db> {
     session::private_dir("service")?;
     file("state.sqlite")?;
-    let db = database()?;
-    ensure!(
-        matches!(
-            db.rows("PRAGMA user_version", &[])?
-                .first()
-                .map(String::as_str),
-            Some("0" | "1")
-        ),
-        "Nieznana wersja bazy"
-    );
+    let db = writer()?;
     db.run("PRAGMA journal_mode=WAL", &[])?;
     const SCHEMA: &[&str] = &[
         "CREATE TABLE IF NOT EXISTS jobs(
@@ -76,15 +75,45 @@ pub fn init() -> Result<Db> {
             workers TEXT DEFAULT 'unknown')",
         "CREATE TABLE IF NOT EXISTS consultations(
             id TEXT NOT NULL, server TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(id,server))",
-        "PRAGMA user_version=1",
     ];
-    db.transaction(|| {
+    db.init_v1(|| {
         for sql in SCHEMA {
             db.run(sql, &[])?;
         }
         Ok(())
     })?;
     Ok(db)
+}
+
+// Private results never enter the event stream, status or history. Read old
+// NULL, JSON null and empty refusals without inventing a missing answer.
+pub fn result(db: &Db, id: &str) -> Result<Value> {
+    let sql = "SELECT json_array(status,result) FROM jobs WHERE id=?
+        AND (status='needs_decision' OR (request IS NOT NULL AND
+            status NOT IN ('queued','launching','running','cancelling','cancelled')))";
+    let row = db.rows(sql, &[id])?.pop().context("result")?;
+    let (state, raw): (String, Option<String>) = serde_json::from_str(&row)?;
+    if let Some(raw) = raw {
+        let mut value: Value = serde_json::from_str(&raw)?;
+        if state == "needs_decision"
+            && let Some(questions) = value.as_array_mut()
+        {
+            for q in questions.iter_mut().filter_map(Value::as_object_mut) {
+                q.remove("_source");
+            }
+        }
+        if !value.is_null() && value != json!([]) {
+            return Ok(value);
+        }
+    }
+    let reason = match state.as_str() {
+        "denied" => "Odmowa wykonania. Starsza wersja nie zapisała przyczyny.",
+        "needs_decision" => "Potrzebna decyzja. Brak zapisanej treści pytania.",
+        "uncertain" => "Brak potwierdzenia zakończenia pracy wykonawcy.",
+        "limit" => "Osiągnięto limit.",
+        _ => "Brak zapisanego wyniku zadania.",
+    };
+    Ok(json!({"error":reason}))
 }
 
 // Call only inside a transaction. An identical transition is a no-op.
@@ -150,7 +179,7 @@ pub fn policy() -> Result<BTreeMap<String, Project>> {
     ensure!(file.metadata()?.len() <= 1024 * 1024, "policy");
     Ok(serde_json::from_reader(file)?)
 }
-// Only selection errors from an authorized submission can cross the IPC boundary.
+// Only an authorized submission can return details about the model catalog.
 #[derive(Debug)]
 pub(super) struct ChoiceError(pub String);
 impl std::fmt::Display for ChoiceError {
@@ -170,13 +199,27 @@ pub struct Allowed {
     pub spec: String,
 }
 pub fn allowed(project: &str, task: &str, remote: bool, submit: bool) -> Result<Allowed> {
-    ensure!(session::valid_id(project) && session::valid_id(task), "id");
-    let mut p = policy()?.remove(project).context("project")?;
+    let refusal = |reason: &str| ipc::Refusal(reason.into());
     ensure!(
-        p.path.is_absolute() && p.path.is_dir() && p.path.canonicalize()? == p.path,
-        "path"
+        session::valid_id(project) && session::valid_id(task),
+        refusal("Niepoprawny identyfikator projektu lub zadania.")
     );
-    let plan = p.tasks.remove(task).context("task")?;
+    let mut p = policy()
+        .context(refusal(
+            "Nie można odczytać poprawnego, prywatnego policy.json.",
+        ))?
+        .remove(project)
+        .context(refusal("Brak projektu w policy.json."))?;
+    ensure!(
+        p.path.is_absolute()
+            && p.path.is_dir()
+            && p.path.canonicalize().is_ok_and(|path| path == p.path),
+        refusal("Katalog projektu jest niedostępny lub ścieżka w policy.json nie jest kanoniczna.")
+    );
+    let plan = p
+        .tasks
+        .remove(task)
+        .context(refusal("Brak zadania w policy.json."))?;
     let mcp = match &plan {
         Plan::Agents { mcp, .. } | Plan::Coordinator { mcp, .. } => mcp,
     };
@@ -190,9 +233,11 @@ pub fn allowed(project: &str, task: &str, remote: bool, submit: bool) -> Result<
         Plan::Coordinator { coordinator, .. } => {
             ensure!(
                 coordinator.write && !coordinator.prompt.trim().is_empty(),
-                "write"
+                refusal("Koordynator wymaga write=true i niepustego promptu.")
             );
-            super::coordinator::validate_path(&p.path)?;
+            super::coordinator::validate_path(&p.path).context(refusal(
+                "Katalog projektu nie spełnia zasad izolacji koordynatora.",
+            ))?;
             let meta = p.path.metadata()?;
             spec.as_array_mut()
                 .unwrap()
@@ -200,8 +245,11 @@ pub fn allowed(project: &str, task: &str, remote: bool, submit: bool) -> Result<
             Work::Coordinator(coordinator.prompt)
         }
         Plan::Agents { agents, .. } => {
-            ensure!(!agents.is_empty(), "no agents");
-            Work::Agents(tasks(&agents)?)
+            ensure!(!agents.is_empty(), refusal("Brak agentów w zadaniu."));
+            Work::Agents(
+                tasks(&agents)
+                    .context(refusal("Niepoprawna konfiguracja agenta w policy.json."))?,
+            )
         }
     };
     Ok(Allowed {
@@ -244,11 +292,17 @@ pub fn lookup(db: &Db, id: &str, mcp: bool) -> Result<Allowed> {
         .context("job")?;
     let (p, t, spec): (String, String, String) = serde_json::from_str(&s)?;
     let a = allowed(&p, &t, mcp, false)?;
-    ensure!(a.spec == spec, "policy changed");
+    ensure!(
+        a.spec == spec,
+        ipc::Refusal("Zmiana polityki lub katalogu projektu od chwili zlecenia.".into())
+    );
     Ok(a)
 }
 pub fn submit(db: &Db, project: &str, task: &str, key: &str, mcp: bool) -> Result<Value> {
-    ensure!(session::valid_id(key), "key");
+    ensure!(
+        session::valid_id(key),
+        ipc::Refusal("Niepoprawny klucz zlecenia.".into())
+    );
     let Allowed { work, spec, .. } = allowed(project, task, mcp, true)?;
     let existing = || -> Result<Option<Value>> {
         let find = "SELECT id FROM jobs WHERE project=? AND task=? AND request=?";
@@ -258,7 +312,7 @@ pub fn submit(db: &Db, project: &str, task: &str, key: &str, mcp: bool) -> Resul
         ensure!(
             !db.rows("SELECT id FROM jobs WHERE id=? AND spec=?", &[&id, &spec])?
                 .is_empty(),
-            "key conflict"
+            ipc::Refusal("key conflict".into())
         );
         Ok(Some(json!({"id":id})))
     };

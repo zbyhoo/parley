@@ -146,7 +146,8 @@ pub(super) fn agent(
         _ => 0,
     };
     let room = h - meter - graphs - 2;
-    let mut rows = vec![];
+    let alert = wrap(&j.alert(t, closed), inner, 2);
+    let mut rows: Vec<_> = alert.into_iter().map(|s| Line::new(WARN, s)).collect();
     let msg = match status {
         _ if asks => Some(
             j.info["approval"]["question"]
