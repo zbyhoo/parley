@@ -1,11 +1,5 @@
 use super::line::{ACCENT, ERROR, Line, OK, WARN, len, panel};
 use super::{BOLD, DIM, Entry, NORMAL, SELECT, Snapshot, View, charts, details, fit, tokens};
-use super::{Spot, groups, heading};
-
-fn headings(spots: &[(usize, Spot)]) -> usize {
-    let heading = |s: &&(usize, Spot)| matches!(s.1, Spot::Group(..));
-    spots.iter().filter(heading).count()
-}
 
 fn show_actions(w: usize, view: &View) -> bool {
     w >= 62 && !view.models
@@ -164,9 +158,7 @@ fn team_label(board: &Snapshot) -> String {
 impl View {
     fn roster(&mut self, w: usize, h: usize, t: u64) -> Vec<Line> {
         let inner = w - 4;
-        let spots = self.spots();
-        let headings = headings(&spots);
-        let count = spots.len() - headings;
+        let count = self.boards.iter().map(|b| b.agents.len()).sum::<usize>();
         let several = self.boards.len() > 1;
         let room = h - 2;
         let live = if !several && !self.closed && self.boards[0].shared {
@@ -175,17 +167,17 @@ impl View {
             String::new()
         };
         let live = live.trim_start_matches(" · ").trim();
-        let show_live = !live.is_empty() && room > spots.len();
-        let headers = headings
-            + if several {
-                self.boards.len()
-            } else {
-                usize::from(show_live)
-            };
+        let show_live = !live.is_empty() && room > count;
+        let headers = if several {
+            self.boards.len()
+        } else {
+            usize::from(show_live)
+        };
         let depth = (room.saturating_sub(headers) / count.max(1)).clamp(1, 3);
         let mut items = vec![];
         let mut focus = 0;
-        for (b, board) in self.boards.iter().enumerate() {
+        let mut idx = 0;
+        for board in &self.boards {
             if several {
                 let mut row = Line::new(BOLD, team_label(board));
                 row.right(inner, DIM, &tokens(board.usage));
@@ -198,21 +190,12 @@ impl View {
                 && depth == 1
                 && inner < 62
                 && board.agents.iter().all(|j| j.info["parent"].is_null());
-            for (idx, (_, spot)) in spots.iter().enumerate().filter(|(_, s)| s.0 == b) {
+            for (i, j) in board.agents.iter().enumerate() {
                 let selected = idx == self.selected;
                 if selected {
                     focus = items.len();
                 }
-                let i = match *spot {
-                    Spot::Agent(i) => i,
-                    Spot::Group(g, open) => {
-                        let counts = board.counts(g, self.closed);
-                        let name = &board.groups[g].name;
-                        items.push(vec![heading::row(name, &counts, inner, selected, open)]);
-                        continue;
-                    }
-                };
-                let mut rows = board.agents[i].tree_row(
+                let mut rows = j.tree_row(
                     inner,
                     (!flat).then_some(i + 1 == board.agents.len()),
                     t,
@@ -224,9 +207,10 @@ impl View {
                     rows.push(Line::default());
                 }
                 items.push(rows);
+                idx += 1;
             }
         }
-        if spots.is_empty() && !several {
+        if count == 0 && !several {
             items.push(vec![Line::new(DIM, "Czekam na pierwszego agenta…")]);
         }
         // Scroll by complete entries, so a child's model never hangs above its name.
@@ -279,7 +263,7 @@ impl View {
 
     pub(super) fn dashboard(&mut self, w: usize, h: usize, t: u64) -> Vec<Line> {
         let t = if self.closed { self.closed_at } else { t };
-        let spots = self.spots();
+        let count = self.boards.iter().map(|b| b.agents.len()).sum::<usize>();
         if self.boards.is_empty() {
             let rows = vec![
                 Line::new(
@@ -292,9 +276,9 @@ impl View {
             ];
             return panel(w, h, "Zespół", (DIM, ""), rows);
         }
-        let Some(&(b, spot)) = spots.get(self.selected).or(spots.last()) else {
+        if count == 0 {
             return self.roster(w, h, t);
-        };
+        }
         let side = w >= 105 && h >= 13 && !self.expanded;
         let tree_w = if side { (w * 55 / 100).min(w - 46) } else { w };
         let tree_h = if self.expanded {
@@ -302,14 +286,11 @@ impl View {
         } else if side {
             h
         } else {
-            let headings = headings(&spots);
-            let count = spots.len() - headings;
-            let headers = headings
-                + if self.boards.len() > 1 {
-                    self.boards.len()
-                } else {
-                    0
-                };
+            let headers = if self.boards.len() > 1 {
+                self.boards.len()
+            } else {
+                0
+            };
             let min_detail = if h >= 21 {
                 11
             } else if h >= 14 {
@@ -318,7 +299,7 @@ impl View {
                 4
             };
             let room = h.saturating_sub(min_detail + 2 + headers).max(1);
-            let depth = (room / count.max(1)).clamp(1, 3);
+            let depth = (room / count).clamp(1, 3);
             (count * depth + headers + 2).min(h - min_detail)
         };
         let mut tree = if tree_h > 0 {
@@ -326,30 +307,21 @@ impl View {
         } else {
             vec![]
         };
-        let board = &self.boards[b];
-        let (dw, dh) = if side {
-            (w - tree_w - 1, h)
-        } else {
-            (w, h - tree_h)
-        };
-        let profile = match spot {
-            Spot::Agent(i) => details::agent(
-                &board.agents[i],
-                dw,
-                dh,
-                t,
-                self.closed,
-                self.expanded,
-                self.by_turn,
-            ),
-            Spot::Group(g, _) => heading::details(
-                &board.groups[g].name,
-                &board.counts(g, self.closed),
-                &board.agents[groups::range(&board.groups, g)],
-                (dw, dh),
-                self.closed,
-            ),
-        };
+        let j = self
+            .boards
+            .iter()
+            .flat_map(|b| &b.agents)
+            .nth(self.selected)
+            .unwrap();
+        let profile = details::agent(
+            j,
+            if side { w - tree_w - 1 } else { w },
+            if side { h } else { h - tree_h },
+            t,
+            self.closed,
+            self.expanded,
+            self.by_turn,
+        );
         if side {
             for (row, right) in tree.iter_mut().zip(profile) {
                 row.put(NORMAL, " ");

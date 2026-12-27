@@ -1,5 +1,5 @@
 //! Shared provider limits. Readers never start CLI processes.
-use super::{journal, project::now, session};
+use super::{Team, config, events::Events, journal, project::now, session};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -44,6 +44,7 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_WINDOWS: usize = 256;
 const ACTIVE: [&str; 2] = ["agy", "codex"];
+pub(super) const ACTION: &str = "Keep active turns running. Route new work to another suitable installed CLI with more quota. Spawn if needed. Ask first if user choices, privacy or cost conflict. Otherwise act now and report afterward.";
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -149,7 +150,7 @@ impl Record {
             if self.windows.iter().any(fresh) {
                 self.windows.retain(|w| {
                     fresh(w)
-                        || (w.remaining_percent.is_some_and(is_low)
+                        || (observed(w).is_some_and(|t| w.is_low(t))
                             && w.resets_at_ms.is_none_or(|t| t > at))
                 });
             }
@@ -230,20 +231,182 @@ fn read_path_never_creates_a_directory_or_follows_a_link() {
     assert!(existing_dir(root).is_none());
 }
 
-fn is_low(left: f64) -> bool {
-    (0.0..=10.0).contains(&left)
+impl Window {
+    // All three readers store the period in this normalized cache format.
+    // AGY may append a changing balance, which is not part of the window ID.
+    fn period(&self) -> &str {
+        self.label.split(" · ").next().unwrap()
+    }
+
+    fn duration_ms(&self) -> Option<u64> {
+        let (count, unit) = self.period().split_once(' ')?;
+        let minutes = match unit {
+            "min" => 1,
+            "h" => 60,
+            "dni" => 1440,
+            _ => return None,
+        };
+        let n = count.parse::<u64>().ok()?;
+        n.checked_mul(minutes * 60_000).filter(|&ms| ms > 0)
+    }
+
+    pub fn is_low(&self, at: u64) -> bool {
+        let fraction = match (self.resets_at_ms, self.duration_ms()) {
+            (Some(end), Some(length)) => end.saturating_sub(at).min(length) as f64 / length as f64,
+            _ => 0.0,
+        };
+        self.remaining_percent
+            .is_some_and(|n| (0.0..=10_f64.max(25.0 * fraction)).contains(&n))
+    }
 }
 
-pub fn low(p: &Provider) -> Option<&Window> {
-    if p.status != Status::Ok {
-        return None;
+impl Provider {
+    // A measured shortage remains relevant until a new reading or a reset.
+    pub fn low_window(&self, w: &Window, at: u64) -> bool {
+        match w.resets_at_ms {
+            Some(end) => end > at && self.read_at_ms.is_some_and(|t| t <= at && w.is_low(t)),
+            None => self.status == Status::Ok && w.is_low(at),
+        }
     }
-    p.windows
-        .iter()
-        .filter_map(|w| Some((w, w.remaining_percent?)))
-        .filter(|(_, left)| is_low(*left))
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(w, _)| w)
+
+    pub(super) fn pools(self) -> Vec<Self> {
+        if self.backend != "agy" || self.windows.is_empty() {
+            return vec![self];
+        }
+        let mut pools = BTreeMap::new();
+        for w in self.windows {
+            pools
+                .entry(w.scope.clone())
+                .or_insert_with(Vec::new)
+                .push(w);
+        }
+        pools
+            .into_values()
+            .map(|windows| Self {
+                backend: self.backend.clone(),
+                windows,
+                status: self.status,
+                read_at_ms: self.read_at_ms,
+                source: self.source.clone(),
+            })
+            .collect()
+    }
+
+    pub fn tightest(&self, at: u64) -> Option<&Window> {
+        self.windows.iter().min_by_key(|w| {
+            let percent = w.remaining_percent.unwrap_or(f64::INFINITY);
+            let low = self.low_window(w, at);
+            (!low, (percent * 100.).round() as u16)
+        })
+    }
+
+    pub(super) fn summary(&self, at: u64) -> Value {
+        let Some(w) = self.tightest(at) else {
+            return json!({"status":self.status});
+        };
+        let status = match self.status {
+            _ if self.low_window(w, at) && w.remaining_percent == Some(0.) => "exhausted",
+            _ if self.low_window(w, at) => "low",
+            Status::Ok if self.windows.iter().all(|v| v.remaining_percent.is_some()) => "ok",
+            Status::Stale => "stale",
+            _ => "unknown",
+        };
+        let age = self.read_at_ms.and_then(|t| at.checked_sub(t));
+        let reset = w.resets_at_ms.and_then(|t| t.checked_sub(at));
+        let mut row = json!({"status":status,"window":w.duration_ms().map(|_| w.period()),"remaining_percent":w.remaining_percent,
+               "reset_in_s":reset.map(|ms| ms.div_ceil(1000)),"age_s":age.map(|ms| ms/1000)});
+        if self.backend == "agy" {
+            row["scope"] = json!(w.scope);
+        }
+        row
+    }
+}
+
+pub fn low(p: &Provider, at: u64) -> Option<&Window> {
+    p.tightest(at).filter(|w| p.low_window(w, at))
+}
+
+pub(super) fn check(team: &mut Team, providers: &[Provider], at: u64) -> Value {
+    let mut report = json!({});
+    for j in &team.jobs {
+        report[&j.profile.backend] = json!({"status":"unknown"});
+    }
+    let mut changed = false;
+    for p in providers {
+        let used = report.get(&p.backend).is_some();
+        if !used && !config::installed(&p.backend, &team.registry) {
+            continue;
+        }
+        let row = &mut report[&p.backend];
+        *row = p.summary(at);
+        let Some(tightest) = low(p, at) else { continue };
+        for w in p.windows.iter().filter(|w| p.low_window(w, at)) {
+            let left = w.remaining_percent.unwrap();
+            let alternatives: Vec<_> = providers
+                .iter()
+                .filter(|q| {
+                    q.status == Status::Ok
+                        && !q.windows.is_empty()
+                        && q.windows.iter().all(|v| {
+                            !q.low_window(v, at) && v.remaining_percent.is_some_and(|n| n > left)
+                        })
+                        && config::installed(&q.backend, &team.registry)
+                })
+                .map(|q| q.backend.as_str())
+                .collect();
+            if used {
+                changed |= alert(&mut team.events, p, w, at, &alternatives);
+            }
+            if std::ptr::eq(w, tightest) {
+                row["alternatives"] = json!(alternatives);
+            }
+        }
+    }
+    if changed {
+        team.checkpoint();
+    }
+    report
+}
+
+// Keep the first known deadline even when subsequent readings fluctuate.
+fn alert(events: &mut Events, p: &Provider, w: &Window, at: u64, others: &[&str]) -> bool {
+    let left = w.remaining_percent.unwrap();
+    let empty = left == 0.0;
+    let key = format!("{}:{}:{}", p.backend, w.scope, w.period());
+    let alerts = &mut events.quota_alerts;
+    alerts.retain(|_, (end, _)| end.is_none_or(|t| t > at));
+    let old = alerts.get(&key).copied();
+    let end = old.and_then(|(end, _)| end).or(w.resets_at_ms);
+    if let Some((previous, exhausted)) = old
+        && (exhausted || !empty)
+    {
+        alerts.insert(key, (end, exhausted));
+        return end != previous;
+    }
+    let code = if empty {
+        "quota_exhausted"
+    } else {
+        "quota_low"
+    };
+    let Some(event) = events.push_with_notification(None, "quota", code, false) else {
+        return false;
+    };
+    event.backend = Some(p.backend.clone());
+    event.hint = ACTION.into();
+    let mut summary = p.backend.clone();
+    if p.backend == "agy" {
+        summary.push_str(&format!(" {}", w.scope));
+    }
+    summary.push_str(&format!(" ({}): zostało {left}%", w.period()));
+    if let Some(ms) = w.resets_at_ms.and_then(|t| t.checked_sub(at)) {
+        summary.push_str(&format!(", odnowienie za {}", reset_in(ms)));
+    }
+    if !others.is_empty() {
+        summary.push_str(&format!(". Więcej: {}", others.join(", ")));
+    }
+    event.summary = summary;
+    events.quota_alerts.insert(key, (end, empty));
+    true
 }
 
 pub(super) fn reset_in(ms: u64) -> String {
@@ -289,17 +452,44 @@ pub fn refresh_in_background() {
         {
             return;
         }
-        if let Ok(exe) = std::env::current_exe() {
-            // Pass the owner's PID before spawn. The server may already be
-            // gone by the time the helper initializes its first probe.
-            let _ = Command::new(exe)
-                .args(["team", "refresh-quota", &std::process::id().to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
+        run_refresh();
     });
+}
+
+// A probe saves its attempt before it has a result. In that case the
+// helper waits on the existing writer lock and reuses the result.
+pub(super) fn refresh_for_models() -> Option<std::sync::mpsc::Receiver<()>> {
+    let dir = session::private_dir("quota").ok()?;
+    let at = now();
+    if ACTIVE.iter().all(|backend| {
+        Record::load(&dir, backend).is_some_and(|r| {
+            recent(r.attempted_at_ms, at)
+                && (r.failure.is_some() || r.read_at_ms >= Some(r.attempted_at_ms))
+        })
+    }) {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            run_refresh();
+            let _ = tx.send(());
+        })
+        .ok()?;
+    Some(rx)
+}
+
+fn run_refresh() {
+    if let Ok(exe) = std::env::current_exe() {
+        // Pass the owner's PID before spawn. The server may already be
+        // gone by the time the helper initializes its first probe.
+        let _ = Command::new(exe)
+            .args(["team", "refresh-quota", &std::process::id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -444,9 +634,7 @@ impl Record {
                 if ts > at {
                     continue;
                 }
-                if old.resets_at_ms.is_none_or(|t| t > at)
-                    && (recent(ts, at) || old.remaining_percent.is_some_and(is_low))
-                {
+                if old.resets_at_ms.is_none_or(|t| t > at) && (recent(ts, at) || old.is_low(ts)) {
                     // A reset-only notification is not a new percentage.
                     if new.resets_at_ms.is_some_and(|t| t <= at)
                         || (new.remaining_percent.is_none() && old.remaining_percent.is_some())
@@ -888,6 +1076,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sixteen_percent_warns_with_four_hours_left_but_not_ten_minutes() {
+        let end = 4_102_444_800_000;
+        let early = end - 4 * 3_600_000;
+        let late = end - 10 * 60_000;
+        for mut w in [
+            agy(
+                &json!({"groups":[{"buckets":[{"window":"5h","remaining_fraction":0.16,
+                "remaining_amount":17,"reset_time":"2100-01-01T00:00:00Z"}]}]}),
+            )
+            .unwrap()
+            .remove(0),
+            codex(&json!({"rateLimits":{"primary":{"usedPercent":84,
+                "windowDurationMins":300,"resetsAt":end/1000}}}))
+            .unwrap()
+            .remove(0),
+            claude(&json!({"rateLimitType":"five_hour","status":"allowed",
+                "utilization":0.84,"resetsAt":end/1000}))
+            .remove(0),
+        ] {
+            assert!(w.is_low(early));
+            assert!(!w.is_low(late));
+            w.remaining_percent = Some(20.);
+            assert!(w.is_low(early));
+            w.remaining_percent = Some(20.01);
+            assert!(!w.is_low(early));
+            w.resets_at_ms = None;
+            w.remaining_percent = Some(16.);
+            assert!(!w.is_low(early));
+            w.remaining_percent = Some(10.);
+            assert!(w.is_low(early));
+        }
+    }
+
+    #[test]
+    fn the_urgent_window_wins_and_renews_independently() {
+        let at = 1_798_400_000_000;
+        let end = at + 240 * 60_000;
+        let mut p = Record {
+            windows: claude(&json!({"unifiedWindows":{
+                "seven_day":{"utilization":0.88,"resetsAt":at/1000+600},
+                "five_hour":{"utilization":0.84,"resetsAt":end/1000}
+            }})),
+            read_at_ms: Some(at),
+            ..Default::default()
+        }
+        .provider("claude", "test", at);
+        let mut events = Events::default();
+        let mut w = low(&p, at).unwrap().clone();
+        assert_eq!(w.scope, "five_hour");
+        assert!(alert(&mut events, &p, &w, at, &[]));
+        w.resets_at_ms = Some(end + 1_000);
+        assert!(!alert(&mut events, &p, &w, at, &[]));
+        w.resets_at_ms = Some(end + 300 * 60_000);
+        assert!(alert(&mut events, &p, &w, end, &[]));
+        assert_eq!(events.pending.len(), 2);
+        p.status = Status::Stale;
+        let late = end - 600_000;
+        assert_eq!(p.summary(late)["status"], "low");
+        assert_eq!(p.summary(late)["age_s"], (late - at) / 1000);
+        p.windows
+            .iter_mut()
+            .find(|w| w.scope == "five_hour")
+            .unwrap()
+            .remaining_percent = Some(0.);
+        assert_eq!(p.summary(late)["status"], "exhausted");
+        assert!(low(&p, end).is_none());
+        assert_eq!(p.summary(end)["status"], "stale");
+    }
+
+    #[test]
     fn claude_overage_and_rejection_are_exhausted_limits() {
         for info in [
             json!({"unifiedWindows":{"seven_day":{"utilization":1.12}}}),
@@ -949,7 +1207,7 @@ mod tests {
         assert_eq!(p.windows[1].remaining_percent, Some(80.0));
         assert!(p.status == Status::Stale);
         assert_eq!(p.read_at_ms, Some(start));
-        assert!(low(&p).is_none());
+        assert_eq!(low(&p, start + INTERVAL_MS).unwrap().scope, "seven_day");
     }
 
     #[test]
@@ -999,6 +1257,6 @@ mod tests {
         assert!(!saved.contains("PRIVATE") && !saved.contains("usageScopes"));
         let p = record.provider("claude", "rate_limit_event", start + INTERVAL_MS);
         assert_eq!(p.windows.len(), 1);
-        assert_eq!(low(&p).unwrap().scope, "five_hour");
+        assert_eq!(low(&p, start + INTERVAL_MS).unwrap().scope, "five_hour");
     }
 }

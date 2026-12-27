@@ -61,6 +61,7 @@ fn worker_flags_and_structured_errors() {
 test "$1" != app-server || exit 1
 for opt in "$@"; do test "$opt" != mcp || exit 81; done
 test "$PARLEY_WORKER" = 1 || exit 51
+test -z "${REX_BLOCK+x}" || exit 53
 test -z "${PARLEY_WAKE+x}${PARLEY_COORDINATOR+x}${PARLEY_SCREEN+x}${PARLEY_PENDING_REQUESTS+x}${PARLEY_HOOK_TEST+x}${PARLEY_HOOK_ANOTHER+x}" || exit 52
 echo "$@" >> flags
 cat >/dev/null
@@ -101,6 +102,7 @@ command="true"
         .current_dir(p)
         .env_clear()
         .env("HOME", p)
+        .env("REX_BLOCK", "block:manager")
         .env("PARLEY_WAKE", "fixture")
         .env("PARLEY_COORDINATOR", "fixture")
         .env("PARLEY_SCREEN", "fixture")

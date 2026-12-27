@@ -1,6 +1,6 @@
 //! Per-launch coordinator hooks. Worker transcripts come from the existing
 //! stream parser; never register a hook in the user's global configuration.
-use super::{mcp, memory, monitor, project, session, wake};
+use super::{config, journal, mcp, memory, monitor, project, quota, session, wake};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -190,7 +190,8 @@ pub fn pi_extension(exe: &std::path::Path, id: &str, private: bool, wake_enabled
     } else {
         r#"{PARLEY_RUN:"__PARLEY_ID__",...(process.env.PARLEY_LAUNCH ? {PARLEY_LAUNCH:process.env.PARLEY_LAUNCH} : {})}"#
     };
-    PI.replace("__PARLEY_EVENTS__", if private { "" } else { PI_EVENTS })
+    let bridge = if private { PI_PRIVATE } else { PI_EVENTS };
+    PI.replace("__PARLEY_EVENTS__", bridge)
         .replace("__PARLEY_WAKE__", if wake_enabled { PI_WAKE } else { "" })
         .replace("__PREVIOUS__", &json!(wake::PREVIOUS).to_string())
         .replace("__SIGNAL__", &json!(wake::SIGNAL).to_string())
@@ -221,6 +222,18 @@ export default function(pi) {
 }
 "#;
 
+const PI_PRIVATE: &str = r#"
+  let first=true;
+  pi.on("before_agent_start",(_,ctx)=>{
+    if(!same(ctx)) return;
+    const input=JSON.stringify({hook_event_name:"Quota",session_id:native,first});
+    try {
+      const out=execFileSync(exe,["team","hook","pi","--role-only"],{input,encoding:"utf8",timeout:1500,stdio:["pipe","pipe","ignore"]});
+      first=false;
+      if(out) return {message:{customType:"parley",content:JSON.parse(out).hookSpecificOutput.additionalContext,display:false}};
+    } catch {}
+  });
+"#;
 const PI_EVENTS: &str = r#"
   let turn="", reason="", listener;
   const cancel = () => {listener?.destroy(); listener=undefined};
@@ -274,6 +287,50 @@ const PI_WAKE: &str = r#"
     });
 "#;
 
+// Suppress clock ticks between prompts. Only fingerprints reach the runtime directory.
+pub(super) fn quota_context(host: &str, native: &str, first: bool) -> String {
+    let at = project::now();
+    let providers: Vec<_> = quota::cached()
+        .into_iter()
+        .flat_map(quota::Provider::pools)
+        .collect();
+    let mut text = String::new();
+    let mut hash = DefaultHasher::new();
+    (host, native).hash(&mut hash);
+    let id = hash.finish();
+    for name in config::backends(&config::adapters().unwrap_or_default()) {
+        let mut pools = providers.iter().filter(|p| p.backend == name).peekable();
+        if pools.peek().is_none() {
+            text.push_str(&format!("\nQuota {name} {{\"status\":\"unknown\"}}"));
+            name.hash(&mut hash);
+        }
+        for p in pools {
+            let row = p.summary(at);
+            text.push_str(&format!("\nQuota {name} {row}"));
+            let bucket = row["remaining_percent"].as_f64().map(|n| (n / 5.) as u8);
+            let key = p
+                .tightest(at)
+                .map(|w| (&w.scope, w.resets_at_ms, &row["window"]));
+            (name, &row["status"], key, bucket).hash(&mut hash);
+        }
+    }
+    if let Ok(dir) = monitor::directory() {
+        let path = dir.join(format!("{id:x}.quota"));
+        let stamp = hash.finish().to_le_bytes();
+        let mut old = [0; 8];
+        let saved = journal::open(&path, false).ok();
+        if !first && saved.is_some_and(|f| f.read_exact_at(&mut old, 0).is_ok()) && old == stamp {
+            return String::new();
+        }
+        if let Ok(mut f) = tempfile::NamedTempFile::new_in(&dir)
+            && f.write_all(&stamp).is_ok()
+        {
+            let _ = f.persist(path);
+        }
+    }
+    text
+}
+
 fn emit(event: &str, context: &str, notice: Option<&str>) {
     let mut output =
         json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":context}});
@@ -323,6 +380,10 @@ pub fn run(host: &str, role_only: bool) -> Result<()> {
         "UserPromptSubmit" => mcp::reminder(private),
         _ => String::new(),
     };
+    if !context.is_empty() || (private && event == "Quota") {
+        let first = event == "SessionStart" || input["first"] == true;
+        context.push_str(&quota_context(host, native, first));
+    }
     if notice.is_some() {
         context.push('\n');
         context.push_str(wake::PREVIOUS);

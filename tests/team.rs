@@ -142,7 +142,13 @@ impl Client {
     }
 
     // These fixtures have one possible alarm racing the requested result.
-    fn wait_with_alarm(&mut self, tool: &str, name: &str, source: &str, kind: &str) -> Value {
+    fn wait_with_alarm(
+        &mut self,
+        tool: &str,
+        name: &str,
+        source: impl Into<Value>,
+        kind: &str,
+    ) -> Value {
         self.send(
             1,
             "tools/call",
@@ -161,7 +167,7 @@ impl Client {
         assert_eq!(first["name"], name);
         let page = block(1);
         let alarm = &page["events"][0];
-        assert_eq!(alarm["agent"], source, "{page}");
+        assert_eq!(alarm["agent"], source.into(), "{page}");
         assert_eq!(alarm["kind"], kind, "{page}");
         self.call(tool, json!({"name":name,"ack":[alarm["id"]]}))
     }
@@ -4453,15 +4459,20 @@ esac
     .unwrap();
     let mut c = Client::start(cmd);
     until(|| d.join("reading").exists());
-    let models = c.call("models", json!({}));
-    assert_eq!(models["agy"]["quota"]["status"], "unknown");
-    assert_eq!(models["pi"]["quota"]["status"], "local");
-    assert_eq!(models["codex"]["quota"]["status"], "unknown");
+    c.send(2, "tools/call", json!({"name":"models","arguments":{}}));
+    c.send(3, "ping", json!({}));
+    assert_eq!(c.read()["id"], 3);
     c.call("spawn", json!({"agents":[{"name":"busy","backend":"claude","model":"lake","effort":"high","task":"check"}]}));
     assert_eq!(c.call("wait", json!({"name":"busy"}))["status"], "done");
     fs::write(d.join("release"), "").unwrap();
-    until(|| c.call("models", json!({}))["agy"]["quota"]["status"] == "ok");
-    let quota = &c.call("models", json!({}))["agy"]["quota"];
+    let reply = c.read();
+    assert_eq!(reply["id"], 2);
+    let models: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(models["agy"]["quota"]["status"], "ok");
+    assert_eq!(models["pi"]["quota"]["status"], "local");
+    assert_eq!(models["codex"]["quota"]["status"], "unknown");
+    let quota = &models["agy"]["quota"];
     assert_eq!(quota["windows"][0]["remaining_percent"].as_f64(), Some(4.0));
     assert!(quota["age_seconds"].is_u64() && quota["read_at_ms"].is_u64());
     assert!(!quota.to_string().contains("HIDDEN"));
@@ -4494,7 +4505,7 @@ echo '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","
 echo '{"type":"result","is_error":false,"result":"done"}'
 "#).unwrap();
     c.call("spawn",json!({"agents":[{"name":"worker","backend":"claude","model":"lake","effort":"high","task":"check"}]}));
-    let answer = c.call("wait", json!({"name":"worker"}));
+    let answer = c.wait_with_alarm("wait", "worker", Value::Null, "quota");
     assert_eq!(answer["result"], "done");
     assert_eq!(answer["quota_warning"]["backend"], "claude", "{answer}");
     let models = c.call("models", json!({}));
@@ -4504,9 +4515,9 @@ echo '{"type":"result","is_error":false,"result":"done"}'
     assert!(quota["age_seconds"].is_u64());
     assert!(!models.to_string().contains("HIDDEN") && !answer.to_string().contains("HIDDEN"));
     for response in [
-        c.call("wait", json!({"name":"worker"})),
+        c.wait_with_alarm("wait", "worker", Value::Null, "quota"),
         c.call("send", json!({"name":"worker","message":"again"})),
-        c.call("wait", json!({"name":"worker"})),
+        c.wait_with_alarm("wait", "worker", Value::Null, "quota"),
     ] {
         assert!(response.get("quota_warning").is_none(), "{response}");
     }
@@ -4544,7 +4555,7 @@ echo '{{"type":"result","is_error":false,"result":"done"}}'
         .unwrap();
         let sent = c.call("send", json!({"name":"worker","message":"check"}));
         assert!(sent.get("quota_warning").is_none());
-        let reply = c.call("wait", json!({"name":"worker"}));
+        let reply = c.wait_with_alarm("wait", "worker", Value::Null, "quota");
         assert_eq!(reply["status"], "done");
         assert_eq!(reply.get("quota_warning").is_some(), warn, "{reply}");
         assert_eq!(
@@ -4682,46 +4693,6 @@ fn events_snapshot_failure_keeps_spawn_question_and_unacknowledged_alarm() {
     assert_eq!(saved["jobs"][0]["question"]["seen"], true);
     assert_eq!(saved["events"]["pending"].as_array().unwrap().len(), 2);
     assert_eq!(c.call("wait", json!({"ack":[1,2]}))["status"], "idle");
-}
-
-#[test]
-fn events_group_is_immediate_even_with_pending_profile_and_queued_work() {
-    let dir = tempfile::tempdir().unwrap();
-    let d = dir.path();
-    let mut c = fixture(d);
-    c.bind("groups");
-    c.call("update", json!({"max_parallel":1}));
-    let mut a = profile("a");
-    a["task"] = json!("hold");
-    let mut b = profile("b");
-    b["task"] = json!("hold");
-    let pid = c.call("spawn", json!({"agents":[a,b]}))[0]["pid"].clone();
-    c.call("update", json!({"name":"a","effort":"fast"}));
-    let change = c.call("update", json!({"name":"a","group":"  żółci "}));
-    assert_eq!(change["pid"], pid);
-    assert_eq!(change["group"], "żółci");
-    assert_eq!(change["next"]["group"], "żółci");
-    assert_eq!(change["next"]["effort"], "fast");
-    let data: Value =
-        serde_json::from_slice(&fs::read(d.join(".local/state/parley/teams/groups.json")).unwrap())
-            .unwrap();
-    assert_eq!(data["jobs"][0]["info"]["group"], "żółci");
-    drop(c);
-    let mut c = fixture(d);
-    let state = c.bind("groups");
-    assert_eq!(state["agents"][0]["group"], "żółci");
-    assert!(
-        state["agents"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|a| a["status"] == "paused")
-    );
-    assert_eq!(
-        c.event_page(json!({}))["events"].as_array().unwrap().len(),
-        2
-    );
-    assert!(c.call("update", json!({"name":"a","group":null}))["group"].is_null());
 }
 
 #[test]

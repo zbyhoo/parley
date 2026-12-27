@@ -2,7 +2,7 @@
 //! and never asks a provider. A missing reading is not a measured zero.
 use super::line::{Line, WARN, len};
 use super::{BOLD, DIM, Lines, NORMAL, clock, fit, label};
-use crate::team::quota::{self, Provider, Status, Window};
+use crate::team::quota::{Provider, Status, Window};
 
 /// Below this height the compact line shares an existing row.
 pub(super) const TALL: usize = 28;
@@ -23,31 +23,9 @@ fn percent(n: f64) -> String {
     }
 }
 
-fn tightest(p: &Provider) -> Option<(f64, &Window)> {
-    if matches!(p.status, Status::Unknown | Status::Local) {
-        return None;
-    }
-    p.windows
-        .iter()
-        .filter_map(|w| Some((left(w)?, w)))
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-}
-
-fn rest(p: &Provider) -> f64 {
-    tightest(p).map_or(f64::INFINITY, |(n, _)| n)
-}
-
-// The core names only the lowest window. Ask about each one separately, so
-// that the threshold stays in one place and equal values get equal marks.
-fn is_low(p: &Provider, w: &Window) -> bool {
-    quota::low(&Provider {
-        backend: String::new(),
-        status: p.status,
-        windows: vec![w.clone()],
-        read_at_ms: None,
-        source: String::new(),
-    })
-    .is_some()
+fn tightest(p: &Provider, now: u64) -> Option<(f64, &Window)> {
+    let w = p.tightest(now)?;
+    Some((left(w)?, w))
 }
 
 fn reset(w: &Window, now: u64) -> Option<String> {
@@ -62,7 +40,7 @@ fn age(p: &Provider, now: u64) -> Option<String> {
 
 fn short(p: &Provider, now: u64, full: bool) -> Line {
     let mut line = Line::new(NORMAL, format!("{} ", label(&p.backend, 20)));
-    let Some((n, window)) = tightest(p) else {
+    let Some((n, window)) = tightest(p, now) else {
         let state = if matches!(p.status, Status::Local) {
             "lokalny"
         } else {
@@ -71,7 +49,7 @@ fn short(p: &Provider, now: u64, full: bool) -> Line {
         line.put(DIM, state);
         return line;
     };
-    if quota::low(p).is_some() {
+    if p.low_window(window, now) {
         line.put(WARN, format!("{} mało", percent(n)));
     } else {
         line.put(BOLD, percent(n));
@@ -92,7 +70,11 @@ fn short(p: &Provider, now: u64, full: bool) -> Line {
 /// The most detailed variant that fits in `w` cells, or an empty line.
 pub(super) fn compact(limits: &[Provider], now: u64, w: usize) -> Line {
     let all: Vec<&Provider> = limits.iter().collect();
-    let known: Vec<&Provider> = limits.iter().filter(|p| tightest(p).is_some()).collect();
+    let known: Vec<&Provider> = limits
+        .iter()
+        .filter(|p| tightest(p, now).is_some())
+        .collect();
+    let rest = |p: &Provider| tightest(p, now).map_or(f64::INFINITY, |(n, _)| n);
     let first: Vec<&Provider> = known
         .iter()
         .copied()
@@ -156,7 +138,7 @@ pub(super) fn provider(p: &Provider, now: u64, w: usize) -> Lines {
             Some(n) => format!("  {remains}{}", percent(n)),
             None => "  nieznany".to_owned(),
         };
-        let style = if is_low(p, window) {
+        let style = if p.low_window(window, now) {
             text.push_str(" mało");
             WARN
         } else {

@@ -141,9 +141,31 @@ fn direct_coordinators_get_process_local_mcp_and_preserve_arguments() {
         let text = run(d, &[name, "--model", "exact"]);
         assert!(text.ends_with("--model\nexact\n"));
         match name {
-            "codex" => assert!(
-                text.contains("mcp_servers.parley_team=") && text.contains("multi_agent_v2")
-            ),
+            "codex" => {
+                assert!(
+                    text.contains("mcp_servers.parley_team=") && text.contains("multi_agent_v2")
+                );
+                let config = text
+                    .lines()
+                    .find(|line| line.starts_with("mcp_servers.parley_team="))
+                    .unwrap();
+                assert!(config.contains("tool_timeout_sec=75"));
+                for key in [
+                    "TERM_PROGRAM",
+                    "REX_BLOCK",
+                    "STY",
+                    "TMUX",
+                    "PARLEY_SCREEN",
+                    "TERM",
+                    "KITTY_WINDOW_ID",
+                    "HERDR_ENV",
+                    "HERDR_PANE_ID",
+                    "ZELLIJ",
+                    "ZELLIJ_SESSION_NAME",
+                ] {
+                    assert!(config.contains(&format!("\"{key}\"")), "{key}");
+                }
+            }
             "claude" => {
                 let args: Vec<_> = text.lines().collect();
                 let m: Value = serde_json::from_str(args[1]).unwrap();
@@ -719,7 +741,7 @@ fn manager_role_reaches_mcp_and_resumed_coordinators_in_both_modes() {
                 "recheck fixes",
                 "remaining quota and reset times",
                 "Unknown does not mean full",
-                "Never switch silently",
+                "immediately assign new work to another suitable installed provider",
                 "simple questions",
                 "one quick read",
                 "code reading and search",
@@ -852,7 +874,8 @@ fn manager_override(args: &str) -> String {
         "Parley manager",
         "every concrete task",
         "parley_team MCP",
-        "call models",
+        "call models before set_team or spawn",
+        "keep your turn open and call wait() repeatedly",
         "explicit model and effort",
         "Do not edit files yourself",
         "management only",

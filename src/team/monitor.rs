@@ -2,7 +2,7 @@
 //! Only the global interactive drilldown also requests volatile operations.
 mod agy;
 mod global;
-mod groups;
+
 mod live;
 pub(super) use global::existing_project_dir;
 pub(super) use live::Preview;
@@ -391,42 +391,12 @@ struct Snapshot {
     root: String,
     start: u64,
     agents: Vec<Entry>,
-    /// Empty for a team without groups.
-    #[serde(skip)]
-    groups: Vec<groups::Group>,
 }
 
 impl Snapshot {
     /// Agents and tasks may leave the terminal of the owner.
     fn public(&self) -> bool {
         self.private == Some(false)
-    }
-
-    // The publisher may be an older server, so only the reader groups the tree.
-    fn arrange(&mut self) {
-        let nodes: Vec<_> = self
-            .agents
-            .iter()
-            .map(|j| groups::Node {
-                name: j.field("name"),
-                parent: j.info["parent"].as_str(),
-                group: j.info["group"].as_str(),
-            })
-            .collect();
-        let Some((groups, places)) = groups::arrange(&nodes) else {
-            return;
-        };
-        groups::reorder(&mut self.agents, &places);
-        for (j, place) in self.agents.iter_mut().zip(places) {
-            j.info["indent"] = place.indent.into();
-            j.info["last"] = place.last.into();
-        }
-        self.groups = groups;
-    }
-
-    fn counts(&self, group: usize, closed: bool) -> groups::Counts {
-        let agents = &self.agents[groups::range(&self.groups, group)];
-        groups::Counts::of(agents.iter().map(|j| j.kind(closed)))
     }
 }
 
@@ -621,7 +591,7 @@ Bez opcji pokazuje aktywne sesje i kolejkę ze wszystkich projektów.
 ID         lokalny monitor wybranej sesji
 W globalnym widoku h przełącza historię, / filtruje.
 Enter otwiera sesję. ↑/↓ wybiera agenta, koordynatora lub usługę.
-Enter na nagłówku grupy zwija ją lub rozwija, liczniki stanów zostają.
+
 Drugi Enter pokazuje prywatne szczegóły tylko w terminalu właściciela.
 Esc cofa o poziom, PgUp/PgDn i g/G przewijają, r odświeża, q zamyka.
 Tokeny Δ 60 s dotyczą dostępnych raportów. Możliwa pętla oznacza 4 identyczne
@@ -634,7 +604,7 @@ Sesje prywatne są tylko w interaktywnym terminalu właściciela, także w histo
 --once i przekierowanie pomijają je lokalnie i globalnie, podobnie jak sesje
 starszych serwerów, które nie podają prywatności. Zlecenia usługi zostają na
 liście bez szczegółów.
-Globalne --once podaje grupy oraz przyczyny błędów i ostrzeżenia z liczbą
+Globalne --once podaje przyczyny błędów i ostrzeżenia z liczbą
 agentów, bez ich nazw.";
 
 pub(crate) fn run(args: &[String]) -> Result<()> {

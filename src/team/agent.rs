@@ -401,6 +401,7 @@ impl Task {
         let launching = Instant::now();
         let child = cmd
             .env("PARLEY_WORKER", "1")
+            .env_remove("REX_BLOCK")
             .env_remove("PARLEY_WAKE")
             .env_remove("PARLEY_COORDINATOR")
             .env_remove("PARLEY_SCREEN")

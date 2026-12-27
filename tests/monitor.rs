@@ -249,7 +249,7 @@ fn history_under_umask_002_accepts_group_writable_parents_but_rejects_group_writ
 }
 
 #[test]
-fn plain_global_list_names_groups_and_skips_private_sessions() {
+fn plain_global_list_skips_legacy_labels_and_private_sessions() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
     let teams = d.join(".local/state/parley/teams");
@@ -282,9 +282,7 @@ fn plain_global_list_names_groups_and_skips_private_sessions() {
         text.contains("#open") && !text.contains("#closed"),
         "{text}"
     );
-    assert_eq!(text.matches("  Grupa ").count(), 2, "{text}");
-    assert!(text.contains("  Grupa recenzenci · 2 · pytania 1 · błędy 1\n"));
-    assert!(text.contains("  Grupa Pozostali · 1 · wolne 1\n"));
+    assert!(!text.contains("Grupa "));
     let alert = "  Uwaga · wyczerpany limit użycia 1\n";
     assert_eq!(text.matches(alert).count(), 1, "{text}");
     assert!(!text.contains("CANARY"), "{text}");
@@ -461,7 +459,7 @@ echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","c
         &["--all"],
     ] {
         let text = list(args);
-        assert!(text.contains("Grupa GroupPublic · 1"), "{text}");
+        assert!(!text.contains("GroupPublic"), "{text}");
         assert!(text.contains("TaskPublic [ukryto]"), "{text}");
         for hidden in ["Secret", "hidden", "CANARY"] {
             assert!(!text.contains(hidden), "{args:?}: {text}");

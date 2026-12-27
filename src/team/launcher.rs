@@ -445,7 +445,7 @@ fn codex_team(cmd: &mut Command, exe: &std::path::Path, args: &[&str]) -> Result
         ""
     };
     let config = format!(
-        "mcp_servers.parley_team={{command={},args={},cwd={},env_vars=[\"PARLEY_LAUNCH\",{wake}\"PARLEY_WORKER\",\"PARLEY_COORDINATOR\",\"PARLEY_PRIVATE\",\"PARLEY_RUN\",\"PARLEY_PROJECT\",\"PATH\",\"PI_CODING_AGENT_DIR\",\"CODEX_HOME\",\"CLAUDE_CONFIG_DIR\",\"PARLEY_LOG\"],required=true}}",
+        "mcp_servers.parley_team={{command={},args={},cwd={},env_vars=[\"PARLEY_LAUNCH\",{wake}\"PARLEY_WORKER\",\"PARLEY_COORDINATOR\",\"PARLEY_PRIVATE\",\"PARLEY_RUN\",\"PARLEY_PROJECT\",\"PATH\",\"PI_CODING_AGENT_DIR\",\"CODEX_HOME\",\"CLAUDE_CONFIG_DIR\",\"PARLEY_LOG\",\"TERM_PROGRAM\",\"REX_BLOCK\",\"STY\",\"TMUX\",\"PARLEY_SCREEN\",\"TERM\",\"KITTY_WINDOW_ID\",\"HERDR_ENV\",\"HERDR_PANE_ID\",\"ZELLIJ\",\"ZELLIJ_SESSION_NAME\"],tool_timeout_sec=75,required=true}}",
         json!(exe),
         json!(args),
         json!(std::env::current_dir()?)

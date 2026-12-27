@@ -1,5 +1,13 @@
 # Zmiany w Parley
 
+## 1.0.1 (2026-12-27)
+
+- Monitor pokazuje agentów w zwykłym drzewie rodzic–dziecko bez nagłówków grup.
+- Zarządca dostaje limity przed doborem zespołu. Mały zapas lub wyczerpanie limitu może obudzić czat. Zarządca kieruje nową pracę do dostawcy z większym zapasem, respektując wybór użytkownika, prywatność i koszt.
+- Zarządca ponawia `wait()` w tej samej turze, dopóki czeka na potrzebne wyniki. Jedno oczekiwanie trwa do 30 sekund.
+- Powiadomienia sesji w Rex trafiają do jej panelu, dzięki czemu kliknięcie może przywrócić właściwą kartę.
+- Agenci nie dziedziczą identyfikatora panelu zarządcy w Rex.
+
 ## 1.0.0 (2026-12-27)
 
 - Zarządca dostaje wyniki, pytania i ostrzeżenia całego zespołu. Parley

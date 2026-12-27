@@ -3,13 +3,15 @@ use super::{Job, Team, diagnostics, project};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Event {
     pub id: u64,
     pub ts_ms: u64,
     pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
     pub turn: u64,
     pub kind: String,
     pub code: String,
@@ -39,6 +41,9 @@ pub(super) struct Events {
     pub next_turn: u64,
     #[serde(skip_serializing_if = "VecDeque::is_empty")]
     pub pending: VecDeque<Pending>,
+    /// Window identity -> (renewal, exhaustion already reported). Survives ack.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub quota_alerts: BTreeMap<String, (Option<u64>, bool)>,
 }
 
 fn is_one(n: &u64) -> bool {
@@ -51,6 +56,7 @@ impl Default for Events {
             next_id: 1,
             next_turn: 1,
             pending: VecDeque::new(),
+            quota_alerts: BTreeMap::new(),
         }
     }
 }
@@ -90,12 +96,9 @@ impl Events {
         kind: &str,
         code: &str,
         notified: bool,
-    ) {
+    ) -> Option<&mut Event> {
         let id = self.next_id;
-        let Some(next) = id.checked_add(1) else {
-            return;
-        };
-        self.next_id = next;
+        self.next_id = id.checked_add(1)?;
         let name = job.map(|j| j.profile.name.as_str());
         // Validated names are ASCII. Never resolve a truncated name as an agent.
         let source_agent = name.filter(|n| n.len() > 64).map(str::to_owned);
@@ -128,7 +131,7 @@ impl Events {
         {
             summary.push_str(&format!(" ({action})"));
         }
-        let hint = match (name, kind) {
+        let mut hint = match (name, kind) {
             (Some(n), _) if n.len() > 64 => format!("list() / wait(ack=[{id}])"),
             (Some(n), "result" | "error" | "question" | "limit") => {
                 format!("wait(name={n}, ack=[{id}])")
@@ -140,6 +143,9 @@ impl Events {
             (_, "unavailable") => "models()".into(),
             _ => format!("wait(ack=[{id}])"),
         };
+        if kind == "limit" && matches!(code, "rate_limit" | "usage_limit" | "provider_limit") {
+            hint.push_str(". Check progress and file changes first. Have a new agent finish the rest under the quota rules.");
+        }
         // A queued job still carries the number of its previous launch.
         let unstarted = code == "model_required"
             || (kind == "interrupted" && job.is_some_and(|j| j.info["status"] == "queued"));
@@ -147,6 +153,7 @@ impl Events {
             id,
             ts_ms: project::now(),
             agent,
+            backend: None,
             turn: if unstarted {
                 0
             } else {
@@ -174,6 +181,7 @@ impl Events {
             woken: false,
             notified,
         });
+        self.pending.back_mut().map(|p| &mut p.event)
     }
 
     fn page(&self) -> Value {
@@ -294,6 +302,31 @@ impl Team {
 mod tests {
     use super::*;
     use crate::team::Task;
+
+    #[test]
+    fn provider_limits_require_checking_progress_before_handoff() {
+        let job = Job::new(Task {
+            name: "a".repeat(64),
+            ..Default::default()
+        });
+        let mut events = Events::default();
+        for code in [
+            "rate_limit",
+            "usage_limit",
+            "provider_limit",
+            "budget_limit",
+        ] {
+            events.push(Some(&job), "limit", code);
+            let event = events.pending.pop_back().unwrap().event;
+            assert!(event.hint.starts_with("wait(name="));
+            assert_eq!(
+                event.hint.contains("Check progress and file changes first"),
+                code != "budget_limit"
+            );
+            assert_eq!(event.hint.contains("new agent"), code != "budget_limit");
+            assert!(json!(event).to_string().len() <= 576);
+        }
+    }
 
     #[test]
     fn denial_summary_only_includes_a_safe_operation_name() {

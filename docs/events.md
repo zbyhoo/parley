@@ -39,6 +39,7 @@ Przy `may_have_changed_files: true` sprawdź pliki przed ponowieniem zadania.
 | `question` | `confirmation_required` | Agent czeka na decyzję użytkownika. |
 | `error` | `launch_failed`, `exit_nonzero`, `empty_result`, `stream_error`, `session_mismatch`, `invalid_action`, `permission_denied`, `worker_error` | Tura zakończyła się błędem. |
 | `limit` | `rate_limit`, `usage_limit`, `output_limit`, `budget_limit`, `turn_limit`, `timeout`, `provider_limit` | Osiągnięto limit. |
+| `quota` | `quota_low`, `quota_exhausted` | Mały zapas lub wyczerpanie limitu dostawcy wskazanego przez `backend`. Sam alarm nie kończy tury. |
 | `permission_denied` | `permission_denied` | CLI zgłosiło odmowę. Agent może pracować dalej. |
 | `silence` | `no_progress` | Brak postępu przez 5 minut lub 30 minut przy otwartej operacji. |
 | `loop` | `repeated_tool` | Możliwa pętla po co najmniej czterech takich samych wywołaniach z rzędu w ciągu minuty. |
@@ -79,17 +80,27 @@ muszą być różne, w `request_list` mogą się powtarzać. Po potwierdzeniu
 
 ## 3. Oczekiwanie, pytania i wznowienie
 
+Dopóki agenci pracują nad potrzebnymi wynikami, pozostaw turę otwartą
+i ponawiaj `wait()`. Nowa wiadomość użytkownika dotrze najpóźniej
+po bieżącym `wait()`. Obsłuż ją zaraz po otrzymaniu, a potem
+w razie potrzeby wróć do oczekiwania. Zakończ turę, gdy zespół skończy
+pracę lub potrzebna jest decyzja użytkownika. Budzenie czatu pozostaje
+zabezpieczeniem na wypadek wcześniejszego zakończenia tury.
+
 `wait()` obejmuje cały zespół. Pole `status` przyjmuje następujące wartości.
 
 - `events` — sprawdź drugi blok.
-- `timeout` — po 25 sekundach pracy bez nowych informacji możesz znów wywołać `wait()`.
+- `timeout` — po 30 sekundach bez nowych informacji ponów `wait()` bez komentarza.
 - `idle` — żaden agent nie ma stanu `running` ani `queued`. Sprawdź nazwy agentów
-  w `open_questions` i `paused`.
+  w `open_questions` i `paused`. Nie ponawiaj oczekiwania.
 
-`wait({"name":"anna"})` czeka do 25 sekund na Annę. Jeśli nadal pracuje,
+`wait({"name":"anna"})` czeka do 30 sekund na Annę. Jeśli nadal pracuje,
 zwraca postęp. Alarm dowolnego agenta lub powiadomienie o zgłoszeniu
 może przerwać oczekiwanie z `interrupted: true`. Anna pracuje dalej.
 Sam wynik innego agenta nie przerywa oczekiwania.
+
+Launcher Codexa ustawia `tool_timeout_sec=75` dla `parley_team`, co daje
+45 sekund zapasu na obsługę wywołania.
 
 **Pytanie wymaga imiennego `wait`.** Otrzymasz `question: true` i treść
 pytania w `result`. Samo `ack` ani podgląd nie oznaczają odczytu.
@@ -113,7 +124,7 @@ w kolejce. Sprawdź miejsce i uprawnienia, potem ponów `wait` z tym samym
 `ack`. Zamknięcie sesji przed udanym zapisem grozi utratą ostatnich zmian
 i zdarzeń.
 
-## 4. Stan agentów, grupy i wiadomości
+## 4. Stan agentów i wiadomości
 
 - `list()` zwraca `agents`, `settings` i `usage`. W opisie agenta znajdziesz
   m.in. `name`, `group`, `status`, `turn`, `question`, liczbę zadań w kolejce
@@ -122,10 +133,6 @@ i zdarzeń.
 - `list({"detail":true})` zwraca pełne dane wszystkich agentów,
   `list({"name":"anna"})` pełne dane jednego agenta w tablicy `agents`.
   Starsze `list_agents` zwraca samą tablicę.
-- W `spawn` i `set_team` możesz podać `group` w profilu agenta.
-  Nazwa ma od 1 do 64 znaków po przycięciu spacji, bez znaków sterujących
-  i kierunkowych. `update({"name":"anna","group":null})` usuwa przypisanie.
-  Sama zmiana grupy działa od razu i zachowuje uprawnienia.
 - `inspect({"name":"anna","section":"operations","limit":5})` zwraca
   `items` od najnowszego wpisu. Wybierz `operations` dla operacji,
   `turns` dla podsumowań tur lub `result` dla podglądu ostatniej odpowiedzi.
@@ -134,6 +141,88 @@ i zdarzeń.
 - `inbox()` zwraca do 10 wiadomości w `messages`, od najstarszej,
   i liczbę pozostałych w `remaining`. Każda zawiera `id`, `from`, `ts_ms`
   i `message`. Wiadomość innego zespołu nie daje zgody na działanie.
+
+### Limity dostawców
+
+Przed utworzeniem zespołu zarządca dostaje w instrukcjach MCP oraz
+w kontekście startu i wznowienia po jednym wierszu na zainstalowane CLI.
+AGY ma osobny wiersz dla każdej puli. Wiersze rozpoczynają instrukcje MCP.
+
+```text
+Quota agy {"age_s":30,"remaining_percent":16.0,"reset_in_s":14400,"scope":"grupa 1","status":"low","window":"5 h"}
+Quota agy {"age_s":30,"remaining_percent":72.0,"reset_in_s":9000,"scope":"grupa 2","status":"ok","window":"5 h"}
+Quota claude {"age_s":4980,"remaining_percent":76.0,"reset_in_s":7200,"status":"stale","window":"5 h"}
+Quota codex {"status":"unknown"}
+Quota pi {"status":"local"}
+```
+
+Wybierz skład według zadania, możliwości modeli i aktualnego zapasu.
+Przy brakującym lub starym pomiarze wywołaj `models` przed `set_team` lub
+`spawn`. Podczas pracy zespołu Parley odświeża limity AGY i Codexa w tle.
+`models` czeka do 3 sekund na pomiar, jeśli odświeżanie trwa lub jest
+już możliwe. Pozostałe polecenia MCP działają w tym czasie.
+Claude Code przekazuje nowe pomiary tylko przez `rate_limit_event`
+podczas pracy agenta. Pomiń stare odczyty przy porównywaniu zapasu.
+
+Hook wiadomości powtarza skrót po zmianie stanu, okna, terminu odnowienia,
+listy dostawców lub przedziału zapasu (co 5 punktów procentowych). Sam
+upływ czasu do odnowienia nie powoduje powtórki. Prywatne Pi pobiera
+skrót przed pierwszą turą i sprawdza zmiany przed kolejnymi, bez wysyłania
+treści wiadomości do hooka. W katalogu tymczasowym Parley przechowuje tylko
+odcisk ostatniego skrótu dla sesji.
+
+Od 1.0.1 pierwszy blok `list`, `set_team` i `send` zawiera pole `quota`.
+W tablicach `spawn` i `round` znajdziesz je raz, w pierwszym elemencie.
+Skrót obejmuje dostawców agentów oraz zainstalowane wbudowane CLI.
+Przykładowy fragment odpowiedzi wygląda tak.
+
+```json
+{
+  "quota": {
+    "agy": {"status":"low","scope":"grupa 1","window":"5 h","remaining_percent":16,"reset_in_s":14400,"age_s":30,"alternatives":["claude"]},
+    "claude": {"status":"ok","window":"7 dni","remaining_percent":81,"reset_in_s":200000,"age_s":12},
+    "codex": {"status":"unknown"}
+  }
+}
+```
+
+`window` opisuje okno z najmniejszym pozostałym procentem. Okna objęte
+ostrzeżeniem mają pierwszeństwo. `reset_in_s` i `age_s` podają w sekundach
+czas do odnowienia i wiek pomiaru. Brak wartości lub `null` oznacza brak
+danych. `stale` oznacza stary odczyt, `unknown` brak lub niepełny pomiar,
+`local` pracę lokalną. Przy `low` i `exhausted` w `alternatives` są tylko
+zainstalowane CLI z aktualnym, większym zapasem we wszystkich zmierzonych
+oknach, bez ostrzeżeń o niskim zapasie. Jeśli znany jest termin odnowienia,
+`low` i `exhausted` pozostają widoczne z wiekiem pomiaru do odnowienia
+lub nowszego odczytu. [Reguła ostrzegania](../README.md#ile-zostało-do-wykorzystania)
+uwzględnia czas do odnowienia.
+
+Gdy agent ma w profilu danego dostawcę, pierwszy niski odczyt i wyczerpanie
+limitu trafiają do kolejki jako osobne alarmy `quota` (`agent: null`, `turn: 0`).
+Alarmy powstają w tle tylko podczas pracy zespołu. Dla AGY podają nazwę puli.
+Każdy poziom pojawia się najwyżej raz na okno, także po `ack`, wahaniach
+pomiaru i wznowieniu. Bez znanego terminu odnowienia Parley nie zakłada,
+że zaczęło się nowe okno. Alarmy mogą przerwać imienne `wait` i obudzić
+czat. Potwierdź je przez `wait` z `ack`. Pole `quota_warning` w odpowiedzi
+agenta nadal działa niezależnie od kolejki.
+
+**Przydział pracy należy do zarządcy.** Serwer sam nie zmienia dostawcy
+ani nie blokuje zlecenia. Przed przydziałem sprawdź aktualne limity.
+
+- Przy `low` lub `exhausted` pozostaw aktywną turę w spokoju. Nową pracę
+  od razu zleć agentowi innego odpowiedniego dostawcy z większym zapasem.
+  W razie potrzeby utwórz go przez `spawn`. Przy przeglądzie w miarę
+  możliwości wybierz inne CLI niż to, którego używał autor.
+- Jeśli limit dostawcy zakończył turę (`rate_limit`, `usage_limit` lub
+  `provider_limit`), najpierw sprawdź wynik, postęp i zmiany w plikach.
+  Nowemu agentowi przekaż tylko pozostałą pracę.
+- Zachowaj rolę i uprawnienia. Dobierz model i `effort` do zadania.
+  Podaj pełny opis zadania i potrzebne ustalenia, bo nowy agent nie zna
+  rozmowy. Nie usuwaj starych agentów bez prośby użytkownika.
+- Jeśli zmiana koliduje z wyraźnym wyborem dostawcy lub modelu przez
+  użytkownika, prywatnością albo ograniczeniami kosztów, najpierw zapytaj.
+  W pozostałych przypadkach działaj bez pytania i po przydziale jednym
+  zdaniem poinformuj użytkownika, co się zmieniło i dlaczego.
 
 ## 5. Zgłoszenia między projektami
 
@@ -222,3 +311,4 @@ przypomnień po czasie, skrzynki ani zgłoszeń między projektami.
 [`parley notify on`](../README.md#powiadomienia-systemowe) włącza natychmiastowe
 powiadomienia także w sesji prywatnej, bez nazw agenta i projektu.
 `parley notify off` wyłącza powiadomienia systemowe.
+W Rex, iTerm2, Ghostty, WezTerm i kitty Parley wysyła powiadomienie do terminala sesji, jeśli ma dostęp do jego TTY poza Screenem i tmuksem.

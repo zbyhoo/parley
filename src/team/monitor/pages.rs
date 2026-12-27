@@ -1,5 +1,5 @@
 //! Project-wide views. Slow views are cached independently of the live tree.
-use super::groups::{self, Spot};
+
 use super::ui::keys::{self, Key};
 use super::ui::{BOLD, DIM, Lines, NORMAL, SELECT, fit, limits, step, tokens};
 use super::{Snapshot, now, now_ms};
@@ -182,15 +182,7 @@ impl Pages {
             if !current.is_empty() {
                 lines.push((NORMAL, format!("  {current}")))
             }
-            for spot in groups::spots(&board.groups, board.agents.len(), |_| true) {
-                let j = match spot {
-                    Spot::Agent(i) => &board.agents[i],
-                    Spot::Group(g, _) => {
-                        let counts = board.counts(g, false).text();
-                        lines.push((BOLD, format!("  {} · {counts}", board.groups[g].name)));
-                        continue;
-                    }
-                };
+            for j in &board.agents {
                 let (mark, attr) = match j.field("status") {
                     _ if j.asks() => ("?", SELECT),
                     "running" => ("●", BOLD),
@@ -406,7 +398,6 @@ mod tests {
                 root: "Harmonogram".into(),
                 start: 0,
                 agents: vec![],
-                groups: vec![],
             };
             let rows = Pages::project_rows(&[board], 80, 0);
             assert!(rows[0].1.contains("#test   Harmonogram"));

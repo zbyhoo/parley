@@ -1,6 +1,6 @@
 //! Agent metadata for one explicitly opened TUI row. Never deserialize Job,
 //! Activity or an untyped info object here, even for an old team file.
-use super::super::groups::{self, Counts, Group, Kind};
+
 use super::super::{Sample, Usage, label, open_snapshot, process, trace};
 use super::metrics::Metrics;
 use super::{Board, Catalog, Row, private_dir, project_key, runtime, stamp, state, valid_id};
@@ -16,8 +16,6 @@ pub(in crate::team::monitor) struct Roster {
     pub source: Source,
     pub partial: bool,
     pub agents: Vec<Agent>,
-    /// Covers the first agents. The coordinator and the service come after them.
-    pub groups: Vec<Group>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -51,11 +49,9 @@ pub(in crate::team::monitor) struct Agent {
     pub role: String,
     pub state: &'static str,
     pub action: &'static str,
-    /// Levels below the root agent. Set only in a grouped roster.
     pub depth: usize,
     pub parent: Option<String>,
-    pub group: Option<String>,
-    pub kind: Option<Kind>,
+
     /// Why the last turn failed. Always one of the fixed descriptions.
     pub cause: Option<&'static str>,
     /// Zero below the threshold.
@@ -101,7 +97,6 @@ fn role_label(role: &str) -> bool {
 struct Profile {
     name: String,
     parent: Option<String>,
-    group: Option<String>,
     #[serde(alias = "cli")]
     backend: String,
     role: Option<String>,
@@ -130,12 +125,7 @@ impl Profile {
         validate_name(&self.name).ok()?;
         let asks = self.question == Some(true) && self.status.as_deref() == Some("done");
         let status = self.status.as_deref().unwrap_or_default();
-        let kind = groups::kind(
-            status,
-            asks || status == "needs_confirmation",
-            self.choice_required,
-            live,
-        );
+
         let silent_ms = self
             .silent_ms
             .filter(|_| live && status == "running")
@@ -201,10 +191,9 @@ impl Profile {
                 .unwrap_or_else(|| "—".into()),
             state,
             action: cause.or(self.action.filter(|_| !asks)).unwrap_or(fallback),
+
             depth: 0,
             parent: self.parent,
-            group: self.group,
-            kind,
             cause,
             silent_ms,
         })
@@ -399,43 +388,52 @@ impl Roster {
             source: if live { Source::Live } else { Source::Team },
             partial: log.partial || agents.len() != count,
             agents,
-            groups: vec![],
         }
     }
 
-    /// Call before adding the coordinator or the service.
-    pub fn arrange(&mut self) {
-        let nodes: Vec<_> = self
-            .agents
+    fn tree(&mut self) {
+        let agents = &self.agents;
+        let parents: Vec<_> = agents
             .iter()
-            .map(|a| groups::Node {
-                name: &a.name,
-                parent: a.parent.as_deref(),
-                group: a.group.as_deref(),
+            .enumerate()
+            .map(|(i, a)| {
+                let name = a.parent.as_ref()?;
+                (0..i)
+                    .rev()
+                    .chain(i + 1..agents.len())
+                    .find(|&j| agents[j].name == *name)
             })
             .collect();
-        let Some((groups, places)) = groups::arrange(&nodes) else {
-            return;
-        };
-        groups::reorder(&mut self.agents, &places);
-        for (a, place) in self.agents.iter_mut().zip(places) {
-            a.depth = place.indent.chars().count() / 2;
+        // Keep orphaned rows visible and break cycles in damaged snapshots.
+        let mut rows: Vec<_> = self.agents.drain(..).map(Some).collect();
+        let mut stack: Vec<_> = parents
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, p)| p.is_none())
+            .map(|(i, _)| (i, 0))
+            .collect();
+        for start in 0..rows.len() {
+            if stack.is_empty() && rows[start].is_some() {
+                stack.push((start, 0));
+            }
+            while let Some((i, depth)) = stack.pop() {
+                let Some(mut agent) = rows[i].take() else {
+                    continue;
+                };
+                agent.depth = depth;
+                self.agents.push(agent);
+                for (j, p) in parents.iter().enumerate().rev() {
+                    if *p == Some(i) {
+                        stack.push((j, depth + 1));
+                    }
+                }
+            }
         }
-        self.groups = groups;
     }
 
-    pub fn counts(&self, group: usize) -> Counts {
-        let agents = &self.agents[groups::range(&self.groups, group)];
-        Counts::of(agents.iter().map(|a| a.kind))
-    }
-
-    /// Groups, failures and warnings for the plain list, never names of agents.
     fn summary(&self) -> Vec<String> {
-        let line = |(g, group): (usize, &Group)| {
-            let name = trace::clean(&group.name);
-            format!("Grupa {name} · {}", self.counts(g).text())
-        };
-        let mut lines: Vec<_> = self.groups.iter().enumerate().map(line).collect();
+        let mut lines = Vec::new();
         let mut found: Vec<(&str, usize)> = vec![];
         for a in &self.agents {
             let repeats = a.metrics.running && a.repeats() > 0;
@@ -527,14 +525,13 @@ impl Catalog {
         if row.private || row.unverified || (row.boards.is_empty() && row.saved.is_empty()) {
             return vec![];
         }
-        let mut r = self.workers(row, history);
-        r.arrange();
-        r.summary()
+        self.workers(row, history).summary()
     }
 
     pub(in crate::team::monitor) fn roster(&mut self, row: &Row, history: bool) -> Roster {
         let mut r = self.workers(row, history);
-        r.arrange();
+
+        r.tree();
         if !project_key(&row.key) || !valid_id(&row.id) {
             return r;
         }
@@ -560,7 +557,6 @@ impl Catalog {
                         r.agents.push(agent);
                     }
                 }
-                r.arrange();
             }
         } else if matches!(row.host, "codex" | "claude" | "pi")
             || !row.saved.is_empty()
@@ -681,7 +677,6 @@ impl History {
                 .into_values()
                 .filter_map(|p| p.agent(false))
                 .collect(),
-            groups: vec![],
         }
     }
 }
@@ -868,7 +863,7 @@ pub(super) fn known(note: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Value, json};
+    use serde_json::json;
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -885,6 +880,26 @@ mod tests {
             let agent = item.agent(true, &mut History::default()).unwrap();
             assert_eq!((agent.state, agent.action), (state, action));
         }
+    }
+
+    #[test]
+    fn tree_keeps_children_under_their_parent_in_saved_teams() {
+        let mut r = Roster::default();
+        for (name, parent) in [("child", Some("root")), ("other", None), ("root", None)] {
+            r.agents.push(Agent {
+                name: name.into(),
+                parent: parent.map(str::to_owned),
+                ..Default::default()
+            });
+        }
+        r.tree();
+        assert_eq!(
+            r.agents
+                .iter()
+                .map(|a| (a.name.as_str(), a.depth))
+                .collect::<Vec<_>>(),
+            [("other", 0), ("root", 0), ("child", 1)]
+        );
     }
 
     #[test]
@@ -908,49 +923,6 @@ mod tests {
             let agent = item.agent(false, &mut History::default()).unwrap();
             assert_eq!(agent.state, expected, "{fields}");
         }
-    }
-
-    #[test]
-    fn saved_groups_come_from_the_profile_and_hide_unsafe_names() {
-        let job = |name: &str, group: Value, parent: Value, status: &str| {
-            json!({"profile":{"name":name,"backend":"pi","group":group,"parent":parent},
-                "info":{"status":status,"group":"CANARY"}})
-        };
-        let entries: Vec<Entry> = serde_json::from_value(json!([
-            job("Solo", json!(null), json!(null), "running"),
-            job("Kid", json!("inna"), json!("Ada"), "failed"),
-            job("Ada", json!("recenzenci"), json!(null), "done"),
-            job("Bob", json!("api/web"), json!(null), "idle"),
-            job("Eve", json!("token=CANARY"), json!(null), "idle"),
-            job("Max", json!("a\nCANARY"), json!(null), "idle"),
-        ]))
-        .unwrap();
-        let mut r = Roster::snapshot(entries, false, History::default());
-        r.arrange();
-        r.arrange();
-        let names: Vec<_> = r
-            .agents
-            .iter()
-            .map(|a| (a.name.as_str(), a.depth))
-            .collect();
-        let expected = [
-            ("Ada", 0),
-            ("Kid", 1),
-            ("Bob", 0),
-            ("Eve", 0),
-            ("Max", 0),
-            ("Solo", 0),
-        ];
-        assert_eq!(names, expected);
-        let expected = [
-            "Grupa recenzenci · 2 · błędy 1 · gotowe 1",
-            "Grupa api/web · 1 · wolne 1",
-            "Grupa [ukryto] · 1 · wolne 1",
-            "Grupa — · 1 · wolne 1",
-            // Nobody can confirm that a saved agent still runs.
-            "Grupa Pozostali · 1",
-        ];
-        assert_eq!(r.summary(), expected);
     }
 
     #[test]

@@ -110,17 +110,6 @@ nie da się przekazać agentowi.
 - Możesz ograniczyć liczbę agentów, wybór dostawcy i koszt albo poprosić
   o samo przygotowanie zespołu. Role bez zadań czekają na polecenie.
 
-### Grupy
-
-> Podziel zespół na grupy „planowanie”, „wykonawcy”, „testy” i „recenzenci”.
-> Zostaw testerów tylko do odczytu. Zacznij od planu.
-
-Nazwy grup wybiera zarządca. Możesz podać własne, np. „import” i „eksport”.
-W monitorze agent bez grupy trafia do grupy „Pozostali”. Jeśli nikt nie ma
-grupy, widać zwykłe drzewo. Podagent zostaje pod rodzicem. Zmiana grupy
-nie restartuje agenta ani nie zmienia jego uprawnień. Grupy wracają przy
-wznowieniu i zapisują się w szablonach.
-
 ### Uprawnienia i pytania
 
 Agent dziedziczy dostęp rodzica. Możesz poprosić o ograniczenie zapisu
@@ -161,14 +150,18 @@ Przy braku postępu zgłasza też dwa ostrzeżenia.
 | Możliwa pętla | Agent wykonał co najmniej cztery takie same wywołania z rzędu w ciągu minuty. |
 
 Długa operacja może być prawidłowa. Zarządca ma sprawdzić, co się dzieje.
-Parley sam nie zatrzymuje agenta, nie ponawia zadania i nie zmienia
-dostawcy.
+Samo ostrzeżenie nie zatrzymuje agenta ani nie ponawia zadania.
 
 **Błąd zapisu zespołu nie przerywa pracy.** Jeśli zamkniesz sesję przed
 kolejnym udanym zapisem, możesz utracić najnowsze zmiany stanu zespołu
 i zdarzenia. Sprawdź wolne miejsce i prawa do katalogu stanu.
 
 W trakcie pracy zarządca dostaje zdarzenia w odpowiedziach narzędzi MCP.
+Zarządca utrzymuje turę otwartą i ponawia `wait()`, dopóki agenci pracują
+nad potrzebnymi wynikami. Wiadomość użytkownika dociera do zarządcy
+najpóźniej po bieżącym `wait()`, które trwa do 30 sekund. Zarządca
+obsługuje ją od razu i w razie potrzeby wraca do oczekiwania. Kończy turę, gdy zespół
+skończy pracę lub potrzebna jest decyzja użytkownika.
 `wait()` czeka na zdarzenia z całego zespołu i wraca po pierwszym z nich.
 Jeśli zarządca czeka na wynik Anny, a Bartek zgłasza błąd, Parley przerywa
 oczekiwanie. Anna pracuje dalej. Niepotwierdzone zdarzenia zapisują się
@@ -208,7 +201,7 @@ jeden z trzech stanów i niczego nie tworzy.
 | `off` | Bez powiadomień systemowych. Zdarzenia MCP i budzenie czatu działają nadal. |
 
 Włącz je przez `parley notify on`, wyłącz przez `parley notify off`.
-Parley korzysta z `osascript` na macOS i `notify-send` na Linuksie.
+W Rex, Ghostty, WezTerm, iTerm2 i kitty Parley wysyła powiadomienia sesji przez jej terminal. W multiplekserach, przy braku terminala i dla wiadomości do innej sesji używa `osascript` na macOS lub `notify-send` na Linuksie.
 Dostarczenie zależy od ustawień systemu. Gdy jedno powiadomienie trwa,
 kolejne może zostać pominięte.
 
@@ -266,11 +259,47 @@ przez jego CLI, bez wysyłania zadania do modelu.
 Monitor i sesje tego samego użytkownika korzystają ze wspólnych pomiarów.
 `ok` oznacza aktualny odczyt, `stale` starsze dane, `unknown` brak
 wiarygodnego pomiaru, `local` pracę lokalną. Nieznany limit nie oznacza,
-że dostępne jest 100%. Gdy w aktualnym pomiarze zostaje najwyżej 10%,
-zarządca może dostać `quota_warning` i zaproponować inne CLI.
-Decyzja o zmianie dostawcy należy do Ciebie. W `parley quota --json`
-pole `windows` zawiera okresy rozliczeniowe. `remaining_percent` to
-pozostały procent, a `resets_at_ms` to termin odnowienia w milisekundach
+że dostępne jest 100%.
+
+**Zanim powstanie zespół**, zarządca dostaje skrót limitów zainstalowanych
+CLI. Na starcie i po wznowieniu widzi po jednym wierszu na dostawcę,
+a w przypadku AGY osobny wiersz dla każdej puli.
+Przy kolejnych wiadomościach skrót wraca po istotnej zmianie. Zarządca
+sam dobiera skład do zadania, możliwości modeli i zapasu u dostawców.
+Gdy brakuje pomiaru lub jest stary, przed `set_team` albo `spawn` ma
+wywołać `models`. To narzędzie czeka do 3 sekund na odświeżenie limitów
+AGY i Codexa. W przypadku Claude Code `models` pokaże ostatni pomiar
+z pracy agenta. Samo wywołanie nie odświeży tego pomiaru.
+
+Skrót znajdziesz też w odpowiedzi `list` oraz po `spawn`, `set_team`,
+`send` i `round`. Parley korzysta z ostatnich zapisanych odczytów.
+Start sesji nie czeka na zakończenie odświeżania w tle.
+
+Parley oblicza, ile procent czasu zostało do końca okna, i dzieli wynik
+przez cztery. Ostrzega, gdy zapas spadnie do tego progu lub poniżej.
+Próg wynosi co najmniej 10%. Jeśli do odnowienia zostały 4 z 5 godzin
+(80% czasu), próg wynosi 20%. Zapas 16% wywoła wtedy ostrzeżenie.
+Ten sam zapas na ostatnie 10 minut wystarczy, by uniknąć alarmu.
+Bez długości okna lub terminu odnowienia obowiązuje próg 10%.
+Jeśli termin odnowienia jest znany, ostrzeżenie pozostaje ważne
+do tego terminu lub do uzyskania nowego pomiaru, także po 5 minutach.
+
+Podczas pracy zespołu mały zapas i wyczerpanie limitu mogą [obudzić zarządcę](docs/events.md#limity-dostawców).
+Przed zleceniem pracy zarządca sprawdza limity. Gdy zapas jest mały lub
+wyczerpany, od razu kieruje **nową pracę** do odpowiedniego agenta
+u innego zainstalowanego dostawcy z większym zapasem. W razie potrzeby
+tworzy agenta. Po przydziale jednym zdaniem informuje Cię, co zmienił
+i dlaczego. Pyta wcześniej, jeśli zmiana koliduje z Twoim wyborem
+dostawcy lub modelu, prywatnością albo ograniczeniami kosztów.
+
+Zarządca nie przerywa trwającej tury. Jeśli limit dostawcy już ją przerwał,
+zarządca sprawdza wyniki i zmiany w plikach, po czym przekazuje nowemu
+agentowi tylko pozostałą pracę. Zachowuje dotychczasowych agentów, chyba
+że poprosisz o ich usunięcie. To zarządca przydziela zadania. Serwer
+Parley sam nie zmienia dostawcy ani nie blokuje zlecenia.
+
+W `parley quota --json` pole `windows` zawiera okresy rozliczeniowe.
+`remaining_percent` to pozostały procent, a `resets_at_ms` to termin odnowienia w milisekundach
 od początku epoki Unix. Wartość `null` oznacza brak pomiaru.
 
 ## Monitor i dziennik
@@ -287,7 +316,7 @@ parley monitor --once             # jedna migawka zamiast interfejsu
 
 W globalnym widoku `/` filtruje listę, a `h` przełącza historię.
 Enter otwiera sesję. Strzałkami wybierz agenta i naciśnij Enter,
-żeby zobaczyć szczegóły. Enter na nazwie grupy zwija ją lub rozwija.
+żeby zobaczyć szczegóły.
 Liczniki pytań i błędów zostają widoczne. Esc cofa o poziom, `q` zamyka
 monitor. Monitor tylko pokazuje stan. Możesz go zamknąć i otworzyć ponownie.
 
@@ -323,7 +352,7 @@ W tym samym katalogu `parley sessions` pokazuje zapisane zespoły.
 podaj krótkie ID Parley albo pełny identyfikator rozmowy zarządcy.
 Parley wybierze właściwe CLI. Jeden zapis może być otwarty tylko raz.
 
-Wrócą profile, grupy, uprawnienia, kolejki, oczekujące zdarzenia i odnośniki
+Wrócą profile, uprawnienia, kolejki, oczekujące zdarzenia i odnośniki
 do rozmów trwałych agentów. Jeśli brakuje adaptera, pozostałe role mogą
 nadal pracować. Zadania przerwane w trakcie pracy pozostają wstrzymane.
 Najpierw sprawdź stan plików. Potem poproś o wznowienie wybranego zadania
@@ -662,13 +691,13 @@ rozmowie wystarczy, że opiszesz zarządcy, co chcesz zrobić.
 | Narzędzie | Zastosowanie |
 |---|---|
 | `models` | CLI, modele, narzędzia agentów i ostatnie pomiary w `quota`. |
-| `set_team`, `spawn` | Przygotowanie składu lub dodanie agentów. `group` to opcjonalna nazwa grupy. |
+| `set_team`, `spawn` | Przygotowanie składu lub dodanie agentów. |
 | `round` | Wspólne zadanie dla panelu. `independent` zbiera osobne odpowiedzi, `consult` udostępnia raporty poprzedniej rundy uczestnikom. |
 | `send` | Zadanie, wiadomość albo odpowiedź na pytanie. Zajęty agent dostaje kolejne zadanie do kolejki. `resume_pending: true` wznawia wstrzymaną pracę na żądanie. |
-| `list` | Krótki stan zespołu, m.in. grupa, czas pracy `work_ms`, czas ciszy `silent_ms`, liczba narzędzi `tools` i powtórzeń `repeats`. |
+| `list` | Krótki stan zespołu, m.in. czas pracy `work_ms`, czas ciszy `silent_ms`, liczba narzędzi `tools` i powtórzeń `repeats`. |
 | `inspect` | Ostatnie operacje (`operations`), podsumowania tur (`turns`) albo oczyszczony podgląd wyniku (`result`). |
 | `wait` | Odbiór zdarzeń całego zespołu lub wyniku wskazanego agenta. |
-| `update` | Zmiana profilu, grupy lub ustawień. `group: null` usuwa przypisanie do grupy. |
+| `update` | Zmiana profilu lub ustawień. |
 | `stop`, `remove` | Zatrzymanie pracy z zachowaniem roli albo usunięcie roli. |
 
 Od 1.0 `list()` zwraca skrót. W odpowiedzi nadal są `agents`, `settings`
@@ -683,7 +712,7 @@ na decyzję, treść pytania odczytasz tylko przez `wait({"name":"anna"})`.
 
 Przy integracji czytaj także drugi blok tekstowy odpowiedzi MCP.
 Może zawierać zdarzenia, przypomnienie o kolejce i powiadomienia
-o zgłoszeniach. `wait()` czeka do 25 sekund. `wait({"ack":[42]})`
+o zgłoszeniach. `wait()` czeka do 30 sekund. `wait({"ack":[42]})`
 potwierdza obsłużone zdarzenie i czeka dalej. Podgląd ani samo
 potwierdzenie nie oznaczają przeczytania pytania. Po odczycie pytania
 pierwszy `send` do tego agenta ma zawierać odpowiedź użytkownika.

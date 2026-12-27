@@ -16,7 +16,7 @@ pub const AGY_LEVELS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max
 const BUILTINS: [&str; 4] = ["agy", "claude", "codex", "pi"];
 pub type Registry = BTreeMap<String, Adapter>;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Adapter {
     command: PathBuf,

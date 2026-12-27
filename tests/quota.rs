@@ -680,7 +680,7 @@ fn named_limits_reach_monitor_models_and_both_low_warnings() {
     buckets[0]["reset_time"] = json!("2100-01-01T00:00:00Z");
     buckets[1]["reset_time"] = json!("2100-01-01T01:00:00Z");
     buckets[1]["remaining_fraction"] = json!(0.001);
-    // Both groups have a low five-hour window, but MCP warns only for the lowest.
+    // Each pool gets an alarm. The legacy warning still shows the tightest window.
     usage["command"]["data"]["groups"][1]["buckets"][1]["remaining_fraction"] = json!(0.095);
     usage_cli(d, usage);
     cli(d, "codex", "exit 1");
@@ -705,12 +705,49 @@ fn named_limits_reach_monitor_models_and_both_low_warnings() {
         .spawn()
         .unwrap();
     let mut out = BufReader::new(server.stdout.take().unwrap());
+    writeln!(
+        server.stdin.as_mut().unwrap(),
+        "{}",
+        json!({"id":2,"method":"initialize","params":{}})
+    )
+    .unwrap();
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    let init: Value = serde_json::from_str(&line).unwrap();
+    let guide = init["result"]["instructions"].as_str().unwrap();
+    let pools: Vec<_> = guide
+        .lines()
+        .filter(|l| l.starts_with("Quota agy "))
+        .collect();
+    assert_eq!(pools.len(), 2);
+    for pool in ["Gemini Models", "Claude and GPT models"] {
+        assert!(
+            pools
+                .iter()
+                .any(|line| line.contains(pool) && line.contains("\"low\""))
+        );
+    }
+    assert!(!guide.contains("PRIVATE"));
     let mut call = |name: &str, args: Value| -> Value {
         let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
         writeln!(server.stdin.as_mut().unwrap(), "{request}").unwrap();
         let mut line = String::new();
         out.read_line(&mut line).unwrap();
         let reply: Value = serde_json::from_str(&line).unwrap();
+        if name == "spawn" {
+            let page: Value =
+                serde_json::from_str(reply["result"]["content"][1]["text"].as_str().unwrap())
+                    .unwrap();
+            let events = page["events"].as_array().unwrap();
+            assert_eq!(events.len(), 2);
+            for pool in ["Gemini Models", "Claude and GPT models"] {
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| e["summary"].as_str().unwrap().contains(pool))
+                );
+            }
+        }
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
     };
@@ -721,7 +758,14 @@ fn named_limits_reach_monitor_models_and_both_low_warnings() {
             {"name":"c","backend":"claude","model":"fixture","effort":"high","task":"check"}
         ]}),
     );
-    let answer = call("wait", json!({"name":"c"}));
+    assert_eq!(jobs[0]["quota"]["agy"]["status"], "low");
+    assert!(jobs[1].get("quota").is_none());
+    // Claude can also report a change before its turn ends.
+    let mut answer = call("wait", json!({"name":"c","ack":[1,2]}));
+    if answer["interrupted"] == true {
+        answer = call("wait", json!({"name":"c","ack":[3]}));
+    }
+    assert_eq!(answer["status"], "done");
     let models = call("models", json!({}));
     // Simulate five minutes with only five-hour updates. The weekly
     // measurement is still low. Refreshing it must not warn a second time.

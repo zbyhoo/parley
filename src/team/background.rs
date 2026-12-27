@@ -145,7 +145,7 @@ pub fn notify(event: &str, name: &str, status: &str) -> bool {
     if SCHEDULER.get().is_some() && event != "message" {
         return false;
     }
-    send_notification(name, notification_text(event, status))
+    send_notification(name, notification_text(event, status), event != "message")
 }
 
 fn notification_text(event: &str, status: &str) -> &'static str {
@@ -239,7 +239,7 @@ pub(super) fn attention(project: &str, agent: Option<&str>, kind: &str) -> bool 
     display(&format!("{project} · {who}{label}, wróć do sesji"), false)
 }
 
-fn send_notification(name: &str, what: &str) -> bool {
+fn send_notification(name: &str, what: &str, local: bool) -> bool {
     if !matches!(notification_setting(), Ok(Some(true))) {
         return false;
     }
@@ -252,7 +252,7 @@ fn send_notification(name: &str, what: &str) -> bool {
     // watchdog, so allow one polling interval beyond it and stop on TERM.
     let deadline = Instant::now() + Duration::from_millis(2100);
     loop {
-        if display(&body, stopping()) {
+        if deliver(&body, stopping(), local) {
             return true;
         }
         if SCHEDULER.get().is_none() || stopping() || Instant::now() >= deadline {
@@ -279,6 +279,10 @@ extern "C" fn finish_notification() {
 }
 
 pub(super) fn display(body: &str, wait: bool) -> bool {
+    deliver(body, wait, true)
+}
+
+fn deliver(body: &str, wait: bool, local: bool) -> bool {
     // Drop overlapping popups instead of queuing unbounded work.
     let Ok(mut slot) = NOTIFIER.try_lock() else {
         return false;
@@ -299,9 +303,8 @@ pub(super) fn display(body: &str, wait: bool) -> bool {
         let _ = done.join();
     }
     let Ok(child) = super::quota::ChildGroup::spawn(
-        notification_command(body)
+        notification_command(body, local)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
             .stderr(Stdio::null()),
     ) else {
         return false;
@@ -330,11 +333,52 @@ pub(super) fn display(body: &str, wait: bool) -> bool {
     }
 }
 
-fn notification_command(body: &str) -> Command {
+// OSC belongs to the controlling terminal, never to the MCP output pipe.
+fn terminal_notification(
+    program: &str,
+    body: &str,
+    tty: &std::path::Path,
+    fallback: &Command,
+) -> Option<Command> {
+    let sequence = match program {
+        "rex" | "ghostty" | "WezTerm" => "\x1b]777;notify;Parley;%s\x07",
+        "iTerm.app" => "\x1b]9;Parley · %s\x07",
+        "kitty" => "\x1b]99;i=parley:d=0;Parley\x1b\\\x1b]99;i=parley:p=body;%s\x1b\\",
+        _ => return None,
+    };
+    let (prefix, suffix) = sequence.split_once("%s")?;
+    // ChildGroup supervises both open and write, even on a stopped TTY.
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        r#"trap '' TTOU
+/usr/bin/printf '%s' "$1" > "$2" &
+writer=$!
+for n in 1 2 3 4 5 6 7 8 9 10; do
+    if ! kill -0 "$writer" 2>/dev/null; then
+        if wait "$writer"; then exit 0; fi
+        break
+    fi
+    /bin/sleep 0.05
+done
+# The group watchdog also reaps a blocked writer after fallback.
+shift 2
+exec "$@""#,
+        "parley",
+        &format!("{prefix}{body}{suffix}"),
+    ])
+    .arg(tty)
+    .arg(fallback.get_program())
+    .args(fallback.get_args())
+    .stdout(Stdio::null());
+    Some(cmd)
+}
+
+fn notification_command(body: &str, local: bool) -> Command {
     let mut body = monitor::trace::clean(body);
     body.retain(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'));
     #[cfg(target_os = "macos")]
-    let c = {
+    let mut c = {
         let program = "/usr/bin/osascript";
         #[cfg(test)]
         let program = if std::env::var_os("TEST_PARLEY_NOTIFIER").is_some() {
@@ -356,11 +400,39 @@ fn notification_command(body: &str) -> Command {
         c
     };
     #[cfg(not(target_os = "macos"))]
-    let c = {
+    let mut c = {
         let mut c = Command::new("notify-send");
         c.args(["--", "Parley", &body]);
         c
     };
+    let program = std::env::var("TERM_PROGRAM").unwrap_or_default();
+    let terminal = if std::env::var_os("KITTY_WINDOW_ID").is_some()
+        && std::env::var("TERM").as_deref() == Ok("xterm-kitty")
+    {
+        "kitty"
+    } else {
+        &program
+    };
+    if local
+        && SCHEDULER.get().is_none()
+        && [
+            "STY",
+            "TMUX",
+            "PARLEY_SCREEN",
+            "HERDR_ENV",
+            "HERDR_PANE_ID",
+            "ZELLIJ",
+            "ZELLIJ_SESSION_NAME",
+        ]
+        .iter()
+        .all(|key| std::env::var_os(key).is_none())
+        && (terminal != "rex" || std::env::var_os("REX_BLOCK").is_some())
+        && let Some(cmd) =
+            terminal_notification(terminal, &body, std::path::Path::new("/dev/tty"), &c)
+    {
+        return cmd;
+    }
+    c.stdout(Stdio::null());
     c
 }
 
@@ -641,7 +713,7 @@ fn tick(recover: &mut bool) -> Result<bool> {
         result["previous"] = running["previous"].take();
     }
     persist(&db, &id, &result, |name, text| {
-        send_notification(name, text);
+        send_notification(name, text, false);
     })?;
     Ok(true)
 }
@@ -832,7 +904,7 @@ fn notify_once_after_commit_and_skip_removed_jobs() -> Result<()> {
                 reader.rows("SELECT result FROM jobs", &[]).unwrap(),
                 [result.to_string()]
             );
-            let cmd = notification_command(&format!("{name} · {text}"));
+            let cmd = notification_command(&format!("{name} · {text}"), false);
             assert!(!format!("{cmd:?}").contains("SECRET"));
             calls.push(text.to_owned());
         })?;
@@ -846,7 +918,10 @@ fn notify_once_after_commit_and_skip_removed_jobs() -> Result<()> {
 
 #[test]
 fn notification_argv_is_single_line_without_direction_overrides() {
-    let c = notification_command("a\u{061c}b\u{200f}c\n\u{202e}d\u{2066}e\u{2069}f\x1b\0");
+    let c = notification_command(
+        "a\u{061c}b\u{200f}c\n\u{202e}d\u{2066}e\u{2069}f\x1b\0",
+        true,
+    );
     assert_eq!(c.get_args().last().unwrap(), "abcdef");
 }
 
@@ -854,6 +929,60 @@ fn notification_argv_is_single_line_without_direction_overrides() {
 mod notification_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn terminal_notification_targets_only_the_session_tty() {
+        let tty = tempfile::NamedTempFile::new().unwrap();
+        let body = "100% $(echo test) ' ż";
+        for (program, prefix) in [("rex", "777;notify;Parley;"), ("iTerm.app", "9;Parley · ")] {
+            let mut cmd =
+                terminal_notification(program, body, tty.path(), &Command::new("/usr/bin/false"))
+                    .unwrap();
+            assert!(cmd.status().unwrap().success());
+            assert_eq!(
+                fs::read_to_string(tty.path()).unwrap(),
+                format!("\x1b]{prefix}{body}\x07")
+            );
+            tty.as_file().set_len(0).unwrap();
+        }
+        let mut kitty =
+            terminal_notification("kitty", body, tty.path(), &Command::new("/usr/bin/false"))
+                .unwrap();
+        assert!(kitty.status().unwrap().success());
+        assert_eq!(
+            fs::read_to_string(tty.path()).unwrap(),
+            format!("\x1b]99;i=parley:d=0;Parley\x1b\\\x1b]99;i=parley:p=body;{body}\x1b\\")
+        );
+        let fifo = tty.path().with_extension("fifo");
+        assert!(
+            Command::new("/usr/bin/mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut blocked =
+            terminal_notification("rex", body, &fifo, &Command::new("/usr/bin/true")).unwrap();
+        let child = super::super::quota::ChildGroup::spawn(&mut blocked).unwrap();
+        let start = Instant::now();
+        while child.exited().unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fs::remove_file(fifo).unwrap();
+        let mut fallback = Command::new("/usr/bin/printf");
+        fallback.args(["%s", body]);
+        let mut cmd =
+            terminal_notification("rex", body, &tty.path().join("missing"), &fallback).unwrap();
+        assert_eq!(
+            cmd.stdout(Stdio::piped()).output().unwrap().stdout,
+            body.as_bytes()
+        );
+        assert!(
+            terminal_notification("unknown", body, tty.path(), &Command::new("/usr/bin/false"))
+                .is_none()
+        );
+    }
 
     #[test]
     fn notifier_process() {
@@ -893,12 +1022,12 @@ mod notification_tests {
             if mode == "pair" {
                 project::write("notify", &json!(true)).unwrap();
                 SCHEDULER.set(fs::File::create("lease").unwrap()).unwrap();
-                assert!(send_notification("first", "first"));
-                assert!(send_notification("second", "second"));
+                assert!(send_notification("first", "first", true));
+                assert!(send_notification("second", "second", true));
                 return;
             }
             // With no setting, attention is enabled but ordinary notices are off.
-            assert!(!send_notification("quiet", "ignored"));
+            assert!(!send_notification("quiet", "ignored", true));
             assert!(attention("project", Some("agent"), "question"));
             project::write("notify", &json!(true)).unwrap();
             assert!(!notify("turn_finished", "second", "done"));

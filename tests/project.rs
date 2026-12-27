@@ -1788,6 +1788,87 @@ echo '{"type":"turn.completed","usage":{"input_tokens":800,"output_tokens":20}}'
 }
 
 #[test]
+fn quota_guides_roster_selection_before_any_mcp_call() {
+    for host in ["claude", "codex", "pi"] {
+        for id in [Some("run"), None] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = tmp.path();
+            let cache = d.join(".local/state/parley/quota");
+            create_private_dir(&cache);
+            for name in ["claude", "codex", "agy", "pi"] {
+                cli(d, name, "echo called >> attempted");
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            let record = |name: &str, age: u64, pct: f64| {
+                let path = cache.join(format!("{name}.json"));
+                let data = json!({"read_at_ms":now-age,"attempted_at_ms":now,"account":"SECRET",
+                    "windows":[{"scope":if name == "agy" { "public pool" } else { "SECRET" },"label":"5 h","remaining_percent":pct,
+                                "resets_at_ms":now+14_400_000}]});
+                fs::write(&path, data.to_string()).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+            };
+            record("claude", 83 * 60_000, 76.);
+            record("agy", 0, 16.);
+            let context = |event: &str, source: &str| {
+                let output = coordinator_hook(
+                    d,
+                    host,
+                    id,
+                    json!({"session_id":"abc",
+                    "hook_event_name":event, "source":source, "first":source=="private_pi"}),
+                );
+                if output.is_empty() {
+                    return String::new();
+                }
+                let value: Value = serde_json::from_str(&output).unwrap();
+                value["hookSpecificOutput"]["additionalContext"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            };
+            for source in ["startup", "resume"] {
+                let start = context("SessionStart", source);
+                assert!(start.contains("call models before set_team or spawn"));
+                assert!(!start.contains("SECRET"));
+                let quota = |name: &str| -> Value {
+                    let prefix = format!("Quota {name} ");
+                    let mut lines = start.lines().filter_map(|s| s.strip_prefix(&prefix));
+                    let row = serde_json::from_str(lines.next().unwrap()).unwrap();
+                    assert!(lines.next().is_none());
+                    row
+                };
+                assert_eq!(quota("agy")["window"], "5 h");
+                assert_eq!(quota("agy")["status"], "low");
+                assert_eq!(quota("agy")["remaining_percent"], 16.);
+                assert!(quota("agy")["reset_in_s"].as_u64().unwrap() > 14_300);
+                assert_eq!(quota("claude")["status"], "stale");
+                assert!(quota("claude")["age_s"].as_u64().unwrap() >= 4980);
+                assert_eq!(quota("codex")["status"], "unknown");
+                assert_eq!(quota("pi")["status"], "local");
+            }
+            let prompt = if host == "pi" && id.is_none() {
+                assert!(context("Quota", "private_pi").contains("Quota agy "));
+                "Quota"
+            } else {
+                "UserPromptSubmit"
+            };
+            assert!(!context(prompt, "").contains("Quota agy "));
+            record("agy", 0, 15.9);
+            assert!(!context(prompt, "").contains("Quota agy "));
+            record("agy", 0, 0.);
+            assert!(context(prompt, "").contains("exhausted"));
+            record("claude", 0, 76.);
+            let updated = context(prompt, "");
+            assert!(updated.contains("Quota claude ") && !updated.contains("stale"));
+            assert!(!d.join("attempted").exists());
+        }
+    }
+}
+
+#[test]
 fn session_start_includes_explicit_choice_guidance() {
     let dir = tempfile::tempdir().unwrap();
     let guide = hook(
