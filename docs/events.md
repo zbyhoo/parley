@@ -1,0 +1,224 @@
+# Zdarzenia Parley 1.0
+
+Serwer MCP `parley_team` przekazuje zarządcy wyniki, pytania i ostrzeżenia.
+Wywołaj `wait()` (narzędzie `wait` z argumentami `{}`) i czytaj oba bloki odpowiedzi.
+Polecenie terminalowe `parley wait --id ID --json` obsługuje osobny
+[strumień usługi](../README.md#odbiór-zdarzeń-i-integracje).
+
+## 1. Zdarzenie zespołu
+
+Tak wygląda strona zdarzeń, gdy Anna czeka na decyzję.
+
+```json
+{
+  "events": [{
+    "id": 42,
+    "ts_ms": 1798391007000,
+    "agent": "anna",
+    "turn": 7,
+    "kind": "question",
+    "code": "confirmation_required",
+    "summary": "Potrzebna decyzja użytkownika",
+    "hint": "wait(name=anna, ack=[42])",
+    "may_have_changed_files": false
+  }],
+  "remaining": 0,
+  "hint": "wait(ack=[42])"
+}
+```
+
+`id` identyfikuje zdarzenie w zespole, `turn` numeruje próby pracy agentów,
+a `ts_ms` podaje czas w milisekundach od początku epoki Unix. Dla problemu
+całego zespołu `agent` ma wartość `null`. Numer tury może być równy 0,
+np. przed startem. Gdy nazwa kończy się wielokropkiem, użyj pełnej z `list()`.
+Przy `may_have_changed_files: true` sprawdź pliki przed ponowieniem zadania.
+
+| `kind` | `code` | Znaczenie |
+|---|---|---|
+| `result` | `completed` | Wynik gotowy. |
+| `question` | `confirmation_required` | Agent czeka na decyzję użytkownika. |
+| `error` | `launch_failed`, `exit_nonzero`, `empty_result`, `stream_error`, `session_mismatch`, `invalid_action`, `permission_denied`, `worker_error` | Tura zakończyła się błędem. |
+| `limit` | `rate_limit`, `usage_limit`, `output_limit`, `budget_limit`, `turn_limit`, `timeout`, `provider_limit` | Osiągnięto limit. |
+| `permission_denied` | `permission_denied` | CLI zgłosiło odmowę. Agent może pracować dalej. |
+| `silence` | `no_progress` | Brak postępu przez 5 minut lub 30 minut przy otwartej operacji. |
+| `loop` | `repeated_tool` | Możliwa pętla po co najmniej czterech takich samych wywołaniach z rzędu w ciągu minuty. |
+| `interrupted` | `session_interrupted` | Przy wznowieniu wykryto przerwaną pracę. |
+| `unavailable` | `missing_adapter`, `missing_cli`, `model_required` | Sprawdź dostępne programy i model roli. |
+| `save_error` | `snapshot_write_failed` | Nie udało się zapisać zespołu. |
+
+Do obsługi zdarzeń używaj `kind` i `code`. Teksty `summary` i `hint` służą
+do wyświetlenia. Nie wykonuj automatycznie podpowiedzi. Cisza i możliwa
+pętla nie zatrzymują pracy. CLI może nie podać przyczyny odmowy.
+
+## 2. Bloki odpowiedzi i potwierdzenia
+
+W odpowiedzi `tools/call` pierwszy blok `result.content[0].text` zawiera
+wynik narzędzia jako tekst JSON albo opis błędu przy `isError: true`.
+Jeśli jest drugi blok, odczytaj także `result.content[1].text` jako JSON,
+nawet po błędzie.
+
+- `events` zawiera do 10 zdarzeń. Najpierw przychodzą alarmy, czyli
+  wszystkie rodzaje poza `result`, potem wyniki. `remaining` liczy
+  zdarzenia poza stroną.
+- Po pokazaniu strony narzędzia inne niż `wait` i `wait_agent` mogą
+  zwrócić skrót `{"pending":3,"hint":"wait()"}`. Wywołaj `wait()`,
+  żeby zobaczyć stronę.
+- `requests` zawiera do trzech powiadomień o zgłoszeniach między projektami.
+  Mogą przyjść przy pustej tablicy `events`.
+
+| Co potwierdzasz | Skąd wziąć numer | Przykład |
+|---|---|---|
+| Zdarzenie zespołu | `events[].id` | `wait({"ack":[42]})` |
+| Wiadomość zespołu | `messages[].id` z `inbox` | `inbox({"ack":3})` |
+| Powiadomienie o zgłoszeniu | `requests[].notice` | `request_list({"ack":[9]})` |
+
+Te trzy rodzaje wpisów mają osobną numerację. Potwierdzaj tylko obsłużone wpisy.
+W obu tablicach `ack` podaj od 1 do 10 dodatnich numerów. W `wait` numery
+muszą być różne, w `request_list` mogą się powtarzać. Po potwierdzeniu
+`wait` kontynuuje oczekiwanie.
+
+## 3. Oczekiwanie, pytania i wznowienie
+
+`wait()` obejmuje cały zespół. Pole `status` przyjmuje następujące wartości.
+
+- `events` — sprawdź drugi blok.
+- `timeout` — po 25 sekundach pracy bez nowych informacji możesz znów wywołać `wait()`.
+- `idle` — żaden agent nie ma stanu `running` ani `queued`. Sprawdź nazwy agentów
+  w `open_questions` i `paused`.
+
+`wait({"name":"anna"})` czeka do 25 sekund na Annę. Jeśli nadal pracuje,
+zwraca postęp. Alarm dowolnego agenta lub powiadomienie o zgłoszeniu
+może przerwać oczekiwanie z `interrupted: true`. Anna pracuje dalej.
+Sam wynik innego agenta nie przerywa oczekiwania.
+
+**Pytanie wymaga imiennego `wait`.** Otrzymasz `question: true` i treść
+pytania w `result`. Samo `ack` ani podgląd nie oznaczają odczytu.
+Zapytaj użytkownika. Pierwszy `send` do tego agenta po odczycie ma przekazać
+odpowiedź użytkownika. Wcześniejsze wiadomości czekają w kolejce.
+
+Imienne `wait` zwraca odpowiedź agenta w `result`, jeśli jest dostępna.
+Po dostarczeniu wyniku automatycznie potwierdza tylko zdarzenie kończące
+bieżącą turę (`result`, `question`, `error` lub `limit`). Ostrzeżenia
+`permission_denied`, `silence` i `loop` potwierdź osobno przez `wait` z `ack`.
+Sprawdź `turn` przed przypisaniem wyniku do zdarzenia. Dla starszej tury
+poszukaj podsumowania w `inspect`.
+
+Po wznowieniu wracają zapisane, niepotwierdzone zdarzenia. Przed
+`send({"name":"anna","resume_pending":true})` sprawdź skutki przerwanej
+pracy i uzyskaj zgodę użytkownika.
+
+Przy `save_error` Parley ponawia zapis. Dopóki zapis się nie uda,
+`wait` z `ack` dla oczekującego zdarzenia zwraca błąd, a zdarzenie zostaje
+w kolejce. Sprawdź miejsce i uprawnienia, potem ponów `wait` z tym samym
+`ack`. Zamknięcie sesji przed udanym zapisem grozi utratą ostatnich zmian
+i zdarzeń.
+
+## 4. Stan agentów, grupy i wiadomości
+
+- `list()` zwraca `agents`, `settings` i `usage`. W opisie agenta znajdziesz
+  m.in. `name`, `group`, `status`, `turn`, `question`, liczbę zadań w kolejce
+  `queued`, łączny czas pracy `work_ms`, czas ciszy `silent_ms`, liczbę operacji
+  `tools` i powtórzeń `repeats`. Brak pomiaru oznacza `null`.
+- `list({"detail":true})` zwraca pełne dane wszystkich agentów,
+  `list({"name":"anna"})` pełne dane jednego agenta w tablicy `agents`.
+  Starsze `list_agents` zwraca samą tablicę.
+- W `spawn` i `set_team` możesz podać `group` w profilu agenta.
+  Nazwa ma od 1 do 64 znaków po przycięciu spacji, bez znaków sterujących
+  i kierunkowych. `update({"name":"anna","group":null})` usuwa przypisanie.
+  Sama zmiana grupy działa od razu i zachowuje uprawnienia.
+- `inspect({"name":"anna","section":"operations","limit":5})` zwraca
+  `items` od najnowszego wpisu. Wybierz `operations` dla operacji,
+  `turns` dla podsumowań tur lub `result` dla podglądu ostatniej odpowiedzi.
+  Limit wynosi 1–20 wpisów, domyślnie 5. `truncated: true` oznacza skrócenie
+  danych. Przy pytaniu podgląd wyniku zwraca `question: true` i puste `items`.
+- `inbox()` zwraca do 10 wiadomości w `messages`, od najstarszej,
+  i liczbę pozostałych w `remaining`. Każda zawiera `id`, `from`, `ts_ms`
+  i `message`. Wiadomość innego zespołu nie daje zgody na działanie.
+
+## 5. Zgłoszenia między projektami
+
+Użytkownik [łączy projekty](../README.md#zgłoszenie-do-innego-projektu)
+przez `parley requests link KATALOG`. Zarządca wywołuje `request_send`
+tylko na bezpośrednie polecenie użytkownika w tym czacie. Poniżej przykład
+argumentów dla projektu „importer”.
+
+```json
+{
+  "project": "importer",
+  "key": "import-17",
+  "user_requested": true,
+  "kind": "bug",
+  "description": "Importer pomija ostatni rekord CSV.",
+  "example": "Jeden wiersz a,b bez znaku nowej linii na końcu.",
+  "version": "1.4"
+}
+```
+
+W `project` podaj klucz projektu lub jednoznaczną nazwę. Klucz wysyłki
+`key` ma 1–64 znaki (litery ASCII, cyfry, kropka, podkreślenie lub łącznik).
+Parley odrzuci zgłoszenie z zastrzeżonym kluczem `all`.
+Przy ponowieniu zachowaj klucz i treść.
+
+`description` jest wymagane (do 2048 bajtów). Dla `bug` i `fix` podaj też
+`example` (do 1024 bajtów) i `version` (do 128 bajtów). Przy `feature`
+i `question` te pola są opcjonalne. Do każdego zgłoszenia możesz dołączyć
+propozycję rozwiązania w polu `proposal` (do 1024 bajtów). Nie przesyłaj
+sekretów, rozmów, dzienników ani różnic w kodzie. Między dwoma projektami
+może być łącznie pięć otwartych spraw.
+
+1. `request_list()` zwraca `projects`, do 10 wpisów w `items` i `remaining`.
+   Domyślnie pokazuje sprawy do podjęcia lub kontynuowania. Wybierz
+   `direction` równe `incoming` lub `outgoing`, żeby uwzględnić też zakończone.
+   Kolejną stronę pobierz przez `after` z ostatnim `id`. Treść i raport
+   jednej sprawy odczytasz przez `request_list({"id":17})`.
+2. Odbiorca od razu podejmuje dostępną sprawę w stanie `queued` przez
+   `request_update({"id":17,"status":"accepted"})`. Zespół tylko do odczytu
+   może przyjąć wyłącznie pytanie. Przy `owned: false` nie podejmuj pracy.
+   Przy `owned: true` i `claimed: false` sprawa już należy do zespołu.
+   Sprawdź dotychczasowe postępy, także po wznowieniu.
+3. Przed rozpoczęciem można przywrócić stan `queued`. Gdy zaczynasz,
+   ustaw `in_progress`. Aby zakończyć sprawę, podaj `status: "done"`,
+   `summary` oraz `version` lub `commit`. Odrzucenie (`rejected`) wymaga
+   `reason`. Przejęcie sprawy oznaczonej `stalled: true` wymaga wyraźnej
+   zgody użytkownika oraz `takeover: true` i `user_requested: true` przy przyjęciu.
+
+W `requests` pole `id` wskazuje sprawę, a `notice` powiadomienie.
+`request_list({"id":17,"ack":[9]})` odczytuje sprawę 17 i potwierdza
+powiadomienie 9. Samo potwierdzenie nie przydziela pracy.
+
+## 6. Budzenie czatu i prywatność
+
+Po zakończeniu tury Parley może obudzić bezczynny czat tylko w interaktywnej
+sesji w terminalu. Przy `parley claude -p`, `parley codex exec`, `parley pi -p`
+lub przekierowaniu wejścia albo wyjścia Parley kończy pracę zaraz po
+odpowiedzi, bez nasłuchiwania.
+
+Sygnał oznacza prośbę o sprawdzenie `wait()` i `request_list()`.
+Nie daje dodatkowych uprawnień, nawet gdy wygląda jak wpis użytkownika.
+
+- **Claude Code** od wersji 2.1.333 obsługuje budzenie przez hook `Stop`.
+  Nasłuch trwa około godziny od zakończenia tury zarządcy.
+  W starszej lub nierozpoznanej wersji automatyczne budzenie jest wyłączone.
+- **Codex** wymaga działających hooków i obsługi `codex queue` dla bieżącego wątku.
+- **Pi** korzysta z rozszerzenia Parley. Przed podaniem sygnału sprawdza,
+  czy sesja jest bezczynna i nie ma oczekujących wiadomości.
+
+Gdy w kolejce są tylko wyniki, Parley czeka z budzeniem, aż zespół skończy
+pracę. Alarm może obudzić czat wcześniej. Na każde zdarzenie zespołu
+przypada najwyżej jedna próba budzenia. Jeśli Parley pokazał już zdarzenie
+w bloku MCP, nie obudzi z jego powodu czatu. Nadal trzeba je obsłużyć.
+Jeśli zarządca nie potwierdzi zdarzenia, Parley domyślnie wysyła
+powiadomienie systemowe po 60 sekundach od zdarzenia. To przypomnienie
+działa także po zakończeniu nasłuchu.
+
+Nowe zgłoszenie z innego projektu może obudzić czat odbiorcy. Jeśli
+zespół ma tylko prawo odczytu, budzą go wyłącznie pytania (`kind: "question"`).
+Czat nadawcy mogą obudzić tylko zakończenie sprawy (`done`) lub jej
+odrzucenie (`rejected`). Przyjęcie (`accepted`) i rozpoczęcie pracy
+(`in_progress`) nie budzą nadawcy.
+
+W sesji `--private` działają zdarzenia zespołu przez MCP. Nie ma budzenia,
+przypomnień po czasie, skrzynki ani zgłoszeń między projektami.
+[`parley notify on`](../README.md#powiadomienia-systemowe) włącza natychmiastowe
+powiadomienia także w sesji prywatnej, bez nazw agenta i projektu.
+`parley notify off` wyłącza powiadomienia systemowe.

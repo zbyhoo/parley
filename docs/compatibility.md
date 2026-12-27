@@ -1,0 +1,256 @@
+# Zgodność Parley 1.x
+
+Parley 1.x na macOS i Linuksie odczytuje zapisy z **0.18.1, 0.19.0
+i wcześniejszych wydań 1.x**. Możesz wznowić zespół w tym samym katalogu
+przez `parley resume ID`. Wersja 1.x zachowuje udokumentowane polecenia,
+nazwy narzędzi MCP oraz znaczenie i typy ich pól. Gwarancja odczytu działa
+w kierunku aktualizacji.
+
+## Przejście z 0.19.0 na 1.0
+
+| Jeśli korzystasz z… | Co zmienić lub sprawdzić |
+|---|---|
+| `list()` | W obiekcie nadal są `agents`, `settings` i `usage`. Wpisy agentów są krótsze. Pełne dane wszystkich otrzymasz przez `list({"detail":true})`, jednego przez `list({"name":"anna"})`. Alias `list_agents` zachowuje pełną tablicę. |
+| `wait` | `wait()` czeka na zdarzenia całego zespołu. Imienne oczekiwanie może wrócić z `interrupted: true`, gdy inny agent zgłosi problem lub nadejdzie powiadomienie o zgłoszeniu. Wskazany agent może nadal pracować. |
+| Odpowiedzi MCP | Czytaj także drugi blok tekstowy. `inspect` pokazuje operacje, podsumowania tur i podgląd wyniku. Pytanie odczytasz przez imienne `wait`. |
+| `inbox` | Jedna strona zawiera do 10 wiadomości. `remaining` podaje liczbę dalszych wiadomości. Potwierdzaj odebrane wiadomości pojedynczo. |
+| Zespołów i szablonów | `group` jest opcjonalne. Starsze profile działają bez zmian. Brak adaptera wyłącza tylko role, które go używały. Po błędzie zapisu praca trwa, ale zamknięcie sesji przed udanym zapisem grozi utratą najnowszych zmian i zdarzeń. |
+| Budzenia czatu w Claude Code | Nasłuch trwa około godziny od zakończenia tury zarządcy. Później nadal działają powiadomienia systemowe. |
+| Budzenia czatu w Codexie | Po aktualizacji do 1.0 zatwierdź ponownie hooki Parley, gdy Codex o to poprosi. Sprawdź ich stan przez `/hooks`. Bez zatwierdzenia zarządca się nie obudzi, ale nadal działa domyślne powiadomienie systemowe. |
+| Powiadomień | Domyślnie tylko zwykłe sesje przypominają o nieodebranym zdarzeniu po 60 sekundach od jego wystąpienia. `parley notify on` włącza natychmiastowe powiadomienia we wszystkich sesjach. W sesjach prywatnych i w usłudze pomijane są nazwy projektu i agenta. `parley notify off` wyłącza wszystkie powiadomienia systemowe w projekcie. |
+| Prywatności | `--private` wyłącza także zgłoszenia i budzenie bezczynnego czatu. Statystyki MCP pomijają prywatne tury i dawne wpisy bez informacji o udostępnieniu. Agenci Codex pracują bez serwerów MCP użytkownika. |
+| Współpracy między sesjami | Zwykła sesja 0.19.0 pozostaje widoczna po aktualizacji. Jeśli starszy serwer pomija pole `private`, nowe sesje nie widzą jego zespołu w `activity` i nie mogą do niego pisać przez `message`. Uruchom wtedy sesję ponownie w nowej wersji Parley. |
+
+## Kopia i powrót do 0.19.0
+
+1. **Przed aktualizacją** zamknij sesje, także te w tle. Zatrzymaj usługę
+   i harmonogram. Zachowaj prywatną kopię całych katalogów
+   `~/.local/state/parley` i `~/.config/parley` razem z plikami pobocznymi
+   SQLite. Zachowaj też dostęp do programu w wersji 0.19.0.
+2. Przed powrotem zatrzymaj te same procesy w 1.x. Zrób osobną kopię
+   bieżącego stanu. Przywróć oba katalogi sprzed aktualizacji w całości,
+   bez mieszania plików z różnych wersji. Uruchom program w wersji 0.19.0
+   i sprawdź `parley --version` oraz `parley sessions` w katalogu projektu.
+3. W przywróconej kopii nie będzie nowszych tur, zgłoszeń, zadań ani zmian
+   ustawień. Przywrócenie stanu Parley nie cofa zmian w plikach projektu.
+   Historie dostawców są osobne. Zapis zespołu nie odtworzy usuniętej
+   rozmowy CLI.
+
+**Bez kopii** 0.19.0 może otworzyć zespół bez grup, ale przy kolejnym
+zapisie traci kolejkę zdarzeń, nowe liczniki i historię tur agentów.
+Profil z polem `group` zostanie odrzucony, również w zaplanowanej zmianie
+profilu (`next`) i w szablonie. Ten sam numer zapisu nie gwarantuje
+odczytu przez starszy program. Także 0.18.1 odrzuca profil z 0.19.0
+z polem `explicit_model`, choć oba zapisy mają `version: 1`.
+
+## Interfejsy
+
+W całej linii 1.x zachowujemy udokumentowane nazwy, sens argumentów, jednostki,
+opublikowane pola i ich typy. Można dodawać opcjonalne parametry, pola odpowiedzi,
+narzędzia, stany oraz kody. Klient pomija nieznane pola odpowiedzi, traktuje
+nieznany stan jako nierozstrzygnięty i nie ponawia samodzielnie operacji.
+`null` licznika oznacza brak pomiaru. Nie parsuj napisów dla człowieka.
+Zmiana obowiązkowego parametru, usunięcie pola lub zmiana jego znaczenia
+wymaga kolejnej wersji głównej. Walidacja błędnych danych i usuwanie
+wycieków mogą być zaostrzane także w poprawkach.
+
+| Zakres | Co pozostaje dostępne |
+|---|---|
+| Start | `parley`, `--help`, `--version`, `codex`, `claude`, `pi`, `demo [model [effort]]`, `sessions`, `resume [id]`. Opcje Parley to `--private`, `--no-monitor`, `--team-write`, `--background`. Przy starcie podaj je przed opcjami CLI. `resume` przyjmuje tylko opcjonalne ID i opcje Parley. AGY i adaptery są wykonawcami. |
+| Zgodność CLI | Prefiks `parley team` dla wcześniejszych wywołań, m.in. `team sessions`, `team resume`, `team codex -- …`. Obsługa ponownego połączenia istniejących launcherów z `team serve`. |
+| Obserwacja | `monitor [id\|--local\|--all]`, `--project TEKST` (fragment nazwy lub co najmniej 8 początkowych znaków klucza), `--history`, `--once`, `logs [id]` z `--path`, `--agent`, `--json`, `stats [--json]`, `models [--json]`, `models --refresh`, `quota [--json]`. |
+| Tło | `ps`, `attach ID`, `detach ID`, `stop ID`, `notify on\|off\|status`. Identyfikatory właściwe dla projektu. |
+| Stan projektu | `memory`, `schedule`, `service`, `wait --id ID --json` według sekcji poniżej. Od 1.0 `requests link KATALOG\|list\|unlink KLUCZ`. |
+
+W poleceniach `parley codex`, `parley claude` i `parley pi` samodzielne
+`--` trafia do CLI. Parley rozpoznaje `--sandbox read-only` Codexa i
+`--permission-mode plan` Claude Code tylko przed `--`. Pi nie ma takiej
+opcji startu. Przed zleceniem pracy można ograniczyć dostęp agentów przez
+`update({"team_permissions":"read-only"})`.
+
+Stabilne są udokumentowane odpowiedzi JSON i JSONL. Kolejność pól obiektu,
+układ tabel, klawisze i wygląd monitora, treść wskazówek, wybór dostępnych
+modeli, progi diagnostyki, częstotliwość odświeżania, ceny, wartości limitów
+i opcje należące do zewnętrznych CLI mogą się zmieniać. Nie ma gwarancji
+jednakowego zachowania różnych wersji lub trybów dostawcy. Kod wewnętrzny
+Rusta, środowisko hooków, pliki obecności, cache i IPC usługi nie są publicznym API.
+
+### MCP zespołu
+
+`parley_team` używa JSON-RPC po stdio, jednej wiadomości na linię.
+`initialize`, `ping`, `tools/list` i `tools/call` zachowują swoje role.
+Wersję protokołu ustala initialize. Pierwszy blok tekstowy wyniku narzędzia
+zawiera dotychczasową odpowiedź. Przy błędzie sprawdź `isError`.
+[Kontrakt zdarzeń](events.md) określa strony, limity, potwierdzenia,
+grupy, zgłoszenia i kolejność odczytu pytań. Po dostarczeniu końcowego
+wyniku imienne `wait` potwierdza tylko zdarzenie kończące daną turę.
+Pozostałe zdarzenia potwierdź przez `wait` z tablicą `ack` zawierającą
+od 1 do 10 różnych numerów. Samo `ack` nie odczytuje pytania.
+
+| Zakres | Narzędzia |
+|---|---|
+| Zespół | `models`, `set_team`, `round`, `spawn`, `send`, `list`, `wait`, `update`, `stop`, `remove`, od 1.0 również `inspect` |
+| Wspólny projekt | `activity`, `message`, `inbox`, `stats`, od 1.0 `request_send`, `request_list`, `request_update` w sesjach uprawnionych do zgłoszeń |
+| Udostępniona pamięć | `memory_search`, `memory_recent`, `memory_context`, `memory_read` |
+| Aliasy akceptowane przez całe 1.x | `spawn_agents` (tablica), `spawn_agent` (jeden profil), `assign_task` (także pole task, zachowuje odmowę przy zajętej roli), `list_agents` (pełna tablica), `wait_agent`, `stop_agent` |
+
+Lista narzędzi zależy od trybu. Serwer ponownie sprawdza prawo dostępu przy
+wywołaniu. Nie utożsamiaj potwierdzenia zdarzenia zespołu z odebraniem
+wiadomości inbox, zmianą statusu zgłoszenia, odczytaniem pytania ani z kursorem
+usługi. Wszystkie te identyfikatory mają osobne zakresy.
+
+## Zapisy i migracje
+
+Katalog stanu to `~/.local/state/parley`. Katalogi prywatne mają tryb 0700,
+poufne pliki 0600. Projekt wyznacza kanoniczny katalog roboczy. Ten sam
+katalog przez dowiązanie trafia pod ten sam klucz. Inna ścieżka po przeniesieniu
+lub inny worktree mogą oznaczać inny projekt. Klucz to 16 małych cyfr hex.
+Dla kanonicznych ścieżek obu wydań obowiązują następujące wartości.
+
+| Ścieżka | Klucz |
+|---|---|
+| `/` | `bd60acb658c79e45` |
+| `/usr` | `c8889bba1ca82b8d` |
+| `/usr/bin` | `a4d14c7778497194` |
+
+Wartości sprawdza rzeczywisty zapis w `tests/compat.rs`. Obecna implementacja
+używa `Path::hash` z `DefaultHasher`. Nie zakładaj stałości implementacji Rust.
+Zmiana wyników w nowym toolchainie wymaga zachowania starych kluczy lub
+migracji wszystkich odwołań, w tym indeksów, powiązań i dzienników. Sam
+klucz nie nadaje uprawnień.
+
+- `teams/<native-id>.json` ma version 1 w obu tagach. Sprawdź wersję,
+  identyfikatory, użytkownika, cwd, tryb prywatny i koordynatora przed
+  wznowieniem. Jedna blokada na zespół, zapis przez plik tymczasowy i atomową
+  podmianę. Zachowaj parley_id, role, relacje, dostęp, limity, usage, pytania,
+  kolejki i sesje CLI. Dodatkowe pola mają domyślne wartości dla starych plików.
+  W 1.0 version pozostaje 1. Przy zapisie pomijaj nowe pola o wartościach
+  domyślnych, w tym group=None. Brak group oznacza null. Przy braku events
+  kolejka jest pusta, next_turn to maksymalne jobs[].turn plus 1, domyślnie 1.
+  Przy braku custom_limits historyczne wartości parallel=4 i depth=3 traktuj
+  jako dawne domyślne. Stare pytanie bez zapisanych praw dostaje odpowiedź
+  z dostępem tylko do odczytu. Nie odtwarzaj PID ani wcześniejszej zgody.
+- Przerwane zadania są wstrzymane do jawnej dyspozycji. Nie odtwarzaj
+  zaginionej pracy dziecka persistent=false. Zapis takiego profilu zachowuje
+  turn i liczniki, pomija historię i treść rozmowy. Brak adaptera nie blokuje innych ról.
+  Nie zmieniaj dostawcy ani modelu bez dyspozycji. Zobacz `choice_required`.
+- `logs/<klucz>/<parley-id>.jsonl` zawiera wpisy version 1, zdarzenie,
+  ts_ms i metadane. Niepełną linię można pominąć. Zachowaj możliwość odczytu
+  starej historii lokalnie. Od 1.0 każdy wpis ma też pole `private`.
+  Przy `PARLEY_PRIVATE=1` ma ono wartość `true`. Monitor w trybie
+  nieinteraktywnym (np. `--once` i `--history --once`) pomija prywatne sesje.
+  W historii wystarczy jeden wpis z `private: true`, by ukryć całą sesję.
+  Brak pola w starszym wpisie oznacza nieznaną prywatność i sam w sobie
+  nie ukrywa sesji. MCP stats uwzględnia wyłącznie wpisy jawnie
+  współdzielone (`turn_finished` z `shared:true`). `Journal::start` korzysta
+  z `session::shared(id)`. Wpis otrzymuje `shared:true`, gdy identyfikator
+  zespołu jest poprawny i zgodny z `PARLEY_RUN`, `PARLEY_PRIVATE` nie ma
+  wartości `1`, a zmienna `PARLEY_WORKER` nie jest ustawiona. Wpisy bez pola
+  `shared` lub z `shared:false` pozostają lokalne.
+- Nieznana nowsza wersja migawki albo bazy kończy operację błędem bez zmiany
+  oryginału. Nie inicjalizuj jej od zera ani nie zapisuj starszym formatem.
+  `sessions` pokazuje nowszą wersję zespołu w jego katalogu, także gdy
+  zmienił się format jobs. Błąd wznowienia rozróżnia nowszą wersję i zły
+  projekt. Przy zgodnych rozszerzeniach JSON
+  uzupełniaj brakujące pola, nie zamieniaj błędnej konfiguracji w zgodę.
+  Nie edytuj plików i tabel bezpośrednio podczas pracy Parley.
+
+### SQLite
+
+Każda baza ma niezależny `PRAGMA user_version`. Wersja 0 oznacza pusty plik
+lub rozpoznany wcześniejszy schemat. Migracja przy pierwszym dopuszczonym
+zapisie zachowuje dane i identyfikatory. Przed DDL i zmianą trybu dziennika
+sprawdź wersję. Powtórz sprawdzenie pod blokadą. Wersję podnieś razem z udaną
+zmianą schematu. Odczyt przez monitor nie inicjalizuje ani nie naprawia baz.
+
+| Plik względem katalogu stanu | 0.18.1 | 0.19.0 | 1.0 |
+|---|---:|---:|---:|
+| `projects/<klucz>/schedule.sqlite` | 0 | 0 | 1 |
+| `projects/<klucz>/mail.sqlite` | 0 | 0 | 1 |
+| `projects/<klucz>/memory.sqlite` | 1 | 1 | 1 |
+| `service/state.sqlite` | 1 | 1 | 1 |
+| `models/<model>/words.db` (odtwarzalny słownik) | 0 | 0 | 1 |
+| `requests/requests.sqlite` | brak | brak | 1 |
+
+### Szablony, konfiguracja i adaptery
+
+- `~/.config/parley/teams/<nazwa>.json` to tablica profili. Zapis przez
+  update.save_template nie nadpisuje istniejącego pliku. Zachowuje relacje,
+  uprawnienia, wybór CLI, model, effort, persistent i opcjonalną grupę.
+  Ładowanie przez spawn.template tworzy bezczynne role, ignoruje zadania
+  i include_diff. Akceptuj dawne `cli` jako backend, `antigravity` jako agy
+  oraz historyczne `permissions:"ask"` według dotychczasowej mapy na
+  workspace-write z ograniczeniem przez zespół, rodzica i bieżącą turę.
+- `~/.config/parley/adapters.json` mapuje nazwę na bezwzględne command,
+  opcjonalne args, write_args, models i efforts. Zachowaj podstawienia
+  `{model}`, `{effort}`, środowisko PARLEY_MODEL i PARLEY_EFFORT, stdin
+  z treścią zadania, stdout z odpowiedzią i oddzielny stderr. Brak write_args
+  wyłącza edycję. Obiekty `{"parley":1,"confirm":"…"}` i odpowiedzi z send
+  lub spawn zachowują dotychczasowe sprawdzanie uprawnień, relacji i kolejki.
+- Zachowaj dokładny model wznowionej natywnej sesji. Skrót w dawnym profilu
+  rozwijaj tylko przy jednoznacznym potwierdzeniu w katalogu. Gdy wymagany
+  wybór jest niepełny, zatrzymaj start danej pracy do update. Własne pliki
+  konfiguracji dostawców pozostają pod kontrolą użytkownika.
+
+### Harmonogram i usługa
+
+`schedule add INTERWAŁ CLI MODEL [EFFORT] ZADANIE`, `list`, `result ID`,
+`remove ID`, `start`, `run`, `stop`. Dodatnie interwały m/h/d od dodania
+i końca poprzedniej próby. list wypisuje JSONL z id, every_ms, next_ms,
+task i status. Zachowaj zadanie, termin i wynik. Podczas nowej próby lub
+po braku odpowiedzi zachowaj ostatnią udaną odpowiedź w previous. Zatrzymanie
+to interrupted. Starsze zadanie bez wymaganego wyboru pozostaje czytelne,
+próba wykonania kończy się przed startem CLI z opisem brakujących danych.
+Harmonogram pozostaje tylko do odczytu.
+
+`service run [--idle-seconds N]`, `install`, `uninstall`, `status [ID]`,
+`history`, `submit PROJEKT ZADANIE KLUCZ`, `result ID`, `cancel ID`,
+`mcp [--submit]`, `wait --id ID --json [--cursor N] [--timeout S]`.
+Zachowaj --dry-run dla obsługiwanych operacji instalacyjnych.
+`service/policy.json` to prywatna mapa projektów z kanonicznym path,
+opcjonalnym observe i tasks. Zadanie określa agents tylko do odczytu lub
+koordynatora z jawnym write i prompt. Domyślnie brak dostępu MCP.
+`parley_service` udostępnia status i events według mcp=read lub submit.
+Nowe zlecenie wymaga mcp=submit i --submit. Wynik i anulowanie pozostają
+lokalne. Zarządca zespołu nie otrzymuje narzędzia wyników usługi ani harmonogramu.
+
+Idempotencja obejmuje trójkę projekt, zadanie i klucz przy tej samej
+specyfikacji. Ponowienie starego zgłoszenia zwraca ten sam ID, konflikt
+specyfikacji wymaga odrzucenia. Nigdy nie odtwarzaj porzuconej próby w ciemno.
+Stan `needs_decision` i zapisane pytanie pozostają po restarcie.
+`parley service result ID` pokazuje pytanie lub przyczynę odmowy
+(`denied`). Gdy we wcześniejszym zapisie brakuje treści, dostępny wynik
+zawiera wyjaśnienie w polu `error` zamiast `null`. W obserwowanym czacie
+dwie równoczesne, identyczne prośby o zgodę bez `tool_use_id` mogą
+pojawić się w usłudze jako jedna.
+Odczyt `wait` działa bez demona. Strona do 100 events po seq większym niż
+cursor, status, cursor i terminal. Kursor dotyczy danego strumienia, 0 to
+początek. Koniec zadania nie zamyka strumienia zespołu.
+
+### Pamięć i powiązania
+
+`memory enable [--local-only|--share-local|--share] [--semantic|--no-semantic]`,
+`disable`, `status`, `recent`, `search`, `read`, `context`, `index`,
+`forget`, `clear --yes`, `link KATALOG` i `unlink KLUCZ`. Zachowaj
+`projects/<klucz>/memory.json`, tryb udostępniania, zapisane tury, przypisanie
+do zespołów, numery i źródła. Brak pliku stosuje domyślne ustawienia,
+uszkodzona polityka nie włącza udostępniania. Prywatne sesje nie uczestniczą
+w pamięci projektu, poczcie ani zgłoszeniach. Pamięć może działać bez modelu
+semantycznego. Link pamięci jest jednokierunkowy, uwzględnia polityki obu
+stron. Zachowaj prefiks `klucz:id` również w read i context. Link zgłoszeń
+wymaga odrębnej zgody opisanej w [kontrakcie](events.md).
+`parley requests link KATALOG` łączy projekty w obu kierunkach.
+`parley requests list` pokazuje ich nazwy i klucze. Po
+`parley requests unlink KLUCZ` oczekujące dostawy zostają wycofane.
+Ponowne połączenie nie przywraca dawnych zgłoszeń.
+
+## Kontrola przed wydaniem
+
+Uruchom `CARGO_TARGET_DIR=target/kontrakt cargo test --locked --test compat`
+z dostępnym sqlite3 i FTS5. [Pochodzenie wzorców](../tests/fixtures/README.md)
+opisuje oba tagi. Testy czytają kopie, nie wymagają kont. Zachowaj te wzorce
+przy dodawaniu kolejnych wersji. W testach migracji sprawdź też nowsze
+user_version dla każdej bazy, odmowę bez modyfikacji pliku, dwukrotne otwarcie
+po migracji i stabilność kluczy na obu platformach. Odbiór 1.0 obejmuje
+również czystą instalację i aktualizację na prywatnej kopii rzeczywistych
+danych poza repozytorium.
