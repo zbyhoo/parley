@@ -37,7 +37,7 @@ impl Fixture {
     }
     fn policy(&self) {
         let p = self.state().join("policy.json");
-        let spec = json!({"demo":{"path":self.dir(),"observe":true,"tasks":{"audit":{"mcp":"submit","agents":[{"name":"a","backend":"codex","task":"SECRET_PROMPT"}]}}}});
+        let spec = json!({"demo":{"path":self.dir(),"observe":true,"tasks":{"audit":{"mcp":"submit","agents":[{"name":"a","backend":"codex","model":"fable","effort":"medium","task":"SECRET_PROMPT"}]}}}});
         fs::write(&p, spec.to_string()).unwrap();
         fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
     }
@@ -154,6 +154,7 @@ fn resumed_coordinator_finishes_while_open_and_replays() {
  else
  echo '{"type":"item.completed","item":{"type":"agent_message","text":"worker reply"}}'
  fi
+ echo '{"type":"turn.completed"}'
  exit 0 ;;
  *"UserPromptSubmit"*"resume native"*) ;; *) exit 9;; esac
 echo "$PARLEY_LAUNCH" > launched
@@ -223,7 +224,7 @@ done"#,
     };
     call(
         "spawn",
-        json!({"agents":[{"name":"worker","backend":"codex","task":"fake","persistent":false}]}),
+        json!({"agents":[{"name":"worker","backend":"codex","model":"test-gpt","effort":"high","task":"fake","persistent":false}]}),
     );
     assert!(call("wait", json!({"name":"worker"})).contains("worker reply"));
     assert_eq!(f.events(id, cursor)["events"], json!([]));
@@ -347,7 +348,8 @@ case "$*" in *"--sandbox read-only"*) ;; *) exit 1 ;; esac
 echo start >> calls
 n=0
 while ! test -f release; do /bin/sleep 0.05; n=$((n+1)); test "$n" -lt 200; done
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"SECRET_RESULT"}}'"#,
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"SECRET_RESULT"}}'
+echo '{"type":"turn.completed"}'"#,
     );
     let daemon = f.daemon();
     assert!(!f.dir().join("calls").exists());
@@ -426,6 +428,54 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"SECRET_RES
     assert_eq!(f.mcp(false, "events", json!({"id":id}))["isError"], true);
     f.deny(&["submit", "demo", "audit", "new"]);
 }
+
+#[test]
+fn replay_of_a_legacy_job_needs_no_new_model_choice() {
+    let f = Fixture::new();
+    drop(f.daemon());
+    // Accepted by 0.18.1, before the service required an explicit effort.
+    let plan = json!({"mcp":"submit","agents":[
+        {"name":"a","backend":"codex","model":"fable","task":"SECRET_PROMPT"}]});
+    let write = |plan: &Value| {
+        let policy = json!({"demo":{"path":f.dir(),"tasks":{"audit":plan}}});
+        fs::write(f.state().join("policy.json"), policy.to_string()).unwrap();
+    };
+    write(&plan);
+    let spec = json!([f.dir(), plan]);
+    let sql = format!(
+        "INSERT INTO jobs(id,team,status,updated,project,task,request,spec)
+        VALUES('legacy','legacy','done',1,'demo','audit','old','{spec}')"
+    );
+    assert!(
+        Command::new("sqlite3")
+            .arg(f.state().join("state.sqlite"))
+            .arg(sql)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let _daemon = f.daemon();
+    let old = ["submit", "demo", "audit", "old"];
+    let remote = json!({"project":"demo","task":"audit","key":"old"});
+    assert_eq!(f.run(&old)["id"], "legacy");
+    assert_eq!(f.remote("submit", remote.clone())["id"], "legacy");
+    f.deny(&["submit", "demo", "audit", "new"]);
+    for (field, value) in [
+        ("mcp", json!("read")),
+        (
+            "agents",
+            json!([{"name":"a","backend":"codex","model":"fable","task":"other"}]),
+        ),
+    ] {
+        let mut changed = plan.clone();
+        changed[field] = value;
+        write(&changed);
+        f.deny(&old);
+        assert_eq!(f.mcp(true, "submit", remote.clone())["isError"], true);
+    }
+    assert_eq!(f.run(&["history"]).as_array().unwrap().len(), 1);
+}
+
 #[test]
 fn ipc_fails_closed() {
     let f = Fixture::new();
@@ -694,7 +744,8 @@ exit 1"#,
     let id = f.run(&["submit", "demo", "audit", "plain"]);
     until(|| f.events(id["id"].as_str().unwrap(), 0)["terminal"] == true);
     assert_eq!(f.events(id["id"].as_str().unwrap(), 0)["status"], "failed");
-    f.script("codex",r#"printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"parley\":1,\"confirm\":\"SECRET?\"}"}}'"#);
+    f.script("codex",r#"printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"parley\":1,\"confirm\":\"SECRET?\"}"}}'
+echo '{"type":"turn.completed"}'"#);
     let id = f.run(&["submit", "demo", "audit", "question"]);
     until(|| f.events(id["id"].as_str().unwrap(), 0)["terminal"] == true);
     assert_eq!(
@@ -725,7 +776,7 @@ impl Fixture {
     fn write_plan(&self, coordinator: Value) {
         let policy = json!({"demo":{"path":self.repo(),"observe":true,"tasks":{
             "edit":{"mcp":"submit","coordinator":coordinator},
-            "audit":{"mcp":"submit","agents":[{"name":"a","backend":"codex","task":"SECRET_PROMPT"}]}
+            "audit":{"mcp":"submit","agents":[{"name":"a","backend":"codex","model":"fable","effort":"medium","task":"SECRET_PROMPT"}]}
         }}});
         fs::write(self.state().join("policy.json"), policy.to_string()).unwrap();
     }
@@ -1066,7 +1117,7 @@ fn queued_local_agents_fail_while_the_model_server_is_off() {
     fs::write(
         f.state().join("policy.json"),
         json!({"demo":{"path":f.dir(),"tasks":{"audit":{"mcp":"submit","agents":[
-            {"name":"a","backend":"pi","model":"sample/local","task":"SECRET_PROMPT"}
+            {"name":"a","backend":"pi","model":"sample/local","effort":"medium","task":"SECRET_PROMPT"}
         ]}}}})
         .to_string(),
     )

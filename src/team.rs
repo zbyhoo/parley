@@ -13,6 +13,7 @@ mod memory;
 pub(crate) mod monitor;
 mod pane;
 mod project;
+pub(crate) mod quota;
 mod service;
 mod session;
 mod stats;
@@ -54,15 +55,51 @@ struct Worker {
     started: Instant,
 }
 
+impl Worker {
+    // The unreaped leader reserves the group ID. Never signal it after wait.
+    fn stop_group(&mut self) {
+        if std::mem::take(&mut self.background) {
+            unsafe {
+                libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+            }
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        if !self.background {
+            return self.child.try_wait();
+        }
+        let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                self.child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == -1 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                return Ok(None);
+            }
+            if err.raw_os_error() == Some(libc::ECHILD) {
+                self.background = false;
+            }
+            return Err(err);
+        }
+        if unsafe { info.si_pid() } == 0 {
+            return Ok(None);
+        }
+        self.stop_group();
+        self.child.wait().map(Some)
+    }
+}
+
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.stop_group();
         if matches!(self.child.try_wait(), Ok(None)) {
-            if self.background {
-                // Background workers are leaders of separate process groups.
-                unsafe {
-                    libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-                }
-            }
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -77,17 +114,55 @@ fn output(mut file: &File) -> Result<String> {
 }
 
 impl Job {
-    fn status(&self) -> Value {
+    fn add_usage(&self, result: &mut Value) {
+        result["usage"] = json!(self.usage());
+        result["turn_usage"] = json!(self.activity.usage);
+    }
+
+    fn with_selection(&self, mut result: Value) -> Value {
+        self.add_usage(&mut result);
+        result["model"] = json!(self.activity.model.as_ref().or(self.profile.model.as_ref()));
+        result["effort"] = json!(
+            self.activity
+                .effort
+                .as_ref()
+                .or(self.profile.effort.as_ref())
+        );
+        if self.profile.effort_supported == Some(false) {
+            result["effort_supported"] = json!(false);
+            result["effort_label"] = json!("brak");
+        }
+        result
+    }
+
+    fn selection_info(&self) -> Value {
         let mut info = self.info.clone();
+        if self.needs_choice() {
+            info["choice_required"] = json!(true);
+            info["note"] = json!("wymaga wyboru modelu");
+        }
+        info
+    }
+
+    fn status(&self) -> Value {
+        let mut info = self.selection_info();
         info["activity"] = json!(self.activity.current());
         info["session_id"] = json!(self.session_id);
-        info["usage"] = json!(self.usage());
-        info["turn_usage"] = json!(self.activity.usage);
+        self.add_usage(&mut info);
         if let Some(model) = &self.activity.model {
             info["reported_model"] = json!(model);
+            if info["model"].is_null() {
+                info["model"] = json!(model);
+            }
         }
         if let Some(effort) = &self.activity.effort {
             info["reported_effort"] = json!(effort);
+            if info["effort"].is_null() {
+                info["effort"] = json!(effort);
+            }
+        }
+        if info["effort_supported"] == false {
+            info["effort_label"] = json!("brak");
         }
         info
     }
@@ -103,13 +178,18 @@ impl Job {
         let Some(w) = &mut self.running else {
             return Ok(());
         };
-        let exit = w.child.try_wait()?;
+        let exit = w.try_wait()?;
         if w.plain {
             if exit.is_some() {
                 w.stream.answer = output(&w.out)?;
             }
         } else {
-            w.stream.read(&w.out, exit.is_some(), &mut self.activity)?;
+            w.stream.read_from(
+                &w.out,
+                exit.is_some(),
+                &mut self.activity,
+                Some(&self.profile.backend),
+            )?;
             if self.profile.persistent
                 && let Some(id) = w.stream.session.take()
             {
@@ -120,9 +200,20 @@ impl Job {
                 );
                 self.session_id = Some(id);
             }
+            if self.session_id.is_some() {
+                self.session_usage = w.stream.meter.session_usage;
+            }
         }
         if let Some(exit) = exit {
             self.info["exit_code"] = json!(exit.code());
+            let codex = self.profile.backend == "codex";
+            if codex && !w.stream.completed && w.stream.error.is_empty() {
+                w.stream.error = "Codex stream ended without turn.completed".into();
+                let stderr = output(&w.err)?;
+                if !stderr.is_empty() {
+                    w.stream.error.push_str(&format!(": {stderr}"));
+                }
+            }
             if exit.success()
                 && !w.plain
                 && self.profile.persistent
@@ -155,13 +246,20 @@ impl Job {
                     reason = format!("{exit}: {reason}");
                 }
                 self.finish("failed", reason);
+                // Keep the partial reply in wait, outside the activity/error label.
+                if codex && !text.is_empty() {
+                    self.result.push_str(&format!("\nPartial answer:\n{text}"));
+                }
             }
         }
         Ok(())
     }
 }
 
-fn demo(model: Option<String>) -> Result<()> {
+fn demo(model: Option<String>, effort: Option<String>) -> Result<()> {
+    let model = model.or_else(agent::pi_default).context(
+        "Podaj model Pi: parley demo MODEL [EFFORT] lub ustaw defaultModel dla lmstudio w Pi",
+    )?;
     let mut team = Team::new("Demo · Pi")?;
     team.background = false;
     team.coordinator = "demo".into();
@@ -187,13 +285,19 @@ fn demo(model: Option<String>) -> Result<()> {
                 .into(),
             ),
             task: Some(task.into()),
-            model: model.clone(),
+            model: Some(model.clone()),
+            demo: true,
+            effort: effort.clone(),
             ..Default::default()
         };
-        let info = team.add(vec![req])?.remove(0);
+        let info = team.add_prepared(vec![req])?.remove(0);
         println!(
-            "[{name}] Pi · {} · start",
-            info["model"].as_str().unwrap_or_default()
+            "[{name}] Pi · {} · {} · start",
+            info["model"].as_str().unwrap_or("nieustalony"),
+            info["effort"]
+                .as_str()
+                .or(info["effort_label"].as_str())
+                .unwrap_or("nieustalony")
         );
     }
     report(team).context("Check Pi and LM Studio")
@@ -239,6 +343,25 @@ fn report(mut team: Team) -> Result<()> {
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn service_worker_result_reports_the_same_counts_as_list() {
+        let mut job = Job::new(Task::default());
+        job.prior_usage = Some(Usage {
+            total: 140,
+            ..Usage::default()
+        });
+        job.activity.usage = Some(Usage {
+            total: 17,
+            ..Usage::default()
+        });
+        job.session_usage = Some(serde_json::from_value(json!({"total":999})).unwrap());
+        let result = job.with_selection(json!({"agent":"test","answer":"ok"}));
+        assert_eq!(result["usage"]["total"], 157);
+        assert_eq!(result["turn_usage"]["total"], 17);
+        assert_eq!(result["usage"], job.status()["usage"]);
+        assert!(result.get("session_usage").is_none());
+    }
 
     #[test]
     fn a_running_session_survives_days_without_output() {

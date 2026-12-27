@@ -3,9 +3,11 @@
 mod charts;
 mod dashboard;
 mod details;
+pub(super) mod limits;
 mod line;
 pub(super) mod overview;
 use super::{Entry, Scope, Snapshot, Usage, label, now, read};
+use crate::team::quota::{self, Provider};
 use anyhow::Result;
 use line::{ACCENT, ERROR, Line, OK, WARN, len, panel};
 use std::io::{self, IsTerminal, Read, Write};
@@ -97,7 +99,7 @@ fn columns(
     format!(
         "{prefix}{name}  {}  {model}  {}  {role}  ",
         fit(cli, 6 + (extra / 8).min(8)),
-        fit(effort, 8)
+        fit(effort, 11)
     )
 }
 
@@ -162,25 +164,16 @@ impl Entry {
             .model
             .as_deref()
             .or(self.info["model"].as_str())
-            .unwrap_or_else(|| match (self.field("backend"), self.field("status")) {
-                ("agy", "idle") => "auto · przy starcie",
-                ("agy", _) => "niezgłoszony",
-                _ => "domyślny",
-            })
+            .unwrap_or("nieustalony")
     }
     pub(super) fn effort(&self) -> &str {
-        self.activity
-            .effort
-            .as_deref()
-            .or_else(|| {
-                if self.field("backend") == "agy" {
-                    super::super::agent::agy_effort(self.model())
-                } else {
-                    None
-                }
-            })
-            .or(self.info["effort"].as_str())
-            .unwrap_or("domyślny")
+        super::effort_label(
+            self.field("backend"),
+            self.model(),
+            self.activity.effort.as_deref(),
+            self.info["effort"].as_str(),
+            self.info["effort_supported"].as_bool(),
+        )
     }
     fn phase(&self) -> Option<&'static str> {
         match self.info["round"].as_str()? {
@@ -218,8 +211,10 @@ impl Entry {
             }
             "needs_confirmation" => (BOLD, "?", "czeka na Ciebie"),
             "waiting" => (BOLD, "◌", self.activity.current()),
-            "paused" => (BOLD, "Ⅱ", "wstrzymano po wznowieniu"),
             "queued" => (NORMAL, "◷", "w kolejce"),
+            // Paused work cannot resume before the choice either.
+            _ if self.info["choice_required"] == true => (WARN, "○", "wymaga wyboru modelu"),
+            "paused" => (BOLD, "Ⅱ", "wstrzymano po wznowieniu"),
             "idle" => (NORMAL, "○", "czeka na zadanie"),
             "done" if self.asks() => (BOLD, "?", "ma pytanie"),
             "done" => (NORMAL, "✓", "gotowe"),
@@ -320,6 +315,7 @@ struct View {
     by_turn: bool,
     message: Option<String>,
     closed_at: u64,
+    limits: Vec<Provider>,
 }
 
 impl View {
@@ -425,7 +421,13 @@ impl View {
             rows.push(Line::new(DIM, tip));
             return rows;
         }
-        rows.extend(self.dashboard(w, h - 3, t));
+        let tall = h >= limits::TALL && !self.limits.is_empty();
+        if tall {
+            let mut row = Line::new(NORMAL, " ");
+            row.append(limits::compact(&self.limits, t * 1000, w - 2));
+            rows.push(row);
+        }
+        rows.extend(self.dashboard(w, h - 3 - usize::from(tall), t));
         let mut foot = Line::new(NORMAL, " ");
         let keys = [
             ("↑↓", "agent"),
@@ -450,11 +452,13 @@ impl View {
             foot.put(DIM, format!(" {name}  "));
         }
         let count = self.boards.iter().map(|b| b.agents.len()).sum::<usize>();
-        if count > 0 {
-            let pos = format!("{}/{}", self.selected + 1, count);
-            if w > foot.cells + pos.len() {
-                foot.right(w - 1, NORMAL, &pos);
-            }
+        let pos = format!("{}/{}", self.selected + 1, count);
+        if !tall {
+            let room = w.saturating_sub(foot.cells + pos.len() + 3);
+            foot.append(limits::compact(&self.limits, t * 1000, room));
+        }
+        if count > 0 && w > foot.cells + pos.len() {
+            foot.right(w - 1, NORMAL, &pos);
         }
         rows.push(foot);
         rows
@@ -644,6 +648,9 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
                 }
             }
         }
+        for line in limits::snapshot(&quota::cached(), super::now_ms()) {
+            println!("{line}");
+        }
         return Ok(());
     }
     let _guard = Terminal::start()?;
@@ -662,6 +669,7 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
     let mut screen = Screen::default();
     let mut pick = 0;
     let mut pages = super::pages::Pages::default();
+    let mut limits_at = 0;
     while !STOP.load(Ordering::Relaxed) {
         if let Some(pid) = owner
             && unsafe { libc::kill(pid, 0) } != 0
@@ -685,7 +693,12 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
             chooser(&boards, pick, w, h)
         } else {
             view.sync(std::mem::take(&mut boards));
-            view.draw(w, h, now(), &mut pages)
+            let t = now();
+            if limits_at <= t {
+                view.limits = quota::cached();
+                limits_at = t + 3;
+            }
+            view.draw(w, h, t, &mut pages)
         };
         screen.paint(rows, (w, h), color)?;
         let mut buf = [0; 64];
@@ -741,6 +754,45 @@ mod tests {
     use super::*;
     use crate::team::monitor::Activity;
     use serde_json::json;
+
+    #[test]
+    fn missing_choice_takes_precedence_over_paused_work() {
+        for (missing, expected) in [
+            (true, "wymaga wyboru modelu"),
+            (false, "wstrzymano po wznowieniu"),
+        ] {
+            let mut j = Entry {
+                usage: None,
+                info: json!({"name":"worker","backend":"codex","status":"paused"}),
+                activity: Activity::idle(),
+            };
+            // A running server adds the field only when a choice is missing.
+            if missing {
+                j.info["choice_required"] = json!(true);
+            }
+            assert_eq!(j.state(false).2, expected);
+            assert!(j.snapshot_row(true, now()).ends_with(expected));
+        }
+    }
+
+    #[test]
+    fn unknown_and_unsupported_effort_in_details_and_next_turn() {
+        let j = Entry {
+            usage: None,
+            info: json!({"name":"worker","backend":"codex","status":"idle",
+                "next":{"model":"fixed","effort_supported":false,"permissions":"read-only"}}),
+            activity: Activity::idle(),
+        };
+        let text = details::agent(&j, 100, 24, now(), false, true, false)
+            .iter()
+            .map(Line::plain)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("fixed · brak") && text.matches("nieustalony").count() >= 2,
+            "{text}"
+        );
+    }
 
     #[test]
     fn old_agy_snapshot_uses_the_effort_in_the_model_name() {
@@ -960,6 +1012,31 @@ mod tests {
         assert!(screen(&mut v, 48, 14).contains("agent-7"));
         assert_eq!(chooser(&v.boards, 1, 48, 15).len(), 15);
     }
+
+    #[test]
+    fn limits_use_their_own_row_only_when_tall_and_never_break_the_layout() {
+        let t = 1_000_000;
+        let mut v = sample_view();
+        for (w, h, expected) in [
+            (120, 28, "claude 42% ↻02h10"),
+            (120, 27, "codex 3% mało"),
+            (80, 24, "codex 3% mało"),
+            (38, 28, "codex 3% mało"),
+            (38, 10, ""),
+            (54, 12, ""),
+        ] {
+            v.limits = limits::sample(t * 1000);
+            let rows = v.draw(w, h, t, &mut super::super::pages::Pages::default());
+            assert_eq!(rows.len(), h);
+            assert!(rows.iter().all(|r| r.cells <= w), "{w}x{h}");
+            let text = rows.iter().map(Line::plain).collect::<Vec<_>>().join("\n");
+            assert!(text.contains(expected), "{w}x{h}: {text}");
+            assert!(text.contains("agent-7"), "{text}");
+            // At 38 columns the key hints already fill the footer.
+            assert!(w < 54 || text.contains("8/8"), "{text}");
+        }
+    }
+
     #[test]
     fn spans_only_use_terminal_attributes_and_never_replay_untrusted_escapes() {
         let mut row = Line::new(ACCENT, "żółć\x1b[2J\n");

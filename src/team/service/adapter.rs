@@ -67,7 +67,7 @@ pub fn serve(write: bool) -> Result<()> {
             Some("tools/list") => response["result"] = tools(write),
             Some("tools/call") => {
                 let result = call(p, write);
-                response["result"] = json!({"isError":result.is_err(),"content":[{"type":"text","text":result.map(|v|v.to_string()).unwrap_or_else(|_|"Odmowa".into())}]});
+                response["result"] = json!({"isError":result.is_err(),"content":[{"type":"text","text":result.map(|v|v.to_string()).unwrap_or_else(|e| if e.is::<store::ChoiceError>() { e.to_string() } else { "Odmowa".into() })}]});
             }
             _ => response["error"] = json!({"code":-32601,"message":"Method not found"}),
         }

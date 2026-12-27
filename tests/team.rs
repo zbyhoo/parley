@@ -30,6 +30,7 @@ esac
     fs::copy(&pi, dir.join("claude")).unwrap();
     let codex = dir.join("codex");
     fs::write(&codex,r#"#!/bin/sh
+if test "$1" = app-server; then exit 1; fi
 printf '%s\n' "$@" > "$0.args"
 cat > "$0.in"
 echo '{"type":"thread.started","thread_id":"test"}'
@@ -37,17 +38,22 @@ echo '{"type":"turn.started"}'
 echo '{"type":"item.started","item":{"type":"command_execution","command":"/bin/zsh -lc rg secret"}}'
 if grep -q watch "$0.in"; then exec sleep 15; fi
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"codex ok"}}'
-echo '{"type":"turn.completed","usage":{"input_tokens":1000,"output_tokens":123,"cached_input_tokens":200}}'
+case " $* " in
+  *" resume "*) echo '{"type":"turn.completed","usage":{"input_tokens":2000,"output_tokens":246,"cached_input_tokens":400}}' ;;
+  *) echo '{"type":"turn.completed","usage":{"input_tokens":1000,"output_tokens":123,"cached_input_tokens":200}}' ;;
+esac
 "#).unwrap();
     fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
     let agy = dir.join("agy");
     fs::write(
         &agy,
         r#"#!/bin/sh
+if test "$1" = models; then echo 'orbit-4-wave-high'; exit 0; fi
+if test "$1" = usage; then exit 1; fi
 printf '%s\n' "$@" > "$0.args"
 pwd > "$0.cwd"
 cat > "$0.in"
-echo '{"event":"init","conversation_id":"agy-native","init":{"model":"gemini-4-neon-high"}}'
+echo '{"event":"init","conversation_id":"agy-native","init":{"model":"orbit-4-wave-high"}}'
 echo '{"event":"step_update","step_update":{"text":"hidden"}}'
 if grep -q FAIL_TASK "$0.in"; then
   echo '{"event":"result","result":{"status":"ERROR","error":"model unavailable"}}'
@@ -68,6 +74,8 @@ fi
         .current_dir(dir)
         .env("HOME", dir)
         .env("PI_CODING_AGENT_DIR", dir)
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env("PATH", format!("{}:/bin:/usr/bin", dir.display()));
     cmd
 }
@@ -84,6 +92,9 @@ impl Client {
     fn serve(dir: &Path, args: &[&str]) -> Self {
         let mut cmd = command(dir);
         cmd.arg("serve").args(args);
+        Self::start(cmd)
+    }
+    fn start(mut cmd: Command) -> Self {
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -147,7 +158,7 @@ fn each_role_requires_a_backend_even_with_a_configured_pi_model() {
     c.reject(
         "spawn",
         json!({"agents":[
-            {"name":"client","backend":"codex","task":"check"},
+            {"name":"client","backend":"codex","model":"test-gpt","effort":"high","task":"check"},
             {"name":"reviewer","role":"Review","task":"check"}
         ]}),
     );
@@ -156,14 +167,15 @@ fn each_role_requires_a_backend_even_with_a_configured_pi_model() {
     let jobs = c.call(
         "spawn",
         json!({"agents":[
-            {"name":"client","backend":"codex"},
-            {"name":"reviewer","backend":"claude"},
-            {"name":"local","backend":"pi"}
+            {"name":"client","backend":"codex","model":"test-gpt","effort":"high"},
+            {"name":"reviewer","backend":"claude","model":"sonnet","effort":"high"},
+            {"name":"local","backend":"pi","model":"sample/local","effort":"high"}
         ]}),
     );
     assert_eq!(jobs[0]["backend"], "codex");
     assert_eq!(jobs[1]["backend"], "claude");
-    assert!(jobs[0]["model"].is_null() && jobs[1]["model"].is_null());
+    assert_eq!(jobs[0]["model"], "test-gpt");
+    assert_eq!(jobs[1]["model"], "sonnet");
     assert_eq!(jobs[2]["model"], "sample/local");
     c.reject("update", json!({"name":"client","backend":null}));
     assert_eq!(
@@ -183,7 +195,7 @@ fn parallel_wait_stop_and_collect() {
     for name in ["one", "two"] {
         let job = c.call(
             "spawn_agent",
-            json!({"backend":"pi","name":name,"task":"block"}),
+            json!({"backend":"pi","model":"sample/local","effort":"high","name":name,"task":"block"}),
         );
         assert_eq!(job["model"], "sample/local");
     }
@@ -209,7 +221,7 @@ fn parallel_wait_stop_and_collect() {
     assert!(waited.to_string().contains("stopped"));
     let job = c.call(
         "spawn_agent",
-        json!({"backend":"pi","name":"review","task":"$(touch unexpected)","effort":"high"}),
+        json!({"backend":"pi","model":"sample/local","name":"review","task":"$(touch unexpected)","effort":"high"}),
     );
     assert_eq!(job["backend"], "pi");
     let result = c.call("wait_agent", json!({"name":"review"}));
@@ -234,13 +246,13 @@ fn rejects_unapproved_programs_and_reports_failed_jobs() {
         c.send(
             1,
             "tools/call",
-            json!({"name":"spawn_agent","arguments":{"backend":backend,"name":"bad","task":"x"}}),
+            json!({"name":"spawn_agent","arguments":{"backend":backend,"model":"test","effort":"high","name":"bad","task":"x"}}),
         );
         assert_eq!(c.read()["result"]["isError"], true);
     }
     c.call(
         "spawn_agent",
-        json!({"backend":"pi","name":"one","task":"error"}),
+        json!({"backend":"pi","model":"sample/local","effort":"high","name":"one","task":"error"}),
     );
     let result = c.call("wait_agent", json!({"name":"one"}));
     assert_eq!(result["status"], "failed");
@@ -248,7 +260,7 @@ fn rejects_unapproved_programs_and_reports_failed_jobs() {
     c.send(
         1,
         "tools/call",
-        json!({"name":"spawn_agent","arguments":{"backend":"pi","name":"one","task":"again"}}),
+        json!({"name":"spawn_agent","arguments":{"backend":"pi","model":"sample/local","effort":"high","name":"one","task":"again"}}),
     );
     assert_eq!(c.read()["result"]["isError"], true);
 }
@@ -295,11 +307,11 @@ fn live_tree_is_scoped_to_project_and_shows_changes_before_completion() {
     let mut c = Client::new(d.path());
     c.call(
         "spawn_agent",
-        json!({"backend":"pi","name":"mapa","task":"watch \u{1b}[2J"}),
+        json!({"backend":"pi","model":"sample/local","effort":"high","name":"mapa","task":"watch \u{1b}[2J"}),
     );
     c.call(
         "spawn_agent",
-        json!({"backend":"pi","name":"testy","task":"block"}),
+        json!({"backend":"pi","model":"sample/local","effort":"high","name":"testy","task":"block"}),
     );
     let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
     let watch = |pattern: &str| loop {
@@ -340,9 +352,9 @@ fn dynamic_agent_roles_are_idle_until_assigned_and_reusable() {
     let mut c = Client::new(d);
     let list = c.call("spawn_agents",json!({"agents":[
         {"name":"mapa","role":"Architekt API","backend":"codex","model":"test-gpt","effort":"xhigh"},
-        {"name":"przeplyw","role":"Analiza logiki","backend":"claude","model":"claude-opus-5-6","effort":"high"},
-        {"name":"ux","role":"Projektant UX","backend":"agy","model":"neon","effort":"medium"},
-        {"name":"lokalny","role":"Korekta","backend":"pi","effort":"off"}
+        {"name":"przeplyw","role":"Analiza logiki","backend":"claude","model":"aurora-flint-5-6","effort":"high"},
+        {"name":"ux","role":"Projektant UX","backend":"agy","model":"orbit-4-wave-medium","effort":"medium"},
+        {"name":"lokalny","role":"Korekta","backend":"pi","model":"sample/local","effort":"off"}
     ]}));
     assert!(
         list.as_array()
@@ -350,7 +362,7 @@ fn dynamic_agent_roles_are_idle_until_assigned_and_reusable() {
             .iter()
             .all(|v| v["status"] == "idle" && v["pid"].is_null())
     );
-    assert_eq!(list[2]["model"], "gemini-4-neon-medium");
+    assert_eq!(list[2]["model"], "orbit-4-wave-medium");
     assert!(!d.join("codex.args").exists());
     let mut other = Client::new(d);
     assert_eq!(other.call("list_agents", json!({})), json!([]));
@@ -365,8 +377,8 @@ fn dynamic_agent_roles_are_idle_until_assigned_and_reusable() {
         "codex",
         "test-gpt",
         "xhigh",
-        "claude-opus-5-6",
-        "gemini-4-neon-medium",
+        "aurora-flint-5-6",
+        "orbit-4-wave-medium",
         "Korekta",
         "czeka na zadanie",
     ] {
@@ -448,9 +460,9 @@ fn mixed_batch_starts_immediately_and_only_shares_requested_diff() {
     );
     let mut c = Client::new(d);
     let jobs = c.call("spawn_agents",json!({"agents":[
-        {"name":"x","backend":"agy","role":"Styl","model":"neon","task":"check","include_diff":true},
-        {"name":"y","backend":"claude","role":"Testy","model":"sonnet","task":"check"},
-        {"name":"z","backend":"codex","role":"Interfejs","task":"check","include_diff":true}
+        {"name":"x","backend":"agy","effort":"high","role":"Styl","model":"orbit-4-wave-high","task":"check","include_diff":true},
+        {"name":"y","backend":"claude","effort":"high","role":"Testy","model":"sonnet","task":"check"},
+        {"name":"z","backend":"codex","model":"test-gpt","effort":"high","role":"Interfejs","task":"check","include_diff":true}
     ]}));
     assert!(
         jobs.as_array()
@@ -462,7 +474,7 @@ fn mixed_batch_starts_immediately_and_only_shares_requested_diff() {
         assert_eq!(c.call("wait_agent", json!({"name":name}))["result"], result);
     }
     let args = fs::read_to_string(d.join("agy.args")).unwrap();
-    assert!(args.contains("--model\ngemini-4-neon-high"));
+    assert!(args.contains("--model\norbit-4-wave-high"));
     assert!(args.contains("--sandbox") && args.contains("command(*)"));
     assert!(!args.contains("write_file(*)"));
     for cli in ["codex", "claude", "agy"] {
@@ -483,16 +495,16 @@ fn validates_batch_before_launch_and_rejects_stale_presets() {
     let d = dir.path();
     let mut c = Client::new(d);
     for bad in [
-        json!({"backend":"pi","name":"b","effort":"bogus"}),
-        json!({"name":"b","backend":"agy","model":"neon","effort":"max"}),
-        json!({"name":"b","backend":"codex","model":"--help"}),
-        json!({"backend":"pi","name":"b","role":"a\nb"}),
-        json!({"backend":"pi","name":"a"}),
+        json!({"backend":"pi","model":"sample/local","name":"b","effort":"--invalid"}),
+        json!({"name":"b","backend":"agy","model":"orbit-4-wave-high","effort":"max"}),
+        json!({"name":"b","backend":"codex","effort":"high","model":"--help"}),
+        json!({"backend":"pi","model":"sample/local","effort":"high","name":"b","role":"a\nb"}),
+        json!({"backend":"pi","model":"sample/local","effort":"high","name":"a"}),
     ] {
         c.send(
             1,
             "tools/call",
-            json!({"name":"spawn_agents","arguments":{"agents":[{"backend":"pi","name":"a","task":"block"},bad]}}),
+            json!({"name":"spawn_agents","arguments":{"agents":[{"backend":"pi","model":"sample/local","effort":"high","name":"a","task":"block"},bad]}}),
         );
         assert_eq!(c.read()["result"]["isError"], true);
         assert_eq!(c.call("list_agents", json!({})), json!([]));
@@ -528,8 +540,8 @@ fn missing_cli_is_visible_alongside_successful_workers() {
     let jobs = c.call(
         "spawn_agents",
         json!({"agents":[
-            {"name":"mapa","backend":"agy","task":"check"},
-            {"name":"kod","backend":"pi","task":"check"}
+            {"name":"mapa","backend":"agy","model":"orbit-4-wave-high","effort":"high","task":"check"},
+            {"name":"kod","backend":"pi","model":"sample/local","effort":"high","task":"check"}
         ]}),
     );
     assert_eq!(jobs[0]["status"], "failed");
@@ -620,6 +632,7 @@ fn memory_settings_restart_and_private_templates() {
     let catalog = c.call("models", json!({}));
     assert_eq!(catalog["fixture"]["models"], json!(["first", "second"]));
     assert_eq!(catalog["fixture"]["installed"], true);
+    assert_eq!(catalog["fixture"]["quota"]["status"], "unknown");
     let mut a = profile("writer");
     a["task"] = json!("first-secret");
     c.call("spawn", json!({"agents":[a]}));
@@ -763,6 +776,7 @@ fn permissions_map_to_cli_flags_and_default_to_workspace_write() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let mut c = Client::new(d);
+    let models = c.call("models", json!({}));
     for (backend, read, write) in [
         ("pi", "read,grep,find,ls\n", "read,grep,find,ls,edit,write"),
         (
@@ -779,13 +793,35 @@ fn permissions_map_to_cli_flags_and_default_to_workspace_write() {
     ] {
         let job = c.call(
             "spawn",
-            json!({"agents":[{"name":backend,"backend":backend,"task":"check"}]}),
+            json!({"agents":[{"name":backend,"backend":backend,"model":"test","effort":"high","task":"check"}]}),
         );
         assert_eq!(job[0]["permissions"], "workspace-write");
         c.call("wait", json!({"name":backend}));
         let flags = || fs::read_to_string(d.join(format!("{backend}.args"))).unwrap();
         assert!(flags().contains(write), "{backend}");
         assert!(!flags().contains("dangerously"));
+        let capabilities = &models[backend];
+        assert_eq!(capabilities["write"], true);
+        if backend == "codex" {
+            assert_eq!(capabilities["shell"], "sandboxed, CLI-dependent");
+            assert_eq!(capabilities["network"], "sandbox-dependent, unverified");
+        } else {
+            assert_eq!(capabilities["shell"], "unavailable");
+            if backend == "agy" {
+                assert_eq!(capabilities["network"], "URL tools denied");
+                for denied in [
+                    "command(*)",
+                    "read_url(*)",
+                    "execute_url(*)",
+                    "download_url(*)",
+                ] {
+                    assert!(flags().contains(denied));
+                }
+            } else {
+                assert_eq!(capabilities["network"], "no network tools");
+                assert_eq!(capabilities["web_search"], "unavailable");
+            }
+        }
         for (access, expected) in [("read-only", read), ("workspace-write", write)] {
             let settings = c.call("update", json!({"team_permissions":access}));
             assert_eq!(settings["team_permissions"], access);
@@ -819,7 +855,7 @@ fn depth_and_outgoing_permissions_are_checked_before_start() {
     c.reject("update", json!({"name":"chief","backend":"/bin/sh"}));
     c.reject(
         "spawn",
-        json!({"agents":[{"name":"rogue","backend":"fixture","command":"/bin/sh"}]}),
+        json!({"agents":[{"name":"rogue","backend":"fixture","model":"first","effort":"slow","command":"/bin/sh"}]}),
     );
 }
 
@@ -889,10 +925,10 @@ fn team_restores_actual_cli_threads_and_links_without_replaying_prompts() {
     c.bind("coordinator-A");
     c.call("update", json!({"max_depth":5,"max_parallel":2}));
     c.call("spawn",json!({"agents":[
-        {"name":"a","backend":"codex","task":"context-alpha","role":"Planner","delegate":true,"peers":["b"]},
-        {"name":"b","backend":"pi","task":"context-beta","parent":"a"},
+        {"name":"a","backend":"codex","model":"test-gpt","effort":"high","task":"context-alpha","role":"Planner","delegate":true,"peers":["b"]},
+        {"name":"b","backend":"pi","model":"sample/local","effort":"high","task":"context-beta","parent":"a"},
         {"name":"c","backend":"claude","task":"context-gamma","model":"sonnet","effort":"high"},
-        {"name":"d","backend":"agy","task":"context-delta","model":"neon"}
+        {"name":"d","backend":"agy","effort":"high","task":"context-delta","model":"orbit-4-wave-high"}
     ]}));
     let roles = [
         ("a", "codex", "resume", "test", "--ephemeral"),
@@ -949,7 +985,10 @@ fn team_restores_actual_cli_threads_and_links_without_replaying_prompts() {
     }
     c.call("update", json!({"name":"a","clear_memory":true}));
     assert!(c.call("list", json!({}))["agents"][0]["session_id"].is_null());
-    c.call("update", json!({"name":"c","backend":"codex"}));
+    c.call(
+        "update",
+        json!({"name":"c","backend":"codex","model":"test-gpt","effort":"high"}),
+    );
     assert!(c.call("list", json!({}))["agents"][2]["session_id"].is_null());
     drop(c);
     let mut c = Client::new(d);
@@ -1014,7 +1053,10 @@ fn team_resume_launches_the_exact_saved_coordinator_only_in_its_project() {
     let mut c = Client::new(d);
     let saved = c.bind("saved-thread");
     let short = saved["settings"]["id"].as_str().unwrap();
-    c.call("spawn", json!({"agents":[{"name":"lab","backend":"pi"}]}));
+    c.call(
+        "spawn",
+        json!({"agents":[{"name":"lab","backend":"pi","model":"sample/local","effort":"high"}]}),
+    );
     drop(c);
     let mut resume = command(d);
     fs::write(d.join("codex"), "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
@@ -1054,7 +1096,7 @@ fn nonpersistent_role_restores_only_profile() {
     let d = dir.path();
     let mut c = Client::new(d);
     c.bind("opt-out");
-    c.call("spawn",json!({"agents":[{"name":"temporary","backend":"codex","persistent":false,"task":"private test input"}]}));
+    c.call("spawn",json!({"agents":[{"name":"temporary","backend":"codex","model":"test-gpt","effort":"high","persistent":false,"task":"private test input"}]}));
     assert_eq!(
         c.call("wait", json!({"name":"temporary"}))["status"],
         "done"
@@ -1073,6 +1115,168 @@ fn nonpersistent_role_restores_only_profile() {
     assert!(state["agents"][0]["session_id"].is_null());
 }
 
+fn usage_client(d: &Path, backend: &str) -> Client {
+    let mut cmd = command(d);
+    fs::write(
+        d.join(backend),
+        r#"#!/bin/sh
+case "$1" in app-server|usage|models) exit 1 ;; esac
+cat "$HOME/events"
+"#,
+    )
+    .unwrap();
+    cmd.arg("serve").env("PARLEY_LOG", "1");
+    let mut c = Client::start(cmd);
+    if c.bind("usage")["agents"] == json!([]) {
+        c.call(
+            "spawn",
+            json!({"agents":[{"name":"a","backend":backend,"model":"fixture","effort":"high"}]}),
+        );
+    }
+    c
+}
+
+fn usage_turn(d: &Path, c: &mut Client, events: &[Value]) -> Value {
+    fs::write(
+        d.join("events"),
+        events
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    c.call("send", json!({"name":"a","message":"task"}));
+    let result = c.call("wait", json!({"name":"a"}));
+    assert_eq!(result["status"], "done", "{result}");
+    result
+}
+
+fn codex_events(id: &str, n: u64) -> [Value; 3] {
+    [
+        json!({"type":"thread.started","thread_id":id}),
+        json!({"type":"item.completed","item":{"type":"agent_message","text":"done"}}),
+        json!({"type":"turn.completed","usage":{"input_tokens":n*10,"cached_input_tokens":n*4,"output_tokens":n}}),
+    ]
+}
+
+#[test]
+fn codex_usage_counts_deltas_across_resume_and_resets() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = usage_client(d, "codex");
+    usage_turn(d, &mut c, &codex_events("thread", 10));
+    let second = usage_turn(d, &mut c, &codex_events("thread", 15));
+    assert_eq!(
+        second["turn_usage"],
+        json!({"input":50,"cached":20,"output":5,"total":55})
+    );
+    drop(c);
+    let mut c = usage_client(d, "codex");
+    let third = usage_turn(d, &mut c, &codex_events("thread", 17));
+    assert_eq!(third["turn_usage"]["total"], 22);
+    assert_eq!(c.call("list", json!({}))["usage"]["total"], 187);
+    let view = snapshot(d);
+    assert!(
+        view.contains("187 tok.") && view.contains("tura 22"),
+        "{view}"
+    );
+    let stats = Command::new(env!("CARGO_BIN_EXE_parley"))
+        .args(["stats", "--json"])
+        .current_dir(d)
+        .env("HOME", d)
+        .output()
+        .unwrap();
+    let stats: Value = serde_json::from_slice(&stats.stdout).unwrap();
+    assert_eq!(stats[0]["total"], 187);
+    assert_eq!(stats[0]["cached"], 68);
+    let reset = usage_turn(d, &mut c, &codex_events("thread", 2));
+    assert_eq!(reset["turn_usage"]["total"], 22);
+    c.call("update", json!({"name":"a","clear_memory":true}));
+    let fresh = usage_turn(d, &mut c, &codex_events("new", 12));
+    assert_eq!(fresh["turn_usage"]["total"], 132);
+    assert_eq!(fresh["usage"]["total"], 341);
+}
+
+#[test]
+fn legacy_and_missing_usage_establish_a_baseline_without_recounting_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = usage_client(d, "codex");
+    usage_turn(d, &mut c, &codex_events("thread", 10));
+    drop(c);
+    let path = d.join(".local/state/parley/teams/usage.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    saved["jobs"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("session_usage");
+    fs::write(path, saved.to_string()).unwrap();
+    let mut c = usage_client(d, "codex");
+    let old = usage_turn(d, &mut c, &codex_events("thread", 1000));
+    assert!(old["turn_usage"].is_null());
+    assert_eq!(old["usage"]["total"], 110);
+    assert_eq!(
+        usage_turn(d, &mut c, &codex_events("thread", 1001))["turn_usage"]["total"],
+        11
+    );
+    let mut missing = codex_events("thread", 1002);
+    missing[2] = json!({"type":"turn.completed"});
+    usage_turn(d, &mut c, &missing);
+    let unknown = usage_turn(d, &mut c, &codex_events("thread", 1500));
+    assert!(unknown["turn_usage"].is_null());
+    assert_eq!(unknown["usage"]["total"], 121);
+}
+
+#[test]
+fn agy_usage_subtracts_only_session_results_and_keeps_step_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = usage_client(d, "agy");
+    let events = |input, output, cached| {
+        [
+            json!({"event":"init","conversation_id":"thread"}),
+            json!({"event":"step_update","step_update":{"step_index":2,"usage":{"input_tokens":20,"output_tokens":3}}}),
+            json!({"event":"result","result":{"status":"SUCCESS","response":"ok","usage":{"input_tokens":input,"output_tokens":output,"cache_read_tokens":cached,"total_tokens":input+output}}}),
+        ]
+    };
+    usage_turn(d, &mut c, &events(100, 10, 700));
+    let second = usage_turn(d, &mut c, &events(150, 16, 700));
+    assert_eq!(
+        second["turn_usage"],
+        json!({"input":50,"output":6,"cached":0,"total":56})
+    );
+    assert_eq!(second["usage"]["cached"], 700);
+    let mut partial = events(180, 20, 900);
+    partial[2]["result"]
+        .as_object_mut()
+        .unwrap()
+        .remove("usage");
+    assert_eq!(usage_turn(d, &mut c, &partial)["turn_usage"]["total"], 23);
+    let next = usage_turn(d, &mut c, &events(200, 24, 900));
+    assert_eq!(next["turn_usage"]["total"], 23);
+    assert_eq!(next["usage"]["total"], 212);
+}
+
+#[test]
+fn claude_usage_is_per_turn_even_when_all_counters_grow() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = usage_client(d, "claude");
+    for n in [10, 20] {
+        let result = usage_turn(
+            d,
+            &mut c,
+            &[
+                json!({"type":"system","subtype":"init","session_id":"thread"}),
+                json!({"type":"result","session_id":"thread","result":"ok","usage":{"input_tokens":n,"cache_read_input_tokens":n,"output_tokens":n}}),
+            ],
+        );
+        assert_eq!(result["turn_usage"]["total"], 3 * n);
+    }
+    assert_eq!(c.call("list", json!({}))["usage"]["total"], 90);
+}
+
 #[test]
 fn usage_survives_followups_removal_and_restore_without_saving_ephemeral_history() {
     let dir = tempfile::tempdir().unwrap();
@@ -1082,8 +1286,8 @@ fn usage_survives_followups_removal_and_restore_without_saving_ephemeral_history
     c.call(
         "spawn",
         json!({"agents":[
-            {"name":"first","backend":"codex","task":"one"},
-            {"name":"temp","backend":"codex","task":"private task","persistent":false}
+            {"name":"first","backend":"codex","model":"test-gpt","effort":"high","task":"one"},
+            {"name":"temp","backend":"codex","model":"test-gpt","effort":"high","task":"private task","persistent":false}
         ]}),
     );
     let mut times = vec![];
@@ -1156,7 +1360,7 @@ fn same_directory_and_role_have_distinct_monitors_that_survive_resume() {
     for (client, role) in [(&mut first, "Alpha"), (&mut second, "Bravo")] {
         client.call(
             "spawn",
-            json!({"agents":[{"name":"review","role":role,"backend":"codex"}]}),
+            json!({"agents":[{"name":"review","role":role,"backend":"codex","model":"test-gpt","effort":"high"}]}),
         );
     }
     let all = snapshot(d);
@@ -1197,7 +1401,7 @@ fn journal_is_scoped_append_only_and_contains_metadata_without_task_contents() {
         .to_owned();
     c.call("spawn",json!({"agents":[
         {"name":"review","role":"Reviewer","backend":"codex","model":"test-a","effort":"high","task":"SECRET_PROMPT"},
-        {"name":"design","parent":"review","backend":"agy","model":"neon","task":"FAIL_TASK"}
+        {"name":"design","parent":"review","backend":"agy","effort":"high","model":"orbit-4-wave-high","task":"FAIL_TASK"}
     ]}));
     assert_eq!(c.call("wait", json!({"name":"review"}))["status"], "done");
     assert_eq!(c.call("wait", json!({"name":"design"}))["status"], "failed");
@@ -1233,7 +1437,7 @@ fn journal_is_scoped_append_only_and_contains_metadata_without_task_contents() {
     other.bind("another-coordinator");
     other.call(
         "spawn",
-        json!({"agents":[{"name":"unrelated","backend":"codex"}]}),
+        json!({"agents":[{"name":"unrelated","backend":"codex","model":"test-gpt","effort":"high"}]}),
     );
     drop(other);
     let after = logs(d, &[&id, "--json"]);
@@ -1295,7 +1499,7 @@ fn journal_is_scoped_append_only_and_contains_metadata_without_task_contents() {
     assert_eq!(updated["changes"]["role"]["to"], "QA");
     assert!(
         rows.iter()
-            .any(|v| v["reported_model"] == "gemini-4-neon-high" && v["event"] == "model_reported")
+            .any(|v| v["reported_model"] == "orbit-4-wave-high" && v["event"] == "model_reported")
     );
     let filtered = logs(d, &[&id, "--agent", "review", "--json"]);
     assert!(
@@ -1337,7 +1541,7 @@ echo '{"type":"model_change","modelId":"second"}'
 echo '{"type":"model_change","modelId":"second"}'
 echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"HIDDEN_OUTPUT"}]}}'
 "#).unwrap();
-    c.call("spawn",json!({"agents":[{"name":"pi-agent","backend":"pi","model":"chosen","task":"HIDDEN_REQUEST"}]}));
+    c.call("spawn",json!({"agents":[{"name":"pi-agent","backend":"pi","effort":"high","model":"chosen","task":"HIDDEN_REQUEST"}]}));
     assert_eq!(c.call("wait", json!({"name":"pi-agent"}))["status"], "done");
     fs::write(d.join("pi"),r#"#!/bin/sh
 echo '{"type":"session","id":"pi-session"}'
@@ -1390,7 +1594,7 @@ fn logging_is_optional_and_failure_does_not_stop_a_team() {
         c.bind("test");
         c.call(
             "spawn",
-            json!({"agents":[{"name":"agent","backend":"codex","task":"test"}]}),
+            json!({"agents":[{"name":"agent","backend":"codex","model":"test-gpt","effort":"high","task":"test"}]}),
         );
         assert_eq!(c.call("wait", json!({"name":"agent"}))["status"], "done");
         drop(c);
@@ -1410,7 +1614,7 @@ fn terminating_server_records_interrupted_turn_and_session_end() {
     c.bind("interruption");
     c.call(
         "spawn",
-        json!({"agents":[{"name":"busy","backend":"pi","task":"block"}]}),
+        json!({"agents":[{"name":"busy","backend":"pi","model":"sample/local","effort":"high","task":"block"}]}),
     );
     assert_eq!(unsafe { libc::kill(c.child.id() as i32, libc::SIGTERM) }, 0);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -1442,8 +1646,8 @@ fn setting_a_roster_validates_all_members_before_replacing_idle_sessions() {
     c.call(
         "spawn",
         json!({"agents":[
-            {"name":"old","backend":"codex","task":"check"},
-            {"name":"other","backend":"claude","task":"block"}
+            {"name":"old","backend":"codex","model":"test-gpt","effort":"high","task":"check"},
+            {"name":"other","backend":"claude","model":"sonnet","effort":"high","task":"block"}
         ]}),
     );
     assert_eq!(c.call("wait", json!({"name":"old"}))["session_id"], "test");
@@ -1492,7 +1696,10 @@ fn independent_rounds_wait_for_the_whole_roster_and_survive_resume() {
     assert_eq!(prepared["agents"][0]["round"], "ready");
     assert_eq!(prepared["agents"][1]["role"], "Badacz");
     assert!(!d.join("codex.in").exists());
-    c.call("spawn", json!({"agents":[{"name":"extra","backend":"pi"}]}));
+    c.call(
+        "spawn",
+        json!({"agents":[{"name":"extra","backend":"pi","model":"sample/local","effort":"high"}]}),
+    );
     let consult = json!({"phase":"consult","brief":"Select direction"});
     c.reject("round", consult.clone());
     c.call(
@@ -1541,6 +1748,9 @@ fn independent_rounds_wait_for_the_whole_roster_and_survive_resume() {
         "round",
         json!({"phase":"consult","brief":"compare available reports"}),
     );
+    c.call("wait", json!({"name":"two"}));
+    let prompt = fs::read_to_string(d.join("codex.in")).unwrap();
+    assert!(prompt.contains("codex ok") && !prompt.contains(r#""agent":"one""#));
 }
 
 #[test]
@@ -1551,8 +1761,8 @@ fn stop_all_does_not_launch_waiting_workers() {
     c.call(
         "spawn",
         json!({"agents":[
-            {"name":"one","backend":"claude","task":"block"},
-            {"name":"two","backend":"codex","task":"pending"}
+            {"name":"one","backend":"claude","model":"sonnet","effort":"high","task":"block"},
+            {"name":"two","backend":"codex","model":"test-gpt","effort":"high","task":"pending"}
         ]}),
     );
     let stopped = c.call("stop", json!({"name":"all"}));
@@ -1565,18 +1775,18 @@ fn stop_all_does_not_launch_waiting_workers() {
 }
 
 #[test]
-fn roster_resolves_models_from_the_local_catalog_and_respects_explicit_choices() {
+fn roster_respects_explicit_choices_even_outside_the_local_catalog() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let mut c = Client::new(d);
     fs::create_dir_all(d.join(".claude/cache/model-catalog")).unwrap();
     fs::create_dir_all(d.join(".codex")).unwrap();
-    fs::write(d.join(".claude/cache/model-catalog/test.json"),json!({"catalog":{"config":{"models":[{"id":"claude-sonnet-5-6"},{"id":"claude-opus-5-6"}]}}}).to_string()).unwrap();
+    fs::write(d.join(".claude/cache/model-catalog/test.json"),json!({"catalog":{"config":{"models":[{"id":"aurora-zephyr-5-6"},{"id":"aurora-flint-5-6"}]}}}).to_string()).unwrap();
     fs::write(d.join(".codex/models_cache.json"),json!({"models":[{"slug":"fixture","supported_reasoning_levels":[{"effort":"medium"},{"effort":"high"}]}]}).to_string()).unwrap();
     let plan = json!({"replace":[],"shared_role":"Badacz","agents":[
-        {"name":"one","backend":"claude"},
-        {"name":"two","backend":"codex"},
-        {"name":"three","backend":"agy"}
+        {"name":"one","backend":"claude","model":"aurora-flint-5-6","effort":"high"},
+        {"name":"two","backend":"codex","model":"fixture","effort":"high"},
+        {"name":"three","backend":"agy","model":"orbit-4-wave-high","effort":"high"}
     ]});
     let mut explicit = plan.clone();
     explicit["agents"][1]["effort"] = json!("ultra");
@@ -1587,7 +1797,7 @@ fn roster_resolves_models_from_the_local_catalog_and_respects_explicit_choices()
     let mut plan = plan;
     plan["replace"] = json!(["one", "two", "three"]);
     let team = c.call("set_team", plan);
-    for (i, id) in ["claude-opus-5-6", "fixture", "gemini-4-neon-high"]
+    for (i, id) in ["aurora-flint-5-6", "fixture", "orbit-4-wave-high"]
         .iter()
         .enumerate()
     {
@@ -1595,9 +1805,9 @@ fn roster_resolves_models_from_the_local_catalog_and_respects_explicit_choices()
         assert_eq!(team["agents"][i]["effort"], "high");
     }
     let next=c.call("set_team",json!({"replace":["one","two","three"],"agents":[
-        {"name":"expert","role":"Writer","backend":"claude","model":"claude-sonnet-5-6","effort":"medium"}
+        {"name":"expert","role":"Writer","backend":"claude","model":"aurora-zephyr-5-6","effort":"medium"}
     ]}));
-    assert_eq!(next["agents"][0]["model"], "claude-sonnet-5-6");
+    assert_eq!(next["agents"][0]["model"], "aurora-zephyr-5-6");
     assert_eq!(next["agents"][0]["effort"], "medium");
 }
 
@@ -1608,21 +1818,21 @@ fn agy_model_is_visible_before_launch_and_reported_model_wins() {
     let mut c = Client::new(d);
     let agent = c.call(
         "spawn",
-        json!({"agents":[{"name":"research","backend":"agy","effort":"medium"}]}),
+        json!({"agents":[{"name":"research","backend":"agy","model":"orbit-4-wave-medium","effort":"medium"}]}),
     );
-    assert_eq!(agent[0]["model"], "gemini-4-neon-medium");
-    assert!(snapshot(d).contains("gemini-4-neon-medium"));
+    assert_eq!(agent[0]["model"], "orbit-4-wave-medium");
+    assert!(snapshot(d).contains("orbit-4-wave-medium"));
     assert!(!d.join("agy.args").exists());
     c.call("send", json!({"name":"research","message":"check"}));
     let report = c.call("wait", json!({"name":"research"}));
-    assert_eq!(report["reported_model"], "gemini-4-neon-high");
+    assert_eq!(report["reported_model"], "orbit-4-wave-high");
     assert_eq!(report["reported_effort"], "high");
     assert!(
         fs::read_to_string(d.join("agy.args"))
             .unwrap()
-            .contains("--model\ngemini-4-neon-medium")
+            .contains("--model\norbit-4-wave-medium")
     );
-    assert!(snapshot(d).contains("gemini-4-neon-high"));
+    assert!(snapshot(d).contains("orbit-4-wave-high"));
     fs::create_dir_all(d.join(".config/parley")).unwrap();
     fs::write(
         d.join(".config/parley/agy-models.json"),
@@ -1631,9 +1841,12 @@ fn agy_model_is_visible_before_launch_and_reported_model_wins() {
     .unwrap();
     c.call(
         "spawn",
-        json!({"agents":[{"name":"writer","backend":"codex"}]}),
+        json!({"agents":[{"name":"writer","backend":"codex","model":"test-gpt","effort":"high"}]}),
     );
-    let switched = c.call("update", json!({"name":"writer","backend":"agy"}));
+    let switched = c.call(
+        "update",
+        json!({"name":"writer","backend":"agy","model":"other-model","effort":"high"}),
+    );
     assert_eq!(switched["model"], "other-model");
     assert!(snapshot(d).contains("other-model"));
 }
@@ -1646,11 +1859,11 @@ fn team_write_is_inherited_narrowable_and_revocation_survives_resume() {
     c.call(
         "spawn",
         json!({"agents":[
-            {"name":"grandchild","parent":"child","backend":"pi"},
-            {"name":"child","parent":"root","backend":"codex"},
-            {"name":"root","backend":"claude"},
-            {"name":"restricted","parent":"root","backend":"agy","permissions":"read-only"},
-            {"name":"nested","parent":"restricted","backend":"pi","permissions":"workspace-write"}
+            {"name":"grandchild","parent":"child","backend":"pi","model":"sample/local","effort":"high"},
+            {"name":"child","parent":"root","backend":"codex","model":"test-gpt","effort":"high"},
+            {"name":"root","backend":"claude","model":"sonnet","effort":"high"},
+            {"name":"restricted","parent":"root","backend":"agy","model":"orbit-4-wave-high","effort":"high","permissions":"read-only"},
+            {"name":"nested","parent":"restricted","backend":"pi","model":"sample/local","effort":"high","permissions":"workspace-write"}
         ]}),
     );
     let list = c.call("list", json!({}));
@@ -1683,7 +1896,7 @@ fn team_write_is_inherited_narrowable_and_revocation_survives_resume() {
         assert_eq!(restored["settings"]["team_permissions"], access);
         assert_eq!(restored["agents"][0]["permissions"], access);
     }
-    let new = c.call("spawn",json!({"agents":[{"name":"another","backend":"pi","permissions":"workspace-write","task":"write"}]}));
+    let new = c.call("spawn",json!({"agents":[{"name":"another","backend":"pi","model":"sample/local","effort":"high","permissions":"workspace-write","task":"write"}]}));
     assert_eq!(new[0]["permissions"], "read-only");
     c.call("wait", json!({"name":"another"}));
     let args = fs::read_to_string(dir.path().join("pi.args")).unwrap();
@@ -1694,8 +1907,7 @@ fn team_write_is_inherited_narrowable_and_revocation_survives_resume() {
 fn a_session_started_read_only_cannot_raise_its_team() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = Client::serve(dir.path(), &["--read-only"]);
-    let agent =
-        |permissions: &str| json!({"name":permissions,"backend":"codex","permissions":permissions});
+    let agent = |permissions: &str| json!({"name":permissions,"backend":"codex","model":"test-gpt","effort":"high","permissions":permissions});
     let jobs = c.call(
         "spawn",
         json!({"agents":[agent("inherit"),agent("workspace-write")]}),
@@ -1724,7 +1936,7 @@ fn an_adapter_without_write_args_stays_read_only() {
     let mut c = Client::new(d);
     let jobs = c.call(
         "spawn",
-        json!({"agents":[{"name":"reader","backend":"fixture","task":"look"}]}),
+        json!({"agents":[{"name":"reader","backend":"fixture","model":"first","effort":"slow","task":"look"}]}),
     );
     assert_eq!(jobs[0]["permissions"], "read-only");
     assert_eq!(c.call("wait", json!({"name":"reader"}))["status"], "done");
@@ -1779,7 +1991,8 @@ fn no_default_team_depth_concurrency_or_message_size_limits() {
     let mut c = Client::new(dir.path());
     let mut agents = vec![];
     for i in 0..72 {
-        let mut p = json!({"name":format!("a{i}"),"backend":"pi"});
+        let mut p =
+            json!({"name":format!("a{i}"),"backend":"pi","model":"sample/local","effort":"high"});
         if i > 0 {
             p["parent"] = json!(format!("a{}", i - 1));
         }
@@ -1811,21 +2024,37 @@ fn no_default_team_depth_concurrency_or_message_size_limits() {
 }
 
 #[test]
-fn agy_carbon_effort_is_visible_and_can_be_changed() {
+fn agy_variant_effort_is_visible_and_can_be_changed() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = Client::new(dir.path());
     let tasks = c.call(
         "spawn",
-        json!({"agents":[{"name":"rev-gemini","backend":"agy","model":"gemini-4-carbon-high"}]}),
+        json!({"agents":[{"name":"rev-agy","backend":"agy","effort":"high","model":"orbit-4-zenith-high"}]}),
     );
     assert_eq!(tasks[0]["effort"], "high");
     assert!(
         snapshot(dir.path()).lines().any(
-            |r| r.contains("gemini-4-carbon-high") && r.split_whitespace().any(|s| s == "high")
+            |r| r.contains("orbit-4-zenith-high") && r.split_whitespace().any(|s| s == "high")
         )
     );
-    let updated = c.call("update", json!({"name":"rev-gemini","effort":"medium"}));
-    assert_eq!(updated["model"], "gemini-4-carbon-medium");
+    let low = c.call(
+        "update",
+        json!({"name":"rev-agy","model":"orbit-4-zenith-low"}),
+    );
+    assert_eq!(low["effort"], "low");
+    c.reject(
+        "update",
+        json!({"name":"rev-agy","backend":"codex","model":"orbit-4-zenith-high"}),
+    );
+    c.reject("update", json!({"name":"rev-agy","effort":"medium"}));
+    fs::create_dir_all(dir.path().join(".config/parley")).unwrap();
+    fs::write(
+        dir.path().join(".config/parley/agy-models.json"),
+        r#"["orbit-4-zenith-medium"]"#,
+    )
+    .unwrap();
+    let updated = c.call("update", json!({"name":"rev-agy","effort":"medium"}));
+    assert_eq!(updated["model"], "orbit-4-zenith-medium");
     assert_eq!(updated["effort"], "medium");
 }
 
@@ -1875,7 +2104,7 @@ fn legacy_defaults_are_removed_but_explicit_new_limits_survive_resume() {
     c.bind("legacy");
     c.call(
         "spawn",
-        json!({"agents":[{"name":"old","backend":"codex","permissions":"read-only"}]}),
+        json!({"agents":[{"name":"old","backend":"codex","model":"test-gpt","effort":"high","permissions":"read-only"}]}),
     );
     drop(c);
     let path = d.join(".local/state/parley/teams/legacy.json");
@@ -1918,7 +2147,7 @@ fn local_agents_require_a_running_model_server() {
         json!({"providers":{"lmstudio":{"baseUrl":format!("http://{addr}/v1"),"models":[{"id":"sample/local"}]}}}).to_string(),
     )
     .unwrap();
-    let pi = json!({"agents":[{"name":"local","role":"r","backend":"pi"}]});
+    let pi = json!({"agents":[{"name":"local","role":"r","backend":"pi","model":"sample/local","effort":"high"}]});
     let roster = json!({"replace":[],"agents":pi["agents"]});
     assert_eq!(c.call("models", json!({}))["pi"]["available"], false);
     for (tool, args) in [("spawn", &pi), ("set_team", &roster)] {
@@ -1928,12 +2157,12 @@ fn local_agents_require_a_running_model_server() {
     }
     c.call(
         "spawn",
-        json!({"agents":[{"name":"cloud","backend":"codex"}]}),
+        json!({"agents":[{"name":"cloud","backend":"codex","model":"test-gpt","effort":"high"}]}),
     );
     c.send(
         1,
         "tools/call",
-        json!({"name":"update","arguments":{"name":"cloud","backend":"pi"}}),
+        json!({"name":"update","arguments":{"name":"cloud","backend":"pi","model":"sample/local","effort":"high"}}),
     );
     let reply = c.read();
     assert!(reply.to_string().contains("LM Studio is off"), "{reply}");
@@ -2046,10 +2275,13 @@ fn a_question_holds_queued_work_until_the_coordinator_answers() {
 
     // Settings and other operations keep the question open.
     c.call("update", json!({"name":"editor","effort":"fast"}));
-    c.reject("update", json!({"name":"editor","backend":"codex"}));
+    c.reject(
+        "update",
+        json!({"name":"editor","backend":"codex","model":"test-gpt","effort":"high"}),
+    );
     c.reject(
         "set_team",
-        json!({"replace":["editor","sender"],"agents":[{"name":"n","role":"r","backend":"codex"}]}),
+        json!({"replace":["editor","sender"],"agents":[{"name":"n","role":"r","backend":"codex","model":"test-gpt","effort":"high"}]}),
     );
     drop(c);
     let mut c = Client::new(d);
@@ -2356,6 +2588,1742 @@ fn unmarked_saved_work_from_another_agent_stays_read_only() {
 "
             )),
             "{name}: {flags}"
+        );
+    }
+}
+
+#[test]
+fn clear_memory_keeps_the_live_answer_and_forgets_the_session() {
+    for backend in ["codex", "claude"] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let mut c = Client::new(d);
+        fs::write(
+            d.join(backend),
+            r#"#!/bin/sh
+echo "$*" > args
+case "$0" in
+ *claude) echo '{"type":"system","subtype":"init","session_id":"old"}' ;;
+ *) echo '{"type":"thread.started","thread_id":"old"}' ;;
+esac
+while ! test -f release; do sleep 0.02; done
+case "$0" in
+ *claude) echo '{"type":"result","session_id":"old","result":"kept"}' ;;
+ *) echo '{"type":"item.completed","item":{"type":"agent_message","text":"kept"}}'
+    echo '{"type":"turn.completed"}' ;;
+esac
+"#,
+        )
+        .unwrap();
+        c.call(
+            "spawn",
+            json!({"agents":[{"name":"a","backend":backend,"model":"test","effort":"high","task":"first"}]}),
+        );
+        until(|| c.call("list", json!({}))["agents"][0]["session_id"] == "old");
+        c.call("update", json!({"name":"a","clear_memory":true}));
+        fs::write(d.join("release"), "").unwrap();
+        let r = c.call("wait", json!({"name":"a"}));
+        assert_eq!(r["result"], "kept", "{r}");
+        assert!(r["session_id"].is_null());
+        c.call("send", json!({"name":"a","message":"second"}));
+        c.call("wait", json!({"name":"a"}));
+        assert!(!fs::read_to_string(d.join("args")).unwrap().contains("old"));
+    }
+}
+
+#[test]
+fn clear_memory_applies_at_the_next_adapter_process() {
+    for mode in ["finish", "resume", "restart"] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let mut c = fixture(d);
+        c.bind("clear");
+        let mut a = profile("a");
+        a["task"] = json!("slow-work");
+        c.call("spawn", json!({"agents":[a]}));
+        c.call("update", json!({"name":"a","clear_memory":true}));
+        if mode == "resume" {
+            drop(c);
+            c = fixture(d);
+            c.bind("clear");
+            c.call("send", json!({"name":"a","resume_pending":true}));
+        } else if mode == "restart" {
+            c.call("update", json!({"name":"a","restart":true}));
+        }
+        fs::write(d.join("finish"), "").unwrap();
+        assert_eq!(c.call("wait", json!({"name":"a"}))["result"], "worked");
+        c.call("send", json!({"name":"a","message":"next"}));
+        c.call("wait", json!({"name":"a"}));
+        let input = fs::read_to_string(d.join("a.last")).unwrap();
+        assert_eq!(
+            input.contains("slow-work"),
+            mode != "finish",
+            "{mode}: {input}"
+        );
+    }
+}
+
+fn waiting_team(d: &Path) -> Client {
+    let mut c = fixture(d);
+    c.bind("waiting");
+    let mut parent = profile("parent");
+    parent["delegate"] = json!(true);
+    parent["task"] = json!("two-children");
+    c.call("spawn", json!({"agents":[parent]}));
+    until(|| {
+        d.join("slow.flags").exists() && c.call("list", json!({}))["agents"][1]["status"] == "done"
+    });
+    c
+}
+
+#[test]
+fn clear_memory_survives_a_late_session_id_and_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    c.bind("late");
+    fs::write(
+        d.join("codex"),
+        r#"#!/bin/sh
+while ! test -f release; do sleep 0.02; done
+echo '{"type":"thread.started","thread_id":"old"}'
+exec sleep 15
+"#,
+    )
+    .unwrap();
+    c.call(
+        "spawn",
+        json!({"agents":[{"name":"a","backend":"codex","model":"test-gpt","effort":"high","task":"first"}]}),
+    );
+    c.call("update", json!({"name":"a","clear_memory":true}));
+    fs::write(d.join("release"), "").unwrap();
+    until(|| c.call("list", json!({}))["agents"][0]["session_id"] == "old");
+    drop(c);
+    let mut c = Client::new(d);
+    assert_eq!(c.bind("late")["agents"][0]["status"], "paused");
+    c.call("send", json!({"name":"a","resume_pending":true}));
+    assert_eq!(c.call("wait", json!({"name":"a"}))["status"], "done");
+    assert!(
+        !fs::read_to_string(d.join("codex.args"))
+            .unwrap()
+            .contains("resume")
+    );
+}
+
+#[test]
+fn queued_child_cannot_lose_persistence() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.bind("queued");
+    c.call("update", json!({"max_parallel":1}));
+    fs::write(d.join("fixture"),r#"#!/bin/sh
+case "$(cat)" in
+ *"from coordinator:"*) echo '{"parley":1,"spawn":[{"name":"first","role":"r","task":"hold"},{"name":"second","role":"r","task":"queued"}]}' ;;
+ *) exec sleep 15 ;;
+esac
+"#).unwrap();
+    let mut parent = profile("parent");
+    parent["delegate"] = json!(true);
+    parent["task"] = json!("start");
+    c.call("spawn", json!({"agents":[parent]}));
+    until(|| c.call("list", json!({}))["agents"][2]["status"] == "queued");
+    c.reject("update", json!({"name":"second","persistent":false}));
+    drop(c);
+    let mut c = fixture(d);
+    assert_eq!(c.bind("queued")["agents"][2]["status"], "paused");
+}
+
+#[test]
+fn persistence_cannot_be_disabled_during_a_delegation() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = waiting_team(d);
+    for name in ["slow", "parent"] {
+        c.reject("update", json!({"name":name,"persistent":false}));
+    }
+    c.reject(
+        "update",
+        json!({"name":"slow","persistent":false,"restart":true}),
+    );
+    drop(c);
+    let mut c = fixture(d);
+    assert_eq!(c.bind("waiting")["agents"][2]["status"], "paused");
+    c.reject("update", json!({"name":"slow","persistent":false}));
+    c.call("stop", json!({"name":"all"}));
+    c.call("update", json!({"name":"slow","persistent":false}));
+}
+
+#[test]
+fn legacy_pending_persistence_keeps_the_saved_child_attached_until_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    drop(waiting_team(d));
+    let path = d.join(".local/state/parley/teams/waiting.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let child = &mut data["jobs"][2];
+    assert_eq!(child["current"]["text"], "child-slow");
+    child["next"] = child["profile"].clone();
+    child["next"]["persistent"] = json!(false);
+    child["next"]["permissions"] = json!("read-only");
+    child["info"]["next"] = child["next"].clone();
+    fs::write(&path, data.to_string()).unwrap();
+    fs::remove_file(d.join("slow.flags")).unwrap();
+    fs::write(d.join("release"), "").unwrap();
+
+    for _ in 0..2 {
+        let mut c = fixture(d);
+        let state = c.bind("waiting");
+        assert_eq!(state["agents"][0]["status"], "waiting");
+        assert_eq!(state["agents"][2]["status"], "paused");
+        assert_eq!(state["agents"][2]["permissions"], "read-only");
+        let changed = c.call("update", json!({"name":"slow","role":"resumed helper"}));
+        assert_eq!(changed["persistent"], true);
+        assert_eq!(changed["next"]["persistent"], false);
+        assert!(!d.join("slow.flags").exists());
+    }
+
+    let mut c = fixture(d);
+    c.bind("waiting");
+    c.call("send", json!({"name":"slow","resume_pending":true}));
+    assert_eq!(c.call("wait", json!({"name":"parent"}))["status"], "done");
+    let summary = fs::read_to_string(d.join("parent.last")).unwrap();
+    assert!(
+        summary.contains("ready") && !summary.contains("child task was not saved"),
+        "{summary}"
+    );
+    assert_eq!(c.call("list", json!({}))["agents"][2]["persistent"], false);
+    drop(c);
+    let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert!(!saved["jobs"][2].to_string().contains("child-slow"));
+}
+
+#[test]
+fn legacy_lost_dependency_pauses_without_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    drop(waiting_team(d));
+    let path = d.join(".local/state/parley/teams/waiting.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let child = &mut data["jobs"][2];
+    child["profile"]["persistent"] = json!(false);
+    child["current"] = Value::Null;
+    child["info"]["status"] = json!("idle");
+    fs::write(&path, data.to_string()).unwrap();
+    for _ in 0..2 {
+        let mut c = fixture(d);
+        let state = c.bind("waiting");
+        assert_eq!(state["agents"][0]["status"], "paused");
+        assert_eq!(state["agents"][2]["status"], "idle");
+        c.call("update", json!({"max_parallel":1}));
+        assert_eq!(c.call("list", json!({}))["agents"][0]["status"], "paused");
+    }
+}
+
+#[test]
+fn next_profile_applies_to_the_summary_and_unstarted_descendants() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = waiting_team(d);
+    c.call(
+        "update",
+        json!({"name":"parent","model":"second","effort":"fast","permissions":"read-only"}),
+    );
+    assert_eq!(
+        c.call("list", json!({}))["agents"][2]["permissions"],
+        "workspace-write"
+    );
+    c.call("spawn",json!({"agents":[{"name":"extra","parent":"parent","backend":"fixture","model":"first","effort":"slow","task":"check"}]}));
+    c.call("wait", json!({"name":"extra"}));
+    fs::write(d.join("release"), "").unwrap();
+    c.call("wait", json!({"name":"parent"}));
+    assert_eq!(
+        fs::read_to_string(d.join("parent.flags")).unwrap(),
+        "read\nsecond\nfast\n"
+    );
+    assert!(
+        fs::read_to_string(d.join("extra.flags"))
+            .unwrap()
+            .starts_with("read\n")
+    );
+}
+
+#[test]
+fn pending_profile_and_clear_apply_before_explicit_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.bind("changes");
+    let mut a = profile("a");
+    a["task"] = json!("old-context");
+    c.call("spawn", json!({"agents":[a]}));
+    c.call("wait", json!({"name":"a"}));
+    c.call("send", json!({"name":"a","message":"slow-work"}));
+    c.call("update",json!({"name":"a","clear_memory":true,"model":"second","effort":"fast","permissions":"read-only"}));
+    drop(c);
+    let mut c = fixture(d);
+    c.bind("changes");
+    fs::write(d.join("finish"), "").unwrap();
+    c.call("send", json!({"name":"a","resume_pending":true}));
+    c.call("wait", json!({"name":"a"}));
+    assert_eq!(
+        fs::read_to_string(d.join("a.flags")).unwrap(),
+        "read\nsecond\nfast\n"
+    );
+    assert!(
+        !fs::read_to_string(d.join("a.last"))
+            .unwrap()
+            .contains("old-context")
+    );
+}
+
+#[test]
+fn codex_requires_successful_completion_and_keeps_partial_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    fs::write(
+        d.join("codex"),
+        r#"#!/bin/sh
+cat > input
+echo '{"type":"thread.started","thread_id":"test"}'
+if grep -q retry input; then echo '{"type":"error","message":"retry"}'; fi
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"public text"}}'
+if grep -q retry input; then echo '{"type":"turn.completed"}'; fi
+if grep -q truncated input; then echo '{"type":"turn.completed","stop_reason":"max_tokens"}'; fi
+"#,
+    )
+    .unwrap();
+    for name in ["retry", "missing", "truncated"] {
+        c.call(
+            "spawn",
+            json!({"agents":[{"name":name,"backend":"codex","model":"test-gpt","effort":"high","task":name}]}),
+        );
+        let r = c.call("wait", json!({"name":name}));
+        if name == "retry" {
+            assert_eq!(r["status"], "done");
+        } else {
+            assert_eq!(r["status"], "failed", "{r}");
+            assert_eq!(r["limit"] == true, name == "truncated");
+            let result = r["result"].as_str().unwrap();
+            assert!(
+                result.contains("public text")
+                    && result.contains(if name == "missing" {
+                        "turn.completed"
+                    } else {
+                        "limit"
+                    }),
+                "{r}"
+            );
+        }
+    }
+}
+
+#[test]
+fn worker_exit_cleans_its_process_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    fs::write(
+        d.join("fixture"),
+        "#!/bin/sh\n(sleep 0.6; echo orphan > survived) &\necho done\n",
+    )
+    .unwrap();
+    c.call("spawn",json!({"agents":[{"name":"test","backend":"fixture","model":"first","effort":"slow","task":"run"}]}));
+    assert_eq!(c.call("wait", json!({"name":"test"}))["result"], "done");
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    assert!(!d.join("survived").exists());
+}
+
+#[test]
+fn sigint_stops_the_server_and_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    fs::write(
+        d.join("fixture"),
+        "#!/bin/sh\nsleep 0.6; echo orphan > survived\n",
+    )
+    .unwrap();
+    c.call("spawn",json!({"agents":[{"name":"test","backend":"fixture","model":"first","effort":"slow","task":"run"}]}));
+    assert_eq!(unsafe { libc::kill(c.child.id() as i32, libc::SIGINT) }, 0);
+    until(|| c.child.try_wait().unwrap().is_some());
+    drop(c);
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    assert!(!d.join("survived").exists());
+}
+
+#[test]
+fn consult_shares_only_the_latest_round_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.bind("panel");
+    c.call(
+        "set_team",
+        json!({"replace":[],"shared_role":"research","agents":[profile("one"),profile("two")]}),
+    );
+    c.call("round", json!({"phase":"independent","brief":"research"}));
+    for name in ["one", "two"] {
+        c.call("wait", json!({"name":name}));
+    }
+    fs::write(
+        d.join("fixture"),
+        "#!/bin/sh\ncat > prompt; grep -q fail prompt && exit 2; echo individual-secret\n",
+    )
+    .unwrap();
+    c.call("send", json!({"name":"one","message":"individual"}));
+    assert_eq!(
+        c.call("wait", json!({"name":"one"}))["result"],
+        "individual-secret"
+    );
+    c.call("send", json!({"name":"two","message":"fail"}));
+    assert_eq!(c.call("wait", json!({"name":"two"}))["status"], "failed");
+    drop(c);
+    let mut c = fixture(d);
+    c.bind("panel");
+    c.call("round", json!({"phase":"consult","brief":"compare"}));
+    c.call("wait", json!({"name":"two"}));
+    let prompt = fs::read_to_string(d.join("two.last")).unwrap();
+    let prompt = prompt
+        .split_once("Compare the independent reports")
+        .unwrap()
+        .1;
+    assert!(
+        prompt.contains("response-one")
+            && prompt.contains(r#""answer":"response-two""#)
+            && !prompt.contains("individual-secret"),
+        "{prompt}"
+    );
+    c.call("wait", json!({"name":"one"}));
+    drop(c);
+    // Older snapshots cannot prove that the latest result came from a round.
+    let path = d.join(".local/state/parley/teams/panel.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for j in data["jobs"].as_array_mut().unwrap() {
+        j.as_object_mut().unwrap().remove("round_report");
+    }
+    fs::write(path, data.to_string()).unwrap();
+    let mut c = fixture(d);
+    c.bind("panel");
+    c.reject("round", json!({"phase":"consult","brief":"compare"}));
+}
+
+fn model_catalogs(d: &Path) {
+    fs::create_dir_all(d.join(".claude/cache/model-catalog")).unwrap();
+    fs::create_dir_all(d.join(".codex")).unwrap();
+    fs::create_dir_all(d.join(".config/parley")).unwrap();
+    fs::write(d.join(".claude/cache/model-catalog/test.json"),json!({"catalog":{"config":{"models":[{"id":"aurora-zephyr-5-6"},{"id":"aurora-flint-5-6"}]}}}).to_string()).unwrap();
+    fs::write(
+        d.join(".codex/models_cache.json"),
+        json!({"models":[
+            {"slug":"fixture","supported_reasoning_levels":[{"effort":"medium"},{"effort":"high"}]},
+            {"slug":"small","supported_reasoning_levels":[{"effort":"low"}]},
+            {"slug":"fixed","supported_reasoning_levels":[]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        d.join(".config/parley/agy-models.json"),
+        r#"["orbit-4-wave-medium","orbit-4-wave-high"]"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn spawn_pins_catalog_choices_and_passes_them_to_each_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    model_catalogs(d);
+    let mut c = Client::new(d);
+    for (cli, model) in [
+        ("codex", "fixture"),
+        ("claude", "aurora-flint-5-6"),
+        ("pi", "sample/local"),
+        ("agy", "orbit-4-wave-high"),
+    ] {
+        let jobs = c.call(
+            "spawn",
+            json!({"agents":[{"name":cli,"backend":cli,"model":model,"effort":"high","task":"check"}]}),
+        );
+        assert_eq!(jobs[0]["model"], model, "{jobs}");
+        assert_eq!(jobs[0]["effort"], "high");
+        assert_eq!(c.call("wait", json!({"name":cli}))["status"], "done");
+        let flags = fs::read_to_string(d.join(format!("{cli}.args"))).unwrap();
+        assert!(flags.contains(&format!("--model\n{model}\n")), "{flags}");
+        if cli == "agy" {
+            assert!(!flags.contains("--effort"));
+        } else {
+            assert!(
+                flags.contains(if cli == "pi" {
+                    "--thinking\nhigh"
+                } else {
+                    "--effort\nhigh"
+                }),
+                "{flags}"
+            );
+        }
+    }
+    let list = c.call("list", json!({}));
+    assert_eq!(list["agents"][0]["model"], "fixture");
+    assert!(snapshot(d).contains("fixture"));
+}
+
+#[test]
+fn legacy_template_requires_update_and_new_templates_and_children_keep_choices() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    model_catalogs(d);
+    let mut c = fixture(d);
+    let jobs = c.call(
+        "spawn",
+        json!({"agents":[
+            {"name":"one","backend":"codex","model":"small","effort":"low"},
+            {"name":"two","backend":"claude","model":"aurora-flint-5-6","effort":"low"},
+            {"name":"three","backend":"fixture","model":"first","effort":"slow","delegate":true},
+            {"name":"four","backend":"codex","model":"fixed"}
+        ]}),
+    );
+    assert_eq!(jobs[0]["effort"], "low");
+    assert_eq!(jobs[1]["model"], "aurora-flint-5-6");
+    assert_eq!(jobs[1]["effort"], "low");
+    assert_eq!(jobs[2]["model"], "first");
+    assert_eq!(jobs[2]["effort"], "slow");
+    assert!(jobs[3]["effort"].is_null());
+    assert!(
+        snapshot(d)
+            .lines()
+            .any(|l| l.contains("fixed") && l.contains("brak"))
+    );
+    let changed = c.call(
+        "update",
+        json!({"name":"one","backend":"pi","model":"sample/local","effort":"high"}),
+    );
+    assert_eq!(changed["model"], "sample/local");
+    assert_eq!(changed["effort"], "high");
+    let changed = c.call(
+        "update",
+        json!({"name":"two","backend":"codex","model":"small","effort":"low"}),
+    );
+    assert_eq!(changed["effort"], "low");
+    let teams = d.join(".config/parley/teams");
+    fs::create_dir_all(&teams).unwrap();
+    fs::write(
+        teams.join("roles.json"),
+        r#"[{"name":"from-template","backend":"codex"}]"#,
+    )
+    .unwrap();
+    let added = c.call("spawn", json!({"template":"roles"}));
+    assert_eq!(added[0]["choice_required"], true);
+    assert_eq!(added[0]["status"], "idle");
+    assert!(added[0]["model"].is_null() && added[0]["effort"].is_null());
+    assert!(snapshot(d).contains("wymaga wyboru modelu"));
+    c.reject("send", json!({"name":"from-template","message":"check"}));
+    c.reject("update", json!({"name":"from-template","model":"fixture"}));
+    c.reject("send", json!({"name":"from-template","message":"check"}));
+    assert!(!d.join("codex.args").exists());
+    c.call(
+        "update",
+        json!({"name":"from-template","model":"fixture","effort":"high"}),
+    );
+    c.call("send", json!({"name":"from-template","message":"check"}));
+    assert_eq!(
+        c.call("wait", json!({"name":"from-template"}))["status"],
+        "done"
+    );
+    c.call("update", json!({"save_template":"current"}));
+    let saved: Value =
+        serde_json::from_slice(&fs::read(teams.join("current.json")).unwrap()).unwrap();
+    assert_eq!(saved[4]["model"], "fixture");
+    assert_eq!(saved[4]["effort"], "high");
+    assert_eq!(saved[3]["effort_supported"], false);
+    c.call("send", json!({"name":"three","message":"slow-spawn"}));
+    fs::write(d.join("release"), "").unwrap();
+    c.call("wait", json!({"name":"three"}));
+    assert_eq!(
+        fs::read_to_string(d.join("kid.flags")).unwrap(),
+        "edit\nfirst\nslow\n"
+    );
+}
+
+#[test]
+fn agy_explicit_effort_never_selects_an_incompatible_variant() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    model_catalogs(d);
+    let mut c = Client::new(d);
+    let teams = d.join(".config/parley/teams");
+    fs::create_dir_all(&teams).unwrap();
+    for effort in ["none", "max", "low"] {
+        let agents = json!([{"name":"a","role":"r","backend":"agy","effort":effort}]);
+        fs::write(teams.join("legacy.json"), agents.to_string()).unwrap();
+        let a = c.call("spawn", json!({"template":"legacy"}));
+        assert_eq!(a[0]["effort"], effort);
+        assert!(a[0]["model"].is_null());
+        c.call("remove", json!({"name":"a"}));
+    }
+}
+
+#[test]
+fn native_resume_uses_reports_without_pinning_a_new_catalog_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    c.bind("legacy");
+    c.call("spawn",json!({"agents":[{"name":"old","backend":"codex","model":"initial","effort":"high","task":"check"}]}));
+    c.call("wait", json!({"name":"old"}));
+    drop(c);
+    let path = d.join(".local/state/parley/teams/legacy.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    saved["jobs"][0]["profile"]["model"] = Value::Null;
+    saved["jobs"][0]["profile"]["effort"] = Value::Null;
+    saved["jobs"][0]["activity"]["model"] = json!("reported-old");
+    saved["jobs"][0]["activity"]["effort"] = json!("medium");
+    fs::write(path, saved.to_string()).unwrap();
+    model_catalogs(d);
+    let mut c = Client::new(d);
+    let old = c.bind("legacy");
+    assert_eq!(old["agents"][0]["model"], "reported-old");
+    assert_eq!(old["agents"][0]["effort"], "medium");
+    c.call("update", json!({"name":"old","role":"reader"}));
+    c.call("send", json!({"name":"old","message":"continue"}));
+    c.call("wait", json!({"name":"old"}));
+    let args = fs::read_to_string(d.join("codex.args")).unwrap();
+    assert!(
+        args.contains("resume\ntest") && !args.contains("--model") && !args.contains("--effort"),
+        "{args}"
+    );
+    assert!(snapshot(d).contains("reported-old"));
+}
+
+#[test]
+fn pi_catalog_without_reasoning_and_codex_reports_are_honored() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    fs::write(
+        d.join("models.json"),
+        json!({"providers":{"lmstudio":{"models":[{"id":"plain","reasoning":false}]}}}).to_string(),
+    )
+    .unwrap();
+    c.call(
+        "spawn",
+        json!({"agents":[{"name":"p","backend":"pi","model":"plain","task":"read"}]}),
+    );
+    c.call("wait", json!({"name":"p"}));
+    assert!(
+        snapshot(d)
+            .lines()
+            .any(|s| s.contains("plain") && s.contains("brak"))
+    );
+    assert!(
+        !fs::read_to_string(d.join("pi.args"))
+            .unwrap()
+            .contains("--thinking")
+    );
+    fs::write(
+        d.join("codex"),
+        r#"#!/bin/sh
+echo '{"type":"thread.started","thread_id":"test"}'
+echo '{"type":"turn.started","model":"reported","reasoning_effort":"medium"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
+echo '{"type":"turn.completed"}'
+"#,
+    )
+    .unwrap();
+    c.call(
+        "spawn",
+        json!({"agents":[{"name":"c","backend":"codex","model":"reported","effort":"medium"}]}),
+    );
+    c.call("send", json!({"name":"c","message":"read"}));
+    let out = c.call("wait", json!({"name":"c"}));
+    assert_eq!(out["model"], "reported");
+    assert_eq!(out["effort"], "medium");
+    assert_eq!(out["reported_model"], "reported");
+}
+
+#[test]
+fn explicit_choices_are_required_before_spawn_or_roster_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    model_catalogs(d);
+    let mut c = Client::new(d);
+    let fixed = json!({"name":"keep","role":"reader","backend":"codex","model":"fixed"});
+    for tool in ["spawn", "set_team"] {
+        let mut args = json!({"agents":[fixed]});
+        if tool == "set_team" {
+            args["replace"] = json!(["keep"]);
+        }
+        let result = c.call(tool, args);
+        let agents = result.get("agents").unwrap_or(&result);
+        assert!(agents[0]["effort"].is_null());
+        for field in ["model", "effort"] {
+            let mut first = json!({"name":"first","role":"writer","backend":"codex","model":"new-id","effort":"high"});
+            let mut second = json!({"name":"last","role":"reviewer","backend":"codex","model":"fixture","effort":"medium","effort_supported":false});
+            second.as_object_mut().unwrap().remove(field);
+            if tool == "spawn" {
+                first["task"] = json!("never run");
+            }
+            let mut args = json!({"agents":[first,second]});
+            if tool == "set_team" {
+                args["replace"] = json!(["keep"]);
+            }
+            c.send(1, "tools/call", json!({"name":tool,"arguments":args}));
+            let reply = c.read();
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            let message = reply["result"]["content"][0]["text"].as_str().unwrap();
+            for part in [
+                "last",
+                "reviewer",
+                field,
+                "codex",
+                "fixture (medium, high)",
+                "small (low)",
+                "fixed (brak)",
+            ] {
+                assert!(message.contains(part), "{message}");
+            }
+            let current = c.call("list", json!({}));
+            assert_eq!(current["agents"].as_array().unwrap().len(), 1);
+            assert_eq!(current["agents"][0]["name"], "keep");
+            assert!(!d.join("codex.args").exists());
+        }
+        assert_eq!(agents[0]["effort_label"], "brak");
+    }
+}
+
+#[test]
+fn backend_change_requires_a_fresh_choice_and_accepts_fixed_models() {
+    let dir = tempfile::tempdir().unwrap();
+    model_catalogs(dir.path());
+    let mut c = Client::new(dir.path());
+    c.call(
+        "spawn",
+        json!({"agents":[{"name":"a","backend":"claude","model":"external","effort":"medium"}]}),
+    );
+    for args in [
+        json!({"name":"a","backend":"codex","effort":"high"}),
+        json!({"name":"a","backend":"codex","model":"fixture"}),
+        json!({"name":"a","backend":"codex","model":"external"}),
+    ] {
+        c.reject("update", args);
+        let current = c.call("list", json!({}));
+        assert_eq!(current["agents"][0]["model"], "external");
+        assert_eq!(current["agents"][0]["backend"], "claude");
+    }
+    let changed = c.call(
+        "update",
+        json!({"name":"a","backend":"codex","model":"fixed"}),
+    );
+    assert_eq!(changed["effort_label"], "brak");
+    assert!(changed["effort"].is_null());
+}
+
+#[test]
+fn choice_schema_and_instructions_cover_role_difficulty_and_fixed_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Client::new(dir.path());
+    c.send(1, "initialize", json!({}));
+    let init = c.read();
+    let guide = init["result"]["instructions"].as_str().unwrap();
+    for phrase in [
+        "Call models",
+        "cost and privacy",
+        "strongest suitable",
+        "high effort",
+        "midrange",
+        "medium effort",
+        "fast model",
+        "low effort",
+        "independent panel",
+        "By default, assign code review to a different CLI",
+        "For large or risky changes",
+        "Trivial changes may skip review",
+        "For same-project collaboration",
+        "relevant findings, plans and changes",
+        "Other reports and diffs require user authorization",
+        "one short reason",
+        "Specify model and effort",
+    ] {
+        assert!(guide.contains(phrase), "{phrase}");
+    }
+    assert!(!guide.contains("omit model"));
+    assert!(!guide.contains("diff sharing only on request"));
+    assert!(!guide.contains("Cross-provider panel reports require user authorization"));
+    assert!(guide.find("round independent").unwrap() < guide.find("round consult").unwrap());
+    for fixed in [false, true] {
+        if fixed {
+            model_catalogs(dir.path());
+        }
+        c.send(1, "tools/list", json!({}));
+        let list = c.read();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let round = tools.iter().find(|t| t["name"] == "round").unwrap();
+        let sharing = round["description"].as_str().unwrap();
+        assert!(sharing.contains("session's sharing rules"));
+        assert!(!sharing.contains("only when authorized"));
+        let send = tools.iter().find(|t| t["name"] == "send").unwrap();
+        let diff = &send["inputSchema"]["properties"]["include_diff"]["description"];
+        assert!(diff.as_str().unwrap().contains("entire diff"));
+        assert!(!diff.as_str().unwrap().contains("only if requested"));
+        for tool in tools {
+            for keyword in ["if", "then", "allOf", "anyOf", "oneOf"] {
+                assert!(
+                    tool["inputSchema"].get(keyword).is_none(),
+                    "{} {keyword}",
+                    tool["name"]
+                );
+            }
+        }
+        for name in ["spawn", "set_team"] {
+            let schema = &tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"];
+            let role = &schema["properties"]["agents"]["items"];
+            let required = role["required"].as_array().unwrap();
+            assert!(required.contains(&json!("model")));
+            if fixed {
+                assert_eq!(role["anyOf"][0]["required"], json!(["effort"]));
+                assert_eq!(role["anyOf"][1]["properties"]["backend"]["const"], "codex");
+                assert_eq!(
+                    role["anyOf"][1]["properties"]["model"]["enum"],
+                    json!(["fixed"])
+                );
+            } else {
+                assert!(required.contains(&json!("effort")));
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_catalog_never_relaxes_explicit_choice_requirements() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Client::new(dir.path());
+    for cli in ["codex", "pi", "claude", "agy"] {
+        for partial in [
+            json!({"name":"a","backend":cli}),
+            json!({"name":"a","backend":cli,"effort":"high"}),
+            json!({"name":"a","backend":cli,"model":"external"}),
+        ] {
+            c.reject("spawn", json!({"agents":[partial]}));
+        }
+    }
+    c.reject(
+        "spawn_agent",
+        json!({"name":"a","backend":"codex","model":"external"}),
+    );
+    assert_eq!(c.call("list", json!({}))["agents"], json!([]));
+}
+
+#[test]
+fn manager_role_never_reaches_worker_prompts_or_cli_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    for cli in ["codex", "claude", "pi", "agy"] {
+        c.call("spawn",json!({"agents":[{"name":cli,"backend":cli,"model":"test","effort":"high","task":"check"}]}));
+        assert_eq!(c.call("wait", json!({"name":cli}))["status"], "done");
+        let prompt = fs::read_to_string(d.join(format!("{cli}.in"))).unwrap();
+        assert!(prompt.contains("Return your answer to the coordinator"));
+        let args = fs::read_to_string(d.join(format!("{cli}.args"))).unwrap();
+        for phrase in [
+            "Parley manager",
+            "Parley launched this session",
+            "developer_instructions=",
+            "team hook",
+            "--extension\n",
+            "parley_team",
+        ] {
+            assert!(
+                !prompt.contains(phrase) && !args.contains(phrase),
+                "{cli} {phrase}"
+            );
+        }
+    }
+}
+
+#[test]
+fn consultation_server_does_not_assign_the_interactive_manager_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = dir.path().join(".local/state/parley/service");
+    fs::create_dir_all(&service).unwrap();
+    fs::set_permissions(&service, fs::Permissions::from_mode(0o700)).unwrap();
+    let db = service.join("state.sqlite");
+    assert!(
+        Command::new("sqlite3")
+            .arg(&db)
+            .arg("CREATE TABLE consultations(id,server,state);")
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut c = Client::serve(dir.path(), &["--id", "sample", "--consult-only"]);
+    for method in ["initialize", "tools/list"] {
+        c.send(1, method, json!({}));
+        let reply = c.read();
+        let text = reply["result"].to_string();
+        assert!(text.contains("set_team"));
+        assert!(!text.contains("assign code review to a different CLI"));
+        assert!(!text.contains("cross-provider research and planning"));
+        assert!(text.contains("Cross-provider panel reports require user authorization"));
+        assert!(!text.contains("Parley manager") && !text.contains("Parley launched this session"));
+    }
+}
+
+#[test]
+fn same_poll_spawn_cannot_raise_a_finished_workers_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    fs::write(d.join("fixture"), r#"#!/bin/sh
+task=$(tail -1)
+case "$task" in
+  parent) echo '{"parley":1,"spawn":[{"name":"k","role":"helper","task":"nested"}]}' ;;
+  first|nested)
+    echo "$1" > "$task.ready"
+    while ! test -f release; do sleep 0.01; done
+    echo "{\"parley\":1,\"spawn\":[{\"name\":\"$task-child\",\"role\":\"helper\",\"task\":\"$task-leaf\"}]}"
+    touch "$task.finished" ;;
+  *) echo "$1" > "$task.flags"; echo done ;;
+esac
+"#).unwrap();
+    let mut first = profile("a");
+    first["delegate"] = json!(true);
+    first["task"] = json!("first");
+    let mut parent = profile("p");
+    parent["delegate"] = json!(true);
+    parent["permissions"] = json!("read-only");
+    parent["task"] = json!("parent");
+    c.call("spawn", json!({"agents":[first,parent]}));
+    until(|| d.join("first.ready").exists() && d.join("nested.ready").exists());
+    c.call("update", json!({"name":"p","permissions":"inherit"}));
+    assert_eq!(
+        fs::read_to_string(d.join("nested.ready")).unwrap(),
+        "read\n"
+    );
+
+    // Stop only this test's server, so both results reach the same poll.
+    let pid = c.child.id() as i32;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let mut status = 0;
+    let stopped = unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) };
+    let released = fs::write(d.join("release"), "");
+    for _ in 0..200 {
+        if d.join("first.finished").exists() && d.join("nested.finished").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+    assert_eq!(stopped, pid);
+    assert!(libc::WIFSTOPPED(status));
+    released.unwrap();
+    for name in ["a", "p"] {
+        assert_eq!(c.call("wait", json!({"name":name}))["status"], "done");
+    }
+    assert_eq!(
+        fs::read_to_string(d.join("first-leaf.flags")).unwrap(),
+        "edit\n"
+    );
+    assert_eq!(
+        fs::read_to_string(d.join("nested-leaf.flags")).unwrap(),
+        "read\n"
+    );
+}
+
+#[test]
+fn read_only_question_keeps_access_on_resume() {
+    check_restricted_resume(true);
+}
+
+#[test]
+fn interrupted_read_only_turn_keeps_access_on_resume() {
+    check_restricted_resume(false);
+}
+
+fn check_restricted_resume(question: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.bind("restricted");
+    let mut agent = profile("review");
+    agent["permissions"] = json!("read-only");
+    agent["task"] = json!(if question { "question" } else { "slow-work" });
+    c.call("spawn", json!({"agents":[agent]}));
+    if question {
+        asked(&c.call("wait", json!({"name":"review"})), 0);
+    } else {
+        until(|| d.join("review.flags").exists());
+    }
+    c.call("update", json!({"name":"review","permissions":"inherit"}));
+    drop(c);
+    let mut c = fixture(d);
+    c.bind("restricted");
+    if question {
+        c.call("send", json!({"name":"review","message":"yes"}));
+    } else {
+        fs::write(d.join("finish"), "").unwrap();
+        c.call("send", json!({"name":"review","resume_pending":true}));
+    }
+    c.call("wait", json!({"name":"review"}));
+    let flags = || fs::read_to_string(d.join("review.flags")).unwrap();
+    assert!(flags().starts_with("read\n"), "question={question}");
+    c.call("send", json!({"name":"review","message":"new work"}));
+    c.call("wait", json!({"name":"review"}));
+    assert!(flags().starts_with("edit\n"));
+}
+
+#[test]
+fn agy_rejects_conflicting_encoded_effort_before_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Client::new(dir.path());
+    for model in [
+        "orbit-4-zenith-high",
+        "orbit-4-wave-high",
+        "trial-8-other-high",
+    ] {
+        c.send(1,"tools/call",json!({"name":"spawn","arguments":{"agents":[{"name":"a","backend":"agy","model":model,"effort":"low","task":"check"}]}}));
+        let reply = c.read();
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let msg = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            msg.contains(model) && msg.contains("effort") && msg.contains("low"),
+            "{msg}"
+        );
+    }
+    assert!(!dir.path().join("agy.args").exists());
+}
+
+#[test]
+fn claude_catalog_uses_the_effort_levels_of_each_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let catalog = d.join(".claude/cache/model-catalog");
+    fs::create_dir_all(&catalog).unwrap();
+    fs::write(
+        catalog.join("test.json"),
+        json!({"catalog":{"config":{"models":[
+            {"id":"fixed","thinking":{"type":"none"}},
+            {"id":"light","runtime":{"effort_levels":["low"]}},
+            {"id":"options","thinking":{"type":"effort","effort_options":[{"id":"medium"}]}},
+            {"id":"unknown"}
+        ]}}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut c = Client::new(d);
+    let models = c.call("models", json!({}));
+    let entries = &models["claude"]["models"];
+    assert_eq!(entries[0]["effort_supported"], false);
+    assert_eq!(entries[1]["efforts"], json!(["low"]));
+    assert_eq!(entries[2]["efforts"], json!(["medium"]));
+    c.reject(
+        "spawn",
+        json!({"agents":[{"name":"a","backend":"claude","model":"unknown"}]}),
+    );
+    let out = c.call(
+        "spawn",
+        json!({"agents":[{"name":"a","backend":"claude","model":"fixed","task":"test"}]}),
+    );
+    assert_eq!(out[0]["effort_label"], "brak");
+    c.call("wait", json!({"name":"a"}));
+    assert!(
+        !fs::read_to_string(d.join("claude.args"))
+            .unwrap()
+            .contains("--effort")
+    );
+}
+
+#[test]
+fn simple_adapters_do_not_require_an_unused_effort() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    drop(fixture(d));
+    fs::write(
+        d.join(".config/parley/adapters.json"),
+        json!({
+            "simple":{"command":d.join("fixture"),"args":["{model}"],"efforts":[]},
+            "level":{"command":d.join("fixture"),"args":["read"],"write_args":["{effort}"]},
+            "listed":{"command":d.join("fixture"),"args":["read"],"efforts":["fast"]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut c = Client::new(d);
+    for backend in ["level", "listed"] {
+        c.reject(
+            "spawn",
+            json!({"agents":[{"name":"a","backend":backend,"model":"other"}]}),
+        );
+    }
+    let out = c.call(
+        "spawn",
+        json!({"agents":[{"name":"a","backend":"simple","model":"other","task":"test"}]}),
+    );
+    assert_eq!(out[0]["effort_label"], "brak");
+    assert_eq!(c.call("wait", json!({"name":"a"}))["status"], "done");
+    c.send(1, "tools/list", json!({}));
+    let tools = c.read();
+    let spawn = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "spawn")
+        .unwrap();
+    assert_eq!(
+        spawn["inputSchema"]["properties"]["agents"]["items"]["anyOf"][1]["properties"]["backend"]
+            ["const"],
+        "simple"
+    );
+}
+
+#[test]
+fn question_instructions_precede_model_and_panel_guidance() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Client::new(dir.path());
+    c.send(1, "initialize", json!({}));
+    let init = c.read();
+    let guide = init["result"]["instructions"].as_str().unwrap();
+    let question = guide.find("question:true").unwrap();
+    assert!(guide.find("Parley manager").unwrap() < question);
+    assert!(question < guide.find("Call models").unwrap() && question < 1024);
+    assert!(guide[..guide.find("Call models").unwrap()].contains("send"));
+}
+
+#[test]
+fn legacy_agy_conflict_resumes_with_the_saved_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    c.bind("legacy-agy");
+    c.call("spawn",json!({"agents":[{"name":"a","backend":"agy","model":"orbit-4-zenith-high","effort":"high"}]}));
+    drop(c);
+    let path = d.join(".local/state/parley/teams/legacy-agy.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    saved["jobs"][0]["profile"]["effort"] = json!("low");
+    fs::write(&path, saved.to_string()).unwrap();
+    let mut c = Client::new(d);
+    let restored = c.bind("legacy-agy");
+    assert_eq!(restored["agents"][0]["model"], "orbit-4-zenith-high");
+    assert_eq!(restored["agents"][0]["effort"], "high");
+    c.call("send", json!({"name":"a","message":"check"}));
+    c.call("wait", json!({"name":"a"}));
+    let args = fs::read_to_string(d.join("agy.args")).unwrap();
+    assert!(args.contains("orbit-4-zenith-high") && !args.contains("--effort"));
+}
+
+#[test]
+fn explicit_restart_resets_only_process_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    let mut direct = profile("direct");
+    direct["permissions"] = json!("read-only");
+    direct["task"] = json!("slow-work");
+    let mut parent = profile("parent");
+    parent["permissions"] = json!("read-only");
+    parent["delegate"] = json!(true);
+    parent["task"] = json!("two-children");
+    c.call("spawn", json!({"agents":[direct,parent]}));
+    for name in ["direct", "slow"] {
+        let flags = d.join(format!("{name}.flags"));
+        until(|| fs::read_to_string(&flags).is_ok_and(|s| s.starts_with("read\n")));
+        fs::remove_file(flags).unwrap();
+    }
+    c.call("update", json!({"name":"parent","permissions":"inherit"}));
+    for (name, rights) in [("direct", "edit"), ("slow", "read")] {
+        c.call(
+            "update",
+            json!({"name":name,"permissions":"inherit","restart":true}),
+        );
+        let flags = d.join(format!("{name}.flags"));
+        until(|| fs::read_to_string(&flags).is_ok_and(|s| !s.is_empty()));
+        assert_eq!(
+            fs::read_to_string(flags).unwrap().lines().next(),
+            Some(rights)
+        );
+    }
+}
+
+#[test]
+fn switching_from_fixed_to_reasoning_model_requires_effort_even_in_a_native_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    model_catalogs(d);
+    let mut c = Client::new(d);
+    c.bind("fixed");
+    c.call(
+        "spawn",
+        json!({"agents":[{"name":"old","backend":"codex","model":"fixed","task":"check"}]}),
+    );
+    assert_eq!(c.call("wait", json!({"name":"old"}))["session_id"], "test");
+    c.send(
+        1,
+        "tools/call",
+        json!({"name":"update","arguments":{"name":"old","model":"fixture"}}),
+    );
+    let reply = c.read();
+    let msg = reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(reply["result"]["isError"], true, "{msg}");
+    for phrase in [
+        "old",
+        "missing effort",
+        "fixture (medium, high)",
+        "fixed (brak)",
+    ] {
+        assert!(msg.contains(phrase), "{msg}");
+    }
+    let before = c.call("list", json!({}));
+    assert_eq!(before["agents"][0]["model"], "fixed");
+    assert_eq!(before["agents"][0]["effort_supported"], false);
+    c.call(
+        "update",
+        json!({"name":"old","model":"fixture","effort":"medium"}),
+    );
+    c.reject("update", json!({"name":"old","effort":null}));
+    c.reject("update", json!({"name":"old","model":null}));
+    c.call("send", json!({"name":"old","message":"continue"}));
+    let after = c.call("wait", json!({"name":"old"}));
+    assert_eq!(after["status"], "done");
+    assert_eq!(after["effort"], "medium");
+}
+
+#[test]
+fn legacy_partial_updates_use_reports_when_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    c.bind("legacy");
+    c.call("spawn",json!({"agents":[{"name":"old","backend":"codex","model":"initial","effort":"high","task":"check"}]}));
+    c.call("wait", json!({"name":"old"}));
+    drop(c);
+    let path = d.join(".local/state/parley/teams/legacy.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    saved["jobs"][0]["profile"]["model"] = Value::Null;
+    saved["jobs"][0]["profile"]["effort"] = Value::Null;
+    for report in [false, true] {
+        if report {
+            saved["jobs"][0]["activity"]["model"] = json!("reported");
+            saved["jobs"][0]["activity"]["effort"] = json!("medium");
+        }
+        for key in ["model", "effort"] {
+            fs::write(&path, saved.to_string()).unwrap();
+            let mut c = Client::new(d);
+            c.bind("legacy");
+            let change = if key == "model" { "chosen" } else { "high" };
+            if !report {
+                c.reject("update", json!({"name":"old",key:change}));
+                c.call("update", json!({"name":"old","role":"reader"}));
+                c.call("send", json!({"name":"old","message":"continue"}));
+                let result = c.call("wait", json!({"name":"old"}));
+                assert_eq!(result["status"], "done");
+                assert!(result["model"].is_null() && result["effort"].is_null());
+                continue;
+            }
+            let a = c.call("update", json!({"name":"old",key:change}));
+            assert_eq!(a[key], change);
+            let (other, expected) = if key == "model" {
+                ("effort", "medium")
+            } else {
+                ("model", "reported")
+            };
+            assert_eq!(a[other], expected);
+        }
+    }
+}
+
+#[test]
+fn legacy_fixed_effort_is_removed_on_save_and_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    c.call(
+        "spawn",
+        json!({"agents":[{"name":"old","backend":"codex","model":"fixed","effort":"high"}]}),
+    );
+    model_catalogs(d);
+    c.call("update", json!({"save_template":"current"}));
+    let teams = d.join(".config/parley/teams");
+    let saved: Value =
+        serde_json::from_slice(&fs::read(teams.join("current.json")).unwrap()).unwrap();
+    assert!(saved[0]["effort"].is_null());
+    assert_eq!(saved[0]["effort_supported"], false);
+    fs::write(
+        teams.join("old.json"),
+        r#"[{"name":"older","backend":"codex","model":"fixed","effort":"high"}]"#,
+    )
+    .unwrap();
+    let added = c.call("spawn", json!({"template":"old"}));
+    assert!(added[0]["effort"].is_null());
+    assert_eq!(added[0]["effort_supported"], false);
+}
+
+#[test]
+fn legacy_agy_template_keeps_encoded_effort() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let teams = d.join(".config/parley/teams");
+    fs::create_dir_all(&teams).unwrap();
+    fs::write(
+        teams.join("old.json"),
+        r#"[{"name":"old","backend":"agy","model":"orbit-4-zenith-high","effort":"low"}]"#,
+    )
+    .unwrap();
+    let mut c = Client::new(d);
+    let added = c.call("spawn", json!({"template":"old"}));
+    assert_eq!(added[0]["model"], "orbit-4-zenith-high");
+    assert_eq!(added[0]["effort"], "high");
+}
+
+#[test]
+fn legacy_agy_delegation_uses_reported_variant() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    c.bind("legacy");
+    c.call("spawn", json!({"agents":[{"name":"old","backend":"agy","model":"custom","effort":"low","delegate":true,"task":"check"}]}));
+    c.call("wait", json!({"name":"old"}));
+    drop(c);
+    let path = d.join(".local/state/parley/teams/legacy.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    saved["jobs"][0]["profile"]["model"] = Value::Null;
+    fs::write(&path, saved.to_string()).unwrap();
+    let mut c = Client::new(d);
+    c.bind("legacy");
+    fs::write(d.join("agy"),r#"#!/bin/sh
+input=$(cat)
+echo '{"event":"init","conversation_id":"agy-native","init":{"model":"orbit-4-wave-high"}}'
+case "$input" in
+  *"Current task from coordinator:"*) echo '{"event":"result","result":{"status":"SUCCESS","response":"{\"parley\":1,\"spawn\":[{\"name\":\"kid\",\"role\":\"Helper\",\"task\":\"check\"}]}"}}';;
+  *) echo '{"event":"result","result":{"status":"SUCCESS","response":"ok"}}';;
+esac
+"#).unwrap();
+    c.call("send", json!({"name":"old","message":"delegate"}));
+    let status = c.call("wait", json!({"name":"old"}));
+    assert_eq!(status["status"], "done", "{status}");
+    let jobs = c.call("list", json!({}));
+    assert_eq!(jobs["agents"][1]["effort"], "high", "{jobs}");
+}
+
+#[test]
+fn refreshed_catalogs_accept_unknown_models_and_new_efforts_without_restarting() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    model_catalogs(d);
+    let mut c = Client::new(d);
+    let first = c.call("models", json!({}));
+    for cli in ["codex", "claude", "agy"] {
+        assert!(first[cli]["age_seconds"].is_u64() && first[cli]["source"].is_string());
+    }
+    assert_eq!(first["pi"]["configured_model"], "sample/local");
+    fs::write(
+        d.join(".codex/models_cache.json"),
+        r#"{"models":[{"slug":"frost-42","supported_reasoning_levels":[{"effort":"turbo"}]}]}"#,
+    )
+    .unwrap();
+    fs::write(d.join(".claude/cache/model-catalog/test.json"),r#"{"catalog":{"config":{"models":[{"id":"dusk-91","runtime":{"effort_levels":["turbo"]}}]}}}"#).unwrap();
+    fs::write(d.join("models.json"),r#"{"providers":{"lmstudio":{"models":[{"id":"star/ember","reasoning":true,"thinkingLevelMap":{"turbo":"more","medium":null}}]}}}"#).unwrap();
+    fs::write(
+        d.join(".config/parley/agy-models.json"),
+        r#"["wind-sail","rune-7-8-high","brisk-max","dawn-low","dawn-medium"]"#,
+    )
+    .unwrap();
+    let second = c.call("models", json!({}));
+    assert_eq!(
+        second["pi"]["models"][0]["efforts"],
+        json!(["off", "minimal", "low", "high", "turbo"])
+    );
+    for (cli, id) in [
+        ("codex", "frost-42"),
+        ("claude", "dusk-91"),
+        ("agy", "wind-sail"),
+        ("pi", "star/ember"),
+    ] {
+        assert!(!first[cli].to_string().contains(id));
+        assert!(second[cli].to_string().contains(id));
+        if matches!(cli, "codex" | "claude") {
+            assert_eq!(second[cli]["models"][0]["efforts"], json!(["turbo"]));
+        }
+        for tool in ["spawn", "set_team"] {
+            for missing in ["model", "effort"] {
+                let mut a =
+                    json!({"name":"test","role":"test","backend":cli,"model":id,"effort":"turbo"});
+                a.as_object_mut().unwrap().remove(missing);
+                let mut args = json!({"agents":[a]});
+                if tool == "spawn" {
+                    args["agents"][0]["task"] = json!("must not run");
+                } else {
+                    args["replace"] = json!([]);
+                }
+                c.reject(tool, args);
+                assert!(!d.join(format!("{cli}.args")).exists());
+            }
+        }
+    }
+    for (cli, id) in [
+        ("codex", "frost-42"),
+        ("claude", "dusk-91"),
+        ("agy", "wind-sail"),
+        ("pi", "star/ember"),
+    ] {
+        c.call("spawn",json!({"agents":[{"name":cli,"backend":cli,"model":id,"effort":"turbo","task":"check"}]}));
+        assert_eq!(c.call("wait", json!({"name":cli}))["status"], "done");
+        let args = fs::read_to_string(d.join(format!("{cli}.args"))).unwrap();
+        assert!(
+            args.contains(&format!("--model\n{id}\n")) && args.contains("\nturbo\n"),
+            "{args}"
+        );
+    }
+    for model in ["rune-7-8-high", "dawn-medium"] {
+        c.reject(
+            "spawn",
+            json!({"agents":[{"name":"conflict","backend":"agy","model":model,"effort":"low"}]}),
+        );
+    }
+    c.call(
+        "spawn",
+        json!({"agents":[{"name":"plain","backend":"agy","model":"brisk-max","effort":"low"}]}),
+    );
+}
+
+#[test]
+fn legacy_delegation_checks_inheritance_before_send_round_and_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    model_catalogs(d);
+    let mut c = Client::new(d);
+    c.bind("legacy");
+    c.call(
+        "set_team",
+        json!({"replace":[],"shared_role":"research","agents":[
+            {"name":"first","backend":"codex","model":"fixture","effort":"medium"},
+            {"name":"parent","backend":"codex","model":"fixture","effort":"high","delegate":true}
+        ]}),
+    );
+    drop(c);
+    let path = d.join(".local/state/parley/teams/legacy.json");
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for (tool, args, missing) in [
+        ("send", json!({"name":"parent","message":"check"}), "model"),
+        (
+            "round",
+            json!({"phase":"independent","brief":"check"}),
+            "effort",
+        ),
+        (
+            "send",
+            json!({"name":"parent","resume_pending":true}),
+            "model and effort",
+        ),
+    ] {
+        let mut old = saved.clone();
+        // A non-delegating member can still use its native session as-is.
+        old["jobs"][0]["session_id"] = json!("test");
+        old["jobs"][0]["profile"]["model"] = Value::Null;
+        old["jobs"][0]["profile"]["effort"] = Value::Null;
+        let parent = &mut old["jobs"][1];
+        parent["session_id"] = json!("test");
+        let profile = parent["profile"].as_object_mut().unwrap();
+        profile.remove("explicit_model");
+        for field in ["model", "effort"] {
+            if missing.contains(field) {
+                profile.remove(field);
+            }
+        }
+        if args["resume_pending"] == true {
+            parent["inbox"] = json!([{"from":"coordinator","text":"interrupted"}]);
+        }
+        fs::write(&path, old.to_string()).unwrap();
+        let mut c = Client::new(d);
+        c.bind("legacy");
+        c.send(1, "tools/call", json!({"name":tool,"arguments":args}));
+        let reply = c.read();
+        let msg = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(reply["result"]["isError"], true, "{args}: {msg}");
+        for phrase in [
+            "parent",
+            "update",
+            "fixture (medium, high)",
+            &format!("missing {missing}"),
+        ] {
+            assert!(msg.contains(phrase), "{msg}");
+        }
+        assert!(!d.join("codex.args").exists());
+        assert_eq!(c.call("list", json!({}))["agents"][0]["status"], "idle");
+        if tool == "round" {
+            // Catalog models without effort also work for delegation.
+            c.call("update", json!({"name":"parent","model":"fixed"}));
+        } else {
+            c.call(
+                "update",
+                json!({"name":"parent","model":"fixture","effort":"high"}),
+            );
+        }
+        c.call(tool, args);
+        assert_eq!(c.call("wait", json!({"name":"parent"}))["status"], "done");
+        if tool == "round" {
+            assert_eq!(c.call("wait", json!({"name":"first"}))["status"], "done");
+        }
+        fs::remove_file(d.join("codex.args")).unwrap();
+    }
+}
+
+#[test]
+fn legacy_panel_requires_selection_before_sending_or_starting_any_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    model_catalogs(d);
+    let mut c = Client::new(d);
+    c.bind("panel");
+    c.call(
+        "set_team",
+        json!({"replace":[],"shared_role":"review","agents":[
+        {"name":"one","backend":"codex","model":"fixture","effort":"high"},
+        {"name":"two","backend":"codex","model":"fixture","effort":"medium"}]}),
+    );
+    drop(c);
+    let path = d.join(".local/state/parley/teams/panel.json");
+    let mut old: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let p = old["jobs"][1]["profile"].as_object_mut().unwrap();
+    p.remove("model");
+    p.remove("explicit_model");
+    p.remove("effort");
+    old["jobs"][1]["activity"]["effort"] = json!("historical");
+    fs::write(path, old.to_string()).unwrap();
+    let mut c = Client::new(d);
+    assert_eq!(c.bind("panel")["agents"][1]["choice_required"], true);
+    let brief = json!({"phase":"independent","brief":"check"});
+    for (tool, args) in [
+        ("send", json!({"name":"two","message":"check"})),
+        ("round", brief.clone()),
+    ] {
+        c.send(1, "tools/call", json!({"name":tool,"arguments":args}));
+        let reply = c.read();
+        let msg = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            reply["result"]["isError"] == true
+                && msg.contains("fixture (medium, high)")
+                && msg.contains("two"),
+            "{msg}"
+        );
+        assert!(!d.join("codex.args").exists());
+    }
+    c.reject("update", json!({"name":"two","model":"fixture"}));
+    assert_eq!(
+        c.call("list", json!({}))["agents"][1]["choice_required"],
+        true
+    );
+    c.reject("round", brief.clone());
+    c.call(
+        "update",
+        json!({"name":"two","model":"fixture","effort":"medium"}),
+    );
+    c.call("round", brief);
+    for name in ["one", "two"] {
+        assert_eq!(c.call("wait", json!({"name":name}))["status"], "done");
+    }
+}
+
+#[test]
+fn legacy_aliases_require_an_unambiguous_catalog_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    model_catalogs(d);
+    let teams = d.join(".config/parley/teams");
+    fs::create_dir_all(&teams).unwrap();
+    fs::write(
+        teams.join("roles.json"),
+        json!([
+            {"name":"a","backend":"agy","model":"wave","effort":"medium"},
+            {"name":"b","backend":"claude","model":"flint-5.6","effort":"high"},
+            {"name":"c","backend":"agy","model":"wave"},
+            {"name":"d","backend":"claude","model":"unknown-1.3","effort":"low"}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let mut c = Client::new(d);
+    let a = c.call("spawn", json!({"template":"roles"}));
+    assert_eq!(a[0]["model"], "orbit-4-wave-medium");
+    assert_eq!(a[1]["model"], "aurora-flint-5-6");
+    for i in [2, 3] {
+        assert!(a[i]["model"].is_null() && a[i]["choice_required"] == true);
+    }
+    let a = c.call(
+        "spawn",
+        json!({"agents":[{"name":"new","backend":"agy","model":"wave","effort":"medium"}]}),
+    );
+    assert_eq!(a[0]["model"], "wave");
+}
+
+#[test]
+fn production_code_has_no_agent_model_families() {
+    fn scan(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                scan(&path);
+                continue;
+            }
+            if path.extension().is_none_or(|x| x != "rs") {
+                continue;
+            }
+            let source = fs::read_to_string(&path).unwrap();
+            let mut in_test = false;
+            for (i, line) in source.lines().enumerate() {
+                if line == "#[cfg(test)]" {
+                    in_test = true;
+                }
+                if in_test {
+                    if line == "}" {
+                        in_test = false;
+                    }
+                    continue;
+                }
+                let line = line
+                    .to_ascii_lowercase()
+                    .replace(".gemini/antigravity-cli/log", "")
+                    .replace("potion-multilingual-128m", "")
+                    .replace("potion-38ebd7f", "");
+                for word in line.split(|c: char| !c.is_ascii_alphanumeric()) {
+                    assert!(
+                        ![
+                            "gemini", "neon", "carbon", "opus", "sonnet", "haiku", "gpt", "llama",
+                            "qwen", "mistral", "deepseek", "potion"
+                        ]
+                        .contains(&word),
+                        "{}:{}: {word}",
+                        path.display(),
+                        i + 1
+                    );
+                }
+            }
+        }
+    }
+    scan(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+}
+
+#[test]
+fn quota_refresh_never_blocks_mcp_and_warns_once_across_roles() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut cmd = command(d);
+    cmd.arg("serve");
+    fs::write(
+        d.join("agy"),
+        r#"#!/bin/sh
+case "$1" in
+  models) echo orbit-4-wave-high ;;
+  usage)
+    touch "$HOME/reading"
+    while ! test -f "$HOME/release"; do sleep 0.02; done
+    echo '{"accountId":"HIDDEN","groups":[{"buckets":[{"remaining_fraction":0.04}]}]}' ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    let mut c = Client::start(cmd);
+    until(|| d.join("reading").exists());
+    let models = c.call("models", json!({}));
+    assert_eq!(models["agy"]["quota"]["status"], "unknown");
+    assert_eq!(models["pi"]["quota"]["status"], "local");
+    assert_eq!(models["codex"]["quota"]["status"], "unknown");
+    c.call("spawn", json!({"agents":[{"name":"busy","backend":"claude","model":"lake","effort":"high","task":"check"}]}));
+    assert_eq!(c.call("wait", json!({"name":"busy"}))["status"], "done");
+    fs::write(d.join("release"), "").unwrap();
+    until(|| c.call("models", json!({}))["agy"]["quota"]["status"] == "ok");
+    let quota = &c.call("models", json!({}))["agy"]["quota"];
+    assert_eq!(quota["windows"][0]["remaining_percent"].as_f64(), Some(4.0));
+    assert!(quota["age_seconds"].is_u64() && quota["read_at_ms"].is_u64());
+    assert!(!quota.to_string().contains("HIDDEN"));
+    let jobs = c.call(
+        "spawn",
+        json!({"agents":[
+            {"name":"one","backend":"agy","model":"orbit-4-wave-high","effort":"high"},
+            {"name":"two","backend":"agy","model":"orbit-4-wave-high","effort":"high"}
+        ]}),
+    );
+    assert_eq!(jobs[0]["quota_warning"]["backend"], "agy");
+    assert_eq!(jobs[0]["backend"], "agy");
+    assert!(jobs[1].get("quota_warning").is_none());
+    assert!(
+        !c.call("list", json!({}))
+            .to_string()
+            .contains("quota_warning")
+    );
+}
+
+#[test]
+fn claude_stream_quota_reaches_wait_and_models_without_repeating_or_leaking() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    fs::write(d.join("claude"), r#"#!/bin/sh
+cat >/dev/null
+echo '{"type":"system","subtype":"init","session_id":"fixture"}'
+echo '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","rateLimitType":"five_hour","utilization":0.95,"resetsAt":4102444800,"accountId":"HIDDEN"}}'
+echo '{"type":"result","is_error":false,"result":"done"}'
+"#).unwrap();
+    c.call("spawn",json!({"agents":[{"name":"worker","backend":"claude","model":"lake","effort":"high","task":"check"}]}));
+    let answer = c.call("wait", json!({"name":"worker"}));
+    assert_eq!(answer["result"], "done");
+    assert_eq!(answer["quota_warning"]["backend"], "claude", "{answer}");
+    let models = c.call("models", json!({}));
+    let quota = &models["claude"]["quota"];
+    assert_eq!(quota["status"], "ok");
+    assert_eq!(quota["windows"][0]["resets_at_ms"], 4102444800000_u64);
+    assert!(quota["age_seconds"].is_u64());
+    assert!(!models.to_string().contains("HIDDEN") && !answer.to_string().contains("HIDDEN"));
+    for response in [
+        c.call("wait", json!({"name":"worker"})),
+        c.call("send", json!({"name":"worker","message":"again"})),
+        c.call("wait", json!({"name":"worker"})),
+    ] {
+        assert!(response.get("quota_warning").is_none(), "{response}");
+    }
+}
+
+#[test]
+fn quota_warning_ignores_expired_windows_and_returns_after_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    c.call(
+        "spawn",
+        json!({"agents":[{"name":"worker","backend":"claude","model":"lake","effort":"high"}]}),
+    );
+    for (used, reset, state, warn) in [
+        (0.99, 1, "stale", false),
+        (0.99, 4102444800_u64, "ok", true),
+        (0.98, 4102444800, "ok", false),
+        (0.10, 4102444800, "ok", false),
+        (0.99, 4102444800, "ok", true),
+    ] {
+        let event = json!({"type":"rate_limit_event","rate_limit_info":{
+            "rateLimitType":"five_hour","status":"allowed","utilization":used,"resetsAt":reset
+        }});
+        fs::write(
+            d.join("claude"),
+            format!(
+                r#"#!/bin/sh
+echo '{{"type":"system","subtype":"init","session_id":"fixture"}}'
+echo '{event}'
+echo '{{"type":"result","is_error":false,"result":"done"}}'
+"#
+            ),
+        )
+        .unwrap();
+        let sent = c.call("send", json!({"name":"worker","message":"check"}));
+        assert!(sent.get("quota_warning").is_none());
+        let reply = c.call("wait", json!({"name":"worker"}));
+        assert_eq!(reply["status"], "done");
+        assert_eq!(reply.get("quota_warning").is_some(), warn, "{reply}");
+        assert_eq!(
+            c.call("models", json!({}))["claude"]["quota"]["status"],
+            state
         );
     }
 }

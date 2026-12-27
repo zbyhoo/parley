@@ -177,6 +177,9 @@ impl Journal {
             row["backend"] = json!(p.backend);
             row["model"] = json!(p.model);
             row["effort"] = json!(p.effort);
+            if let Some(supported) = p.effort_supported {
+                row["effort_supported"] = json!(supported);
+            }
             row["agent_session_id"] = json!(j.session_id);
             row["status"] = j.info["status"].clone();
             if let Some(pid) = j.info["pid"].as_u64() {

@@ -21,6 +21,7 @@ parley service submit PROJEKT ZADANIE KLUCZ
 parley service status [ID] | history | result ID | cancel ID
 parley wait --json --id ID [--cursor N] [--timeout SEKUNDY]
 parley service mcp [--submit]
+Każdy agent w policy.json wymaga model i effort (jeśli obsługiwany). Katalog: parley models --json.
 Konfiguracja i instrukcje w README.md. Brak domyślnych zadań.";
 
 pub(super) fn run(args: &[String]) -> Result<()> {

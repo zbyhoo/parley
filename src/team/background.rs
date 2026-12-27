@@ -1,6 +1,6 @@
 //! GNU Screen supplies an optional, reconnectable PTY. The regular foreground
 //! launcher, CLI and MCP lifecycle remain unchanged.
-use super::{Task, Team, launcher, monitor, project, session};
+use super::{Task, Team, config, launcher, monitor, project, session};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::fs;
@@ -177,7 +177,8 @@ pub fn notify(event: &str, name: &str, status: &str) {
     }
 }
 
-const HELP:&str="parley schedule add INTERWAŁ CLI MODEL 'polecenie'   np. 30m, 4h, 1d
+const HELP:&str="parley schedule add INTERWAŁ CLI MODEL EFFORT 'polecenie'   np. 30m, 4h, 1d
+Modele i poziomy: parley models --json. Pomiń EFFORT tylko dla modelu bez obsługi effortu.
 parley schedule list | remove ID | result ID
 parley schedule start | run | stop
 Zadania tylko do odczytu. Pierwsze wykonanie po interwale. Start używa GNU Screen, run działa na pierwszym planie. CLI może wysyłać dane do dostawcy i zużywać płatne tokeny.";
@@ -216,7 +217,7 @@ fn schedule(args: &[String]) -> Result<()> {
         return Ok(());
     };
     match (op.as_str(), args) {
-        ("add", [period, cli, model, task]) => {
+        ("add", [period, cli, selection @ .., task]) if selection.len() <= 2 => {
             ensure!(
                 matches!(cli.as_str(), "codex" | "pi" | "agy" | "claude"),
                 "unsupported scheduled CLI"
@@ -226,12 +227,15 @@ fn schedule(args: &[String]) -> Result<()> {
             let mut req = Task {
                 name: format!("cron-{id}"),
                 backend: cli.clone(),
-                model: Some(model.clone()),
+                model: selection.first().cloned(),
+                effort: selection.get(1).cloned(),
                 task: Some(task.clone()),
                 ..Default::default()
             };
-            req.validate(&super::config::Registry::new())?;
-            let spec = json!({"name":req.name,"backend":req.backend,"model":req.model,"task":task});
+            let registry = config::Registry::new();
+            config::require_choice(&mut req, &config::catalog(&registry)?)?;
+            req.validate(&registry)?;
+            let spec = json!({"name":req.name,"backend":req.backend,"model":req.model,"effort":req.effort,"task":task});
             schedules()?.run(
                 "INSERT INTO jobs(id,period,due,spec) VALUES(?,?,?,?)",
                 &[
@@ -327,7 +331,7 @@ fn execute(spec: &Value) -> Result<Value> {
             && session::valid_id(&p.name),
         "invalid job"
     );
-    team.add(vec![p])?;
+    team.spawn(vec![p])?;
     loop {
         if stopping() {
             return Ok(json!({"status":"interrupted","team":team.id}));
@@ -336,7 +340,7 @@ fn execute(spec: &Value) -> Result<Value> {
         let j = &team.jobs[0];
         if j.running.is_none() {
             return Ok(
-                json!({"status":j.info["status"],"question":j.asked(),"result":j.result,"team":team.id,"at_ms":project::now()}),
+                j.with_selection(json!({"status":j.info["status"],"question":j.asked(),"result":j.result,"team":team.id,"at_ms":project::now()})),
             );
         }
         std::thread::sleep(Duration::from_millis(100));

@@ -62,8 +62,17 @@ fn inherit() -> Permissions {
 }
 
 pub(super) fn agy_effort(model: &str) -> Option<&str> {
-    let (_, level) = model.strip_prefix("gemini-")?.rsplit_once('-')?;
-    matches!(level, "none" | "low" | "medium" | "high" | "xhigh" | "max").then_some(level)
+    let (base, level) = model.rsplit_once('-')?;
+    // A standalone suffix such as "-max" can also be part of a name.
+    // Accept a versioned stem or a family with other levels in the catalog.
+    if !super::config::AGY_LEVELS.contains(&level) {
+        return None;
+    }
+    (base
+        .split('-')
+        .any(|part| part.starts_with(|c: char| c.is_ascii_digit()))
+        || super::config::agy_variant(base, level))
+    .then_some(level)
 }
 
 fn remember() -> bool {
@@ -78,7 +87,16 @@ pub(super) struct Task {
     #[serde(alias = "cli")]
     pub backend: String,
     pub model: Option<String>,
+    // Distinguish current, possibly uncached IDs from pre-selection shorthands.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_model: bool,
+    /// Only the standalone Pi demo can leave effort to its CLI.
+    #[serde(skip)]
+    pub demo: bool,
     pub effort: Option<String>,
+    /// Only a catalog that explicitly rules out effort can establish this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_supported: Option<bool>,
     pub parent: Option<String>,
     #[serde(default = "inherit")]
     pub permissions: Permissions,
@@ -95,6 +113,26 @@ pub(super) struct Task {
 }
 
 impl Task {
+    pub fn normalize_backend(&mut self) {
+        if self.backend == "antigravity" {
+            self.backend = "agy".into();
+        }
+    }
+
+    pub fn needs_choice(&self) -> bool {
+        self.model.is_none()
+            || (!self.demo && self.effort.is_none() && self.effort_supported != Some(false))
+    }
+
+    // Older profiles and CLI reports may disagree with the actual AGY variant.
+    pub fn restore_agy_effort(&mut self) {
+        if self.backend == "agy"
+            && let Some(level) = self.model.as_deref().and_then(agy_effort)
+        {
+            self.effort = Some(level.to_owned());
+        }
+    }
+
     pub fn writable(&self) -> bool {
         self.permissions == Permissions::WorkspaceWrite
     }
@@ -110,53 +148,23 @@ impl Task {
         } else {
             ensure!(!self.include_diff, "include_diff requires a task");
         }
-        let backend = &mut self.backend;
-        if backend == "antigravity" {
-            *backend = "agy".into();
-        }
+        self.normalize_backend();
+        let backend = &self.backend;
         ensure!(self.name != "coordinator", "reserved name");
         if self.parent.as_deref() == Some("coordinator") {
             self.parent = None;
         }
         let custom = reg.get(backend.as_str());
         match backend.as_str() {
-            "pi" => {
-                if self.model.is_none() {
-                    self.model = pi_default();
-                }
-                ensure!(
-                    self.model.is_some(),
-                    "specify a local Pi model or set defaultProvider=lmstudio and defaultModel in Pi"
-                );
-            }
-            "codex" => {}
-            "claude" => {
-                if self.model.as_deref() == Some("opus-5.6") {
-                    self.model = Some("claude-opus-5-6".into());
-                }
-            }
+            "codex" | "pi" | "claude" => {}
             "agy" => {
-                // Neon encodes its thinking level in the model identifier.
-                if let Some(model) = &self.model {
-                    let level = match model.as_str() {
-                        "neon" | "gemini-4-neon" => Some(self.effort.as_deref().unwrap_or("high")),
-                        _ => model.strip_prefix("gemini-4-neon-"),
-                    };
-                    if let Some(level) = level {
-                        ensure!(
-                            matches!(level, "low" | "medium" | "high" | "xhigh"),
-                            "Neon effort must be low, medium, high or xhigh"
-                        );
-                        ensure!(
-                            self.effort.as_deref().is_none_or(|v| v == level),
-                            "conflicting Neon model and effort"
-                        );
-                        let id = format!("gemini-4-neon-{level}");
-                        self.effort = Some(level.to_owned());
-                        self.model = Some(id);
-                    } else if self.effort.is_none() {
-                        self.effort = agy_effort(model).map(str::to_owned);
-                    }
+                if let (Some(model), Some(level)) = (&self.model, &self.effort)
+                    && let Some(encoded) = agy_effort(model)
+                {
+                    ensure!(
+                        level == encoded,
+                        "AGY model {model} encodes effort {encoded}, incompatible with effort {level}"
+                    );
                 }
             }
             _ => ensure!(custom.is_some(), "unregistered backend"),
@@ -171,29 +179,20 @@ impl Task {
                 "invalid model id"
             );
         }
-        if let Some(adapter) = custom {
-            if let Some(level) = &self.effort {
-                ensure!(
-                    !level.is_empty()
-                        && !level.starts_with('-')
-                        && level
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || c == b'-'),
-                    "invalid effort"
-                );
-            }
-            adapter.command(self)?;
-        } else if let Some(level) = self.effort.as_deref() {
+        if let Some(level) = &self.effort {
             ensure!(
-                matches!(level, "low" | "medium" | "high" | "xhigh" | "max")
-                    || matches!(
-                        (backend.as_str(), level),
-                        ("pi", "off" | "minimal")
-                            | ("agy", "none")
-                            | ("codex", "minimal" | "none" | "ultra")
-                    ),
+                !level.is_empty()
+                    && !level.starts_with('-')
+                    && level
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)),
                 "invalid effort for {backend}"
             );
+        }
+        if let Some(adapter) = custom
+            && !self.needs_choice()
+        {
+            adapter.command(self)?;
         }
         Ok(())
     }

@@ -43,12 +43,13 @@ pub(in crate::team::monitor) struct Agent {
     pub name: String,
     pub cli: String,
     pub model: String,
+    pub effort: String,
     pub role: String,
     pub state: &'static str,
     pub action: &'static str,
 }
 
-// CLI model IDs may be namespaced (e.g. meta/muse-glimmer-1.5).
+// CLI model IDs may be namespaced.
 fn model_id(id: &str) -> bool {
     id.len() <= 100
         && !id.contains(":/")
@@ -79,6 +80,10 @@ struct Profile {
     role: Option<String>,
     model: Option<String>,
     reported_model: Option<String>,
+    effort: Option<String>,
+    reported_effort: Option<String>,
+    effort_supported: Option<bool>,
+    choice_required: bool,
     status: Option<String>,
     question: Option<bool>,
     persistent: Option<bool>,
@@ -100,6 +105,7 @@ impl Profile {
             Some("interrupted") => ("przerwany", "przerwana tura"),
             Some("restarted") => ("wznowiony", "ponowny start"),
             Some("running") => ("w toku", "brak szczegółów"),
+            _ if self.choice_required => ("wymaga wyboru modelu", "ustaw model i effort"),
             Some("idle") => ("gotowy", "czeka na zadanie"),
             Some("queued") => ("w kolejce", "czeka na start"),
             // Only from journals and snapshots of versions with consent forms.
@@ -113,6 +119,25 @@ impl Profile {
             Some("timeout") => ("limit czasu", "przerwana tura"),
             _ => ("nieznany", "brak danych"),
         };
+        let model = match self.reported_model.or(self.model) {
+            Some(m) if model_id(&m) => m,
+            Some(_) => "—".into(),
+            None => "nieustalony".into(),
+        };
+        let level = |s: &&str| {
+            !s.is_empty()
+                && s.len() <= 32
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        };
+        let effort = super::super::effort_label(
+            &self.backend,
+            &model,
+            self.reported_effort.as_deref().filter(level),
+            self.effort.as_deref().filter(level),
+            self.effort_supported,
+        )
+        .to_owned();
         Some(Agent {
             name: self.name,
             metrics: self.metrics,
@@ -122,11 +147,8 @@ impl Profile {
             } else {
                 "—".into()
             },
-            model: self
-                .reported_model
-                .or(self.model)
-                .filter(|s| model_id(s))
-                .unwrap_or_else(|| "—".into()),
+            model,
+            effort,
             role: self
                 .role
                 .filter(|s| role_label(s))
@@ -182,6 +204,7 @@ impl From<String> for Action {
 #[serde(default)]
 struct ActivityMeta {
     model: Option<String>,
+    effort: Option<String>,
     events: Vec<(u64, Action)>,
     start: Option<u64>,
     end: Option<u64>,
@@ -241,11 +264,13 @@ impl Entry {
             profile.status = self.info.status;
             profile.question = self.info.question;
             profile.reported_model = self.info.reported_model;
+            profile.reported_effort = self.info.reported_effort;
             profile
         } else {
             self.info
         };
         p.reported_model = a.model.or(p.reported_model);
+        p.reported_effort = a.effort.or(p.reported_effort);
         let mut events = a.events.into_iter().rev();
         p.action = match p.status.as_deref() {
             Some("running") => events.next().and_then(|(_, a)| a.0),
@@ -276,6 +301,7 @@ impl Entry {
                 p.question = last.question;
                 p.action = last.action;
                 p.reported_model = last.reported_model;
+                p.reported_effort = last.reported_effort;
             } else if let Some(last) = last {
                 metrics.journal = last.metrics.journal;
                 metrics.reports = last.metrics.reports;
@@ -381,7 +407,7 @@ impl Catalog {
         }
         if row.queue && row.host == "service" {
             if let Some(profiles) = super::content::queue_profiles(row) {
-                for (name, backend, model) in profiles {
+                for (name, backend, model, effort, total, turn) in profiles {
                     if r.agents.iter().any(|a| a.name == name) {
                         continue;
                     }
@@ -389,11 +415,14 @@ impl Catalog {
                         name,
                         backend,
                         model,
+                        effort,
                         ..Default::default()
                     })
                     .agent(false)
                     {
                         agent.origin = Origin::Queue;
+                        agent.metrics.total = total;
+                        agent.metrics.turn = turn;
                         agent.action = "zlecenie usługi";
                         r.agents.push(agent);
                     }
@@ -530,6 +559,9 @@ struct Record {
     backend: Option<String>,
     model: Option<String>,
     reported_model: Option<String>,
+    effort: Option<String>,
+    reported_effort: Option<String>,
+    effort_supported: Option<bool>,
     status: Option<String>,
     role: Option<String>,
     changes: Option<Changes>,
@@ -658,14 +690,20 @@ fn from_log(reader: impl BufRead, id: &str) -> History {
                 p.role = role.to;
             }
             p.model = None;
+            p.effort = None;
+            p.effort_supported = None;
         }
         if matches!(ev.event.as_str(), "agent_updated" | "turn_started") {
             p.reported_model = None;
+            p.reported_effort = None;
         }
         if let Some(backend) = ev.backend {
             p.backend = backend;
         }
         p.model = ev.model.or(p.model.take());
+        p.effort = ev.effort.or(p.effort.take());
+        p.reported_effort = ev.reported_effort.or(p.reported_effort.take());
+        p.effort_supported = ev.effort_supported.or(p.effort_supported);
         p.reported_model = ev.reported_model.or(p.reported_model.take());
         p.role = ev.role.or(p.role.take());
         p.status = ev.status.or(p.status.take());
@@ -694,6 +732,21 @@ mod tests {
     use serde_json::json;
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn missing_choice_takes_precedence_over_paused_work() {
+        for (missing, state, action) in [
+            (true, "wymaga wyboru modelu", "ustaw model i effort"),
+            (false, "wstrzymany", "oczekiwanie na wznowienie"),
+        ] {
+            let item: Entry = serde_json::from_value(json!({
+                "info":{"name":"Alice","backend":"codex","status":"paused","choice_required":missing}
+            }))
+            .unwrap();
+            let agent = item.agent(true, &mut History::default()).unwrap();
+            assert_eq!((agent.state, agent.action), (state, action));
+        }
+    }
 
     #[test]
     fn only_known_actions_and_labels_reach_the_screen() {

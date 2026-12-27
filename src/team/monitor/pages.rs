@@ -1,7 +1,7 @@
 //! Project-wide views. Slow views are cached independently of the live tree.
-use super::ui::{BOLD, DIM, Lines, NORMAL, SELECT, fit, tokens};
-use super::{Snapshot, now};
-use crate::team::{memory, project, stats};
+use super::ui::{BOLD, DIM, Lines, NORMAL, SELECT, fit, limits, tokens};
+use super::{Snapshot, now, now_ms};
+use crate::team::{memory, project, quota, stats};
 use serde_json::Value;
 
 #[derive(Default)]
@@ -266,12 +266,18 @@ impl Pages {
                 self.history(w)
             };
             self.cache = rows.unwrap_or_else(|e| vec![(DIM, format!(" {e}"))]);
+            if self.tab == 3 {
+                let mut top = limits::rows(&quota::cached(), now_ms(), w);
+                top.push((NORMAL, String::new()));
+                top.append(&mut self.cache);
+                self.cache = top;
+            }
             self.refresh = t + 3;
         }
         let sub = match self.tab {
             1 => format!("Sesje projektu · {}", boards.len()),
             2 => "Ostatnie operacje".into(),
-            3 => "Zużycie według modelu".into(),
+            3 => "Limity i zużycie według modelu".into(),
             _ => format!(
                 " / {}{}",
                 String::from_utf8_lossy(&self.query),

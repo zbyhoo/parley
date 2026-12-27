@@ -9,13 +9,42 @@ use std::os::unix::fs::FileExt;
 
 #[derive(Default)]
 pub(super) struct Stream {
-    meter: super::usage::Meter,
+    pub meter: super::usage::Meter,
     offset: u64,
     partial: Vec<u8>,
     pub session: Option<String>,
     pub answer: String,
     pub error: String,
     pub limited: bool,
+    pub completed: bool,
+}
+
+pub(super) fn codex_completion(event: &Value) -> Result<(), &'static str> {
+    if [
+        &event["status"],
+        &event["stop_reason"],
+        &event["error"]["code"],
+    ]
+    .into_iter()
+    .filter_map(|v| v.as_str())
+    .any(is_limit)
+    {
+        return Err("limit");
+    }
+    if !event["error"].is_null() {
+        return Err("failed");
+    }
+    for key in ["status", "stop_reason"] {
+        if !event[key].is_null()
+            && !matches!(
+                event[key].as_str(),
+                Some("done" | "success" | "completed" | "stop" | "end_turn")
+            )
+        {
+            return Err("failed");
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn is_limit(code: &str) -> bool {
@@ -55,7 +84,18 @@ fn tool(activity: &mut Activity, name: &str, args: &Value) {
 }
 
 impl Stream {
+    // A monitor preview must not publish the same observations again.
     pub fn read(&mut self, file: &File, finished: bool, a: &mut Activity) -> Result<()> {
+        self.read_from(file, finished, a, None)
+    }
+
+    pub fn read_from(
+        &mut self,
+        file: &File,
+        finished: bool,
+        a: &mut Activity,
+        backend: Option<&str>,
+    ) -> Result<()> {
         let mut buf = [0; 16384];
         let mut budget = if finished { usize::MAX } else { 1024 * 1024 };
         while budget > 0 {
@@ -69,18 +109,21 @@ impl Stream {
             for part in buf[..count].split_inclusive(|&byte| byte == b'\n') {
                 self.partial.extend_from_slice(part);
                 if part.ends_with(b"\n") {
-                    self.consume(a);
+                    self.consume(a, backend);
                 }
             }
         }
         if finished && !self.partial.is_empty() {
-            self.consume(a);
+            self.consume(a, backend);
         }
         Ok(())
     }
 
-    fn consume(&mut self, a: &mut Activity) {
+    fn consume(&mut self, a: &mut Activity, backend: Option<&str>) {
         if let Ok(v) = serde_json::from_slice::<Value>(&self.partial) {
+            if let Some(backend) = backend {
+                super::quota::observe(backend, &v);
+            }
             let (usage, tools) = (a.usage, a.tools);
             self.event(&v, a);
             if usage != a.usage || tools != a.tools {
@@ -169,6 +212,12 @@ impl Stream {
         }
         let msg = &v["message"];
         let kind = v["type"].as_str().unwrap_or_default();
+        if matches!(kind, "thread.started" | "turn.started" | "turn.completed") {
+            a.report(
+                v["model"].as_str(),
+                v["reasoning_effort"].as_str().or(v["effort"].as_str()),
+            );
+        }
         // Only provider envelope fields can classify a limit. Never scan output text.
         if matches!(kind, "turn.failed" | "error" | "result" | "message_end")
             || v["event"] == "result"
@@ -188,8 +237,15 @@ impl Stream {
         }
         match kind {
             // codex exec --json. Retain the last public answer only.
-            "thread.started" => a.note("uruchamia sesję"),
+            "thread.started" => {
+                self.completed = false;
+                a.note("uruchamia sesję");
+            }
             "turn.started" | "turn_start" | "agent_start" => {
+                self.completed = false;
+                if kind == "turn.started" {
+                    self.answer.clear();
+                }
                 self.limited = false;
                 a.note("czeka na model");
             }
@@ -249,8 +305,14 @@ impl Stream {
                     .into()
             }
             "turn.completed" => {
-                self.error.clear();
-                self.limited = false;
+                self.completed = true;
+                let result = codex_completion(v);
+                self.limited = result == Err("limit");
+                self.error = match result {
+                    Ok(()) => String::new(),
+                    Err("limit") => "Codex turn stopped at a provider limit".into(),
+                    Err(_) => "Codex reported an unsuccessful turn.completed".into(),
+                };
             }
             "model_change" => {
                 if let Some(model) = v["modelId"].as_str() {

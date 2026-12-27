@@ -9,9 +9,11 @@ case "$*" in
     test ! -f busy || exec /bin/sleep 5
     case "$(/bin/cat)" in *ask_the_user*)
         printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"parley\":1,\"confirm\":\"SECRET?\"}"}}'
+        echo '{"type":"turn.completed"}'
         exit 0 ;;
     esac
     echo '{"type":"item.completed","item":{"type":"agent_message","text":"read reply"}}'
+    echo '{"type":"turn.completed"}'
     exit 0 ;;
 esac
 test ! -t 0 && test ! -t 1 && test ! -t 2 || exit 1
@@ -44,15 +46,15 @@ if test "$mode" != missing_team; then
     : > team.out
     {
         echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"elicitation":{}}}}'
-        echo '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"spawn","_meta":{"threadId":"native"},"arguments":{"agents":[{"name":"reader","backend":"codex","task":"review","persistent":false}]}}}'
+        echo '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"spawn","_meta":{"threadId":"native"},"arguments":{"agents":[{"name":"reader","backend":"codex","model":"test-gpt","effort":"high","task":"review","persistent":false}]}}}'
         if test "$mode" = probe; then
-            echo '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"spawn","arguments":{"agents":[{"name":"request","backend":"codex","task":"ask_the_user","persistent":false}]}}}'
+            echo '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"spawn","arguments":{"agents":[{"name":"request","backend":"codex","model":"test-gpt","effort":"high","task":"ask_the_user","persistent":false}]}}}'
             echo '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"wait","arguments":{"name":"request"}}}'
         fi
         if test "$mode" = access; then
             echo '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"update","arguments":{"save_template":"forbidden"}}}'
             echo '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"update","arguments":{"team_permissions":"workspace-write"}}}'
-            echo '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"spawn","arguments":{"agents":[{"name":"writer","backend":"codex","task":"edit","persistent":false,"permissions":"workspace-write"}]}}}'
+            echo '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"spawn","arguments":{"agents":[{"name":"writer","backend":"codex","model":"test-gpt","effort":"high","task":"edit","persistent":false,"permissions":"workspace-write"}]}}}'
             echo '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"wait","arguments":{"name":"writer"}}}'
         fi
         if test "$mode" != busy; then

@@ -42,8 +42,11 @@ fn defaults() -> Value {
 pub fn enabled() -> bool {
     policy().is_some()
 }
-pub fn share(local: bool) -> bool {
-    policy().is_some_and(|p| p["share"] == true || (local && p["local"] == true))
+pub fn share(pi_model: Option<&str>) -> bool {
+    policy().is_some_and(|p| {
+        p["share"] == true
+            || (p["local"] == true && pi_model.is_some_and(super::config::local_lmstudio))
+    })
 }
 fn semantic() -> bool {
     policy().is_some_and(|p| p["semantic"] == true)
@@ -442,8 +445,8 @@ fn combined(query: &str, quick: bool, through_model: bool) -> Result<Vec<Value>>
     Ok(hits)
 }
 
-pub fn hints(query: &str, local: bool) -> String {
-    if !share(local) {
+pub fn hints(query: &str, pi_model: Option<&str>) -> String {
+    if !share(pi_model) {
         return String::new();
     }
     let (send, recv) = std::sync::mpsc::sync_channel(1);
@@ -454,7 +457,7 @@ pub fn hints(query: &str, local: bool) -> String {
     let Ok(Ok(items)) = recv.recv_timeout(Duration::from_millis(45)) else {
         return String::new();
     };
-    if items.is_empty() || !share(local) {
+    if items.is_empty() || !share(pi_model) {
         return String::new();
     }
     format!(

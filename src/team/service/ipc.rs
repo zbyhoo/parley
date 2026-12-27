@@ -140,6 +140,9 @@ pub fn call(req: &Request, mcp: bool) -> Result<Value> {
     let mut s = String::new();
     BufReader::new(client).read_line(&mut s)?;
     let mut v: Value = serde_json::from_str(&s)?;
+    if let Some(message) = v["choice_error"].as_str() {
+        return Err(store::ChoiceError(message.to_owned()).into());
+    }
     Ok(v.get_mut("ok")
         .context("Odmowa, nieznane ID lub niepoprawne żądanie")?
         .take())
@@ -168,6 +171,7 @@ fn connection(mut stream: UnixStream) -> Result<()> {
         .and_then(handle)
     {
         Ok(value) => json!({"ok":value}),
+        Err(e) if e.is::<store::ChoiceError>() => json!({"choice_error":e.to_string()}),
         Err(_) => json!({"error":"denied"}),
     };
     writeln!(stream, "{out}")?;

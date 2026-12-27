@@ -82,7 +82,8 @@ impl Entry {
                 row.put(NORMAL, fit(model, space));
             }
         } else {
-            let text = if matches!(self.field("status"), "done" | "idle")
+            let text = if self.info["choice_required"] != true
+                && matches!(self.field("status"), "done" | "idle")
                 && self.role() != self.field("name")
             {
                 self.role()

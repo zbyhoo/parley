@@ -67,6 +67,14 @@ fn number<T: std::fmt::Display>(n: Option<T>) -> String {
     n.map(|n| n.to_string()).unwrap_or_else(|| "—".into())
 }
 
+fn model_label(a: &Agent) -> String {
+    if a.effort.is_empty() {
+        clean(&a.model)
+    } else {
+        format!("{} · {}", clean(&a.model), clean(&a.effort))
+    }
+}
+
 fn warning(agent: &Agent) -> String {
     let m = &agent.metrics;
     let end = if m.running {
@@ -108,7 +116,7 @@ fn details(r: &Row, roster: &Roster, width: usize, selected: usize) -> (Vec<Line
             "{mark} {} · {} / {} · {}",
             clean(&a.name),
             clean(&a.cli),
-            clean(&a.model),
+            model_label(a),
             clean(&a.role)
         );
         let style = if i == selected { SELECT } else { BOLD };
@@ -168,7 +176,7 @@ fn usage(u: Option<Usage>) -> String {
     .unwrap_or_else(|| "—".into())
 }
 
-fn drill(r: &Row, a: &Agent, detail: &Content, w: usize) -> Vec<Line> {
+fn drill(r: &Row, a: &Agent, detail: &Content, w: usize, limits: &[Provider]) -> Vec<Line> {
     let mut lines = Vec::new();
     let mut add = |style, text: String| {
         for line in text.lines() {
@@ -217,7 +225,7 @@ fn drill(r: &Row, a: &Agent, detail: &Content, w: usize) -> Vec<Line> {
         format!(
             "{alert}{state} · {} / {} · narzędzia {} · exit {}",
             clean(&a.cli),
-            clean(&a.model),
+            model_label(a),
             number(m.tools),
             number(m.exit)
         ),
@@ -247,6 +255,11 @@ fn drill(r: &Row, a: &Agent, detail: &Content, w: usize) -> Vec<Line> {
         ),
     );
     add(NORMAL, format!("Tura {}", usage(m.turn)));
+    if let Some(p) = limits.iter().find(|p| p.backend == a.cli) {
+        for (style, text) in limits::provider(p, super::super::now_ms(), w) {
+            add(style, text);
+        }
+    }
     let field = |s: &String| {
         if s.is_empty() {
             "—".to_string()
@@ -269,7 +282,7 @@ fn drill(r: &Row, a: &Agent, detail: &Content, w: usize) -> Vec<Line> {
     lines
 }
 
-fn print(page: Page, history: bool) -> io::Result<()> {
+fn print(page: Page, history: bool, limits: &[Provider]) -> io::Result<()> {
     let mut out = io::stdout().lock();
     writeln!(
         out,
@@ -306,6 +319,9 @@ fn print(page: Page, history: bool) -> io::Result<()> {
             }
         }
     }
+    for line in limits::snapshot(limits, super::super::now_ms()) {
+        writeln!(out, "{line}")?;
+    }
     Ok(())
 }
 
@@ -331,6 +347,7 @@ struct ViewState {
     query: Vec<u8>,
     escape: Vec<u8>,
     refresh: bool,
+    limits: Vec<Provider>,
 }
 
 impl ViewState {
@@ -623,6 +640,13 @@ impl ViewState {
         if self.page.incomplete || self.details.as_ref().is_some_and(|r| r.partial) {
             top.put(WARN, " · niepełne");
         }
+        let tall = h >= limits::TALL && !self.limits.is_empty();
+        let ms = super::super::now_ms();
+        if !tall {
+            let line = limits::compact(&self.limits, ms, w.saturating_sub(top.cells + 3));
+            top.pad(w - 1 - line.cells);
+            top.append(line);
+        }
         let mut rows = vec![top];
         let query = String::from_utf8_lossy(&self.query);
         rows.push(
@@ -641,6 +665,11 @@ impl ViewState {
                 Line::new(DIM, " / filtr projektu, ID lub stanu")
             },
         );
+        if tall {
+            let mut row = Line::new(NORMAL, " ");
+            row.append(limits::compact(&self.limits, ms, w - 2));
+            rows.push(row);
+        }
         let mut body = vec![];
         let pos = if self.visible.is_empty() {
             0
@@ -649,7 +678,7 @@ impl ViewState {
         };
         let mut tag = format!("{pos}/{}", self.visible.len());
         let mut title = "Sesje";
-        self.room = h - 5;
+        self.room = h - 5 - usize::from(tall);
         if let (Some(roster), Some(r)) = (&self.details, self.row()) {
             title = match roster.source {
                 Source::Missing => "Agenci",
@@ -674,7 +703,7 @@ impl ViewState {
                         BOLD,
                         format!(" {} · #{} · {}", clean(&a.name), r.id, name(r)),
                     );
-                    (drill(r, a, detail, w - 4), vec![])
+                    (drill(r, a, detail, w - 4, &self.limits), vec![])
                 } else {
                     details(r, roster, w - 4, self.agent)
                 };
@@ -760,7 +789,13 @@ impl ViewState {
                 body.push(Line::new(DIM, "Brak pasujących sesji"));
             }
         }
-        rows.extend(panel(w, h - 3, title, (ACCENT, &tag), body));
+        rows.extend(panel(
+            w,
+            h - 3 - usize::from(tall),
+            title,
+            (ACCENT, &tag),
+            body,
+        ));
         rows.push(Line::new(
             DIM,
             if self.editing {
@@ -802,7 +837,7 @@ fn owner_terminal() -> bool {
 pub(in crate::team::monitor) fn run(once: bool, history: bool, project: String) -> Result<()> {
     let mut catalog = Catalog::default();
     if once || std::env::var_os("PARLEY_WORKER").is_some() || !owner_terminal() {
-        if let Err(e) = print(catalog.read(history, &project), history)
+        if let Err(e) = print(catalog.read(history, &project), history, &quota::cached())
             && e.kind() != io::ErrorKind::BrokenPipe
         {
             return Err(e.into());
@@ -827,6 +862,7 @@ pub(in crate::team::monitor) fn run(once: bool, history: bool, project: String) 
             if view.sync(catalog.read(view.history, &view.project)) {
                 view.reload(&mut catalog);
             }
+            view.limits = quota::cached();
             view.refresh = false;
             last = Instant::now();
         }
@@ -853,6 +889,37 @@ mod tests {
         assert_eq!(v.query, b"test");
         assert!(v.keys(b"\x1bq"));
         assert!(!v.editing);
+    }
+
+    #[test]
+    fn limits_fit_the_global_view_and_details_show_only_the_agents_provider() {
+        let mut v = ViewState {
+            limits: limits::sample(super::super::super::now_ms()),
+            ..Default::default()
+        };
+        for (w, h, expected) in [
+            (132, 28, "agy 60% sprzed 05h00"),
+            (80, 12, "codex 3% mało"),
+            (38, 28, "codex 3% mało"),
+            (38, 10, ""),
+        ] {
+            let rows = v.draw(w, h);
+            assert_eq!(rows.len(), h);
+            assert!(rows.iter().all(|r| r.cells <= w), "{w}x{h}");
+            let text = rows.iter().map(Line::plain).collect::<Vec<_>>().join("\n");
+            assert!(text.contains(expected), "{w}x{h}: {text}");
+        }
+        let agent = Agent {
+            cli: "codex".into(),
+            ..Default::default()
+        };
+        let text = drill(&Row::default(), &agent, &Content::default(), 60, &v.limits)
+            .iter()
+            .map(Line::plain)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Limit codex") && text.contains("zostało 3% mało"));
+        assert!(!text.contains("Limit claude"), "{text}");
     }
 
     #[test]

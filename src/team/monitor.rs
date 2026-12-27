@@ -21,6 +21,29 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+fn effort_label<'a>(
+    backend: &str,
+    model: &'a str,
+    reported: Option<&'a str>,
+    selected: Option<&'a str>,
+    supported: Option<bool>,
+) -> &'a str {
+    reported
+        .or_else(|| {
+            if backend == "agy" {
+                super::agent::agy_effort(model)
+            } else {
+                None
+            }
+        })
+        .or(selected)
+        .unwrap_or(if supported == Some(false) {
+            "brak"
+        } else {
+            "nieustalony"
+        })
+}
+
 fn now() -> u64 {
     now_ms() / 1000
 }
@@ -336,7 +359,7 @@ fn tree(jobs: &[Job], parent: Option<&str>, indent: &str, rows: &mut Vec<Value>)
         .peekable();
     while let Some(j) = siblings.next() {
         let last = siblings.peek().is_none();
-        let mut info = j.info.clone();
+        let mut info = j.selection_info();
         info["indent"] = serde_json::json!(indent);
         info["last"] = serde_json::json!(last);
         rows.push(serde_json::json!({"info":info,"activity":j.activity,"usage":j.usage(),"generation":j.generation,"prior_deltas":j.activity.prior_deltas,"repeated_at":j.activity.trace.repeated_at()}));
@@ -472,6 +495,7 @@ Esc cofa o poziom, PgUp/PgDn i g/G przewijają, r odświeża, q zamyka.
 Tokeny Δ 60 s dotyczą dostępnych raportów. Możliwa pętla oznacza 4 identyczne
 operacje z rzędu w 60 s. Monitor nie zatrzymuje pracy.
 Dane na żywo lub ostatni zapis. — oznacza brak danych.
+Limity dostawców: ile zostało w najciaśniejszym oknie, ↻ czas do odnowienia.
 Globalna lista, --once i przekierowanie pomijają szczegóły agentów.";
 
 pub(crate) fn run(args: &[String]) -> Result<()> {

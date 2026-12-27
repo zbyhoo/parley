@@ -1,5 +1,5 @@
 //! Optional user-owned adapters and role templates. Neither MCP nor a project
-//! can supply an executable or arguments. Startup uses local catalogs only.
+//! can supply an executable or arguments. Selection uses local catalogs only.
 use super::{Task, agent::pi_default};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -7,10 +7,12 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+const PI_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub const AGY_LEVELS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
 const BUILTINS: [&str; 4] = ["agy", "claude", "codex", "pi"];
 pub type Registry = BTreeMap<String, Adapter>;
 
@@ -132,14 +134,54 @@ fn loopback(host: &str) -> Option<Vec<SocketAddr>> {
         .then(|| ips.into_iter().map(|ip| (ip, port).into()).collect())
 }
 
+fn lmstudio_url() -> Option<String> {
+    let doc = cache(pi_dir().ok()?.join("models.json"));
+    Some(doc["providers"]["lmstudio"]["baseUrl"].as_str()?.to_owned())
+}
+
+fn local_url(value: &Value) -> bool {
+    value.as_str().is_some_and(|url| {
+        url.strip_prefix("http://")
+            .or_else(|| url.strip_prefix("https://"))
+            .and_then(|url| loopback(url.split('/').next()?))
+            .is_some()
+    })
+}
+
+/// Pi models may override the provider URL. Never probe a server for prompt hints.
+pub fn local_lmstudio(model: &str) -> bool {
+    let Ok(dir) = pi_dir() else { return false };
+    let doc = cache(dir.join("models.json"));
+    let provider = &doc["providers"]["lmstudio"];
+    if !local_url(&provider["baseUrl"]) {
+        return false;
+    }
+    if let Some(overrides) = provider.get("modelOverrides")
+        && (!overrides.is_object()
+            || overrides[model]
+                .get("baseUrl")
+                .is_some_and(|url| !local_url(url)))
+    {
+        return false;
+    }
+    let Some(models) = provider["models"].as_array() else {
+        return false;
+    };
+    // A pattern or duplicate ID does not identify a unique destination.
+    let mut matching = models.iter().filter(|m| m["id"] == model);
+    let Some(selected) = matching.next() else {
+        return false;
+    };
+    matching.next().is_none() && selected.get("baseUrl").is_none_or(local_url)
+}
+
 /// Ask the LM Studio server configured in Pi which models it offers.
 /// An empty list means that it is off or has nothing to serve.
 /// None means unknown: no plain loopback HTTP address or an unclear response.
 /// Never contacts another host and never loads a model.
 fn lmstudio_models() -> Option<Vec<String>> {
     use std::io::{ErrorKind, Read, Write};
-    let doc = cache(pi_dir().ok()?.join("models.json"));
-    let url = doc["providers"]["lmstudio"]["baseUrl"].as_str()?;
+    let url = lmstudio_url()?;
     let url = url.strip_prefix("http://")?.trim_end_matches('/');
     let (host, path) = url.split_at(url.find('/').unwrap_or(url.len()));
     let deadline = Instant::now() + Duration::from_secs(1);
@@ -201,20 +243,54 @@ fn offers(served: &[String], id: &str) -> bool {
     })
 }
 
-fn pi_models() -> Result<Vec<String>> {
+fn model_id(m: &Value) -> Option<&str> {
+    m.as_str().or(m["id"].as_str())
+}
+
+fn pi_models() -> Result<(Vec<Value>, Vec<String>)> {
     let doc = cache(pi_dir()?.join("models.json"));
-    let mut ids = doc["providers"]["lmstudio"]["models"]
+    let mut ids = vec![];
+    let mut fixed = vec![];
+    for model in doc["providers"]["lmstudio"]["models"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|v| v["id"].as_str().map(str::to_owned))
-        .collect::<Vec<_>>();
-    if let Some(id) = pi_default()
-        && !ids.contains(&id)
     {
-        ids.push(id);
+        if let Some(id) = model["id"].as_str() {
+            if model["reasoning"] == true {
+                // Pi enables extended levels only when mapped. Null disables a level.
+                let map = &model["thinkingLevelMap"];
+                let mut levels = PI_LEVELS
+                    .iter()
+                    .copied()
+                    .filter(|level| {
+                        map.get(*level)
+                            .map_or(!matches!(*level, "xhigh" | "max"), |v| !v.is_null())
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(extra) = map.as_object() {
+                    levels.extend(extra.iter().filter_map(|(k, v)| {
+                        (!PI_LEVELS.contains(&k.as_str()) && !v.is_null()).then_some(k.as_str())
+                    }));
+                }
+                if levels.iter().all(|l| *l == "off") {
+                    fixed.push(id.to_owned());
+                }
+                ids.push(json!({"id":id,"efforts":levels}));
+            } else {
+                ids.push(json!(id));
+                if model["reasoning"] == false {
+                    fixed.push(id.to_owned());
+                }
+            }
+        }
     }
-    Ok(ids)
+    if let Some(id) = pi_default()
+        && !ids.iter().filter_map(model_id).any(|s| s == id)
+    {
+        ids.push(json!(id));
+    }
+    Ok((ids, fixed))
 }
 
 /// Refuse new local agents while LM Studio is off or offers no usable model.
@@ -225,7 +301,11 @@ pub fn ensure_ready(tasks: &[Task]) -> Result<()> {
     let Some(served) = lmstudio_models() else {
         return Ok(());
     };
-    let known = pi_models()?.iter().any(|id| offers(&served, id));
+    let (local, _) = pi_models()?;
+    let known = local
+        .iter()
+        .filter_map(model_id)
+        .any(|id| offers(&served, id));
     for t in tasks.iter().filter(|t| t.backend == "pi") {
         ensure!(
             known || t.model.as_deref().is_some_and(|id| offers(&served, id)),
@@ -259,7 +339,7 @@ pub fn load(name: &str) -> Result<Vec<Task>> {
     Ok(tasks)
 }
 
-pub fn save(name: &str, tasks: &[&Task]) -> Result<()> {
+pub fn save(name: &str, tasks: &[Task]) -> Result<()> {
     ensure!(!tasks.is_empty(), "no agents to save");
     let path = template(name)?;
     let parent = path.parent().unwrap();
@@ -297,12 +377,50 @@ fn cache(path: PathBuf) -> Value {
         .unwrap_or_default()
 }
 
-pub fn models(reg: &Registry) -> Result<Value> {
+fn age(path: &std::path::Path) -> Option<u64> {
+    Some(
+        path.metadata()
+            .ok()?
+            .modified()
+            .ok()?
+            .elapsed()
+            .unwrap_or_default()
+            .as_secs(),
+    )
+}
+
+const AGY_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+const AGY_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub fn models(reg: &Registry, refresh: bool) -> Result<Value> {
+    if refresh {
+        let path = dir()?.join("agy-models.json");
+        if age(&path).is_none_or(|s| s >= 86400) || cache(path).as_array().is_none_or(Vec::is_empty)
+        {
+            let _ = refresh_agy_with_timeout(reg, AGY_LOOKUP_TIMEOUT);
+        }
+    }
+    let mut out = catalog(reg)?;
+    if let Some(served) = lmstudio_models() {
+        let local = out["pi"]["models"].as_array().unwrap();
+        out["pi"]["available"] = json!(
+            local
+                .iter()
+                .filter_map(model_id)
+                .any(|id| offers(&served, id))
+        );
+    }
+    Ok(out)
+}
+
+// Selecting a profile must not probe LM Studio. Readiness is checked separately.
+pub fn catalog(reg: &Registry) -> Result<Value> {
     let home = home()?;
     let codex_dir = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".codex"));
-    let models = cache(codex_dir.join("models_cache.json"));
+    let codex_file = codex_dir.join("models_cache.json");
+    let models = cache(codex_file.clone());
     let codex = models["models"]
         .as_array()
         .into_iter()
@@ -316,14 +434,19 @@ pub fn models(reg: &Registry) -> Result<Value> {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|l| l["effort"].as_str())
+                .filter_map(|l| l.as_str().or(l["effort"].as_str()))
                 .collect::<Vec<_>>();
-            Some(json!({"id":id,"efforts":levels}))
+            let mut model = json!({"id":id,"efforts":levels});
+            if m["supported_reasoning_levels"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+            {
+                model["effort_supported"] = json!(false);
+            }
+            Some(model)
         })
         .collect::<Vec<_>>();
-    let local = pi_models()?;
-    let served = lmstudio_models();
-    let ready = served.map(|s| local.iter().any(|id| offers(&s, id)));
+    let (local, fixed) = pi_models()?;
     let default = pi_default();
     let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
@@ -335,181 +458,306 @@ pub fn models(reg: &Registry) -> Result<Value> {
         .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
         .collect::<Vec<_>>();
     catalogs.sort_by_key(|e| std::cmp::Reverse(e.metadata().and_then(|m| m.modified()).ok()));
-    let claude = catalogs
+    let (claude, claude_age) = catalogs
         .into_iter()
         .find_map(|e| {
             let doc = cache(e.path());
             let models = doc["catalog"]["config"]["models"].as_array()?;
-            let ids = models
+            let entries = models
                 .iter()
-                .filter_map(|m| m["id"].as_str())
+                .filter_map(|m| {
+                    let id = m["id"].as_str()?;
+                    let thinking = &m["thinking"];
+                    let levels = m["runtime"]["effort_levels"].as_array();
+                    if thinking["type"] == "none" || levels.is_some_and(Vec::is_empty) {
+                        return Some(json!({"id":id,"efforts":[],"effort_supported":false}));
+                    }
+                    let efforts = levels
+                        .or_else(|| thinking["effort_options"].as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|level| level.as_str().or(level["id"].as_str()))
+                        .collect::<Vec<_>>();
+                    Some(if efforts.is_empty() {
+                        json!(id)
+                    } else {
+                        json!({"id":id,"efforts":efforts})
+                    })
+                })
                 .collect::<Vec<_>>();
-            (!ids.is_empty()).then(|| json!(ids))
+            (!entries.is_empty()).then(|| (entries, age(&e.path())))
         })
-        .unwrap_or_else(|| json!([]));
-    let agy = cache(dir()?.join("agy-models.json"));
+        .unwrap_or_default();
+    let agy_file = dir()?.join("agy-models.json");
+    let agy = cache(agy_file.clone());
     let mut out = json!({
-        "pi":{"configured_model":default,"models":local,"source":"LM Studio · Pi","efforts":["off","minimal","low","medium","high","xhigh","max"]},
-        "codex":{"models":codex,"source":"cache Codex"},
-        "claude":{"models":claude,"source":"cache Claude Code","efforts":["low","medium","high","xhigh","max"]},
-        "agy":{"models":agy.as_array().cloned().unwrap_or_default(),"source":"agy models","efforts":["none","low","medium","high","xhigh","max"]}
+        "pi":{"configured_model":default,"models":local,"source":"LM Studio · Pi","efforts":PI_LEVELS},
+        "codex":{"models":codex,"source":"cache Codex","age_seconds":age(&codex_file)},
+        "claude":{"models":claude,"source":"cache Claude Code","age_seconds":claude_age,"efforts":["low","medium","high","xhigh","max"]},
+        "agy":{"models":agy.as_array().cloned().unwrap_or_default(),"source":"agy models","age_seconds":age(&agy_file),"efforts":AGY_LEVELS}
     });
+    if !fixed.is_empty() {
+        out["pi"]["without_effort"] = json!(fixed);
+    }
     for backend in BUILTINS {
         out[backend]["installed"] = json!(installed(backend, reg));
         out[backend]["coordinator"] = json!(super::launcher::HOSTS.contains(&backend));
         out[backend]["write"] = json!(true);
-        out[backend]["web_search"] = json!(match backend {
-            "pi" | "claude" => "unavailable",
-            _ => "CLI-dependent, unverified",
-        });
-    }
-    if let Some(ready) = ready {
-        out["pi"]["available"] = json!(ready);
+        // Task::command determines agent tools. No live connectivity check.
+        let (shell, network, search) = match backend {
+            "claude" | "pi" => ("unavailable", "no network tools", "unavailable"),
+            "agy" => (
+                "unavailable",
+                "URL tools denied",
+                "CLI-dependent, unverified",
+            ),
+            "codex" => (
+                "sandboxed, CLI-dependent",
+                "sandbox-dependent, unverified",
+                "CLI-dependent, unverified",
+            ),
+            _ => unreachable!(),
+        };
+        out[backend]["shell"] = json!(shell);
+        out[backend]["network"] = json!(network);
+        out[backend]["web_search"] = json!(search);
     }
     for (name, a) in reg {
-        out[name] = json!({"models":a.models,"efforts":a.efforts,"installed":installed(name,reg),"coordinator":false,"write":a.edits(),"source":"adapters.json"});
+        out[name] = json!({"models":a.models,"efforts":a.efforts,"installed":installed(name,reg),"coordinator":false,"write":a.edits(),"shell":"adapter-dependent","network":"adapter-dependent","web_search":"adapter-dependent","source":"adapters.json"});
+        if a.efforts.is_empty()
+            && !a
+                .args
+                .iter()
+                .chain(a.write_args.iter().flatten())
+                .any(|arg| arg.contains("{effort}"))
+        {
+            out[name]["effort_optional"] = json!(true);
+        }
     }
     Ok(out)
 }
 
-// Only an explicit refresh may start a CLI. Keep the last good cache on failure.
+// Explicit refresh and coordinator startup can wait for a cold CLI.
 pub fn refresh_agy(reg: &Registry) -> Result<()> {
-    use std::io::{Read, Seek};
-    use std::process::Stdio;
+    refresh_agy_with_timeout(reg, AGY_REFRESH_TIMEOUT)
+}
+
+fn refresh_agy_with_timeout(reg: &Registry, timeout: Duration) -> Result<()> {
     if !installed("agy", reg) {
         return Ok(());
     }
-    let mut file = tempfile::tempfile()?;
-    let mut child = Command::new("agy")
-        .arg("models")
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(file.try_clone()?)
-        .spawn()?;
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            ensure!(status.success(), "agy models failed ({status})");
-            break;
-        }
-        if start.elapsed() >= Duration::from_secs(5) {
-            let _ = child.kill();
-            let _ = child.wait();
-            anyhow::bail!("agy models timed out");
-        }
-        std::thread::sleep(Duration::from_millis(40));
-    }
-    file.rewind()?;
-    let mut text = String::new();
-    file.take(256 * 1024).read_to_string(&mut text)?;
-    let mut models = Vec::new();
-    for line in text.lines() {
-        let Some(id) = line
-            .split_whitespace()
-            .map(|s| s.trim_matches(['(', ')', ',', '*', '|', '[', ']']))
-            .find(|s| {
-                s.contains('-')
-                    && !s.starts_with('-')
-                    && s.len() <= 200
-                    && s.bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"/._-:".contains(&c))
-            })
-        else {
-            continue;
-        };
-        if !models.contains(&id) {
-            models.push(id);
-        }
-    }
-    ensure!(!models.is_empty(), "no model IDs in agy models output");
-    let base = dir()?;
-    fs::create_dir_all(&base)?;
-    let tmp = tempfile::NamedTempFile::new_in(&base)?;
+    update_agy_catalog(Command::new("agy"), &dir()?, timeout)
+}
+
+fn update_agy_catalog(mut cmd: Command, base: &Path, timeout: Duration) -> Result<()> {
+    let bytes = super::quota::read_catalog(cmd.arg("models").env("NO_COLOR", "1"), timeout)?;
+    let text = std::str::from_utf8(&bytes)?;
+    let models = agy_model_rows(text)?;
+    fs::create_dir_all(base)?;
+    let tmp = tempfile::NamedTempFile::new_in(base)?;
     serde_json::to_writer(tmp.as_file(), &models)?;
     tmp.persist(base.join("agy-models.json"))?;
     Ok(())
 }
 
-// Use the same AGY choice for individual agents and complete rosters.
-// Do not change the model of an existing native conversation on restore.
-pub fn select_agy(task: &mut Task) -> Result<()> {
-    if matches!(task.backend.as_str(), "agy" | "antigravity")
-        && task.model.is_none()
-        && !matches!(task.effort.as_deref(), Some("none" | "max"))
-    {
-        let models = cache(dir()?.join("agy-models.json"));
-        let ids = models
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>();
-        task.model = Some(agy_choice(&ids, task.effort.as_deref()).to_owned());
-    }
-    Ok(())
-}
-
-fn agy_choice<'a>(ids: &[&'a str], effort: Option<&str>) -> &'a str {
-    let level = effort.unwrap_or("high");
-    let neon = format!("gemini-4-neon-{level}");
-    ids.iter()
-        .copied()
-        .find(|id| *id == neon)
-        .or_else(|| ids.first().copied())
-        .unwrap_or("neon")
-}
-
-// For a complete roster, pin the model before starting any sessions.
-// Catalog order comes from the user's CLI, not a quality ranking.
-pub fn resolve(task: &mut Task, catalog: &Value) -> Result<()> {
-    let backend = match task.backend.as_str() {
-        "antigravity" => "agy",
-        name => name,
-    };
-    let entry = &catalog[backend];
-    let models = entry["models"].as_array().context("unknown backend")?;
-    let ids = models
-        .iter()
-        .filter_map(|m| m.as_str().or(m["id"].as_str()))
-        .collect::<Vec<_>>();
-    if task.model.is_none() {
-        let id = match backend {
-            "claude" => ids
-                .iter()
-                .copied()
-                .find(|id| id.starts_with("claude-opus-")),
-            "pi" => entry["configured_model"].as_str(),
-            "agy" => Some(agy_choice(&ids, task.effort.as_deref())),
-            _ => None,
+// Headless AGY uses TSV or space-padded columns. A diagnostic can contain
+// plausible IDs, so require a complete table and never search inside prose.
+fn agy_model_rows(text: &str) -> Result<Vec<&str>> {
+    let mut models = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for row in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        let (id, rest) = row.split_at(row.find(char::is_whitespace).unwrap_or(row.len()));
+        ensure!(
+            (rest.is_empty() || rest.starts_with('\t') || rest.starts_with("  "))
+                && id.len() <= 200
+                && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && id.ends_with(|c: char| c.is_ascii_alphanumeric())
+                && id.bytes().any(|c| c.is_ascii_alphabetic())
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"/._-:".contains(&c))
+                && id
+                    .bytes()
+                    .any(|c| c.is_ascii_digit() || b"/._-:".contains(&c))
+                && !matches!(
+                    id.to_ascii_lowercase().as_str(),
+                    "sign-in" | "log-in" | "login-required" | "sign-in-required"
+                ),
+            "unexpected agy models output"
+        );
+        if seen.insert(id) {
+            models.push(id);
         }
-        .or_else(|| ids.first().copied());
-        task.model = id.map(str::to_owned);
     }
-    // Catalogs may be stale. Let the CLI resolve uncached IDs and native defaults.
-    let Some(model) = task.model.as_deref() else {
-        return Ok(());
+    ensure!(!models.is_empty(), "no model IDs in agy models output");
+    Ok(models)
+}
+
+pub fn agy_variant(base: &str, level: &str) -> bool {
+    let Ok(path) = dir() else { return false };
+    let cache = cache(path.join("agy-models.json"));
+    let variants = cache
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let (stem, suffix) = m.as_str()?.rsplit_once('-')?;
+            (stem == base && AGY_LEVELS.contains(&suffix)).then_some(suffix)
+        })
+        .collect::<Vec<_>>();
+    variants.contains(&level) && variants.iter().any(|v| *v != level)
+}
+
+pub fn fixed_models(entry: &Value) -> impl Iterator<Item = &str> {
+    entry["without_effort"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .chain(
+            entry["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|m| m["effort_supported"] == false)
+                .filter_map(|m| m["id"].as_str()),
+        )
+}
+
+fn choices(backend: &str, entry: &Value) -> String {
+    let mut choices = Vec::new();
+    for model in entry["models"].as_array().into_iter().flatten() {
+        let Some(id) = model.as_str().or(model["id"].as_str()) else {
+            continue;
+        };
+        let levels =
+            if entry["effort_optional"] == true || fixed_models(entry).any(|fixed| fixed == id) {
+                "brak".to_owned()
+            } else if backend == "agy"
+                && let Some(level) = super::agent::agy_effort(id)
+            {
+                level.to_owned()
+            } else {
+                let levels = model["efforts"]
+                    .as_array()
+                    .or_else(|| entry["efforts"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if levels.is_empty() {
+                    "nieustalony".into()
+                } else {
+                    levels
+                }
+            };
+        choices.push(format!("{id} ({levels})"));
+    }
+    if choices.is_empty() {
+        "no cached models".into()
+    } else {
+        choices.join(", ")
+    }
+}
+
+fn fixed_effort(task: &Task, entry: &Value) -> bool {
+    fixed_models(entry).any(|id| Some(id) == task.model.as_deref())
+        || (entry["effort_optional"] == true && task.effort.is_none())
+}
+
+// Validate the caller's choice before any CLI-specific default can fill it in.
+pub fn require_choice(task: &mut Task, catalog: &Value) -> Result<()> {
+    task.normalize_backend();
+    task.explicit_model = task.model.is_some();
+    let entry = &catalog[&task.backend];
+    let model = task.model.as_deref().unwrap_or("").trim();
+    let fixed = fixed_effort(task, entry);
+    task.effort_supported = fixed.then_some(false);
+    let issue = match (
+        model.is_empty(),
+        task.effort.as_deref().is_none_or(|v| v.trim().is_empty()),
+        fixed,
+    ) {
+        (true, true, _) => "missing model and effort",
+        (true, _, _) => "missing model",
+        (_, true, false) => "missing effort",
+        (_, false, true) => "omit effort (brak)",
+        _ => return Ok(()),
     };
-    if !ids.contains(&model) || (backend == "agy" && super::agent::agy_effort(model).is_some()) {
-        return Ok(());
+    anyhow::bail!(
+        "{} ({}) on {}: {issue}. Call models. Available models (effort): {}",
+        task.name,
+        task.role.as_deref().unwrap_or(&task.name),
+        task.backend,
+        choices(&task.backend, entry)
+    )
+}
+
+pub fn discard_unsupported_effort(task: &mut Task, catalog: &Value) {
+    let fixed = fixed_effort(task, &catalog[&task.backend]);
+    task.effort_supported = fixed.then_some(false);
+    if fixed {
+        task.effort = None;
     }
-    let supported = models
-        .iter()
-        .find(|v| v["id"] == model)
-        .and_then(|v| v["efforts"].as_array())
-        .filter(|v| !v.is_empty())
-        .or_else(|| entry["efforts"].as_array());
-    if task.effort.is_none()
-        && let Some(levels) = supported
+}
+
+// A legacy shorthand is usable only if the catalog identifies exactly one ID.
+// Never pick a default or change an explicit ID supplied to a current tool.
+pub fn restore(task: &mut Task, catalog: &Value, resuming: bool) {
+    task.normalize_backend();
+    let entry = &catalog[&task.backend];
+    let ids = entry["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(model_id)
+        .collect::<Vec<_>>();
+    // Native threads already have a selected model. Older snapshots predate
+    // explicit_model, so even an uncached ID must be passed through verbatim.
+    let agy = task.backend == "agy";
+    if !resuming
+        && let Some(model) = task.model.as_deref()
+        && !task.explicit_model
+        && !ids.contains(&model)
+        && (task.backend == "claude" || (agy && model.bytes().all(|b| b.is_ascii_alphanumeric())))
     {
-        task.effort = levels
+        let alias = model.replace('.', "-");
+        let suffix = format!("-{alias}");
+        let mut candidates = ids
             .iter()
-            .find(|v| *v == "high")
-            .or_else(|| levels.first())
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+            .copied()
+            .filter_map(|id| {
+                if agy {
+                    // Only an actual effort variant is evidence of a shorthand.
+                    // A version component or a missing catalog is not evidence.
+                    let level = super::agent::agy_effort(id)?;
+                    let (stem, _) = id.rsplit_once('-')?;
+                    (stem == alias || stem.ends_with(&suffix)).then_some((id, Some(level)))
+                } else {
+                    (id == alias || id.ends_with(&suffix)).then_some((id, None))
+                }
+            })
+            .peekable();
+        if candidates.peek().is_some()
+            || (!agy && model.contains('.') && model.split('-').count() == 2)
+        {
+            let mut matching = candidates.filter(|(_, level)| {
+                level.is_none() || task.effort.is_none() || task.effort.as_deref() == *level
+            });
+            task.model = matching
+                .next()
+                .filter(|_| matching.next().is_none())
+                .map(|(id, _)| id.to_owned());
+        }
     }
-    Ok(())
+    task.explicit_model = task.model.is_some();
+    if task.effort.is_some() {
+        task.restore_agy_effort();
+    }
+    if !resuming {
+        discard_unsupported_effort(task, catalog);
+    }
 }
 
 #[test]
@@ -531,5 +779,101 @@ fn only_literal_loopback_hosts_are_probed() {
         "localhost:port",
     ] {
         assert!(loopback(host).is_none(), "{host}");
+    }
+}
+
+#[cfg(test)]
+mod agy_tests {
+    use super::*;
+
+    fn fake(script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env_clear().args(["-ec", script, "agy"]);
+        cmd
+    }
+
+    #[test]
+    fn cold_start_can_outlast_the_interactive_lookup_budget() {
+        let slow = || fake(r#"test "$1" = models; /bin/sleep 2.4; echo fixture-2"#);
+        let lookup = tempfile::tempdir().unwrap();
+        let refresh = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let result = update_agy_catalog(slow(), lookup.path(), AGY_LOOKUP_TIMEOUT);
+                assert!(result.unwrap_err().to_string().contains("timed out"));
+                assert!(!lookup.path().join("agy-models.json").exists());
+            });
+            update_agy_catalog(slow(), refresh.path(), AGY_REFRESH_TIMEOUT).unwrap();
+        });
+        assert_eq!(
+            cache(refresh.path().join("agy-models.json")),
+            json!(["fixture-2"])
+        );
+    }
+
+    #[test]
+    fn only_a_complete_catalog_replaces_good_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agy-models.json");
+        let update = |script| update_agy_catalog(fake(script), dir.path(), AGY_LOOKUP_TIMEOUT);
+        update(r#"printf 'test-1\tName with-hyphen\ntest-2    Another name\ntest-1\n'"#).unwrap();
+        let good = fs::read(&path).unwrap();
+        assert_eq!(cache(path.clone()), json!(["test-1", "test-2"]));
+        for script in [
+            "echo 'Please sign-in to see available models'",
+            "echo 'sign-in required'",
+            "echo 'sign-in'",
+            "echo 'Error:  access-denied'",
+            "echo '403  Forbidden'",
+            "echo 'test-3'; echo 'Run agy sign-in first'",
+            "echo 'test-3'; printf '%270000s' ' '",
+            "echo 'test-3'; exit 1",
+        ] {
+            assert!(update(script).is_err(), "{script}");
+            assert_eq!(fs::read(&path).unwrap(), good);
+        }
+    }
+
+    fn legacy(model: &str, effort: Option<&str>, ids: &[&str], resuming: bool) -> Task {
+        // Old snapshots have no explicit_model field.
+        let mut task: Task = serde_json::from_value(json!({
+            "name": "legacy", "backend": "agy", "model": model, "effort": effort,
+        }))
+        .unwrap();
+        restore(&mut task, &json!({"agy": {"models": ids}}), resuming);
+        task
+    }
+
+    #[test]
+    fn native_thread_keeps_its_exact_id_even_when_the_catalog_suggests_an_alias() {
+        for ids in [&[][..], &["alt-5-unit-high"][..], &["pack-3-unit-high"][..]] {
+            for id in ["pack-3-unit", "unit", "custom", "pack-3-unit-high"] {
+                let task = legacy(id, Some("high"), ids, true);
+                assert_eq!(task.model.as_deref(), Some(id));
+                assert!(task.explicit_model);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_template_only_expands_catalog_confirmed_short_names() {
+        let ids = ["pack-3-unit-high", "pack-3-unit-low"];
+        for catalog in [&[][..], &ids[..]] {
+            for id in [
+                "pack-3-unit",
+                "other-2-full",
+                "custom",
+                "3-unit",
+                "unit-1.0",
+                "pack-3-unit-low",
+            ] {
+                let task = legacy(id, Some("low"), catalog, false);
+                assert_eq!(task.model.as_deref(), Some(id));
+            }
+        }
+        let task = legacy("unit", Some("low"), &ids, false);
+        assert_eq!(task.model.as_deref(), Some("pack-3-unit-low"));
+        assert!(legacy("unit", None, &ids, false).model.is_none());
+        assert!(legacy("unit", Some("medium"), &ids, false).model.is_none());
     }
 }

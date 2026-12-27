@@ -246,17 +246,8 @@ fn final_answer(
                 // answer followed by an explicit completion can recover.
                 answer = None;
             }
-            Some("turn.completed") if event["error"].is_null() => {
-                for key in ["status", "stop_reason"] {
-                    if event[key].is_null() {
-                        continue;
-                    }
-                    match event[key].as_str() {
-                        Some("done" | "success" | "completed" | "stop" | "end_turn") => (),
-                        Some(code) if super::super::stream::is_limit(code) => return Err("limit"),
-                        _ => return Err("failed"),
-                    }
-                }
+            Some("turn.completed") => {
+                super::super::stream::codex_completion(&event)?;
                 completed = true;
             }
             Some("item.started" | "item.updated" | "item.completed")

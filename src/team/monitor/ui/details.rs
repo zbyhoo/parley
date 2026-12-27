@@ -253,13 +253,24 @@ pub(super) fn agent(
         }
     }
     if let Some(next) = j.info["next"].as_object() {
-        let value = |k: &str| next.get(k).and_then(|v| v.as_str()).unwrap_or("domyślny");
+        let value = |k: &str| {
+            next.get(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or("nieustalony")
+        };
+        let effort = super::super::effort_label(
+            value("backend"),
+            value("model"),
+            None,
+            next.get("effort").and_then(|v| v.as_str()),
+            next.get("effort_supported").and_then(|v| v.as_bool()),
+        );
         rows.push(Line::new(
             WARN,
             format!(
                 "Następna tura  {} · {} · {}",
                 value("model"),
-                value("effort"),
+                effort,
                 value("permissions")
             ),
         ));

@@ -32,14 +32,28 @@ fn run(path: &Path, args: &[&str]) -> String {
 }
 fn cli(path: &Path, name: &str, body: &str) {
     let file = path.join(name);
-    fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
+    // A background quota read must not overwrite the worker's captured prompt.
+    let guard = if name == "codex" {
+        "test \"$1\" != app-server || exit 1\n"
+    } else {
+        ""
+    };
+    fs::write(&file, format!("#!/bin/sh\n{guard}{body}\n")).unwrap();
     fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
 }
 fn hook(dir: &Path, id: &str, body: Value) -> String {
-    let mut child = cmd(dir)
-        .args(["team", "hook", "codex"])
-        .env("PARLEY_PROJECT", dir)
-        .env("PARLEY_RUN", id)
+    coordinator_hook(dir, "codex", Some(id), body)
+}
+
+fn coordinator_hook(dir: &Path, host: &str, id: Option<&str>, body: Value) -> String {
+    let mut command = cmd(dir);
+    command.args(["team", "hook", host]);
+    if let Some(id) = id {
+        command.env("PARLEY_PROJECT", dir).env("PARLEY_RUN", id);
+    } else {
+        command.arg("--role-only").env("PARLEY_PRIVATE", "1");
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -105,7 +119,7 @@ fn scoped_inbox_and_metadata_only_presence() {
     let mut a = Client::new(p, "aaaa", true);
     let mut b = Client::new(p, "bbbb", true);
     let mut hidden = Client::new(p, "cccc", false);
-    b.call("spawn",json!({"agents":[{"name":"dev","backend":"pi","model":"test","task":"PRIVATE_PROMPT","role":"PRIVATE_ROLE"}]}));
+    b.call("spawn",json!({"agents":[{"name":"dev","backend":"pi","effort":"high","model":"test","task":"PRIVATE_PROMPT","role":"PRIVATE_ROLE"}]}));
     let mut board = Value::Null;
     for _ in 0..50 {
         board = a.call("activity", json!({"file":"src/foo.rs"}));
@@ -243,7 +257,12 @@ fn private_launcher_and_session_scoped_hooks() {
         );
         let s = run(tmp.path(), &[host]);
         assert!(s.contains("UserPromptSubmit") && s.contains("Stop"));
-        assert!(!run(tmp.path(), &[host, "--private"]).contains("UserPromptSubmit"));
+        let private = run(tmp.path(), &[host, "--private"]);
+        assert!(private.contains("SessionStart") && private.contains("UserPromptSubmit"));
+        assert!(private.contains("--role-only"));
+        for event in ["PreToolUse", "PostToolUse", "Stop", "PermissionRequest"] {
+            assert!(!private.contains(event));
+        }
     }
     cli(tmp.path(), "pi", "cat \"$2\"");
     assert!(run(tmp.path(), &["pi"]).contains("agent_settled"));
@@ -256,7 +275,15 @@ fn schedule_stores_literal_task_and_checks_interval() {
     let p = tmp.path();
     let id = run(
         p,
-        &["schedule", "add", "5m", "codex", "sample", "$(touch BAD)"],
+        &[
+            "schedule",
+            "add",
+            "5m",
+            "codex",
+            "sample",
+            "medium",
+            "$(touch BAD)",
+        ],
     )
     .split_whitespace()
     .next()
@@ -349,27 +376,90 @@ fn out_of_order_stops_and_local_only_recall() {
     cli(
         p,
         "codex",
-        r#"cat > "$HOME/external-prompt"; echo '{"type":"thread.started","thread_id":"external"}'; echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'"#,
+        r#"cat > "$HOME/external-prompt"; echo '{"type":"thread.started","thread_id":"external"}'; echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
+echo '{"type":"turn.completed"}'"#,
     );
     let mut c = Client::new(p, "shared", true);
     for cli in ["codex", "pi"] {
         c.call(
             "spawn",
-            json!({"agents":[{"name":cli,"backend":cli,"model":"abc","task":"kolor"}]}),
+            json!({"agents":[{"name":cli,"backend":cli,"effort":"high","model":"abc"}]}),
         );
-        assert_eq!(c.call("wait", json!({"name":cli}))["status"], "done");
     }
+    let dir = p.join(".pi/agent");
+    fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("models.json");
+    for (url, allowed) in [
+        ("http://127.0.0.1:1234/v1", true),
+        ("https://example.org/v1", false),
+        ("http://192.168.1.5:1234/v1", false),
+        ("http://localhost.example.org/v1", false),
+        ("", false),
+        ("invalid", false),
+        ("http://[::1]:1234/v1", true),
+        ("http://localhost:1234/v1", true),
+    ] {
+        let doc = match url {
+            "" => "{}".into(),
+            "invalid" => "{".into(),
+            _ => json!({"providers":{"lmstudio":{"baseUrl":url,"models":[{"id":"abc"}]}}})
+                .to_string(),
+        };
+        fs::write(&config, doc).unwrap();
+        c.call("send", json!({"name":"pi","message":"kolor"}));
+        assert_eq!(c.call("wait", json!({"name":"pi"}))["status"], "done");
+        let prompt = fs::read_to_string(p.join("pi-prompt")).unwrap();
+        if url == "http://127.0.0.1:1234/v1" {
+            assert!(prompt.contains("pomarańczowy"));
+        }
+        assert_eq!(
+            prompt.contains("Related history"),
+            allowed,
+            "{url}: {prompt}"
+        );
+    }
+    for (models, allowed) in [
+        (
+            json!([{"id":"abc","baseUrl":"https://remote.example/v1"}]),
+            false,
+        ),
+        (json!([{"id":"abc","baseUrl":"http://192.168.1.1"}]), false),
+        (json!([{"id":"abc","baseUrl":null}]), false),
+        (
+            json!([{"id":"abc"},{"id":"abc","baseUrl":"https://remote.example"}]),
+            false,
+        ),
+        (json!([]), false),
+        (json!([{"id":"abc","baseUrl":"http://[::1]:1234/v1"}]), true),
+        (
+            json!([{"id":"other","baseUrl":"https://remote.example"},{"id":"abc"}]),
+            true,
+        ),
+        (
+            json!([{"id":"other","baseUrl":"https://remote.example"}]),
+            false,
+        ),
+    ] {
+        fs::write(&config,json!({"providers":{"lmstudio":{"baseUrl":"http://localhost:1234/v1","models":models}}}).to_string()).unwrap();
+        c.call("send", json!({"name":"pi","message":"kolor"}));
+        assert_eq!(c.call("wait", json!({"name":"pi"}))["status"], "done");
+        let prompt = fs::read_to_string(p.join("pi-prompt")).unwrap();
+        assert_eq!(prompt.contains("Related history"), allowed, "{models}");
+    }
+    c.call("send", json!({"name":"codex","message":"kolor"}));
+    assert_eq!(c.call("wait", json!({"name":"codex"}))["status"], "done");
+    let external = fs::read_to_string(p.join("external-prompt")).unwrap();
+    assert!(!external.contains("Related history") && !external.contains("pomarańczowy"));
+    assert_eq!(c.call("memory_recent", json!({}))["isError"], true);
+    run(p, &["memory", "enable", "--share"]);
+    fs::write(config, "{}").unwrap();
+    c.call("send", json!({"name":"pi","message":"kolor"}));
+    c.call("wait", json!({"name":"pi"}));
     assert!(
         fs::read_to_string(p.join("pi-prompt"))
             .unwrap()
-            .contains("pomarańczowy")
+            .contains("Related history")
     );
-    assert!(
-        !fs::read_to_string(p.join("external-prompt"))
-            .unwrap()
-            .contains("pomarańczowy")
-    );
-    assert_eq!(c.call("memory_recent", json!({}))["isError"], true);
 }
 
 #[test]
@@ -381,11 +471,27 @@ fn scheduled_turn_runs_read_only_and_reschedules() {
         "codex",
         r#"printf '%s\n' "$@" > "$HOME/worker-args"; cat > "$HOME/worker-task"
 echo '{"type":"thread.started","thread_id":"job"}'
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"schedule ok"}}'"#,
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"schedule ok"}}'
+echo '{"type":"turn.completed"}'"#,
     );
+    fs::create_dir_all(p.join(".codex")).unwrap();
+    fs::write(
+        p.join(".codex/models_cache.json"),
+        json!({"models":[{"slug":"model","supported_reasoning_levels":[{"effort":"high"}]}]})
+            .to_string(),
+    )
+    .unwrap();
     let id = run(
         p,
-        &["schedule", "add", "1h", "codex", "model", "check only"],
+        &[
+            "schedule",
+            "add",
+            "1h",
+            "codex",
+            "model",
+            "high",
+            "check only",
+        ],
     )
     .split_whitespace()
     .next()
@@ -416,8 +522,12 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"schedule o
     let _ = runner.kill();
     runner.wait().unwrap();
     assert!(answer.contains("schedule ok"), "{answer}");
+    let result: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(result["model"], "model");
+    assert_eq!(result["effort"], "high");
     let flags = fs::read_to_string(p.join("worker-args")).unwrap();
     assert!(flags.contains("--sandbox\nread-only"));
+    assert!(flags.contains("--model\nmodel\n--effort\nhigh"));
     let v: Value = serde_json::from_str(&run(p, &["schedule", "list"])).unwrap();
     assert!(v["next_ms"].as_u64().unwrap() > 3600000);
 }
@@ -582,7 +692,8 @@ fn independent_panel_skips_project_hints_but_keeps_its_own_sessions_and_history(
             cli_name,
             r#"cat > "$0.input"
 echo '{"type":"thread.started","thread_id":"thread"}'
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"New research result"}}'"#,
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"New research result"}}'
+echo '{"type":"turn.completed"}'"#,
         );
     }
     run(p, &["memory", "enable", "--no-semantic"]);
@@ -679,7 +790,7 @@ fn global_monitor_across_worktrees_never_exports_local_tasks() {
     cli(&a, "pi", "exit 1");
     one.call(
         "spawn",
-        json!({"agents":[{"name":"CANARY","backend":"pi","model":"test","role":"CANARY"}]}),
+        json!({"agents":[{"name":"CANARY","backend":"pi","effort":"high","model":"test","role":"CANARY"}]}),
     );
     let live = monitor(&[]);
     for field in ["first", "second", "worktree-a", "worktree-b"] {
@@ -913,16 +1024,16 @@ exec sleep 15"#,
     }
     let mut one = Client::new(&a, "same", false);
     let mut two = Client::new(&b, "same", false);
-    one.call("spawn",json!({"agents":[{"name":"Ada","backend":"pi","model":"meta/test","role":"Architekt","task":"CANARY"}]}));
+    one.call("spawn",json!({"agents":[{"name":"Ada","backend":"pi","model":"meta/test","effort":"minimal","role":"Architekt","task":"CANARY"}]}));
     two.call(
         "spawn",
-        json!({"agents":[{"name":"OtherAgent","backend":"pi","model":"other"}]}),
+        json!({"agents":[{"name":"OtherAgent","backend":"pi","effort":"high","model":"other"}]}),
     );
     let mut view = Monitor::open(home, &[&a, &b], &[]);
     let list = view.input(b"", "repo-b");
     assert!(list.contains("repo-a") && !list.contains("Ada") && !list.contains("OtherAgent"));
     let first = view.input(b"/repo-a\r\r", "wróć");
-    for word in ["Ada", "meta/test", "Architekt", "na żywo", "pi"] {
+    for word in ["Ada", "meta/test", "minimal", "Architekt", "na żywo", "pi"] {
         assert!(first.contains(word), "{first:?}");
     }
     assert!(!first.contains("OtherAgent"));
@@ -933,7 +1044,7 @@ exec sleep 15"#,
     }
     one.call(
         "spawn",
-        json!({"agents":[{"name":"NewAgent","backend":"pi","model":"local"}]}),
+        json!({"agents":[{"name":"NewAgent","backend":"pi","effort":"high","model":"local"}]}),
     );
     let update = view.input(b"", "NewAgent");
     assert!(!update.contains("OtherAgent"));
@@ -970,11 +1081,11 @@ fn global_enter_history_uses_saved_profiles_and_journal_without_raw_events() {
     save(teams.join("CANARY.json"),json!({"id":"CANARY","version":1,"cwd":cwd,"parley_id":"archived",
         "jobs":[{"profile":{"name":"Tester","role":"Kontrola jakości","backend":"agy","model":"gemini"},
             "info":{"status":"running","error":"CANARY","approval":{"question":"CANARY"}},
-            "activity":{"task":"CANARY","model":"reported","events":[[1,"edytuje /CANARY"]]},
+            "activity":{"task":"CANARY","model":"reported","effort":"xhigh","events":[[1,"edytuje /CANARY"]]},
             "result":"CANARY","memory":["CANARY"]}]}).to_string());
     save(logs.join("journal.jsonl"),[
         json!({"event":"agent_created","team_id":"journal","agent":"Analyst","role":"Analiza","backend":"claude","status":"idle"}),
-        json!({"event":"turn_finished","team_id":"journal","agent":"Analyst","reported_model":"opus","status":"done"}),
+        json!({"event":"turn_finished","team_id":"journal","agent":"Analyst","reported_model":"opus","reported_effort":"medium","status":"done"}),
         json!({"event":"agent_created","team_id":"other","agent":"CANARY"})
     ].map(|v|v.to_string()).join("\n")+"\n{");
     save(
@@ -1023,6 +1134,7 @@ fn global_enter_history_uses_saved_profiles_and_journal_without_raw_events() {
         saved.contains("Tester")
             && saved.contains("Kontrola jakości")
             && saved.contains("reported")
+            && saved.contains("xhigh")
             && saved.contains("edycja")
             && saved.contains("ostatni zapis")
             && !saved.contains("na żywo")
@@ -1031,7 +1143,10 @@ fn global_enter_history_uses_saved_profiles_and_journal_without_raw_events() {
     );
     let log = view.input(b"/journal\r\r", "Analyst");
     assert!(
-        log.contains("opus") && log.contains("Analiza") && !log.contains("Tester"),
+        log.contains("opus")
+            && log.contains("medium")
+            && log.contains("Analiza")
+            && !log.contains("Tester"),
         "{log:?}"
     );
     view.input(b"/empty\r\r", "Brak danych o agentach");
@@ -1064,7 +1179,7 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"th
     let mut client = Client::new(d, "trace", false);
     client.call(
         "spawn",
-        json!({"agents":[{"name":"Ada","backend":"pi","model":"test","task":"check-fixture"}]}),
+        json!({"agents":[{"name":"Ada","backend":"pi","effort":"high","model":"test","task":"check-fixture"}]}),
     );
     let done = client.call("wait", json!({"name":"Ada"}));
     assert_eq!(done["result"], "public-answer");
@@ -1279,7 +1394,7 @@ fn service_queue_details_are_scoped_to_job_and_agent() {
 CREATE TABLE launches(team,token,cwd,native,host);
 CREATE TABLE jobs(team,id,status,updated,project,request,spec,result,launch);
 CREATE TABLE events(seq,id,team,status,ms);
-INSERT INTO jobs VALUES('demo','demo','done',2000,'repo','CANARY','["{}",{{"agents":[{{"name":"One","backend":"codex","task":"first-question"}},{{"name":"Two","backend":"pi","task":"CANARY"}}]}}]','[{{"agent":"Two","answer":"CANARY"}},{{"agent":"One","answer":"first-answer"}}]',NULL);
+INSERT INTO jobs VALUES('demo','demo','done',2000,'repo','CANARY','["{}",{{"agents":[{{"name":"One","backend":"codex","task":"first-question"}},{{"name":"Two","backend":"pi","task":"CANARY"}}]}}]','[{{"agent":"Two","answer":"CANARY"}},{{"agent":"One","answer":"first-answer","model":"executed","effort":"medium","usage":{{"input":405,"cached":301,"output":16,"total":421}},"turn_usage":{{"input":405,"cached":301,"output":16,"total":421}}}}]',NULL);
 INSERT INTO jobs VALUES('director','director','coordinator_finished',1000,'repo','CANARY','["{0}",{{"coordinator":{{"prompt":"review-changes","write":true}}}}]','[{{"agent":"codex","answer":"queue-reply"}}]',NULL);
 INSERT INTO events VALUES(1,'demo','demo','running',1000);
 INSERT INTO events VALUES(2,'demo','demo','done',2000);
@@ -1301,8 +1416,13 @@ INSERT INTO events VALUES(3,'demo','other','CANARY',3000);"#,
     assert!(!list.contains("One"));
     let session = v.input(b"\r", "Usługa");
     assert!(session.contains("One") && !session.contains("first-question"));
+    assert!(session.contains("executed") && session.contains("medium"));
     let detail = v.input(b"\r", "first-answer");
     assert!(detail.contains("first-question"));
+    assert!(
+        detail.contains("Łącznie 421") && detail.contains("Tura 421"),
+        "{detail}"
+    );
     v.input(b"\x1b", "Agenci");
     v.input(b"jj\r", "Szczegóły");
     v.input(b"G", "running");
@@ -1337,7 +1457,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":800,"output_tokens":20}}'
     let mut c = Client::new(d, "large", false);
     c.call(
         "spawn",
-        json!({"agents":[{"name":"C","backend":"codex","task":"work"}]}),
+        json!({"agents":[{"name":"C","backend":"codex","model":"test-gpt","effort":"high","task":"work"}]}),
     );
     assert_eq!(c.call("wait", json!({"name":"C"}))["status"], "done");
     assert!(!c.call("list", json!({})).to_string().contains("dir-"));
@@ -1349,4 +1469,171 @@ echo '{"type":"turn.completed","usage":{"input_tokens":800,"output_tokens":20}}'
     let page = v.input(b"\x1b[6~", "output-31");
     assert!(page.contains("ls dir-31") && page.contains("exit=0"));
     v.quit();
+}
+
+#[test]
+fn session_start_includes_explicit_choice_guidance() {
+    let dir = tempfile::tempdir().unwrap();
+    let guide = hook(
+        dir.path(),
+        "run",
+        json!({"hook_event_name":"SessionStart","session_id":"x"}),
+    );
+    for phrase in [
+        "Call models",
+        "cost and privacy",
+        "high effort",
+        "medium effort",
+        "low effort",
+        "one short reason",
+    ] {
+        assert!(guide.contains(phrase), "{guide}");
+    }
+    assert!(!guide.contains("omit model"));
+}
+
+#[test]
+fn manager_role_survives_session_events_and_private_hooks_are_stateless() {
+    let consent = "Require explicit user permission before cross-provider collaboration or sharing reports or diffs";
+    for host in ["claude", "codex", "pi"] {
+        for id in [None, Some("run")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = tmp.path();
+            let invoke = |body| coordinator_hook(d, host, id, body);
+            for source in ["startup", "resume", "compact", "clear"] {
+                let body =
+                    json!({"session_id":"abc","hook_event_name":"SessionStart","source":source});
+                let text = invoke(body);
+                let out: Value = serde_json::from_str(&text).unwrap();
+                let context = out["hookSpecificOutput"]["additionalContext"]
+                    .as_str()
+                    .unwrap();
+                assert!(
+                    context.starts_with("Parley launched this session"),
+                    "{host} {source}: {context}"
+                );
+                assert!(context.contains("Parley manager") && context.contains("Agent/Task"));
+                assert!(
+                    context.contains("management only") && context.contains("tests and trials")
+                );
+                assert!(context.contains("start independent work in parallel"));
+                for phrase in [
+                    "cross-provider research and planning",
+                    "one round independent for parallel",
+                    "round consult to compare and challenge",
+                    "review the plan before implementation",
+                    "assign code review to a different CLI",
+                    "Spread work across suitable providers",
+                ] {
+                    assert_eq!(
+                        context.contains(phrase),
+                        id.is_some(),
+                        "{host} {source}: {phrase}"
+                    );
+                }
+                assert_eq!(context.contains(consent), id.is_none());
+                assert_eq!(context.contains("Private session."), id.is_none());
+                assert_eq!(
+                    context.contains("For same-project collaboration"),
+                    id.is_some()
+                );
+            }
+            let prompt = json!({"session_id":"abc","hook_event_name":"UserPromptSubmit","prompt":"PRIVATE_CANARY"});
+            let text = invoke(prompt.clone());
+            let out: Value = serde_json::from_str(&text).unwrap();
+            let context = out["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            assert!(context.starts_with("As Parley manager, manage only by default"));
+            assert!(context.contains("tests") && context.contains("another agent"));
+            assert!(context.contains("parallel work"));
+            if id.is_none() {
+                assert!(context.contains(consent));
+                assert!(context.contains("same provider"));
+                assert!(!context.contains("cross-CLI review"));
+                assert!(!context.contains("joint research and planning"));
+            } else {
+                assert!(context.contains("cross-CLI review"));
+                assert!(context.contains("joint research and planning"));
+                assert!(!context.contains("Private session."));
+            }
+            assert!(!context.contains("PRIVATE_CANARY"));
+            for key in ["agent_id", "subagent_id"] {
+                for event in ["SessionStart", "UserPromptSubmit"] {
+                    let mut worker = prompt.clone();
+                    worker[key] = json!("worker");
+                    worker["hook_event_name"] = json!(event);
+                    assert!(invoke(worker).is_empty());
+                }
+            }
+            if id.is_none() {
+                assert!(!context.contains("memory") && !context.contains("activity"));
+                assert!(invoke(json!({"session_id":"abc","hook_event_name":"Stop","last_assistant_message":"PRIVATE_CANARY"})).is_empty());
+                assert!(!d.join(".local").exists());
+                assert!(!d.join("downloads").exists());
+            }
+        }
+    }
+}
+
+#[test]
+fn schedule_refuses_missing_choices_and_fails_legacy_jobs_before_launch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    cli(d, "codex", "echo ran > started");
+    fs::create_dir_all(d.join(".codex")).unwrap();
+    fs::write(d.join(".codex/models_cache.json"),r#"{"models":[{"slug":"whispering-pines","supported_reasoning_levels":[{"effort":"extra"}]}]}"#).unwrap();
+    for args in [
+        vec!["schedule", "add", "5m", "codex", "task"],
+        vec!["schedule", "add", "5m", "codex", "whispering-pines", "task"],
+    ] {
+        let out = cmd(d).args(args).output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("whispering-pines (extra)"));
+    }
+    let id = run(
+        d,
+        &[
+            "schedule",
+            "add",
+            "5m",
+            "codex",
+            "whispering-pines",
+            "extra",
+            "task",
+        ],
+    )
+    .split_whitespace()
+    .next()
+    .unwrap()
+    .to_string();
+    let state = fs::read_dir(d.join(".local/state/parley/projects"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(
+        Command::new("sqlite3")
+            .arg(state.join("schedule.sqlite"))
+            .arg("UPDATE jobs SET due=0,spec=json_remove(spec,'$.effort')")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut runner = cmd(d).args(["schedule", "run"]).spawn().unwrap();
+    let mut result = String::new();
+    for _ in 0..50 {
+        result = run(d, &["schedule", "result", &id]);
+        if result.contains("failed") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    let _ = runner.kill();
+    runner.wait().unwrap();
+    assert!(
+        result.contains("missing effort") && !d.join("started").exists(),
+        "{result}"
+    );
 }

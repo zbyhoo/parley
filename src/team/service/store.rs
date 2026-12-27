@@ -140,6 +140,8 @@ pub struct Agent {
     name: String,
     backend: String,
     model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
     task: String,
 }
 
@@ -148,6 +150,16 @@ pub fn policy() -> Result<BTreeMap<String, Project>> {
     ensure!(file.metadata()?.len() <= 1024 * 1024, "policy");
     Ok(serde_json::from_reader(file)?)
 }
+// Only selection errors from an authorized submission can cross the IPC boundary.
+#[derive(Debug)]
+pub(super) struct ChoiceError(pub String);
+impl std::fmt::Display for ChoiceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for ChoiceError {}
+
 pub enum Work {
     Agents(Vec<Task>),
     Coordinator(String),
@@ -212,10 +224,12 @@ fn tasks(agents: &[Agent]) -> Result<Vec<Task>> {
                 name: a.name.clone(),
                 backend: a.backend.clone(),
                 model: a.model.clone(),
+                effort: a.effort.clone(),
                 task: Some(a.task.clone()),
                 ..Task::default()
             };
-            t.validate(&config::Registry::new())?;
+            let registry = config::Registry::new();
+            t.validate(&registry)?;
             Ok(t)
         })
         .collect()
@@ -235,21 +249,39 @@ pub fn lookup(db: &Db, id: &str, mcp: bool) -> Result<Allowed> {
 }
 pub fn submit(db: &Db, project: &str, task: &str, key: &str, mcp: bool) -> Result<Value> {
     ensure!(session::valid_id(key), "key");
-    let a = allowed(project, task, mcp, true)?;
-    db.transaction(|| {
+    let Allowed { work, spec, .. } = allowed(project, task, mcp, true)?;
+    let existing = || -> Result<Option<Value>> {
         let find = "SELECT id FROM jobs WHERE project=? AND task=? AND request=?";
-        if let Some(id) = db.rows(find, &[project, task, key])?.pop() {
-            ensure!(
-                !db.rows("SELECT id FROM jobs WHERE id=? AND spec=?", &[&id, &a.spec])?
-                    .is_empty(),
-                "key conflict"
-            );
-            return Ok(json!({"id":id}));
+        let Some(id) = db.rows(find, &[project, task, key])?.pop() else {
+            return Ok(None);
+        };
+        ensure!(
+            !db.rows("SELECT id FROM jobs WHERE id=? AND spec=?", &[&id, &spec])?
+                .is_empty(),
+            "key conflict"
+        );
+        Ok(Some(json!({"id":id})))
+    };
+    // A replay starts nothing. Jobs accepted before a choice was required
+    // must still return their ID. Read the catalog outside the write lock.
+    if let Some(job) = existing()? {
+        return Ok(job);
+    }
+    if let Work::Agents(mut tasks) = work {
+        let catalog = config::catalog(&config::Registry::new())?;
+        for t in &mut tasks {
+            config::require_choice(t, &catalog).map_err(|e| ChoiceError(e.to_string()))?;
+        }
+    }
+    db.transaction(|| {
+        // Another client may have submitted the same key in the meantime.
+        if let Some(job) = existing()? {
+            return Ok(job);
         }
         let id = launcher::short_id()?;
         let insert = "INSERT INTO jobs(id,team,status,updated,project,task,request,spec)
             VALUES(?,?,'',0,?,?,?,?)";
-        db.run(insert, &[&id, &id, project, task, key, &a.spec])?;
+        db.run(insert, &[&id, &id, project, task, key, &spec])?;
         transition(db, &id, "queued")?;
         Ok(json!({"id":id}))
     })
@@ -313,4 +345,100 @@ pub fn events(db: &Db, id: &str, cursor: u64, mcp: bool) -> Result<Value> {
             };
         Ok(json!({"events":events,"cursor":cursor,"status":latest["status"],"terminal":terminal}))
     })
+}
+
+#[test]
+fn service_preserves_explicit_effort_and_legacy_agent_spec() {
+    let legacy = json!({"name":"a","backend":"codex","model":"small","task":"check"});
+    let agent: Agent = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(json!(agent), legacy);
+    let mut explicit = legacy;
+    explicit["effort"] = json!("low");
+    let agent: Agent = serde_json::from_value(explicit).unwrap();
+    let task = tasks(&[agent]).unwrap().remove(0);
+    assert_eq!(task.effort.as_deref(), Some("low"));
+    assert!(!task.writable());
+}
+
+#[test]
+fn service_requires_choices_for_submissions_and_legacy_queue_entries() {
+    // Run the real submission and worker paths with a private HOME and no daemon.
+    if std::env::var_os("PARLEY_TEST_QUEUE_HOME").is_none() {
+        let d = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_clear().current_dir(d.path()).env("HOME",d.path()).env("PATH",d.path())
+            .env("PARLEY_TEST_QUEUE_HOME", d.path())
+            .args(["--exact","team::service::store::service_requires_choices_for_submissions_and_legacy_queue_entries"])
+            .output().unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{out:?}"
+        );
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let d = std::env::current_dir().unwrap();
+    assert_eq!(
+        d,
+        PathBuf::from(std::env::var_os("PARLEY_TEST_QUEUE_HOME").unwrap())
+            .canonicalize()
+            .unwrap()
+    );
+    assert_eq!(
+        d,
+        PathBuf::from(std::env::var_os("HOME").unwrap())
+            .canonicalize()
+            .unwrap()
+    );
+    assert!(d.read_dir().unwrap().next().is_none());
+    let db = init().unwrap();
+    fs::create_dir_all(d.join(".codex")).unwrap();
+    fs::write(
+        d.join(".codex/models_cache.json"),
+        r#"{"models":[{"slug":"frost-42","supported_reasoning_levels":[{"effort":"extra"}]}]}"#,
+    )
+    .unwrap();
+    fs::write("codex", "#!/bin/sh\necho ran > started\n").unwrap();
+    fs::set_permissions("codex", fs::Permissions::from_mode(0o700)).unwrap();
+    let policy = dir().unwrap().join("policy.json");
+    fs::write(
+        &policy,
+        json!({"demo":{"path":d,"tasks":{"audit":{"agents":[
+            {"name":"a","backend":"codex","model":"frost-42","effort":"extra","task":"check"},
+            {"name":"b","backend":"codex","task":"check"}
+        ]}}}})
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&policy, fs::Permissions::from_mode(0o600)).unwrap();
+    let err = submit(&db, "demo", "audit", "new", false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("missing model and effort") && err.contains("frost-42 (extra)"),
+        "{err}"
+    );
+    assert!(db.rows("SELECT id FROM jobs", &[]).unwrap().is_empty());
+    let old = allowed("demo", "audit", false, false).unwrap();
+    db.run("INSERT INTO jobs(id,team,status,updated,project,task,request,spec) VALUES('past','past','launching',0,'demo','audit','old',?)", &[&old.spec]).unwrap();
+    let replay = |mcp| submit(&db, "demo", "audit", "old", mcp);
+    assert_eq!(replay(false).unwrap(), json!({"id":"past"}));
+    // The key never bypasses the remote access policy.
+    assert_eq!(replay(true).unwrap_err().to_string(), "denied");
+    assert_eq!(db.rows("SELECT id FROM jobs", &[]).unwrap(), ["past"]);
+    super::runner::worker("past").unwrap();
+    let result = db
+        .rows(
+            "SELECT result FROM jobs WHERE id='past' AND status='failed'",
+            &[],
+        )
+        .unwrap();
+    assert!(result[0].contains("missing model and effort"), "{result:?}");
+    assert!(!d.join("started").exists());
+    assert_eq!(replay(false).unwrap(), json!({"id":"past"}));
+    let changed = fs::read_to_string(&policy)
+        .unwrap()
+        .replace("check", "other");
+    fs::write(&policy, changed).unwrap();
+    assert_eq!(replay(false).unwrap_err().to_string(), "key conflict");
 }

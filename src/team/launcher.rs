@@ -5,7 +5,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::process::CommandExt;
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+mod codex;
 
 pub const HOSTS: [&str; 3] = ["claude", "codex", "pi"];
 
@@ -17,6 +19,7 @@ const HELP: &str = "parley  ·  jeden czat i zespół agentów
   parley pi [argumenty]          Pi z obsługą MCP
   parley models [--json]         Lokalne katalogi CLI i modeli
   parley models --refresh        Odśwież katalog przez agy models
+  parley quota [--json]          Pozostałe limity dostawców
   parley monitor [--history]     Aktywne sesje lub historia ze wszystkich projektów
                                  Enter → sesja → agent → szczegóły, Esc cofa o poziom
   parley monitor --project TEKST Filtr projektu lub klucza
@@ -28,7 +31,7 @@ const HELP: &str = "parley  ·  jeden czat i zespół agentów
   parley logs [id] --path        Ścieżka do pliku JSONL
   parley sessions                Zapisane zespoły w tym katalogu
   parley resume [id]             Wznów zespół i czat koordynatora
-  parley demo [model]            Przykładowe zadanie dla dwóch agentów Pi
+  parley demo [model [effort]]   Przykładowe zadanie dla dwóch agentów Pi
   parley memory --help          Pamięć projektu i wyszukiwanie (domyślnie wł.)
   parley stats [--json]         Statystyki modeli w tym katalogu
   parley codex --sandbox read-only
@@ -59,7 +62,7 @@ fn ids(entry: &Value) -> Vec<&str> {
 
 fn menu(auto: bool) -> Result<()> {
     let reg = config::adapters()?;
-    let data = config::models(&reg)?;
+    let data = config::models(&reg, false)?;
     let choices: Vec<_> = HOSTS
         .into_iter()
         .filter(|h| data[h]["installed"] == true)
@@ -112,12 +115,13 @@ fn models(args: &[String]) -> Result<()> {
         "parley models [--json] [--refresh]"
     );
     let reg = config::adapters()?;
-    if args.iter().any(|a| a == "--refresh")
-        && let Err(e) = config::refresh_agy(&reg)
-    {
-        eprintln!("Parley · {e}. Pozostawiam poprzedni katalog Antigravity.");
-    }
-    let data = config::models(&reg)?;
+    let force = args.iter().any(|a| a == "--refresh");
+    let data = super::quota::guarded(|| {
+        if force && let Err(e) = config::refresh_agy(&reg) {
+            eprintln!("Parley · {e}. Pozostawiam poprzedni katalog Antigravity.");
+        }
+        config::models(&reg, !force)
+    })?;
     if args.iter().any(|a| a == "--json") {
         println!("{}", serde_json::to_string_pretty(&data)?);
         return Ok(());
@@ -136,6 +140,9 @@ fn models(args: &[String]) -> Result<()> {
             "\n  {name:<10} {role}   ·   {}",
             entry["source"].as_str().unwrap_or_default()
         );
+        if let Some(age) = entry["age_seconds"].as_u64() {
+            println!("    wiek katalogu: {age} s");
+        }
         let models = ids(entry);
         if models.is_empty() {
             println!(
@@ -149,7 +156,7 @@ fn models(args: &[String]) -> Result<()> {
         }
         for id in models {
             let selected = if entry["configured_model"] == id {
-                "  (domyślny)"
+                "  (wybrany w Pi)"
             } else {
                 ""
             };
@@ -162,7 +169,56 @@ fn models(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn quota(args: &[String]) -> Result<()> {
+    use super::quota::{Status, guarded, refresh, reset_in};
+    ensure!(
+        args.is_empty() || args == ["--json"],
+        "parley quota [--json]"
+    );
+    let providers = guarded(|| Ok(refresh()))?;
+    if !args.is_empty() {
+        let mut output = json!(providers);
+        for (row, p) in output.as_array_mut().unwrap().iter_mut().zip(&providers) {
+            if let Some(reason) = p.unknown_reason() {
+                row["reason"] = json!(reason);
+            }
+        }
+        println!("{}", serde_json::to_string_pretty(&output)?);
+        return Ok(());
+    }
+    let now = super::project::now();
+    for p in providers {
+        let status = match p.status {
+            Status::Ok => "pozostało",
+            Status::Stale => "dane nieaktualne",
+            Status::Unknown => "brak danych",
+            Status::Local => "lokalnie, bez limitu dostawcy",
+        };
+        if let Some(reason) = p.unknown_reason() {
+            println!("{:<8} {status} · {}", p.backend, reason.message());
+        } else {
+            println!("{:<8} {status}", p.backend);
+        }
+        for w in p.windows {
+            print!("  {} · {}", w.scope, w.label);
+            if let Some(left) = w.remaining_percent {
+                print!("  {left}%");
+            }
+            if let Some(at) = w.resets_at_ms.filter(|&t| t > now) {
+                print!("  ·  odnowienie za {}", reset_in(at - now));
+            }
+            println!();
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
+    if let [action, rest @ ..] = args
+        && action == "quota"
+    {
+        return quota(rest);
+    }
     let mut args = args.to_vec();
     let mut auto = true;
     if let Some(i) = args
@@ -190,13 +246,29 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
         "ps" | "attach" | "detach" | "stop" | "schedule" | "notify" => {
             super::background::run(action, rest)
         }
-        "hook" if alias && rest.len() == 1 => {
-            let _ = super::hooks::run(&rest[0]);
+        "hook" if alias => {
+            let (host, role_only) = match rest {
+                [host] => (host, false),
+                [host, mode] if mode == "--role-only" => (host, true),
+                _ => bail!("invalid hook arguments"),
+            };
+            let _ = super::hooks::run(host, role_only);
             Ok(())
         }
         "logs" => journal::show(rest),
         "sessions" if rest.is_empty() => session::list(),
-        "demo" if rest.len() <= 1 => demo(rest.first().cloned()),
+        "demo" if rest.len() <= 2 => demo(rest.first().cloned(), rest.get(1).cloned()),
+        "refresh-agy" if alias && rest == ["--detach"] => detach_agy(),
+        "refresh-agy" if alias && rest.is_empty() => {
+            super::quota::guarded(|| config::refresh_agy(&config::Registry::new()))
+        }
+        "refresh-quota" if alias && rest.len() == 1 => {
+            let parent = rest[0].parse()?;
+            super::quota::guarded(|| {
+                super::quota::refresh_for(parent);
+                Ok(())
+            })
+        }
         "resume" => {
             let (flags, ids): (Vec<_>, Vec<_>) = rest
                 .iter()
@@ -336,6 +408,27 @@ pub(super) fn service_codex(id: &str) -> Result<Command> {
     Ok(cmd)
 }
 
+// A short-lived intermediary is reaped before exec (or starting Pi).
+// Its child owns the refresh in a separate session, with no controlling
+// terminal. On intermediary exit the system adopts and reaps that child.
+fn detach_agy() -> Result<()> {
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(["team", "refresh-agy"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn()?;
+    Ok(())
+}
+
 fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: bool) -> Result<()> {
     let resume = saved.map(|s| s.id.as_str());
     let mut cli = cli.to_vec();
@@ -367,6 +460,25 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
         "Brak wykonywalnego CLI {host} w PATH"
     );
     let private = private || saved.is_some_and(|s| s.private);
+    if host == "pi" {
+        ensure!(
+            !cli.iter()
+                .take_while(|arg| *arg != "--")
+                .any(|arg| matches!(
+                    arg.split('=').next(),
+                    Some(
+                        "--session"
+                            | "--session-id"
+                            | "--resume"
+                            | "-r"
+                            | "--continue"
+                            | "-c"
+                            | "--fork"
+                    )
+                )),
+            "Wznów zespół przez parley resume [id]"
+        );
+    }
     if background {
         if explicit_write {
             cli.insert(0, "--team-write".into());
@@ -377,7 +489,6 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
         .ok()
         .filter(|v| session::valid_id(v))
         .unwrap_or(run_id);
-    let cli = &cli[..];
     // Only explicit launch options count, never a prompt or a configuration file.
     let opts = &cli[..cli.iter().position(|v| v == "--").unwrap_or(cli.len())];
     let native_read_only = opts.iter().enumerate().any(|(i, arg)| {
@@ -405,7 +516,24 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
     if let Some(token) = &launch {
         cmd.env("PARLEY_LAUNCH", token);
     }
+    if host == "codex" && codex::manager(&mut cmd, &mut cli).is_none() {
+        eprintln!(
+            "Parley · zachowuję ustawienia developer_instructions Codexa. Rola zarządcy może nie dotrzeć."
+        );
+    }
+    let cli = &cli[..];
     let open_monitor = || {
+        // exec replaces this process (including its threads). Keep refresh independent
+        // of the host and never let it inherit the terminal or MCP streams.
+        if config::installed("agy", &config::Registry::new()) {
+            let _ = Command::new(&exe)
+                .args(["team", "refresh-agy", "--detach"])
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         // Hosts can be alive before, between and after their MCP connections.
         let _ = monitor::host_marker(host, &run_id, private);
         if io::stderr().is_terminal() {
@@ -431,9 +559,7 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 args.push("--read-only");
             }
             codex_team(&mut cmd, &exe, &args)?;
-            if !private {
-                super::hooks::attach(&mut cmd, host, &run_id)?
-            }
+            super::hooks::attach(&mut cmd, host, &run_id, private)?;
             if let Some(id) = resume {
                 cmd.args(["resume", id]);
             }
@@ -477,9 +603,7 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
             if resume.is_none() {
                 cmd.arg("--session-id").arg(&id);
             }
-            if !private {
-                super::hooks::attach(&mut cmd, host, &run_id)?
-            }
+            super::hooks::attach(&mut cmd, host, &run_id, private)?;
             if resume.is_some() {
                 cmd.arg("--resume").arg(&id);
             }
@@ -494,21 +618,8 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 .prefix("parley-")
                 .suffix(".mjs")
                 .tempfile()?;
-            if !private {
-                super::hooks::attach(&mut cmd, host, &run_id)?;
-                extension.write_all(
-                    super::hooks::PI
-                        .replace("__PARLEY_ID__", &run_id)
-                        .replace("__PARLEY_EXE__", &json!(exe).to_string())
-                        .as_bytes(),
-                )?;
-            } else {
-                writeln!(
-                    extension,
-                    "export default function(pi) {{\n  pi.on('session_start', (_, ctx) => {{\n    pi.registerMcpServer('parley_team', {{command: {}, env: {{PARLEY_PRIVATE: '1'}}, args: ['team','serve','--coordinator','pi',ctx.sessionManager.getSessionId(),'--id','{run_id}'], exposure: 'direct'}});\n  }});\n}}",
-                    json!(exe)
-                )?;
-            }
+            super::hooks::attach(&mut cmd, host, &run_id, private)?;
+            extension.write_all(super::hooks::pi_extension(&exe, &run_id, private).as_bytes())?;
             cmd.arg("--extension").arg(extension.path());
             if let Some(id) = resume {
                 cmd.args(["--session", id]);
@@ -522,4 +633,16 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
     }
     open_monitor();
     Err(cmd.args(cli).exec()).with_context(|| format!("starting {host}"))
+}
+
+#[test]
+fn service_codex_has_no_interactive_manager_override() {
+    let command = service_codex("test").unwrap();
+    let args = command
+        .get_args()
+        .map(|s| s.to_str().unwrap())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(args.contains("--consult-only"));
+    assert!(!args.contains("developer_instructions") && !args.contains("Parley manager"));
 }

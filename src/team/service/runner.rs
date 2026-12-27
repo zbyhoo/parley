@@ -191,8 +191,8 @@ fn execute(id: &str, db: &Db) -> Result<(&'static str, Value)> {
         return Ok(("cancelled", Value::Null));
     }
     // A refusal comes before the first launch, so the outcome is certain.
-    if team.add(tasks).is_err() {
-        return Ok(("failed", Value::Null));
+    if let Err(e) = team.spawn(tasks) {
+        return Ok(("failed", json!({"error":e.to_string()})));
     }
     loop {
         if cancelling(db, id)? {
@@ -213,7 +213,7 @@ fn execute(id: &str, db: &Db) -> Result<(&'static str, Value)> {
                 .jobs
                 .iter()
                 .filter(|j| j.info["status"] == "done" && !j.asked())
-                .map(|j| json!({"agent":j.profile.name,"answer":j.result}))
+                .map(|j| j.with_selection(json!({"agent":j.profile.name,"answer":j.result})))
                 .collect::<Vec<_>>();
             return Ok((state, json!(results)));
         }

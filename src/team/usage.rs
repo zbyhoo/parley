@@ -1,5 +1,5 @@
 //! Normalize CLI counters. A new meter belongs to exactly one worker process.
-//! The providers send snapshots of a message, step or turn, not token deltas.
+//! Only Codex and Antigravity final reports cover the whole conversation.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -34,26 +34,6 @@ impl Usage {
         }
     }
 
-    fn from_cli(u: &Value) -> Option<Self> {
-        let input = u["input_tokens"].as_u64();
-        let output = u["output_tokens"].as_u64();
-        let total = u["total_tokens"].as_u64();
-        if input.is_none() && output.is_none() && total.is_none() {
-            return None;
-        }
-        // Codex and Antigravity include cache hits in input, reasoning in output.
-        let mut usage = Self::new(
-            input.unwrap_or(0),
-            output.unwrap_or(0),
-            u["cached_input_tokens"]
-                .as_u64()
-                .or(u["cache_read_tokens"].as_u64())
-                .unwrap_or(0),
-        );
-        usage.total = total.unwrap_or(usage.total);
-        Some(usage)
-    }
-
     fn claude(u: &Value, previous: Self) -> Option<Self> {
         let mut value = previous;
         if let Some(input) = u["input_tokens"].as_u64() {
@@ -85,18 +65,100 @@ fn count(u: &Value, key: &str) -> u64 {
     u[key].as_u64().unwrap_or(0)
 }
 
+// A missing field is not a measured zero. Keep that distinction in the
+// native session snapshot, even though public usage totals are numeric.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(super) struct Counters {
+    input: Option<u64>,
+    output: Option<u64>,
+    cached: Option<u64>,
+    total: Option<u64>,
+}
+
+impl Counters {
+    fn from_cli(u: &Value) -> Self {
+        let input = u["input_tokens"].as_u64();
+        let output = u["output_tokens"].as_u64();
+        // Codex includes cache hits in input. AGY reports them separately.
+        Self {
+            input,
+            output,
+            cached: u["cached_input_tokens"]
+                .as_u64()
+                .or(u["cache_read_tokens"].as_u64()),
+            total: u["total_tokens"]
+                .as_u64()
+                .or_else(|| Some(input?.saturating_add(output?))),
+        }
+    }
+
+    fn since(self, before: Self) -> Self {
+        if self
+            .total
+            .zip(before.total)
+            .is_some_and(|(now, old)| now < old)
+        {
+            return self;
+        }
+        let delta = |now: Option<u64>, old: Option<u64>| {
+            let now = now?;
+            Some(now.checked_sub(old?).unwrap_or(now))
+        };
+        Self {
+            input: delta(self.input, before.input),
+            output: delta(self.output, before.output),
+            cached: delta(self.cached, before.cached),
+            total: delta(self.total, before.total),
+        }
+    }
+
+    fn usage(self) -> Option<Usage> {
+        if self.input.is_none() && self.output.is_none() && self.total.is_none() {
+            return None;
+        }
+        let mut usage = Usage::new(
+            self.input.unwrap_or_default(),
+            self.output.unwrap_or_default(),
+            self.cached.unwrap_or_default(),
+        );
+        usage.total = self.total.unwrap_or(usage.total);
+        Some(usage)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Meter {
     pi_completed: Option<Usage>,
     steps: HashMap<String, Usage>,
     message_id: Option<String>,
+    resumed: bool,
+    previous: Option<Counters>,
+    pub session_usage: Option<Counters>,
 }
 
 impl Meter {
+    pub fn resume(&mut self, previous: Option<Counters>) {
+        self.resumed = true;
+        self.previous = previous;
+    }
+
+    fn cumulative(&mut self, report: &Value) -> Option<Usage> {
+        let current = Counters::from_cli(report);
+        let usage = current.usage()?;
+        self.session_usage = Some(current);
+        // Without a baseline, keep only independently measured steps, if any.
+        // Never subtract a previous report from this same process.
+        if self.resumed {
+            current.since(self.previous?).usage()
+        } else {
+            Some(usage)
+        }
+    }
+
     pub fn event(&mut self, v: &Value) -> Option<Usage> {
         let msg = &v["message"];
         match v["type"].as_str() {
-            Some("turn.completed") => return Usage::from_cli(&v["usage"]),
+            Some("turn.completed") => return self.cumulative(&v["usage"]),
             Some("message_update") => {
                 let partial = Usage::pi(&v["assistantMessageEvent"]["partial"]["usage"])?;
                 return Usage::combine(self.pi_completed, Some(partial));
@@ -123,10 +185,10 @@ impl Meter {
                 self.steps
                     .insert(id.into(), Usage::claude(usage, previous)?);
             }
-            _ if v["event"] == "result" => return Usage::from_cli(&v["result"]["usage"]),
+            _ if v["event"] == "result" => return self.cumulative(&v["result"]["usage"]),
             _ if v["event"] == "step_update" => {
                 let step = &v["step_update"];
-                let usage = Usage::from_cli(&step["usage"])?;
+                let usage = Counters::from_cli(&step["usage"]).usage()?;
                 self.steps
                     .insert(step["step_index"].as_u64()?.to_string(), usage);
             }
@@ -144,6 +206,34 @@ impl Meter {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn incomplete_snapshot_cannot_turn_a_missing_counter_into_a_zero_baseline() {
+        let mut first = Meter::default();
+        first.event(&json!({"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":10,"cached_input_tokens":80}}));
+        let mut next = Meter::default();
+        next.resume(first.session_usage);
+        assert_eq!(
+            next.event(&json!({"type":"turn.completed","usage":{"total_tokens":130}})),
+            Some(Usage {
+                total: 20,
+                ..Usage::default()
+            })
+        );
+        let mut last = Meter::default();
+        last.resume(next.session_usage);
+        let report = json!({"type":"turn.completed","usage":{"input_tokens":140,"output_tokens":16,"cached_input_tokens":110}});
+        assert_eq!(
+            last.event(&report),
+            Some(Usage {
+                total: 26,
+                ..Usage::default()
+            })
+        );
+        let mut unchanged = Meter::default();
+        unchanged.resume(last.session_usage);
+        assert_eq!(unchanged.event(&report), Some(Usage::default()));
+    }
 
     #[test]
     fn codex_usage_counts_cache_and_reasoning_only_once() {
