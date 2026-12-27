@@ -3,5 +3,7 @@
 target/
 dist/
 .DS_Store
-docs/
+/docs/*
+!/docs/compatibility.md
+!/docs/events.md
 .agents/plugins/parley/
