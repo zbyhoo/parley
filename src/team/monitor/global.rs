@@ -44,6 +44,8 @@ pub(super) struct Row {
     pub failures: usize,
     pub jobs: Vec<JobState>,
     pub live: bool,
+    #[cfg(feature = "desktop")]
+    host_pids: Vec<u32>,
     // Source identities only. Revalidate on open, including after a refresh.
     boards: Vec<(u64, u32)>,
     preview: Option<(u64, u32)>,
@@ -237,6 +239,10 @@ impl Index {
                     r.preview = Some((board.start, board.pid));
                 }
                 continue;
+            }
+            #[cfg(feature = "desktop")]
+            if marker && !r.queue {
+                r.host_pids.push(board.pid);
             }
             r.live = true;
             r.private |= board.private;
@@ -685,3 +691,6 @@ fn runtime_discovery_rejects_stale_and_unsafe_snapshots_without_removing_them() 
     assert!(index.rows.values().next().unwrap().agents.is_none());
     assert!(file.is_symlink());
 }
+
+#[cfg(feature = "desktop")]
+mod desktop;
