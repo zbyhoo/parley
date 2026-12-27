@@ -68,10 +68,9 @@ fn outcome(input: &Value, workers: &str) -> Option<(&'static str, bool)> {
     {
         return Some(("failed", true));
     }
-    if workers == "decision"
-        || codes
-            .clone()
-            .any(|c| matches!(c, "needs_confirmation" | "needs_decision"))
+    if codes
+        .clone()
+        .any(|c| matches!(c, "needs_confirmation" | "needs_decision"))
     {
         return Some(("needs_decision", false));
     }
@@ -179,11 +178,9 @@ impl Observer {
             last: "unknown",
         })
     }
-    pub fn update(&mut self, team: &Team, decision: bool) {
+    pub fn update(&mut self, team: &Team) {
         let has = |state: &str| team.jobs.iter().any(|j| j.info["status"] == state);
-        let state = if decision || has("needs_confirmation") {
-            "decision"
-        } else if has("running") || has("waiting") || has("queued") {
+        let state = if has("running") || has("waiting") || has("queued") {
             "busy"
         } else {
             "idle"
@@ -210,7 +207,6 @@ fn workers(team: &str, state: &str) -> Result<()> {
         let find = "SELECT id FROM jobs WHERE team=? AND launch=? AND closed=0";
         for id in db.rows(find, &[team, &token])? {
             match state {
-                "decision" => store::transition(&db, &id, "needs_decision")?,
                 "busy" => store::transition(&db, &id, "running")?,
                 "disconnected" => store::transition(&db, &id, "awaiting_coordinator")?,
                 _ => {

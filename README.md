@@ -34,8 +34,11 @@ podagentów. Stary tryb osobnych terminali został usunięty.
 ### Dostępność CLI i modeli
 
 `parley` sprawdza prawo wykonania w `PATH` i odczytuje lokalne katalogi.
-Menu nie uruchamia modeli i nie wykonuje zapytań sieciowych. Przy przekierowaniu
-wejścia albo wyjścia lista jest wypisywana bez czekania na wybór.
+Menu i `parley models` nie uruchamiają modeli. Wysyłają najwyżej jedno zapytanie,
+`GET {baseUrl}/models` do lokalnego serwera LM Studio z konfiguracji Pi, na
+adres `localhost` lub IP loopback. Inne adresy są pomijane, bez zapytań DNS.
+Przy przekierowaniu wejścia albo wyjścia lista jest wypisywana bez czekania
+na wybór.
 
 ```bash
 parley models             # CLI, role i znane identyfikatory
@@ -47,8 +50,14 @@ parley models --refresh   # dodatkowo uruchamia agy models z limitem 5 sekund
 `cache/model-catalog` Claude Code, ustawienia LM Studio w Pi i `adapters.json`.
 Udane odświeżenie zapisuje identyfikatory Antigravity w
 `~/.config/parley/agy-models.json`. Katalogi mogą być nieaktualne.
-Obecność programu nie potwierdza logowania, dostępu do danego modelu ani
-uruchomienia LM Studio. Brak danych nie blokuje podania ID ręcznie.
+Obecność programu nie potwierdza logowania ani dostępu do danego modelu.
+Brak danych nie blokuje podania ID ręcznie.
+
+Pole `available` w `parley models --json` dotyczy tylko Pi. Wartość `true`
+oznacza, że LM Studio udostępnia model znany Pi, a `false`, że serwer jest
+wyłączony lub nie ma takiego modelu. Brak pola to stan nieznany, np. inny
+adres albo brak czytelnej odpowiedzi w ciągu około sekundy. Wtedy Parley
+nie blokuje Pi. Pi jako koordynator pozostaje dostępny w każdym przypadku.
 
 ## Pamięć i prywatność w wersji 0.12.0
 
@@ -72,7 +81,7 @@ W lokalnym monitorze (`parley monitor --local` lub `parley monitor ID`) klawisze
 
 | Klawisz | Widok |
 |---|---|
-| 1 | Zespół w wybranej sesji, drzewo, aktywność i pytania wymagające zgody |
+| 1 | Zespół w wybranej sesji, drzewo, aktywność, pytania i błędy |
 | 2 | Zespoły w tym katalogu, ich CLI, modele, effort i ostatnie czynności |
 | 3 | Ostatnie operacje podagentów wybranej sesji, najnowsze na górze |
 | 4 | Statystyki podagentów z dzienników projektu, w tym zużycie względem największej sumy |
@@ -316,8 +325,9 @@ bez terminala Hermesa, z tą samą prywatną konfiguracją Parley co
 `--sandbox workspace-write`, `--ephemeral` oraz polityki zatwierdzania
 `never`. W ustawieniach sandboxa wyłącza sieć i dodatkowe katalogi zapisu,
 w tym `/tmp` i `TMPDIR`. Prawo zapisu dotyczy koordynatora. W jego zwykłym serwerze
-`parley_team` konsultanci mają tylko odczyt, bez formularzy zgody i zapisu
-sesji do wznowienia. To osobny serwer od adaptera Hermesa. Potrzebujesz
+`parley_team` konsultanci mają tylko odczyt, także gdy rola prosi o zapis. Domyślny zapis
+zespołów interaktywnych tu nie działa. Ten serwer nie zapisuje też sesji
+do wznowienia. To osobny serwer od adaptera Hermesa. Potrzebujesz
 skonfigurowanego Codexa w PATH usługi. Konsultacje mogą uruchamiać inne
 lokalnie skonfigurowane CLI. Używaj zaufanych konfiguracji i adapterów.
 Uruchomienie może przekazać dane dostawcom i zużyć płatne tokeny.
@@ -367,7 +377,7 @@ upływie czasu oczekiwania nie potwierdza wykonania pracy.
 | `coordinator_finished` | Koordynator kolejki zakończył turę lub hook sesji interaktywnej zgłosił odpowiedź przy otwartym CLI. |
 | `awaiting_coordinator` | Brak jednoznacznego końca, np. zespół nadal pracuje albo odpowiedź była pusta |
 | `idle` | Brak świeżych sygnałów interaktywnej pracy przez 300 s, próg ustawia `service run --idle-seconds N`. Możliwa jest dalsza praca. |
-| `needs_decision` | Potrzebna decyzja człowieka. Odpowiedz w źródłowym czacie. Dla zespołu z kolejki próba kończy się bez udzielenia zgody. |
+| `needs_decision` | Potrzebna decyzja człowieka. Natywny dialog CLI w źródłowym czacie albo pytanie agenta w zleceniu kolejki, które kończy próbę bez odpowiedzi. |
 | `done` | Wszyscy agenci zlecenia kolejki zwrócili wynik |
 | `failed`, `limit`, `interrupted`, `denied`, `uncertain` | Błąd, zgłoszony limit, przerwanie, odmowa polityki albo brak pewności co do skutków |
 
@@ -510,7 +520,7 @@ utworzone przez Parley.
 
 Koordynator wybiera narzędzie. Przy tworzeniu całego składu przez `set_team`
 Parley sprawdza listę zastępowanych agentów, dostępność programów i nowe profile.
-Zajęty agent, oczekująca zgoda, przerwane zadanie lub błędny profil blokują wymianę.
+Zajęty agent, przerwane zadanie lub błędny profil blokują wymianę.
 Po udanej zmianie wszyscy czekają na zadanie z pustą sesją, także przy powtórzeniu
 imienia. Historia projektu i sumy tokenów pozostają.
 
@@ -561,8 +571,9 @@ Wrócą profile, drzewo, uprawnienia, limity, ostatnie wyniki, kolejki i odniesi
 do rozmów każdego agenta. Zaraz po wznowieniu można otworzyć monitor.
 Zadania przerwane w trakcie pracy pozostają wstrzymane. Poproś koordynatora
 o wznowienie wybranego zadania (`send` z `resume_pending: true`) albo odrzucenie
-kolejki (`stop`). Ponawiana tura może powtórzyć część operacji. Poprzednie zgody
-nie są przenoszone, a pytania wymagają ponownego potwierdzenia.
+kolejki (`stop`). Ponawiana tura może powtórzyć część operacji. Wznowiony zespół może edytować
+pliki, także zapisany przez starszą wersję, chyba że wcześniej cofnięto mu zapis
+(patrz Uprawnienia).
 
 Stan Parley trafia do prywatnego katalogu `~/.local/state/parley/teams/`.
 Pliki mogą zawierać wyniki, fragmenty zadań, treść kolejki i dołączone zmiany.
@@ -576,11 +587,11 @@ Wystarczy opisać w czacie, kto z kim ma współpracować. Przykład
 
 > Dodaj architekta na Codexie i pozwól mu delegować zadania. Dodaj pod nim
 > Olę na Pi i Jana na Claude. Pozwól Oli i Janowi wysyłać sobie wiadomości.
-> Na razie wszyscy tylko czytają. Zapisz role jako szablon „api”.
+> Na razie cały zespół tylko czyta. Zapisz role jako szablon „api”.
 
 > Ustaw limit dwóch procesów. Zleć architektowi analizę zależności,
-> a Oli i Janowi porównanie ich propozycji. Później poproś o zgodę na zapis
-> dla zespołu. Zostaw Oli tylko odczyt, a Janowi zleć poprawienie dokumentacji.
+> a Oli i Janowi porównanie ich propozycji. Później przywróć zapis
+> zespołowi. Zostaw Oli tylko odczyt, a Janowi zleć poprawienie dokumentacji.
 
 Każdy zespół ma osobny proces MCP i własny stan do wznowienia. Praca z kilku terminali w tym
 samym katalogu nie łączy zespołów. Wszystkie role pracują jednak w tym samym
@@ -593,7 +604,7 @@ katalogu roboczym. Przy równoległej edycji rozdziel pliki między agentów.
 | `spawn` | Dodaje tablicę `agents` albo ładuje `template`. Bez `task` rola czeka, z zadaniem trafia do kolejki. |
 | `send` | Wysyła `message` do agenta o danym `name`. Zajęty agent otrzyma ją po bieżącej turze. |
 | `list` | Pokazuje drzewo powiązań, stan, kolejki, ustawienia i dostępne szablony. |
-| `wait` | Zwraca ostatni wynik, otwiera pytanie o zgodę lub po 25 s zwraca stan. Agent pracuje dalej. Ponów dla `running`, `waiting` i `queued`. |
+| `wait` | Zwraca ostatni wynik lub pytanie agenta (`question: true`), a po 25 s bieżący stan. Agent pracuje dalej. Ponów dla `running`, `waiting` i `queued`. |
 | `update` | Zmienia parametry wybranej roli, limity zespołu albo zapisuje szablon. |
 | `stop` | Przerywa pracę i czyści kolejkę. `recursive` obejmuje potomków. `name: "all"` zatrzymuje cały zespół. |
 | `remove` | Zatrzymuje i usuwa rolę z pamięcią. Przy usuwaniu gałęzi podaj `recursive: true`. |
@@ -604,61 +615,72 @@ on CLI, model i effort osobno dla każdej roli, z uwzględnieniem Twoich
 ograniczeń. W wywołaniu `spawn` każda nowa rola wymaga pola `backend`.
 Wbudowane opcje to `agy`, `claude`, `codex` i `pi` (lokalne LM Studio).
 Pi używa `defaultModel`, jeśli `defaultProvider` to `lmstudio`. W przeciwnym
-razie podaj model. Lokalną próbę uruchomisz przez `./dist/parley demo [model]`.
+razie podaj model. Gdy lokalny serwer z `baseUrl` dostawcy `lmstudio`
+w `models.json` Pi jest wyłączony lub nie udostępnia modelu znanego Pi ani
+wskazanego dla agenta, Parley odmawia tworzenia agentów Pi, a `models`
+pokazuje `available: false`. Po włączeniu LM Studio Pi wraca bez restartu
+zespołu. Istniejący agenci pozostają w składzie. Lokalną próbę uruchomisz
+przez `./dist/parley demo [model]`.
 Treść zadania i odczytanych plików może trafić do dostawcy wybranego CLI.
 Koordynator otrzymuje także wyniki Pi. Opcja `include_diff: true` w `spawn`
 lub `send` dołącza do zadania `git diff HEAD` bez plików nieśledzonych.
 
 ### Uprawnienia i pytania do użytkownika
 
-Domyślnie agent dziedziczy dostęp rodzica (`permissions: "inherit"`).
-Bez Twojej zgody na edycję zespół zaczyna od odczytu. Jeśli przy starcie
-przyznasz zarządcy prawo edycji poniższą opcją, Parley przekaże je również
-agentom i ich potomkom w tej sesji.
+Zespół uruchomiony przez `parley codex`, `parley claude`, `parley pi`, menu
+lub `parley resume` może od razu edytować pliki projektu. Nie potrzebujesz
+flag, a Parley nie pokazuje formularzy zgody. Agent dziedziczy dostęp rodzica
+(`permissions: "inherit"`).
 
-```sh
-parley codex --sandbox workspace-write
-parley claude --permission-mode acceptEdits
-```
-
-Dla każdego zarządcy, także Pi, możesz osobno przyznać zespołowi prawo edycji
-przez `--team-write`, np. `parley pi --team-write` lub `parley resume ID --team-write`.
-Ta flaga nie zmienia ustawień samego zarządcy. Parley nie widzi zmian
-wprowadzanych wewnątrz interaktywnego CLI ani zgód zapisanych w jego konfiguracji.
-
-W czacie możesz poprosić zarządcę o prawo zapisu dla zespołu. Wywołanie
-`update` z samym `team_permissions: "workspace-write"` wymaga Twojego
-potwierdzenia w formularzu MCP. Jeśli klient nie obsługuje formularzy, użyj
-flagi przy starcie. Zgodę najlepiej nadać przed rozdzieleniem pracy.
-`team_permissions: "read-only"` cofa zgodę na następne uruchomienia.
-Już działający proces zachowuje swój dostęp do końca tury. Aby przerwać
-go od razu, użyj `stop`.
-
-- `permissions: "read-only"` ogranicza również wszystkich potomków tej roli.
+- `permissions: "read-only"` ogranicza rolę i wszystkich jej potomków.
   Dotyczy to też profili zapisanych w starszych sesjach. Aby ponownie
   dziedziczyć dostęp, ustaw dla danej roli `permissions: "inherit"`.
-- `permissions: "ask"` wymaga potwierdzenia każdej tury z prawem edycji.
-  Zgoda obejmuje całą turę i może dotyczyć kilku zmian.
-- `permissions: "workspace-write"` w profilu nie zastępuje zgody użytkownika.
-  Bez zgody zespołowej agent bezpośrednio pod zarządcą poprosi o zgodę na turę.
-  Potomek nie może rozszerzyć uprawnień rodzica.
+- `permissions: "workspace-write"` nie rozszerza dostępu ponad to, co ma
+  rodzic i zespół. Dawna wartość `ask` z zapisanych sesji i szablonów znaczy
+  teraz to samo.
+- Własne CLI bez `write_args` pracuje tylko do odczytu.
+
+Zapis całego zespołu wyłączysz w czacie. Koordynator wywołuje wtedy `update`
+z samym `team_permissions: "read-only"`, a `"workspace-write"` przywraca
+zapis. Zmiana działa od razu dla kolejnych uruchomień. Już działający proces
+zachowuje swój dostęp do końca tury, aby przerwać go od razu, użyj `stop`.
+Zapis przywrócisz, gdy w kolejkach nie ma pracy. Cofnięcie jest zapisywane
+z zespołem i obowiązuje po `parley resume`, dopóki nie przywrócisz zapisu.
+
+Jeśli uruchomisz koordynatora tylko do odczytu, zespół też będzie tylko czytać
+i w tej sesji nie można tego zmienić.
+
+```sh
+parley codex --sandbox read-only
+parley claude --permission-mode plan
+```
+
+To ograniczenie nie jest zapisywane, więc zwykłe `parley resume` przywraca zapis.
+Parley sprawdza tylko te opcje startowe. Nie widzi trybu z pliku konfiguracji
+CLI ani zmian wprowadzonych w trakcie rozmowy. Dawna flaga `--team-write` jest nadal
+przyjmowana. Ma znaczenie tylko razem z powyższymi opcjami, zostawia wtedy
+zespołowi zapis.
+
+Domyślny zapis nie dotyczy `parley service`, `parley schedule` ani `parley demo`.
+Agenci w tych trybach tylko czytają. `parley codex --background` to zwykła sesja
+interaktywna z domyślnym zapisem.
 
 Dziedziczenie dotyczy edycji plików projektu. Poszczególne CLI stosują
-własne mechanizmy i różne zestawy narzędzi. Zgoda na edycję nie przenosi
+własne mechanizmy i różne zestawy narzędzi. Prawo edycji nie przenosi
 dostępu do powłoki, sieci ani serwerów MCP. Nie gwarantuje też izolacji
-systemu plików. Zgoda sesyjna wygasa po zamknięciu serwera zespołu.
+systemu plików.
 
-Agent może też przerwać pracę i zwrócić pytanie tak/nie. Monitor oznaczy
-go `?`. Gdy koordynator wywoła `wait`, Parley poprosi klienta MCP o formularz
-w głównym czacie. Tylko jawne zaznaczenie zgody i akceptacja pozwalają
-kontynuować. Pytanie nie zajmuje miejsca w limicie procesów. Odmowa lub
-anulowanie formularza kończy daną turę. Przy braku obsługi formularzy
-`needs_confirmation` pozostaje widoczne do zatrzymania zadania.
-Polityka Codexa `never` może automatycznie odrzucić formularz.
+Agent może przerwać pracę i zwrócić pytanie tak/nie. Koordynator dostaje je
+w wyniku `wait` z polem `question: true`, zadaje Ci je w czacie i przekazuje
+odpowiedź agentowi przez `send`. Do tego czasu kolejka tego agenta czeka, także
+po wznowieniu sesji. Odpowiedź trafia na jej początek. `stop` odrzuca pytanie
+razem z kolejką. Pytanie nie zajmuje miejsca w limicie procesów i nie blokuje
+innych agentów. Rodzic dostaje polecenie, by nie odpowiadać na pytanie potomka,
+tylko zadać je jako własne.
 
 Parley nie przechwytuje natywnych dialogów CLI o logowanie, dostęp do systemu
-czy konkretne wywołanie narzędzia. Pytanie agenta wznawia pracę w nowym procesie
-z treścią zadania i decyzją użytkownika. Nie podawaj haseł ani tokenów.
+czy konkretne wywołanie narzędzia. Nie podawaj haseł ani tokenów w odpowiedziach
+dla agentów.
 
 ### Pamięć, delegowanie i ustawienia
 
@@ -678,7 +700,9 @@ z treścią zadania i decyzją użytkownika. Nie podawaj haseł ani tokenów.
   miejsce, czeka na wyniki i dostaje je wspólnie do podsumowania.
   `peers` to lista dozwolonych odbiorców w tej sesji. Dla rozmowy w obu
   kierunkach ustaw obie listy. Agent bez edycji nie może wysłać wiadomości
-  do agenta z edycją. Komunikacja odbywa się między turami.
+  do agenta z edycją. Wiadomość lub zadanie od agenta bez edycji zawsze
+  wykonuje się tylko do odczytu, także gdy odbiorca dostał zapis później.
+  Komunikacja odbywa się między turami.
 - Parley nie ustala czasu pracy, budżetu tur, liczby agentów ani długości
   kolejki. Nie obcina zadań, wyników ani dołączanego diffu. Koszty tokenów
   i zużycie zasobów mogą rosnąć do zakończenia pracy lub ręcznego `stop`.
@@ -738,7 +762,7 @@ parley logs 5b3e8b01f62a --path           # ścieżka do pliku
 tail -f "$(parley logs 5b3e8b01f62a --path)"
 ```
 
-Dziennik rozróżnia utworzenie i odtworzenie agenta, decyzje o zgodach,
+Dziennik rozróżnia utworzenie i odtworzenie agenta, pytania agentów,
 wysłanie wiadomości, zatrzymanie i usunięcie. `update_scheduled` oznacza
 planowaną zmianę profilu, a `agent_updated` jej zastosowanie. Pole `changes`
 zawiera poprzednią i nową wartość. `model` i `effort` opisują profil.
@@ -806,7 +830,7 @@ nie dodaje operacji. Po zakończeniu widać ostatnią serię, dopóki działa
 serwer zespołu. Zwykłe odpytywanie też może wywołać ostrzeżenie.
 Monitor nigdy sam nie zatrzymuje agenta.
 
-Drugi Enter pokazuje zadanie, publiczną odpowiedź, błąd lub pytanie o zgodę,
+Drugi Enter pokazuje zadanie, publiczną odpowiedź lub pytanie, błąd,
 czas pracy procesów i tury, czas od aktywności, narzędzia oraz kod wyjścia.
 Niżej znajdziesz operacje od najnowszej, z czasem odbioru, m.in. plikami,
 wzorcami, poleceniami i dostępnymi wynikami tekstowymi. Na przykład
@@ -931,13 +955,13 @@ tabela, którą można przekierować do pliku.
 
 W obu trybach drzewa kolumny `TOKENY` i `CZAS` pozostają przy nazwie
 każdego agenta. Pokazują łączne zużycie od utworzenia roli i sumę czasu
-działania jej procesów CLI, w tym trwającą turę. Oczekiwanie w kolejce lub
-na zgodę Parley nie zwiększa licznika. `Tura` w szczegółach podaje osobno
+działania jej procesów CLI, w tym trwającą turę. Oczekiwanie w kolejce
+nie zwiększa licznika. `Tura` w szczegółach podaje osobno
 czas bieżącej albo ostatniej tury. Dla starszych serwerów monitor korzysta
 z dziennika sesji. Znak `~` oznacza, że dostępny był tylko czas jednej tury.
 
 Panel agenta pokazuje bieżącą czynność, zadanie i dostęp do edycji.
-Pytania wymagające zgody i błędy są na górze. Do ostatnich operacji
+Pytania i błędy są na górze. Do ostatnich operacji
 można wrócić klawiszem 3.
 
 Pod danymi wybranego agenta monitor rysuje trzy wykresy. Od lewej do prawej

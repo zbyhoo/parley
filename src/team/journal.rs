@@ -152,10 +152,7 @@ impl Journal {
     }
 
     pub fn event(&mut self, kind: &str, job: Option<&Job>, extra: Value) {
-        if matches!(
-            kind,
-            "turn_finished" | "approval_requested" | "launch_failed"
-        ) {
+        if matches!(kind, "turn_finished" | "agent_question" | "launch_failed") {
             super::background::notify(
                 kind,
                 job.map(|j| j.profile.name.as_str()).unwrap_or(""),

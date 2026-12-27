@@ -190,18 +190,17 @@ fn execute(id: &str, db: &Db) -> Result<(&'static str, Value)> {
     if cancelling(db, id)? {
         return Ok(("cancelled", Value::Null));
     }
-    team.add(tasks)?;
+    // A refusal comes before the first launch, so the outcome is certain.
+    if team.add(tasks).is_err() {
+        return Ok(("failed", Value::Null));
+    }
     loop {
         if cancelling(db, id)? {
             return Ok(("cancelled", Value::Null));
         }
         team.poll()?;
         if team.jobs.iter().all(|j| j.running.is_none()) {
-            let state = if team
-                .jobs
-                .iter()
-                .any(|j| j.info["status"] == "needs_confirmation")
-            {
+            let state = if team.jobs.iter().any(|j| j.asked()) {
                 "needs_decision"
             } else if team.jobs.iter().any(|j| j.info["limit"] == true) {
                 "limit"
@@ -213,7 +212,7 @@ fn execute(id: &str, db: &Db) -> Result<(&'static str, Value)> {
             let results = team
                 .jobs
                 .iter()
-                .filter(|j| j.info["status"] == "done")
+                .filter(|j| j.info["status"] == "done" && !j.asked())
                 .map(|j| json!({"agent":j.profile.name,"answer":j.result}))
                 .collect::<Vec<_>>();
             return Ok((state, json!(results)));

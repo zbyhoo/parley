@@ -63,11 +63,7 @@ pub(in crate::team) fn begin_consultations(id: &str) -> Result<String> {
 
 pub(in crate::team) fn finish_consultations(team: Team, server: &str) -> Result<()> {
     let id = team.id.clone();
-    let state = if team
-        .jobs
-        .iter()
-        .any(|j| j.info["status"] == "needs_confirmation")
-    {
+    let state = if team.jobs.iter().any(|j| j.asked()) {
         "needs_decision"
     } else if team
         .jobs

@@ -6,8 +6,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 const BUILTINS: [&str; 4] = ["agy", "claude", "codex", "pi"];
 pub type Registry = BTreeMap<String, Adapter>;
@@ -25,6 +27,9 @@ pub struct Adapter {
     efforts: Vec<String>,
 }
 impl Adapter {
+    pub fn edits(&self) -> bool {
+        self.write_args.is_some()
+    }
     pub fn command(&self, task: &Task) -> Result<Command> {
         let args = if task.writable() {
             self.write_args
@@ -102,6 +107,134 @@ pub fn installed(name: &str, reg: &Registry) -> bool {
         .any(|p| executable(&p.join(name)))
 }
 
+fn pi_dir() -> Result<PathBuf> {
+    Ok(match std::env::var_os("PI_CODING_AGENT_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => home()?.join(".pi/agent"),
+    })
+}
+
+/// Loopback addresses for `localhost` or a literal IP. Never uses DNS.
+fn loopback(host: &str) -> Option<Vec<SocketAddr>> {
+    let (name, port) = match host.rsplit_once(':') {
+        Some((name, port)) if !port.ends_with(']') => (name, port.parse().ok()?),
+        _ => (host, 80),
+    };
+    let ips = if name.eq_ignore_ascii_case("localhost") {
+        vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()]
+    } else if let Some(v6) = name.strip_prefix('[') {
+        vec![IpAddr::V6(v6.strip_suffix(']')?.parse().ok()?)]
+    } else {
+        vec![IpAddr::V4(name.parse().ok()?)]
+    };
+    ips.iter()
+        .all(IpAddr::is_loopback)
+        .then(|| ips.into_iter().map(|ip| (ip, port).into()).collect())
+}
+
+/// Ask the LM Studio server configured in Pi which models it offers.
+/// An empty list means that it is off or has nothing to serve.
+/// None means unknown: no plain loopback HTTP address or an unclear response.
+/// Never contacts another host and never loads a model.
+fn lmstudio_models() -> Option<Vec<String>> {
+    use std::io::{ErrorKind, Read, Write};
+    let doc = cache(pi_dir().ok()?.join("models.json"));
+    let url = doc["providers"]["lmstudio"]["baseUrl"].as_str()?;
+    let url = url.strip_prefix("http://")?.trim_end_matches('/');
+    let (host, path) = url.split_at(url.find('/').unwrap_or(url.len()));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let left = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+    };
+    let mut stream = None;
+    let mut refused = true;
+    for addr in loopback(host)? {
+        match TcpStream::connect_timeout(&addr, left()?) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => refused &= e.kind() == ErrorKind::ConnectionRefused,
+        }
+    }
+    let Some(mut stream) = stream else {
+        return refused.then(Vec::new);
+    };
+    // HTTP/1.0 avoids chunked responses.
+    let request =
+        format!("GET {path}/models HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream.set_write_timeout(Some(left()?)).ok()?;
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut reply = Vec::new();
+    let mut buf = [0; 8192];
+    loop {
+        // A slow server must not extend the total deadline byte by byte.
+        stream.set_read_timeout(Some(left()?)).ok()?;
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => reply.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => (),
+            Err(_) => return None,
+        }
+        if reply.len() > 1024 * 1024 {
+            return None;
+        }
+    }
+    let (_, body) = std::str::from_utf8(&reply).ok()?.split_once("\r\n\r\n")?;
+    let body: Value = serde_json::from_str(body).ok()?;
+    Some(
+        body["data"]
+            .as_array()?
+            .iter()
+            .filter_map(|m| m["id"].as_str().map(str::to_owned))
+            .collect(),
+    )
+}
+
+/// The server also lists speech and embedding models, so look for a known one.
+fn offers(served: &[String], id: &str) -> bool {
+    served.iter().any(|m| {
+        m.strip_prefix(id)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+    })
+}
+
+fn pi_models() -> Result<Vec<String>> {
+    let doc = cache(pi_dir()?.join("models.json"));
+    let mut ids = doc["providers"]["lmstudio"]["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v["id"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    if let Some(id) = pi_default()
+        && !ids.contains(&id)
+    {
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+/// Refuse new local agents while LM Studio is off or offers no usable model.
+pub fn ensure_ready(tasks: &[Task]) -> Result<()> {
+    if !tasks.iter().any(|t| t.backend == "pi") {
+        return Ok(());
+    }
+    let Some(served) = lmstudio_models() else {
+        return Ok(());
+    };
+    let known = pi_models()?.iter().any(|id| offers(&served, id));
+    for t in tasks.iter().filter(|t| t.backend == "pi") {
+        ensure!(
+            known || t.model.as_deref().is_some_and(|id| offers(&served, id)),
+            "backend pi unavailable: LM Studio is off or has no local model. Start it or choose another backend"
+        );
+    }
+    Ok(())
+}
+
 pub fn backends(reg: &Registry) -> Vec<&str> {
     let mut names: Vec<_> = BUILTINS
         .into_iter()
@@ -169,9 +302,6 @@ pub fn models(reg: &Registry) -> Result<Value> {
     let codex_dir = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".codex"));
-    let pi_dir = std::env::var_os("PI_CODING_AGENT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".pi/agent"));
     let models = cache(codex_dir.join("models_cache.json"));
     let codex = models["models"]
         .as_array()
@@ -191,19 +321,10 @@ pub fn models(reg: &Registry) -> Result<Value> {
             Some(json!({"id":id,"efforts":levels}))
         })
         .collect::<Vec<_>>();
-    let pi = cache(pi_dir.join("models.json"));
-    let mut local = pi["providers"]["lmstudio"]["models"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v["id"].as_str())
-        .collect::<Vec<_>>();
+    let local = pi_models()?;
+    let served = lmstudio_models();
+    let ready = served.map(|s| local.iter().any(|id| offers(&s, id)));
     let default = pi_default();
-    if let Some(id) = default.as_deref()
-        && !local.contains(&id)
-    {
-        local.push(id);
-    }
     let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".claude"));
@@ -242,8 +363,11 @@ pub fn models(reg: &Registry) -> Result<Value> {
             _ => "CLI-dependent, unverified",
         });
     }
+    if let Some(ready) = ready {
+        out["pi"]["available"] = json!(ready);
+    }
     for (name, a) in reg {
-        out[name] = json!({"models":a.models,"efforts":a.efforts,"installed":installed(name,reg),"coordinator":false,"write":a.write_args.is_some(),"source":"adapters.json"});
+        out[name] = json!({"models":a.models,"efforts":a.efforts,"installed":installed(name,reg),"coordinator":false,"write":a.edits(),"source":"adapters.json"});
     }
     Ok(out)
 }
@@ -252,7 +376,6 @@ pub fn models(reg: &Registry) -> Result<Value> {
 pub fn refresh_agy(reg: &Registry) -> Result<()> {
     use std::io::{Read, Seek};
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
     if !installed("agy", reg) {
         return Ok(());
     }
@@ -387,4 +510,26 @@ pub fn resolve(task: &mut Task, catalog: &Value) -> Result<()> {
             .map(str::to_owned);
     }
     Ok(())
+}
+
+#[test]
+fn only_literal_loopback_hosts_are_probed() {
+    let first = |host: &str| loopback(host).map(|v| v[0].to_string());
+    assert_eq!(first("127.0.0.1:1234").unwrap(), "127.0.0.1:1234");
+    assert_eq!(first("127.0.0.1").unwrap(), "127.0.0.1:80");
+    assert_eq!(first("[::1]:1234").unwrap(), "[::1]:1234");
+    assert_eq!(first("[::1]").unwrap(), "[::1]:80");
+    assert_eq!(loopback("localhost:1234").unwrap().len(), 2);
+    for host in [
+        "",
+        "::1",
+        "192.168.1.5:1234",
+        "[2001:db8::1]:80",
+        "studio.local:1234",
+        "localhost.example.com",
+        "user@127.0.0.1:1234",
+        "localhost:port",
+    ] {
+        assert!(loopback(host).is_none(), "{host}");
+    }
 }

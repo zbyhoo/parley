@@ -193,6 +193,14 @@ impl Entry {
     fn role(&self) -> &str {
         self.info["role"].as_str().unwrap_or(self.field("name"))
     }
+    /// Also covers consent forms of servers started before an upgrade.
+    pub(super) fn asks(&self) -> bool {
+        match self.field("status") {
+            "needs_confirmation" => true,
+            "done" => self.info["question"] == true,
+            _ => false,
+        }
+    }
     fn state(&self, closed: bool) -> (u8, &'static str, &str) {
         match self.field("status") {
             "running" | "waiting" | "queued" if closed => (DIM, "–", "brak połączenia"),
@@ -213,6 +221,7 @@ impl Entry {
             "paused" => (BOLD, "Ⅱ", "wstrzymano po wznowieniu"),
             "queued" => (NORMAL, "◷", "w kolejce"),
             "idle" => (NORMAL, "○", "czeka na zadanie"),
+            "done" if self.asks() => (BOLD, "?", "ma pytanie"),
             "done" => (NORMAL, "✓", "gotowe"),
             "stopped" => (DIM, "■", "zatrzymany"),
             "timeout" => (BOLD, "!", "limit czasu"),
@@ -259,11 +268,7 @@ fn root(s: &Snapshot, closed: bool) -> String {
         .iter()
         .filter(|j| j.field("status") == "idle")
         .count();
-    let questions = s
-        .agents
-        .iter()
-        .filter(|j| j.field("status") == "needs_confirmation")
-        .count();
+    let questions = s.agents.iter().filter(|j| j.asks()).count();
     let errors = s
         .agents
         .iter()
@@ -276,7 +281,7 @@ fn root(s: &Snapshot, closed: bool) -> String {
     } else {
         let mut state = format!("w toku {active}/{}", s.agents.len());
         if questions > 0 {
-            state.push_str(&format!(" · ? potwierdzenia {questions}"));
+            state.push_str(&format!(" · ? pytania {questions}"));
         }
         if queued > 0 {
             state.push_str(&format!(" · kolejka {queued}"));
@@ -345,17 +350,9 @@ impl View {
         let mut stats = Line::default();
         if self.closed {
             stats.put(WARN, "sesja zakończona");
-        } else if let Some(j) = agents
-            .clone()
-            .find(|j| j.field("status") == "needs_confirmation")
-        {
-            stats.put(
-                WARN,
-                format!(
-                    "? {} · zgoda",
-                    fit(j.field("name"), (w / 3).min(20)).trim_end()
-                ),
-            );
+        } else if let Some(j) = agents.clone().find(|j| j.asks()) {
+            let name = fit(j.field("name"), (w / 3).min(20));
+            stats.put(WARN, format!("? {} · pytanie", name.trim_end()));
         } else if count > 0 {
             let busy = agents.clone().filter(|j| j.running()).count();
             let failed = agents
@@ -889,17 +886,29 @@ mod tests {
     #[test]
     fn priority_messages_stay_visible_after_resizing_or_scrolling() {
         let mut view = sample_view();
-        for (state, msg) in [
-            ("needs_confirmation", "Zezwolić na zapis?"),
-            ("failed", "Brak dostępu do pliku"),
+        for (state, info, msg) in [
+            // Consent form of a server started before an upgrade.
+            (
+                "needs_confirmation",
+                json!({"permissions":"ask","approval":{"question":"Zezwolić na zapis?"}}),
+                "Zezwolić na zapis?",
+            ),
+            (
+                "done",
+                json!({"question":true,"approval":null}),
+                "Odpowiedz w czacie",
+            ),
+            ("failed", json!({}), "Brak dostępu do pliku"),
         ] {
             let j = &mut view.boards[0].agents[7];
             j.info["status"] = json!(state);
-            j.info["approval"] = json!({"question":msg});
+            let info = info.as_object().unwrap().clone();
+            j.info.as_object_mut().unwrap().extend(info);
             j.activity.note(msg);
             for (w, h) in [(38, 10), (98, 10), (54, 32), (140, 22), (42, 11)] {
                 let text = screen(&mut view, w, h);
                 assert!(text.contains(msg), "{w}x{h}: {text}");
+                assert_eq!(text.contains("· pytanie"), state != "failed", "{text}");
             }
         }
     }

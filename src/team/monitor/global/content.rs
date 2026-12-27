@@ -10,7 +10,6 @@ pub(in crate::team::monitor) struct Content {
     pub task: String,
     pub answer: String,
     pub error: String,
-    pub question: String,
     pub notes: Vec<(u64, String)>,
     pub limits: Vec<&'static str>,
 }
@@ -22,11 +21,6 @@ struct Info {
     backend: String,
     status: String,
     error: Option<String>,
-    approval: Option<Approval>,
-}
-#[derive(Deserialize)]
-struct Approval {
-    question: Option<String>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -158,7 +152,6 @@ impl Row {
                         .map(|t| t.text)
                         .unwrap_or(j.activity.task);
                     out.error = j.info.error.unwrap_or_default();
-                    out.question = j.info.approval.and_then(|a| a.question).unwrap_or_default();
                     let mut answer = j.result;
                     let mut exact = false;
                     if let Origin::Board(source, generation) = agent.origin
@@ -203,7 +196,7 @@ impl Row {
                             "ponawia połączenie"
                                 | "błąd połączenia"
                                 | "błąd narzędzia"
-                                | "czeka na potwierdzenie"
+                                | "pyta koordynatora"
                                 | "w kolejce"
                         ) || (!exact && super::agents::known(&note))
                         {
@@ -238,12 +231,7 @@ impl Row {
             }
         }
         out.notes.sort_by_key(|(t, _)| *t);
-        for s in [
-            &mut out.task,
-            &mut out.answer,
-            &mut out.error,
-            &mut out.question,
-        ] {
+        for s in [&mut out.task, &mut out.answer, &mut out.error] {
             *s = clean(s)
         }
 

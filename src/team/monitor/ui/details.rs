@@ -126,11 +126,11 @@ pub(super) fn agent(
     let title = match status {
         "running" if !closed => "pracuje",
         "waiting" if !closed => "czeka na zespół",
-        "needs_confirmation" => "zgoda w czacie",
         _ => state,
     };
-    let urgent = matches!(status, "needs_confirmation" | "failed" | "timeout");
-    let graphs = if matches!(status, "idle" | "needs_confirmation" | "queued") {
+    let asks = j.asks();
+    let urgent = asks || matches!(status, "failed" | "timeout");
+    let graphs = if asks || matches!(status, "idle" | "queued") {
         0
     } else {
         match h {
@@ -148,15 +148,19 @@ pub(super) fn agent(
     let room = h - meter - graphs - 2;
     let mut rows = vec![];
     let msg = match status {
-        "needs_confirmation" => j.info["approval"]["question"].as_str(),
+        _ if asks => Some(
+            j.info["approval"]["question"]
+                .as_str()
+                .unwrap_or("Odpowiedz w czacie koordynatora"),
+        ),
         "failed" | "timeout" => Some(j.activity.current()),
         "running" | "waiting" if !closed => Some(state),
         _ => None,
     };
     if let Some(text) = msg {
         let style = match status {
+            _ if asks => WARN,
             "failed" | "timeout" => ERROR,
-            "needs_confirmation" => WARN,
             _ => ACCENT,
         };
         let n = if urgent {
@@ -225,7 +229,7 @@ pub(super) fn agent(
     let mut flags = Line::new(DIM, access);
     flags.right(inner, DIM, memory);
     rows.push(flags);
-    if status != "idle" && status != "needs_confirmation" {
+    if status != "idle" {
         if room >= 11 {
             rows.push(Line::default());
         }
@@ -260,9 +264,7 @@ pub(super) fn agent(
             ),
         ));
     }
-    if !matches!(status, "idle" | "queued" | "needs_confirmation")
-        && !j.activity.task.is_empty()
-        && room >= rows.len() + 2
+    if !matches!(status, "idle" | "queued") && !j.activity.task.is_empty() && room >= rows.len() + 2
     {
         if room >= rows.len() + 4 {
             rows.push(Line::default());

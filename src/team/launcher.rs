@@ -31,7 +31,10 @@ const HELP: &str = "parley  ·  jeden czat i zespół agentów
   parley demo [model]            Przykładowe zadanie dla dwóch agentów Pi
   parley memory --help          Pamięć projektu i wyszukiwanie (domyślnie wł.)
   parley stats [--json]         Statystyki modeli w tym katalogu
-  parley codex --team-write     Zgoda na zapis przez zespół w tej sesji
+  parley codex --sandbox read-only
+  parley claude --permission-mode plan
+                                 Zespół też tylko czyta. Domyślnie może edytować
+                                 pliki projektu, bez flag i pytań o zgodę
   parley codex --private        Bez pamięci i kontaktu z innymi zespołami
   parley codex --background     Sesja w GNU Screen, w tle
   parley ps | attach ID | detach ID | stop ID
@@ -74,7 +77,8 @@ fn menu(auto: bool) -> Result<()> {
     if choices.is_empty() {
         println!("  Brak koordynatora w PATH. Zainstaluj Codex, Claude Code lub Pi.");
     }
-    let names = config::backends(&reg);
+    let mut names = config::backends(&reg);
+    names.retain(|n| data[n]["available"] != false);
     let workers = if names.is_empty() {
         "brak".to_owned()
     } else {
@@ -121,6 +125,8 @@ fn models(args: &[String]) -> Result<()> {
     for (name, entry) in data.as_object().unwrap() {
         let role = if entry["installed"] != true {
             "brak w PATH"
+        } else if entry["available"] == false && entry["coordinator"] == true {
+            "koordynator · podagent niedostępny (LM Studio wyłączone lub bez modelu)"
         } else if entry["coordinator"] == true {
             "koordynator + podagent"
         } else {
@@ -150,7 +156,9 @@ fn models(args: &[String]) -> Result<()> {
             println!("    {id}{selected}");
         }
     }
-    println!("\n  Dane lokalne. Dostęp konta i gotowość modelu nie zostały sprawdzone.");
+    println!(
+        "\n  Dane lokalne. Dostęp do kont nie został sprawdzony. Dla Pi Parley pyta tylko\n  lokalny serwer LM Studio o listę modeli, bez ich ładowania."
+    );
     Ok(())
 }
 
@@ -203,8 +211,10 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
         }
         "serve" if alias => {
             let consultations = rest.last().is_some_and(|s| s == "--consult-only");
-            let team_write = rest.last().is_some_and(|s| s == "--team-write");
-            let rest = if team_write || consultations {
+            let read_only = rest.last().is_some_and(|s| s == "--read-only");
+            // Sessions opened before an upgrade can still pass --team-write.
+            let legacy = rest.last().is_some_and(|s| s == "--team-write");
+            let rest = if consultations || read_only || legacy {
                 &rest[..rest.len() - 1]
             } else {
                 rest
@@ -232,7 +242,7 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
                 _ => "Codex · MCP",
             })?;
             team.coordinator = host.into();
-            team.team_write = team_write;
+            team.write = !consultations && !read_only;
             if let Some(id) = run_id {
                 team.id = id;
             }
@@ -368,21 +378,19 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
         .filter(|v| session::valid_id(v))
         .unwrap_or(run_id);
     let cli = &cli[..];
-    // Only explicit launch options count. Never inspect a prompt or a project file for consent.
+    // Only explicit launch options count, never a prompt or a configuration file.
     let opts = &cli[..cli.iter().position(|v| v == "--").unwrap_or(cli.len())];
-    let native_write = opts.iter().enumerate().any(|(i, arg)| {
+    let native_read_only = opts.iter().enumerate().any(|(i, arg)| {
         let (key, value) = arg
             .split_once('=')
             .unwrap_or_else(|| (arg.as_str(), opts.get(i + 1).map_or("", String::as_str)));
         matches!(
             (host, key, value),
-            ("codex", "--sandbox" | "-s", "workspace-write")
-                | ("claude", "--permission-mode", "acceptEdits")
+            ("codex", "--sandbox" | "-s", "read-only") | ("claude", "--permission-mode", "plan")
         )
     });
     let lock = super::service::coordinator::worktree_lock(false)?;
-    let team_write = explicit_write || native_write;
-    let team_arg = if team_write { ",'--team-write'" } else { "" };
+    let read_only = native_read_only && !explicit_write;
     let exe = std::env::current_exe()?;
     let mut cmd = host_command(host, private);
     super::service::inherit_lock(&mut cmd, &lock);
@@ -419,8 +427,8 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 args.extend(["--session", id]);
             }
             args.extend(["--id", &run_id]);
-            if team_write {
-                args.push("--team-write");
+            if read_only {
+                args.push("--read-only");
             }
             codex_team(&mut cmd, &exe, &args)?;
             if !private {
@@ -460,8 +468,8 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 "--id",
                 &run_id,
             ];
-            if team_write {
-                args.push("--team-write");
+            if read_only {
+                args.push("--read-only");
             }
             let config =
                 json!({"mcpServers":{"parley_team":{"command":exe,"env":env,"args":args}}});
@@ -491,14 +499,13 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 extension.write_all(
                     super::hooks::PI
                         .replace("__PARLEY_ID__", &run_id)
-                        .replace("__TEAM_ARG__", team_arg)
                         .replace("__PARLEY_EXE__", &json!(exe).to_string())
                         .as_bytes(),
                 )?;
             } else {
                 writeln!(
                     extension,
-                    "export default function(pi) {{\n  pi.on('session_start', (_, ctx) => {{\n    pi.registerMcpServer('parley_team', {{command: {}, env: {{PARLEY_PRIVATE: '1'}}, args: ['team','serve','--coordinator','pi',ctx.sessionManager.getSessionId(),'--id','{run_id}'{team_arg}], exposure: 'direct'}});\n  }});\n}}",
+                    "export default function(pi) {{\n  pi.on('session_start', (_, ctx) => {{\n    pi.registerMcpServer('parley_team', {{command: {}, env: {{PARLEY_PRIVATE: '1'}}, args: ['team','serve','--coordinator','pi',ctx.sessionManager.getSessionId(),'--id','{run_id}'], exposure: 'direct'}});\n  }});\n}}",
                     json!(exe)
                 )?;
             }

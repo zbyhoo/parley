@@ -3,7 +3,7 @@
 use super::{Job, Usage};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -52,6 +52,8 @@ pub struct Snapshot {
     pub custom_limits: bool,
     pub parallel: Option<usize>,
     pub depth: Option<usize>,
+    #[serde(default)]
+    pub read_only: bool,
     pub jobs: Vec<Job>,
     pub archived_usage: Option<Usage>,
 }
@@ -105,15 +107,7 @@ impl Store {
         ))
     }
 
-    pub fn save(
-        &self,
-        coordinator: &str,
-        parley_id: &str,
-        jobs: &[Job],
-        parallel: Option<usize>,
-        depth: Option<usize>,
-        archived_usage: Option<Usage>,
-    ) -> Result<()> {
+    pub fn save(&self, jobs: &[Job], mut data: Value) -> Result<()> {
         let mut file = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
         let records = jobs
             .iter()
@@ -128,7 +122,12 @@ impl Store {
                 }
             })
             .collect::<Vec<_>>();
-        let data = json!({"version":1,"private":std::env::var("PARLEY_PRIVATE").as_deref()==Ok("1"),"parley_id":parley_id,"coordinator":coordinator,"id":self.id,"cwd":self.cwd,"custom_limits":true,"parallel":parallel,"depth":depth,"jobs":records,"archived_usage":archived_usage});
+        data["version"] = json!(1);
+        data["private"] = json!(std::env::var("PARLEY_PRIVATE").as_deref() == Ok("1"));
+        data["id"] = json!(self.id);
+        data["cwd"] = json!(self.cwd);
+        data["custom_limits"] = json!(true);
+        data["jobs"] = json!(records);
         serde_json::to_writer(&mut file, &data)?;
         file.flush()?;
         file.persist(&self.path)?;

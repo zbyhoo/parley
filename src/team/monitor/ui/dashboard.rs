@@ -8,9 +8,10 @@ fn show_actions(w: usize, view: &View) -> bool {
 impl Entry {
     pub(super) fn tone(&self, closed: bool) -> u8 {
         match self.field("status") {
+            _ if self.asks() => WARN,
             "done" => OK,
             "timeout" | "failed" => ERROR,
-            "needs_confirmation" | "paused" => WARN,
+            "paused" => WARN,
             "running" | "waiting" if !closed => ACCENT,
             _ => DIM,
         }

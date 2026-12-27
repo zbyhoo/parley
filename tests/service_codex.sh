@@ -7,6 +7,10 @@ case "$*" in
         exec /bin/sleep 8
     fi
     test ! -f busy || exec /bin/sleep 5
+    case "$(/bin/cat)" in *ask_the_user*)
+        printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"parley\":1,\"confirm\":\"SECRET?\"}"}}'
+        exit 0 ;;
+    esac
     echo '{"type":"item.completed","item":{"type":"agent_message","text":"read reply"}}'
     exit 0 ;;
 esac
@@ -42,16 +46,20 @@ if test "$mode" != missing_team; then
         echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"elicitation":{}}}}'
         echo '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"spawn","_meta":{"threadId":"native"},"arguments":{"agents":[{"name":"reader","backend":"codex","task":"review","persistent":false}]}}}'
         if test "$mode" = probe; then
-            echo '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"spawn","arguments":{"agents":[{"name":"request","backend":"codex","task":"ask","permissions":"workspace-write"}]}}}'
+            echo '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"spawn","arguments":{"agents":[{"name":"request","backend":"codex","task":"ask_the_user","persistent":false}]}}}'
+            echo '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"wait","arguments":{"name":"request"}}}'
         fi
         if test "$mode" = access; then
             echo '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"update","arguments":{"save_template":"forbidden"}}}'
             echo '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"update","arguments":{"team_permissions":"workspace-write"}}}'
+            echo '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"spawn","arguments":{"agents":[{"name":"writer","backend":"codex","task":"edit","persistent":false,"permissions":"workspace-write"}]}}}'
+            echo '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"wait","arguments":{"name":"writer"}}}'
         fi
         if test "$mode" != busy; then
             echo '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wait","arguments":{"name":"reader"}}}'
             n=0
-            until /usr/bin/grep -q 'read reply' team.out; do
+            case "$mode" in probe|access) last='"id":7' ;; *) last='read reply' ;; esac
+            until /usr/bin/grep -q 'read reply' team.out && /usr/bin/grep -q "$last" team.out; do
                 /bin/sleep 0.02
                 n=$((n+1))
                 test "$n" -lt 100

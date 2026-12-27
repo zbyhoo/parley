@@ -225,9 +225,6 @@ fn drill(r: &Row, a: &Agent, detail: &Content, w: usize) -> Vec<Line> {
     if !detail.error.is_empty() {
         add(ERROR, format!("Błąd · {}", detail.error));
     }
-    if !detail.question.is_empty() {
-        add(WARN, format!("Zgoda · {}", detail.question));
-    }
     add(
         NORMAL,
         format!(

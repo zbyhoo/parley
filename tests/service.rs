@@ -1037,6 +1037,45 @@ fn coordinator_pins_sandbox_and_refuses_consultant_writes() {
             "id={id}"
         );
     }
+    // The interactive write default and a role's own request do not apply here.
+    // The fake CLI replies only when it is started with a read-only sandbox.
+    let writer = replies
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|v| v["id"] == 7)
+        .unwrap();
+    let text = writer["result"]["content"][0]["text"].as_str().unwrap();
+    let writer: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(writer["status"], "done");
+    assert_eq!(writer["permissions"], "read-only");
+}
+
+#[test]
+fn queued_local_agents_fail_while_the_model_server_is_off() {
+    let f = Fixture::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let config = f.dir().join(".pi/agent");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("models.json"),
+        json!({"providers":{"lmstudio":{"baseUrl":format!("http://{addr}/v1")}}}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        f.state().join("policy.json"),
+        json!({"demo":{"path":f.dir(),"tasks":{"audit":{"mcp":"submit","agents":[
+            {"name":"a","backend":"pi","model":"sample/local","task":"SECRET_PROMPT"}
+        ]}}}})
+        .to_string(),
+    )
+    .unwrap();
+    f.script("pi", "echo start >> calls");
+    let _daemon = f.daemon();
+    let id = f.run(&["submit", "demo", "audit", "off"]);
+    assert_eq!(f.terminal(id["id"].as_str().unwrap()), "failed");
+    assert!(!f.dir().join("calls").exists());
 }
 
 #[test]

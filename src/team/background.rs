@@ -131,7 +131,7 @@ pub fn notify(event: &str, name: &str, status: &str) {
         return;
     }
     let what = match (event, status) {
-        ("approval_requested", _) => "czeka na potwierdzenie",
+        ("agent_question", _) => "ma pytanie",
         ("launch_failed", _) => "nie udało się uruchomić",
         ("message", _) => "nowa wiadomość",
         (_, "done") => "wynik gotowy",
@@ -336,7 +336,7 @@ fn execute(spec: &Value) -> Result<Value> {
         let j = &team.jobs[0];
         if j.running.is_none() {
             return Ok(
-                json!({"status":j.info["status"],"result":j.result,"team":team.id,"at_ms":project::now()}),
+                json!({"status":j.info["status"],"question":j.asked(),"result":j.result,"team":team.id,"at_ms":project::now()}),
             );
         }
         std::thread::sleep(Duration::from_millis(100));

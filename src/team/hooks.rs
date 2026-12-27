@@ -57,7 +57,7 @@ export default function(pi) {
     } catch {return ""}
   };
   pi.on("session_start",(_,ctx)=>{
-    pi.registerMcpServer("parley_team",{command:exe,env:{PARLEY_RUN:"__PARLEY_ID__",...(process.env.PARLEY_LAUNCH ? {PARLEY_LAUNCH:process.env.PARLEY_LAUNCH} : {})},args:["team","serve","--coordinator","pi",ctx.sessionManager.getSessionId(),"--id","__PARLEY_ID__"__TEAM_ARG__],exposure:"direct"});
+    pi.registerMcpServer("parley_team",{command:exe,env:{PARLEY_RUN:"__PARLEY_ID__",...(process.env.PARLEY_LAUNCH ? {PARLEY_LAUNCH:process.env.PARLEY_LAUNCH} : {})},args:["team","serve","--coordinator","pi",ctx.sessionManager.getSessionId(),"--id","__PARLEY_ID__"],exposure:"direct"});
   });
   let answer="";
   pi.on("before_agent_start",(ev,ctx)=>{

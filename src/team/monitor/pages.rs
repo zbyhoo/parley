@@ -182,7 +182,7 @@ impl Pages {
             }
             for j in &board.agents {
                 let (mark, attr) = match j.field("status") {
-                    "needs_confirmation" => ("?", SELECT),
+                    _ if j.asks() => ("?", SELECT),
                     "running" => ("●", BOLD),
                     "failed" | "timeout" => ("!", BOLD),
                     "done" => ("✓", DIM),

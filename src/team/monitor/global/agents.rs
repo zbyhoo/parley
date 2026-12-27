@@ -80,6 +80,7 @@ struct Profile {
     model: Option<String>,
     reported_model: Option<String>,
     status: Option<String>,
+    question: Option<bool>,
     persistent: Option<bool>,
     work_ms: Option<u64>,
     duration_ms: Option<u64>,
@@ -93,6 +94,7 @@ struct Profile {
 impl Profile {
     fn agent(self, live: bool) -> Option<Agent> {
         validate_name(&self.name).ok()?;
+        let asks = self.question == Some(true) && self.status.as_deref() == Some("done");
         let (state, fallback) = match self.status.as_deref() {
             Some("running") if !live => ("w toku (niepotwierdzone)", "brak szczegółów"),
             Some("interrupted") => ("przerwany", "przerwana tura"),
@@ -100,9 +102,11 @@ impl Profile {
             Some("running") => ("w toku", "brak szczegółów"),
             Some("idle") => ("gotowy", "czeka na zadanie"),
             Some("queued") => ("w kolejce", "czeka na start"),
+            // Only from journals and snapshots of versions with consent forms.
             Some("needs_confirmation") => ("wymaga zgody", "czeka na decyzję"),
             Some("waiting") => ("czeka", "oczekiwanie na podagentów"),
             Some("paused") => ("wstrzymany", "oczekiwanie na wznowienie"),
+            _ if asks => ("ma pytanie", "czeka na odpowiedź"),
             Some("done") => ("ukończono", "wynik gotowy"),
             Some("failed") => ("niepowodzenie", "przerwana tura"),
             Some("stopped") => ("zatrzymany", "przerwana tura"),
@@ -129,7 +133,7 @@ impl Profile {
                 .map(|s| label(&s, 80))
                 .unwrap_or_else(|| "—".into()),
             state,
-            action: self.action.unwrap_or(fallback),
+            action: self.action.filter(|_| !asks).unwrap_or(fallback),
         })
     }
 }
@@ -235,6 +239,7 @@ impl Entry {
                 return None;
             }
             profile.status = self.info.status;
+            profile.question = self.info.question;
             profile.reported_model = self.info.reported_model;
             profile
         } else {
@@ -268,6 +273,7 @@ impl Entry {
                 metrics.total = total.or(metrics.total);
                 metrics.work_ms = work.or(metrics.work_ms);
                 p.status = last.status;
+                p.question = last.question;
                 p.action = last.action;
                 p.reported_model = last.reported_model;
             } else if let Some(last) = last {
@@ -584,7 +590,8 @@ fn from_log(reader: impl BufRead, id: &str) -> History {
             "turn_finished" => Some("koniec tury"),
             "launch_failed" => Some("nieudany start"),
             "message_sent" => Some("wysłanie wiadomości"),
-            "approval_requested"
+            "agent_question"
+            | "approval_requested"
             | "task_queued"
             | "agent_stopped"
             | "waiting_for_children"
@@ -662,6 +669,11 @@ fn from_log(reader: impl BufRead, id: &str) -> History {
         p.reported_model = ev.reported_model.or(p.reported_model.take());
         p.role = ev.role.or(p.role.take());
         p.status = ev.status.or(p.status.take());
+        match ev.event.as_str() {
+            "agent_question" => p.question = Some(true),
+            "turn_started" => p.question = None,
+            _ => (),
+        }
         if !matches!(
             ev.event.as_str(),
             "model_reported" | "session_attached" | "agent_updated"
@@ -818,6 +830,8 @@ mod tests {
             json!({"event":"turn_finished","agent":"B","status":"done"}),
             json!({"event":"action_rejected","agent":"B","status":"failed"}),
             json!({"event":"turn_finished","agent":"C","status":"interrupted"}),
+            json!({"event":"turn_finished","agent":"D","status":"done"}),
+            json!({"event":"agent_question","agent":"D","status":"done"}),
         ]
         .map(|mut ev| {
             ev["team_id"] = json!("selected");
@@ -826,7 +840,10 @@ mod tests {
         .join("\n");
         let roster = from_log(log.as_bytes(), "selected").roster();
         let states: Vec<_> = roster.agents.iter().map(|a| a.state).collect();
-        assert_eq!(states, ["zatrzymany", "niepowodzenie", "przerwany"]);
+        assert_eq!(
+            states,
+            ["zatrzymany", "niepowodzenie", "przerwany", "ma pytanie"]
+        );
     }
     #[test]
     fn rechecks_live_session_and_process_when_opening_details() {

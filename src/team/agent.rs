@@ -52,8 +52,9 @@ pub(super) enum Permissions {
     #[default]
     ReadOnly,
     Inherit,
+    // Older sessions and templates can contain the removed "ask" mode.
+    #[serde(alias = "ask")]
     WorkspaceWrite,
-    Ask,
 }
 
 fn inherit() -> Permissions {
@@ -95,10 +96,7 @@ pub(super) struct Task {
 
 impl Task {
     pub fn writable(&self) -> bool {
-        matches!(
-            self.permissions,
-            Permissions::WorkspaceWrite | Permissions::Ask
-        )
+        self.permissions == Permissions::WorkspaceWrite
     }
     pub fn validate(&mut self, reg: &Registry) -> Result<()> {
         super::validate_name(&self.name)?;

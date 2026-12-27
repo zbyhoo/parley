@@ -306,23 +306,37 @@ echo '{"result":{"pane":{"pane_id":"source"}}}'"#,
 }
 
 #[test]
-fn only_explicit_launch_options_propagate_team_write_to_mcp() {
+fn only_an_explicit_read_only_launch_limits_the_team() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
-    for host in ["codex", "claude"] {
+    for (host, flag, read, write) in [
+        ("codex", "--sandbox", "read-only", "workspace-write"),
+        ("claude", "--permission-mode", "plan", "acceptEdits"),
+    ] {
         cli(d, host, r#"printf '%s\n' "$@""#);
-        let args = if host == "codex" {
-            ["--sandbox", "workspace-write"]
-        } else {
-            ["--permission-mode", "acceptEdits"]
+        let limited = |args: &[&str]| {
+            let args = [&[host], args].concat();
+            let out = run(d, &args);
+            assert!(out.contains("parley_team") && !out.contains("--team-write"));
+            out.contains("\"--read-only\"")
         };
-        assert!(run(d, &[host, args[0], args[1]]).contains("\"--team-write\""));
-        assert!(!run(d, &[host, "--", args[0], args[1]]).contains("\"--team-write\""));
-        assert!(run(d, &[host, "--team-write", "--private"]).contains("\"--team-write\""));
+        assert!(limited(&[flag, read]));
+        assert!(limited(&[&format!("{flag}={read}"), "--private"]));
+        for args in [
+            &[][..],
+            &["--private"],
+            &["--team-write"],
+            &[flag, write],
+            &["--", flag, read],
+            &["--team-write", flag, read],
+        ] {
+            assert!(!limited(args), "{args:?}");
+        }
     }
     cli(d, "pi", r#"/bin/cat "$2""#);
     for mode in ["--private", "--no-monitor"] {
-        assert!(run(d, &["pi", "--team-write", mode]).contains("'--team-write'"));
-        assert!(!run(d, &["pi", mode]).contains("--team-write"));
+        let script = run(d, &["pi", "--team-write", mode]);
+        assert!(script.contains("registerMcpServer"));
+        assert!(!script.contains("--team-write") && !script.contains("--read-only"));
     }
 }
