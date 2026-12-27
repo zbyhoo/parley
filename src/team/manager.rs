@@ -347,7 +347,7 @@ impl Team {
             let previous = j.session_id.clone();
             let usage = j.activity.usage;
             if let Err(e) = j.poll() {
-                j.finish("failed", format!("{e:#}"));
+                j.fail(super::FailureReason::PollError, format!("{e:#}"));
             }
             if previous != j.session_id {
                 self.journal.event("session_attached", Some(j), json!({}));

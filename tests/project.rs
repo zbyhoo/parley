@@ -213,6 +213,29 @@ fn stats_with_events(home: &Path, events: &[Value]) -> Value {
 }
 
 #[test]
+fn legacy_and_new_turns_share_stats_and_log_format() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let d = dir.path();
+    let legacy = json!({"event":"turn_finished","status":"failed","agent":"A","usage":{"total":7}});
+    let mut current = legacy.clone();
+    current["failure_reason"] = json!("provider_error");
+    let rows = stats_with_events(d, &[legacy.clone(), current.clone()]);
+    assert_eq!(rows[0]["failed"], 2);
+    assert_eq!(rows[0]["non_done_total"], 14);
+    let raw = run(d, &["logs", "--json"]);
+    assert_eq!(raw, format!("{legacy}\n{current}\n"));
+    let text = run(d, &["logs"]);
+    assert_eq!(text.lines().count(), 2);
+    assert!(!text.lines().next().unwrap().contains("failure_reason"));
+    assert!(
+        text.lines()
+            .last()
+            .unwrap()
+            .contains("failure_reason=provider_error")
+    );
+}
+
+#[test]
 fn stats_non_done_usage_only_includes_explicit_statuses_per_model() {
     let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let rows = stats_with_events(

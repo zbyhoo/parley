@@ -451,6 +451,9 @@ impl Trace {
                 let info = &s["tool_info"];
                 let done = matches!(s["state"].as_str(), Some("DONE" | "FAILED" | "ERROR"));
                 let end = done.then(|| {
+                    if crate::team::stream::agy_tool_denied(s) {
+                        return crate::team::FailureReason::PermissionDenied.label();
+                    }
                     result(
                         s["state"] != "DONE",
                         info.get("result")
@@ -503,6 +506,24 @@ mod tests {
         }
         assert_eq!(t.total, 10);
         assert_eq!(t.repeats(7000), 0);
+    }
+
+    #[test]
+    fn denied_tool_output_is_not_replayed_in_live_monitor_details() {
+        let mut trace = Trace::default();
+        trace.observe(
+            &serde_json::json!({"event":"step_update","step_update":{
+                "step_type":"tool","step_index":1,"state":"FAILED","tool_name":"write_file",
+                "tool_info":{"result":"Tool permission denied: CANARY_TOOL"}
+            }}),
+            1000,
+        );
+        assert!(
+            !serde_json::to_string(&trace.ops)
+                .unwrap()
+                .contains("CANARY")
+        );
+        assert_eq!(trace.total, 1);
     }
 
     #[test]

@@ -9,7 +9,7 @@ mod pages;
 mod process;
 pub(super) mod trace;
 mod ui;
-use super::{Job, Usage};
+use super::{FailureReason, Job, Usage};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -63,6 +63,12 @@ struct Sample {
 pub(super) struct Activity {
     #[serde(skip)]
     pub trace: trace::Trace,
+    #[serde(
+        default,
+        deserialize_with = "FailureReason::read_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub failure_reason: Option<FailureReason>,
     #[serde(skip)]
     preview_task: String,
     #[serde(skip)]
@@ -120,6 +126,7 @@ impl Activity {
         let start = started_ms / 1000;
         Self {
             trace: Default::default(),
+            failure_reason: None,
             preview_task: trace::clean(task),
             prior_deltas: Default::default(),
             file: None,
@@ -222,12 +229,19 @@ impl Activity {
 
     pub fn finish(&mut self, status: &str, error: &str) {
         self.end = Some(now());
-        self.note(match status {
-            "done" => "wynik gotowy",
-            "stopped" => "zatrzymany",
-            "timeout" => "limit czasu",
-            _ => error,
-        });
+        // The coordinator keeps the private result. Only the category goes into activity.
+        if status != "failed" {
+            self.failure_reason = FailureReason::for_status(status, None);
+        }
+        if let Some(reason) = self.failure_reason {
+            self.note(&reason.label());
+        } else {
+            self.note(if status == "done" {
+                "wynik gotowy"
+            } else {
+                error
+            });
+        }
         self.dirty = true;
     }
 }

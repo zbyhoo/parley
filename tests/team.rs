@@ -1256,6 +1256,209 @@ fn logs(d: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn agy_turn_reasons_are_safe_even_on_exit_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    c.bind("synthetic");
+    fs::write(
+        d.join("agy"),
+        r#"#!/bin/sh
+cat >/dev/null
+echo CANARY_STDERR >&2
+cat "$HOME/events"
+"#,
+    )
+    .unwrap();
+    let init = json!({"event":"init","conversation_id":"session"});
+    let success =
+        json!({"status":"SUCCESS","response":"CANARY_ANSWER permission denied rate limit"});
+    let denied = json!({"event":"step_update","step_update":{"step_type":"tool","state":"FAILED",
+        "tool_info":{"error":{"code":"PERMISSION_DENIED","message":"CANARY_STEP"}}}});
+    let denied_output = json!({"event":"step_update","step_update":{"step_type":"tool","state":"FAILED",
+        "tool_info":{"result":"Tool permission denied: CANARY_TOOL"}}});
+    let done = json!({"event":"step_update","step_update":{"step_type":"tool","state":"DONE",
+        "tool_info":{"result":{"error":"permission denied"}}}});
+    let cases = [
+        (vec![&init], success.clone(), None),
+        (vec![&init, &denied], success.clone(), None),
+        (
+            vec![&init, &denied_output],
+            json!({"status":"ERROR"}),
+            Some("permission_denied"),
+        ),
+        (
+            vec![&init, &done],
+            json!({"status":"SUCCESS","response":""}),
+            Some("empty_response"),
+        ),
+        (
+            vec![&init, &denied],
+            json!({"status":"SUCCESS","response":""}),
+            Some("permission_denied"),
+        ),
+        (
+            vec![&init],
+            json!({"status":"ERROR","code":"TOOL_PERMISSION_DENIED","error":"CANARY_TOOL"}),
+            Some("permission_denied"),
+        ),
+        (
+            vec![&init],
+            json!({"status":"ERROR","error":"CANARY_STRING"}),
+            Some("provider_error"),
+        ),
+        (
+            vec![&init],
+            json!({"status":"FAILED","error":{"code":"CANARY_CODE","message":"CANARY_MESSAGE"}}),
+            Some("provider_error"),
+        ),
+        (
+            vec![&init],
+            json!({"status":"ERROR","error":{"code":"PERMISSION_DENIED","message":"CANARY_TOOL"}}),
+            Some("permission_denied"),
+        ),
+        (
+            vec![&init],
+            json!({"status":"ERROR","error":"Tool permission denied: CANARY_TOOL"}),
+            Some("permission_denied"),
+        ),
+        (
+            vec![&init],
+            json!({"status":"PERMISSION_DENIED","error":"CANARY_STATUS"}),
+            Some("permission_denied"),
+        ),
+        (
+            vec![&init, &denied],
+            json!({"status":"ERROR","error":"CANARY_GENERIC"}),
+            Some("permission_denied"),
+        ),
+        (
+            vec![&init],
+            json!({"status":"ERROR","error":{"code":"rate_limit_error","message":"CANARY_RATE"}}),
+            Some("rate_limited"),
+        ),
+        (
+            vec![],
+            json!({"status":"ERROR","code":429,"error":"CANARY_RATE"}),
+            Some("rate_limited"),
+        ),
+        (
+            vec![&init],
+            json!({"status":"SUCCESS","response":"  "}),
+            Some("empty_response"),
+        ),
+        (vec![], success.clone(), Some("session_missing")),
+        (
+            vec![],
+            json!({"status":"SUCCESS","response":"ok","conversation_id":"../bad"}),
+            Some("session_invalid"),
+        ),
+        (
+            vec![&init],
+            json!({"status":"SUCCESS","response":"ok","conversation_id":"other"}),
+            Some("session_mismatch"),
+        ),
+        (
+            vec![&init],
+            json!({"status":"ERROR","code":"TIMEOUT"}),
+            Some("timeout"),
+        ),
+        (
+            vec![&init],
+            json!({"status":"ERROR","code":"max_tokens"}),
+            Some("limit_reached"),
+        ),
+    ];
+    for (i, (prefix, result, reason)) in cases.into_iter().enumerate() {
+        let name = format!("case{i}");
+        let mut events = fs::File::create(d.join("events")).unwrap();
+        for event in prefix {
+            writeln!(events, "{event}").unwrap();
+        }
+        writeln!(events, "{}", json!({"event":"result","result":result})).unwrap();
+        c.call("spawn", json!({"agents":[{"name":name,"backend":"agy","model":"neon","task":"PRIVATE_PROMPT"}]}));
+        let reply = c.call("wait", json!({"name":name}));
+        let raw = logs(d, &["--json", "--agent", &name]);
+        let text = logs(d, &["--agent", &name]);
+        let board = snapshot(d);
+        let file = fs::read_to_string(logs(d, &["--path"]).trim()).unwrap();
+        assert!(!file.contains("PRIVATE_PROMPT"));
+        for output in [&raw, &text, &board, &file] {
+            assert!(!output.contains("CANARY"), "{name}: {output}");
+        }
+        let row = raw
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|row| row["event"] == "turn_finished")
+            .unwrap();
+        assert_eq!(
+            row["status"],
+            if reason.is_some() { "failed" } else { "done" },
+            "{name}"
+        );
+        if !matches!(reason, Some("session_invalid" | "session_mismatch")) {
+            assert_eq!(row["exit_code"], 0);
+        }
+        assert_eq!(row["exit_code"], reply["exit_code"]);
+        assert_eq!(row["duration_ms"], reply["duration_ms"]);
+        assert_eq!(row["usage"], reply["turn_usage"]);
+        assert!(row["tools"].is_u64());
+        if let Some(reason) = reason {
+            assert_eq!(row["failure_reason"], reason, "{name}");
+            let label = format!("failure_reason={reason}");
+            assert!(text.contains(&label), "{text}");
+            assert!(
+                board
+                    .lines()
+                    .any(|line| line.contains(&name) && line.contains(&label)),
+                "{board}"
+            );
+        } else {
+            assert_eq!(reply["result"], success["response"]);
+            assert!(row.get("failure_reason").is_none());
+            assert!(!text.contains("failure_reason"));
+        }
+    }
+}
+
+#[test]
+fn lifecycle_and_process_failures_have_distinct_reasons() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = Client::new(d);
+    c.bind("synthetic");
+    c.call(
+        "spawn",
+        json!({"agents":[
+            {"name":"exit","backend":"pi","task":"error"},
+            {"name":"busy","backend":"pi","task":"block"}
+        ]}),
+    );
+    assert_eq!(c.call("wait", json!({"name":"exit"}))["exit_code"], 2);
+    c.call(
+        "update",
+        json!({"name":"busy","restart":true,"role":"changed"}),
+    );
+    c.call("stop", json!({"name":"busy"}));
+    let raw = logs(d, &["--json"]);
+    assert!(!raw.contains("test failure"));
+    let rows: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["event"] == "turn_finished")
+        .collect();
+    assert_eq!(rows.len(), 3);
+    for (row, (status, reason)) in rows.iter().zip([
+        ("failed", "nonzero_exit"),
+        ("restarted", "restarted"),
+        ("stopped", "stopped"),
+    ]) {
+        assert_eq!(row["status"], status);
+        assert_eq!(row["failure_reason"], reason);
+    }
+}
+
+#[test]
 fn journal_is_scoped_append_only_and_contains_metadata_without_task_contents() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
@@ -1495,10 +1698,9 @@ fn terminating_server_records_interrupted_turn_and_session_end() {
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(rows.last().unwrap()["event"], "team_closed");
-    assert!(
-        rows.iter()
-            .any(|r| r["event"] == "turn_finished" && r["status"] == "interrupted")
-    );
+    assert!(rows.iter().any(|r| r["event"] == "turn_finished"
+        && r["status"] == "interrupted"
+        && r["failure_reason"] == "interrupted"));
     let mut c = Client::new(d);
     assert_eq!(c.bind("interruption")["agents"][0]["status"], "paused");
 }

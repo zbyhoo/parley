@@ -746,7 +746,11 @@ zawiera poprzednią i nową wartość. `model` i `effort` opisują profil.
 `coordinator_session_id` oraz `agent_session_id` identyfikują powiązane rozmowy,
 gdy są dostępne. `ts_ms` to czas Unix w milisekundach. Do porównania tur służą
 zdarzenia `turn_finished` z czasem, statusem, liczbą narzędzi, kodem wyjścia
-i zużyciem tokenów, jeśli CLI je zwróciło. Przykład analizy z `jq`
+i zużyciem tokenów, jeśli CLI je zwróciło. Gdy status jest inny niż `done`,
+`failure_reason` podaje przyczynę z zamkniętej listy, np. `permission_denied`,
+`provider_error` lub `rate_limited`, bez treści błędu. Dotyczy to również
+nieudanych tur z `exit_code=0`. Udane tury i starsze wpisy nie mają tego pola.
+Przykład analizy z `jq`
 
 ```bash
 parley logs --json | jq -r 'select(.event=="turn_finished") |
@@ -806,7 +810,7 @@ nie dodaje operacji. Po zakończeniu widać ostatnią serię, dopóki działa
 serwer zespołu. Zwykłe odpytywanie też może wywołać ostrzeżenie.
 Monitor nigdy sam nie zatrzymuje agenta.
 
-Drugi Enter pokazuje zadanie, publiczną odpowiedź, błąd lub pytanie o zgodę,
+Drugi Enter pokazuje zadanie, publiczną odpowiedź, przyczynę błędu lub pytanie o zgodę,
 czas pracy procesów i tury, czas od aktywności, narzędzia oraz kod wyjścia.
 Niżej znajdziesz operacje od najnowszej, z czasem odbioru, m.in. plikami,
 wzorcami, poleceniami i dostępnymi wynikami tekstowymi. Na przykład
@@ -972,8 +976,8 @@ ma `usage` i `turn_usage`).
 
 Podczas pracy zespół atomowo aktualizuje plik w prywatnym katalogu
 `/tmp/parley-team-…` (0700). Zawiera on m.in. skrót zadania, nazwy modeli,
-ostatnie 24 zdarzenia, próbki liczników, ścieżki, wzorce wyszukiwania i ewentualny komunikat
-błędu. Po normalnym wyjściu proces usuwa plik. Otwarty monitor zachowuje
+ostatnie 24 zdarzenia, próbki liczników, ścieżki, wzorce wyszukiwania i kod przyczyny
+nieudanej tury. Po normalnym wyjściu proces usuwa plik. Otwarty monitor zachowuje
 ostatni widok do pojawienia się nowej sesji. Monitor pomija osierocone
 pliki bez ich usuwania. Uruchomienie interaktywnego CLI zostawia też
 w tym samym katalogu mały plik `<pid>.host` z metadanymi procesu. Dzięki
