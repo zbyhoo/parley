@@ -900,16 +900,19 @@ mod notification_tests {
             // With no setting, attention is enabled but ordinary notices are off.
             assert!(!send_notification("quiet", "ignored"));
             assert!(attention("project", Some("agent"), "question"));
-            for _ in 0..50 {
-                if std::path::Path::new("pids").exists() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
             project::write("notify", &json!(true)).unwrap();
             assert!(!notify("turn_finished", "second", "done"));
             assert!(!attention("project", Some("second"), "limit"));
-            std::thread::sleep(Duration::from_millis(150));
+            // Exit as soon as both processes are recorded, while the
+            // notification is still hanging. The parent checks both PIDs.
+            let start = Instant::now();
+            while !std::path::Path::new("pids").exists() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "notifier failed to start"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 
@@ -955,7 +958,7 @@ mod notification_tests {
             r#"#!/bin/sh
 test "$1" != app-server || exit 1
 : > ready
-exec /bin/sleep 10
+exec /bin/sleep 60
 "#,
         )
         .unwrap();
@@ -990,23 +993,30 @@ wait
             .env("TEST_PARLEY_NOTIFIER", mode)
             .env("HOME", tmp.path())
             .env("PATH", tmp.path())
-            .stdout(Stdio::null())
+            .arg("--nocapture")
             .spawn()
             .unwrap();
         // A slow CLI launch is not part of shutdown. Start the shutdown
         // budget only when the fixture is ready and we actually send TERM.
-        let mut launching = mode == "sync";
-        let mut deadline = Instant::now() + Duration::from_secs(if launching { 12 } else { 4 });
+        let started = Instant::now();
+        let mut launching = true;
+        let mut deadline = started + Duration::from_secs(60);
         let status = loop {
             if let Some(status) = process.try_wait().unwrap() {
                 break Some(status);
             }
-            if launching && tmp.path().join("ready").exists() {
-                unsafe {
-                    libc::kill(process.id() as i32, libc::SIGTERM);
+            let marker = if mode == "sync" { "ready" } else { "notices" };
+            if launching && tmp.path().join(marker).exists() {
+                if mode == "sync" {
+                    unsafe {
+                        libc::kill(process.id() as i32, libc::SIGTERM);
+                    }
                 }
                 launching = false;
                 deadline = Instant::now() + Duration::from_secs(4);
+            } else if launching && mode == "sync" && tmp.path().join("notices").exists() {
+                // A failed launch leaves the scheduler idle until the next period.
+                break None;
             }
             if Instant::now() >= deadline {
                 break None;
@@ -1044,7 +1054,9 @@ wait
         let _ = process.wait();
         assert!(
             status.is_some_and(|s| s.success()),
-            "notifier test failed: launching={launching}, status={status:?}"
+            "notifier test failed: mode={mode}, launching={launching}, status={status:?}, elapsed={:?}, notices={:?}",
+            started.elapsed(),
+            fs::read_to_string(tmp.path().join("notices"))
         );
         assert!(
             !tmp.path().join("inherited").exists(),
