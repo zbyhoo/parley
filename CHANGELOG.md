@@ -1,6 +1,6 @@
 # Zmiany w Parley
 
-## Niewydane
+## 1.1.0 (2026-12-28)
 
 - Agenci w `workspace-write` korzystają z powłoki, MCP, rozszerzeń i reguł
   uprawnień swojego CLI. W `read-only` MCP pozostaje niedostępne.
