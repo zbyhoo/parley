@@ -1,6 +1,6 @@
 # Zmiany w Parley
 
-## Niewydane
+## 2.0.0 (2026-12-28)
 
 - **Zmiana łamiąca zgodność.** Usunięto usługę, jej MCP, `parley wait`,
   harmonogram i sesje w tle oparte na GNU Screen. Przed wymianą programu
