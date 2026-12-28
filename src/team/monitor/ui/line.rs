@@ -82,7 +82,6 @@ impl Line {
         out
     }
 
-    #[cfg(test)]
     pub fn plain(&self) -> String {
         self.parts.iter().map(|(_, s)| s.as_str()).collect()
     }

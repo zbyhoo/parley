@@ -1300,7 +1300,7 @@ write-out = "\n%{{http_code}}"
 
 // AGY serializes a timestamp as RFC 3339. Accept UTC and numeric zone
 // offsets. timegm normalizes invalid dates, so check the result as well.
-fn timestamp(text: &str) -> Option<u64> {
+pub(super) fn timestamp(text: &str) -> Option<u64> {
     let (date, time) = text.split_once('T')?;
     let (clock, offset) = if let Some(clock) = time.strip_suffix('Z') {
         (clock, 0)

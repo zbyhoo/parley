@@ -23,6 +23,7 @@ mod route;
 mod session;
 mod stats;
 mod stream;
+mod topic;
 mod usage;
 mod wake;
 use usage::Usage;

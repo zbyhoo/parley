@@ -176,7 +176,7 @@ fn restored_team_preserves_usage_sessions_question_and_mail() {
         database(&dir, release, "mail");
         team_snapshot(home, release, 1);
         let sessions = run(command(home).arg("sessions"));
-        assert!(sessions.contains("compatthread") && sessions.contains("compatteam"));
+        assert!(sessions.contains("compatteam") && sessions.contains("reader, review"));
         let replies = mcp(
             home,
             true,
@@ -252,7 +252,7 @@ fn future_team_format_is_refused_without_rewriting() {
     write(&path, snapshot.to_string());
     let original = fs::read(&path).unwrap();
     let sessions = run(command(home).arg("sessions"));
-    assert!(sessions.contains("compatthread") && sessions.contains("v255"));
+    assert!(sessions.contains("compatteam") && sessions.contains("v255"));
     let out = command(home)
         .args(["team", "serve", "--session", "compatthread"])
         .output()

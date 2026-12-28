@@ -477,10 +477,27 @@ przez CLI. Nie obejmują całego kosztu rozmowy z zarządcą.
 
 ## Powrót do pracy
 
-W tym samym katalogu `parley sessions` pokazuje zapisane zespoły.
-`parley resume` wybiera ostatni zapis. W poleceniu `parley resume ID`
-podaj krótkie ID Parley albo pełny identyfikator rozmowy zarządcy.
-Parley wybierze właściwe CLI. Jeden zapis może być otwarty tylko raz.
+W tym samym katalogu `parley sessions` pokazuje zapisane sesje, od ostatnio
+używanej: czas, temat rozmowy, CLI, ID i agentów.
+
+```text
+  5 min temu     Powtarzające się ograniczenia  claude  aa266e4aabf6  diagnoza, testy
+● dziś 14:20     Limity w monitorze             codex   c36ded519fe2  recenzja
+  wczoraj 21:03  prywatna                       claude  d40eb6ee1a16  analiza
+
+● otwarta teraz w innym oknie
+```
+
+Czas oznacza ostatnią odpowiedź zarządcy lub ostatnią pracę agentów, a nie
+samo otwarcie sesji. Temat to tytuł widoczny w CLI zarządcy. Gdy go brak,
+zobaczysz początek pierwszego pytania z pamięci projektu albo „bez tematu”.
+
+`parley resume` otwiera tę samą listę. Wybierz sesję strzałkami lub numerem
+i naciśnij Enter. Esc lub `q` zamyka listę. Jedyna sesja otworzy się od razu,
+a bez terminala, np. w potoku, Parley wybierze ostatnio używaną.
+W poleceniu `parley resume ID` podaj krótkie ID Parley albo pełny
+identyfikator rozmowy zarządcy. Parley wybierze właściwe CLI. Jeden zapis
+może być otwarty tylko raz.
 
 Wrócą profile, uprawnienia, kolejki, oczekujące zdarzenia i odnośniki
 do rozmów trwałych agentów. Jeśli brakuje adaptera, pozostałe role mogą

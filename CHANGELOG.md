@@ -1,5 +1,15 @@
 # Zmiany w Parley
 
+## Niewydane
+
+- `parley sessions` pokazuje czas ostatniej aktywności, temat rozmowy z CLI
+  zarządcy, CLI, ID i agentów. Ostatnio używane sesje są na górze, a otwarte
+  w innym oknie mają znak ●. Samo otwarcie sesji nie zmienia jej miejsca.
+  Zamiast tematu sesji prywatnej widać słowo „prywatna”.
+- `parley resume` bez ID pokazuje w terminalu tę samą listę. Sesję wybierasz
+  strzałkami lub numerem i otwierasz przez Enter. Jedyna sesja otwiera się od
+  razu. Bez terminala nadal otwiera się najnowsza.
+
 ## 2.0.0 (2026-12-28)
 
 - **Zmiana łamiąca zgodność.** Usunięto usługę, jej MCP, `parley wait`,

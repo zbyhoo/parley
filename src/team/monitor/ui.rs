@@ -8,6 +8,7 @@ pub(super) mod keys;
 pub(super) mod limits;
 mod line;
 pub(super) mod overview;
+pub(in crate::team) mod sessions;
 
 use super::{Entry, Scope, Snapshot, Usage, label, now, read};
 use crate::team::quota::{self, Provider};
@@ -533,7 +534,9 @@ impl View {
     }
 }
 
-struct Terminal(libc::termios);
+const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+
+struct Terminal(libc::termios, [libc::sighandler_t; 3]);
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
@@ -552,13 +555,13 @@ impl Terminal {
             mode.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
             mode.c_cc[libc::VMIN] = 1;
             mode.c_cc[libc::VTIME] = 0;
-            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-                libc::signal(sig, stop as *const () as libc::sighandler_t);
-            }
+            // A CLI can start in this process after the choice of a session.
+            let handlers =
+                SIGNALS.map(|sig| libc::signal(sig, stop as *const () as libc::sighandler_t));
+            let term = Self(orig, handlers);
             if libc::tcsetattr(0, libc::TCSANOW, &mode) < 0 {
                 return Err(io::Error::last_os_error().into());
             }
-            let term = Self(orig);
             write!(io::stdout(), "\x1b[?1049h\x1b[?25l\x1b[?7l")?;
             Ok(term)
         }
@@ -572,6 +575,11 @@ impl Drop for Terminal {
         }
         let _ = write!(io::stdout(), "\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l");
         let _ = io::stdout().flush();
+        for (sig, old) in SIGNALS.into_iter().zip(self.1) {
+            unsafe {
+                libc::signal(sig, old);
+            }
+        }
     }
 }
 

@@ -241,7 +241,14 @@ fn saved_team_selects_the_same_coordinator_and_rejects_another() {
         drop(input);
         assert!(server.wait().unwrap().success());
         let list = run(d, &["sessions"]);
-        assert!(list.contains(&format!("{id}  {host}  editor")), "{list}");
+        let row = list
+            .lines()
+            .find(|l| l.contains(&format!("  {host}")))
+            .unwrap();
+        assert!(
+            row.contains("bez tematu") && row.ends_with("  editor"),
+            "{list}"
+        );
         assert!(run(d, &["resume", id]).ends_with(&format!("{flag}\n{id}\n")));
         assert!(
             !parley(d)

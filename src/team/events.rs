@@ -66,6 +66,12 @@ impl Default for Events {
 }
 
 impl Events {
+    /// The last waiting event of an agent. Others, e.g. limits, are not work.
+    pub fn worked_ms(&self) -> Option<u64> {
+        let agents = self.pending.iter().filter(|p| p.event.agent.is_some());
+        agents.map(|p| p.event.ts_ms).max()
+    }
+
     pub fn is_default(&self) -> bool {
         self.next_id == 1 && self.next_turn == 1 && self.pending.is_empty()
     }

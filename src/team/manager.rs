@@ -598,6 +598,8 @@ pub(super) struct Team {
     journal: Journal,
     parallel: Option<usize>,
     depth: Option<usize>,
+    /// The last work, not the last time the team was opened or saved.
+    updated_ms: Option<u64>,
 }
 
 impl Team {
@@ -631,7 +633,13 @@ impl Team {
             closed: false,
             parallel: None,
             depth: None,
+            updated_ms: None,
         })
+    }
+
+    /// Marks work of the team. The next checkpoint saves its time.
+    pub fn touch(&mut self) {
+        self.updated_ms = Some(super::project::now());
     }
 
     /// An empty team for another chat of the same window.
@@ -765,6 +773,7 @@ impl Team {
         self.schedule();
         if changed {
             self.refresh_access();
+            self.touch();
         }
         if changed
             || event_id != self.events.next_id
@@ -1996,6 +2005,9 @@ impl Team {
             self.archived_usage = state.archived_usage;
             self.parallel = state.parallel;
             self.depth = state.depth;
+            self.updated_ms = state
+                .updated_ms
+                .or_else(|| super::topic::worked(&self.id, thread).max(state.events.worked_ms()));
             self.events = state.events;
             // Restored events are not work done in this session.
             self.events.attention = Default::default();
@@ -2065,7 +2077,7 @@ impl Team {
         if let Some(store) = &self.store {
             let mut data = json!({"parley_id":self.id,"coordinator":self.coordinator,
                 "parallel":self.parallel,"depth":self.depth,
-                "archived_usage":self.archived_usage});
+                "archived_usage":self.archived_usage,"updated_ms":self.updated_ms});
             if !self.events.is_default() {
                 data["events"] = json!(self.events);
             }
@@ -2122,6 +2134,9 @@ impl Team {
                 let elapsed = j.finish_clock(w.started);
                 self.journal.ended(j, "interrupted", elapsed);
             }
+        }
+        if changed || interrupted {
+            self.touch();
         }
         if changed || interrupted || self.save_failed().is_some() {
             let _ = self.checkpoint();

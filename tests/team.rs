@@ -1395,7 +1395,9 @@ fn team_restores_actual_cli_threads_and_links_without_replaying_prompts() {
     drop(other);
     drop(c);
     let list = command(d).arg("sessions").output().unwrap();
-    assert!(String::from_utf8_lossy(&list.stdout).contains("coordinator-A"));
+    let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let id = saved["parley_id"].as_str().unwrap();
+    assert!(String::from_utf8_lossy(&list.stdout).contains(id));
     let mut c = Client::new(d);
     let restored = c.bind("coordinator-A");
     assert_eq!(restored["settings"]["max_depth"], 5);

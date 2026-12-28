@@ -244,6 +244,15 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
                 "{}",
                 super::help::REMOVED
             );
+            let id = match id {
+                None if io::stdin().is_terminal() && io::stdout().is_terminal() => {
+                    let Some(id) = session::choose()? else {
+                        return Ok(());
+                    };
+                    Some(id)
+                }
+                id => id,
+            };
             let saved = session::select(id.as_deref())?;
             let options: Vec<_> = rest.iter().filter(|s| !own(s)).cloned().collect();
             ensure!(

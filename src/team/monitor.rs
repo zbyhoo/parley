@@ -20,6 +20,7 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
+pub(super) use ui::sessions;
 
 fn effort_label<'a>(
     backend: &str,

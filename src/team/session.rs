@@ -1,6 +1,6 @@
 //! Local snapshots keyed by the coordinator's session, never just
 //! the working directory. Native conversation contents stay with each CLI.
-use super::{Job, Usage, events::Events};
+use super::{Job, Usage, events::Events, monitor::sessions as screen, project, topic};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -62,6 +62,7 @@ struct Header<E = serde::de::IgnoredAny> {
     coordinator: String,
     #[serde(default)]
     private: bool,
+    updated_ms: Option<u64>,
     events: Option<E>,
 }
 
@@ -107,6 +108,8 @@ pub struct Snapshot {
     pub custom_limits: bool,
     pub parallel: Option<usize>,
     pub depth: Option<usize>,
+    /// The last work of the team. Missing in older snapshots.
+    pub updated_ms: Option<u64>,
     pub jobs: Vec<Job>,
     #[serde(default)]
     pub events: Events,
@@ -167,9 +170,20 @@ pub(super) fn find(native: &str, host: &str, cwd: &Path) -> Result<Option<Found>
         !saved.private || private(),
         "Ta rozmowa ma prywatny zespół. Otwórz ją w nowym oknie przez `parley resume {name}`."
     );
-    let open = File::open(dir.join(format!("{native}.lock")))
-        .is_ok_and(|lock| matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    let open = is_open(&dir, native);
     Ok(Some(Found { id, open }))
+}
+
+/// A shared lock, so that two readers do not take each other for a window.
+fn is_open(dir: &Path, native: &str) -> bool {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join(format!("{native}.lock")))
+        .is_ok_and(|lock| {
+            lock.metadata().is_ok_and(|m| m.is_file())
+                && matches!(lock.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
+        })
 }
 
 pub struct Store {
@@ -300,6 +314,13 @@ impl Store {
         data["jobs"] = json!(records);
         serde_json::to_writer(&mut file, &data)?;
         file.flush()?;
+        // An old team may have no other time of its last work. Opening it must
+        // not replace that one.
+        if data["updated_ms"].is_null()
+            && let Ok(old) = fs::symlink_metadata(&self.path).and_then(|m| m.modified())
+        {
+            file.as_file().set_modified(old)?;
+        }
         file.persist(&self.path)?;
         Ok(())
     }
@@ -318,7 +339,7 @@ pub fn select(id: Option<&str>) -> Result<Resume> {
             id.to_owned()
         }
         Some(id) => {
-            let mut matching = sessions()?
+            let mut matching = saved()?
                 .into_iter()
                 .filter(|s| s.short.as_deref() == Some(id));
             let hit = matching
@@ -328,10 +349,11 @@ pub fn select(id: Option<&str>) -> Result<Resume> {
             hit.native
         }
         None => {
-            sessions()?
+            recent()?
                 .into_iter()
                 .next()
                 .context("no saved team in this directory")?
+                .team
                 .native
         }
     };
@@ -346,13 +368,24 @@ pub fn select(id: Option<&str>) -> Result<Resume> {
     })
 }
 
-struct Summary {
+struct Saved {
     native: String,
     short: Option<String>,
-    roles: String,
+    coordinator: String,
+    private: bool,
+    /// The version of a format that this Parley cannot open.
+    newer: Option<u64>,
+    agents: String,
+    updated_ms: Option<u64>,
+    modified_ms: u64,
 }
 
-fn sessions() -> Result<Vec<Summary>> {
+/// Far above any real team. A bigger file only leaves the list. Its full ID
+/// still opens it.
+const LARGEST: u64 = 256 << 20;
+
+/// Teams of this directory, in any order.
+fn saved() -> Result<Vec<Saved>> {
     let cwd = std::env::current_dir()?.canonicalize()?;
     let mut list = vec![];
     for entry in fs::read_dir(directory()?)? {
@@ -364,8 +397,9 @@ fn sessions() -> Result<Vec<Summary>> {
         let Ok(file) = open_snapshot(&path) else {
             continue;
         };
+        let meta = file.metadata()?;
         let mut bytes = Vec::new();
-        if (&file).read_to_end(&mut bytes).is_err() {
+        if meta.len() > LARGEST || (&file).read_to_end(&mut bytes).is_err() {
             continue;
         }
         let Ok(header) = serde_json::from_slice::<Header>(&bytes) else {
@@ -378,45 +412,141 @@ fn sessions() -> Result<Vec<Summary>> {
         {
             continue;
         }
-        let roles = if header.version > 1 {
-            format!("nowszy format v{} · zaktualizuj Parley", header.version)
+        let newer = (header.version > 1).then_some(header.version);
+        let short = header.parley_id.filter(|id| valid_id(id));
+        let mut updated_ms = header.updated_ms;
+        if updated_ms.is_none()
+            && let Some(id) = &short
+        {
+            updated_ms = topic::worked(id, &header.id);
+        }
+        let agents = if newer.is_some() {
+            String::new()
         } else {
             let Ok(state) = serde_json::from_slice::<Snapshot>(&bytes) else {
                 continue;
             };
-            let roles = state
-                .jobs
-                .iter()
-                .map(|j| j.profile.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{}  {roles}", state.coordinator)
+            if header.updated_ms.is_none() {
+                updated_ms = updated_ms.max(state.events.worked_ms());
+            }
+            let names: Vec<_> = state.jobs.iter().map(|j| &*j.profile.name).collect();
+            topic::clean(&names.join(", ")).unwrap_or_default()
         };
-        list.push((
-            file.metadata()?.modified()?,
-            Summary {
-                native: header.id,
-                short: header.parley_id.filter(|id| valid_id(id)),
-                roles,
-            },
-        ));
+        let modified_ms = meta
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        list.push(Saved {
+            native: header.id,
+            short,
+            coordinator: header.coordinator,
+            private: header.private,
+            newer,
+            agents,
+            updated_ms,
+            modified_ms,
+        });
     }
-    list.sort_by_key(|item| std::cmp::Reverse(item.0));
-    Ok(list.into_iter().map(|(_, item)| item).collect())
+    Ok(list)
+}
+
+struct Recent {
+    team: Saved,
+    topic: String,
+    updated_ms: u64,
+}
+
+/// Teams of this directory with what the conversation is about, from the last
+/// answer of the manager or the last work of an agent. A file saved only
+/// because the session was opened does not count.
+fn recent() -> Result<Vec<Recent>> {
+    let cwd = std::env::current_dir()?.canonicalize()?;
+    let topics = topic::Topics::default();
+    let mut list: Vec<_> = saved()?
+        .into_iter()
+        .map(|team| {
+            let mut talk = topics.read(&team.coordinator, &team.native, &cwd);
+            if !team.private && (talk.title.is_none() || talk.active_ms.is_none()) {
+                let memory = topic::remembered(&team.native);
+                talk.title = talk.title.or(memory.title);
+                talk.active_ms = talk.active_ms.or(memory.active_ms);
+            }
+            let topic = if let Some(version) = team.newer {
+                format!("nowszy format v{version}, zaktualizuj Parley")
+            } else if team.private {
+                "prywatna".into()
+            } else {
+                talk.title.unwrap_or_else(|| "bez tematu".into())
+            };
+            let updated_ms = talk
+                .active_ms
+                .max(team.updated_ms)
+                .unwrap_or(team.modified_ms);
+            Recent {
+                team,
+                topic,
+                updated_ms,
+            }
+        })
+        .collect();
+    list.sort_by_key(|s| std::cmp::Reverse((s.updated_ms, s.team.modified_ms)));
+    Ok(list)
+}
+
+fn rows(list: &[Recent]) -> Result<Vec<screen::Row>> {
+    let (dir, now) = (directory()?, project::now());
+    Ok(list
+        .iter()
+        .map(|s| {
+            // Any ID shown here must select exactly this session.
+            let short = s.team.short.as_ref().filter(|id| {
+                let same = |o: &&Recent| o.team.short.as_ref() == Some(*id);
+                list.iter().filter(same).count() == 1
+            });
+            screen::Row {
+                time: topic::when(s.updated_ms, now),
+                topic: s.topic.clone(),
+                cli: topic::clean(&s.team.coordinator).unwrap_or_default(),
+                id: short.unwrap_or(&s.team.native).clone(),
+                agents: s.team.agents.clone(),
+                open: is_open(&dir, &s.team.native),
+            }
+        })
+        .collect())
 }
 
 pub fn list() -> Result<()> {
-    let list = sessions()?;
+    let list = recent()?;
     if list.is_empty() {
         println!("Brak zapisanych zespołów w tym katalogu.");
-    }
-    for s in list {
-        if let Some(id) = s.short {
-            print!("{id}  ");
-        }
-        println!("{}  {}", s.native, s.roles);
+    } else {
+        screen::print(&rows(&list)?);
     }
     Ok(())
+}
+
+/// The session chosen in this terminal, or None if the user left the list.
+pub fn choose() -> Result<Option<String>> {
+    let mut list = recent()?;
+    ensure!(!list.is_empty(), "no saved team in this directory");
+    let pick = if list.len() == 1 {
+        Some(0)
+    } else {
+        let dir = directory()?;
+        screen::choose(&rows(&list)?, |i| {
+            let team = &list[i].team;
+            if team.newer.is_some() {
+                Some("Tę sesję zapisała nowsza wersja Parley. Zaktualizuj Parley.".into())
+            } else if !is_open(&dir, &team.native) {
+                None
+            } else if super::route::finishing(&team.native) {
+                Some("Agenci tej sesji kończą jeszcze pracę. Spróbuj za chwilę.".into())
+            } else {
+                Some("Ta sesja jest otwarta w innym oknie.".into())
+            }
+        })?
+    };
+    Ok(pick.map(|i| list.swap_remove(i).team.native))
 }
 
 #[test]

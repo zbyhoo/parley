@@ -1499,6 +1499,7 @@ pub(super) fn serve(
                             | "remove"
                     )
                 {
+                    team.touch();
                     team.checkpoint();
                 }
                 if visible && request_tool {

@@ -292,13 +292,13 @@ Tokeny Δ 60 s pochodzą z dostępnych raportów CLI. Możliwa pętla to 4 ident
     },
     Entry {
         name: "sessions",
-        summary: "Zapisane zespoły w tym katalogu",
+        summary: "Zapisane sesje w tym katalogu",
         usage: &["parley sessions"],
-        details: "Lista zespołów, które można wznowić, od najnowszego.",
+        details: "Lista sesji, które można wznowić, od ostatnio używanej. Czas oznacza ostatnią odpowiedź zarządcy lub ostatnią pracę agentów. Samo otwarcie sesji go nie zmienia. Temat to tytuł rozmowy z jej CLI. Gdy go brak, widać początek pierwszego pytania z pamięci projektu albo „bez tematu”. Sesja prywatna ma zamiast tematu słowo „prywatna”. Znak ● oznacza sesję otwartą teraz w innym oknie.",
         scope: (Project, "Dokładnie bieżący katalog, bez podkatalogów."),
-        effect: "Czyta zapisany stan.",
+        effect: "Czyta zapisany stan i pliki rozmów Claude Code, Codexa i Pi. Niczego w nich nie zmienia.",
         caller: (Anyone, ""),
-        output: "Tekst. W wierszu ID Parley, ID rozmowy CLI, koordynator i nazwy agentów. Nie ma --json.",
+        output: "Tekst. W wierszu czas, temat, CLI, ID i nazwy agentów. W wąskim terminalu skracają się agenci i temat, ID nigdy. Gdy zespół nie ma ID Parley, widać ID rozmowy CLI. Nie ma --json.",
         examples: &[("parley sessions", "Znajdź ID do parley resume.")],
         errors: &[(
             "Brak zapisanych zespołów w tym katalogu.",
@@ -313,7 +313,7 @@ Tokeny Δ 60 s pochodzą z dostępnych raportów CLI. Możliwa pętla to 4 ident
         usage: &[
             "parley resume [ID] [--private] [--no-monitor] [opcje uprawnień CLI] [--add-dir KATALOG]",
         ],
-        details: "Otwiera zapisaną rozmowę w jej CLI razem z zespołem, kolejką i oczekującymi zdarzeniami. Przerwane zadania pozostają wstrzymane, dopóki użytkownik nie poprosi o ich wznowienie. ID musi stać przed opcjami CLI.",
+        details: "Otwiera zapisaną rozmowę w jej CLI razem z zespołem, kolejką i oczekującymi zdarzeniami. Bez ID pokazuje w terminalu listę z parley sessions. Sesję wybierasz strzałkami lub numerem, Enter ją otwiera, Esc lub q zamyka listę. Jedyna sesja otwiera się od razu. Przerwane zadania pozostają wstrzymane, dopóki użytkownik nie poprosi o ich wznowienie. ID musi stać przed opcjami CLI.",
         options: &[
             ("ID", "ID Parley albo pełne ID rozmowy CLI."),
             ("--private", "Przełącz sesję w tryb prywatny. Zapisany tryb prywatny zostaje bez tej opcji."),
@@ -323,13 +323,13 @@ Tokeny Δ 60 s pochodzą z dostępnych raportów CLI. Możliwa pętla to 4 ident
                 "Codex: --sandbox, --ask-for-approval, --profile. Claude Code: --permission-mode, --allowedTools, --disallowedTools, --tools, --settings. Pi: --approve, --no-approve, --perm, --tools, --exclude-tools.",
             ),
         ],
-        defaults: "Ostatnio zapisany zespół w tym katalogu. Start tylko do odczytu obowiązuje, dopóki nie podasz innego trybu.",
+        defaults: "Na liście zaznaczona jest ostatnio używana sesja. Bez terminala, np. w potoku, otwiera się ona od razu. Start tylko do odczytu obowiązuje, dopóki nie podasz innego trybu.",
         scope: (Project, "Zespół można wznowić tylko w jego katalogu."),
         effect: "Od razu. Pozostałe opcje startowe trzeba podać ponownie.",
         caller: (User, "Otwiera interaktywny czat. Agent podaje gotowe polecenie."),
         output: HOST_OUTPUT,
         examples: &[
-            ("parley resume", "Ostatni zespół."),
+            ("parley resume", "Wybierz sesję z listy."),
             ("parley resume ID", "Wybrany zespół, np. sprzed /clear."),
             (
                 "parley resume ID --sandbox workspace-write",
@@ -814,8 +814,8 @@ Zadania przerwane w trakcie i te, które czekały w kolejce, są wstrzymane. Spr
 Start tylko do odczytu obowiązuje też po wznowieniu, dopóki użytkownik nie poda innego trybu. Tryb prywatny także zostaje.
 Nie używaj opcji wznawiania samego CLI, np. claude --resume przez Parley.",
         examples: &[
-            ("parley sessions", "Zespoły w tym katalogu."),
-            ("parley resume", "Ostatni zespół."),
+            ("parley sessions", "Sesje w tym katalogu z tematami."),
+            ("parley resume", "Wybór sesji z listy."),
             ("parley resume ID", "Wybrany zespół."),
         ],
         see: &["resume", "rozmowy", "sessions"],
