@@ -4,9 +4,9 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -43,21 +43,41 @@ const INTERVAL_MS: u64 = 5 * 60 * 1000;
 const TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_WINDOWS: usize = 256;
-const ACTIVE: [&str; 2] = ["agy", "codex"];
+const BACKOFF_MS: u64 = 6 * INTERVAL_MS;
+// Direct readings of Claude limits. Events have their own claude.json.
+const USAGE: &str = "claude-usage";
+const ACTIVE: [&str; 3] = ["agy", "codex", USAGE];
 pub(super) const ACTION: &str = "Keep active turns running. Route new work to another suitable installed CLI with more quota. Spawn if needed. Ask first if user choices, privacy or cost conflict. Otherwise act now and report afterward.";
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Reason {
     NotInstalled,
+    NoCurl,
     InvalidFormat,
     Failed,
     Timeout,
     NoEvent,
+    NoLogin,
+    Consent,
+    Expired,
+    RateLimited,
+    Rejected,
 }
+
+impl std::fmt::Display for Reason {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for Reason {}
 
 impl Reason {
     fn classify(error: &anyhow::Error) -> Self {
+        if let Some(&reason) = error.downcast_ref::<Self>() {
+            return reason;
+        }
         match error.downcast_ref::<io::Error>().map(io::Error::kind) {
             Some(io::ErrorKind::NotFound) => Self::NotInstalled,
             Some(io::ErrorKind::TimedOut) => Self::Timeout,
@@ -70,21 +90,31 @@ impl Reason {
     pub(super) fn message(self) -> &'static str {
         match self {
             Self::NotInstalled => "brak programu w PATH",
+            Self::NoCurl => "brak /usr/bin/curl potrzebnego do odczytu limitu",
             Self::InvalidFormat => "nieznany format odpowiedzi",
             Self::Failed => "błąd odczytu",
             Self::Timeout => "przekroczono czas odczytu",
             Self::NoEvent => "brak zdarzenia z danymi o limicie",
+            Self::NoLogin => "brak danych logowania Claude Code",
+            Self::Consent => "uruchom raz `parley quota` w swoim terminalu",
+            Self::Expired => "logowanie Claude Code wygasło, uruchom Claude Code",
+            Self::RateLimited => "serwer ogranicza zapytania, następna próba po 30 min",
+            Self::Rejected => "serwer odrzucił zapytanie",
         }
     }
 }
 
 impl Provider {
+    // An older Claude reading also explains why it was not refreshed.
     pub(super) fn unknown_reason(&self) -> Option<Reason> {
-        if self.status != Status::Unknown {
+        let stale_claude = self.backend == "claude" && self.status == Status::Stale;
+        if self.status != Status::Unknown && !stale_claude {
             return None;
         }
         match self.backend.as_str() {
-            "claude" => Some(Reason::NoEvent),
+            "claude" => cache_dir()
+                .and_then(|dir| Record::load(&dir, USAGE)?.failure)
+                .or((!stale_claude).then_some(Reason::NoEvent)),
             "agy" | "codex" => Record::load(&cache_dir()?, &self.backend)?.failure,
             _ => None,
         }
@@ -138,30 +168,94 @@ impl Record {
         Ok(())
     }
 
+    fn waiting(&self, at: u64) -> bool {
+        let pause = if self.failure == Some(Reason::RateLimited) {
+            BACKOFF_MS
+        } else {
+            INTERVAL_MS
+        };
+        at.checked_sub(self.attempted_at_ms)
+            .is_some_and(|age| age < pause)
+    }
+
+    // Events and direct readings keep separate files, so a slow request never
+    // makes a worker drop an event. Newer percentages win window by window.
+    fn combine(&mut self, probe: Self) -> bool {
+        let Some(latest) = probe.read_at_ms else {
+            return false;
+        };
+        let mut used = false;
+        for mut new in probe.windows {
+            let at = probe.observed.get(&new.scope).copied().unwrap_or(latest);
+            if let Some(i) = self.windows.iter().position(|w| w.scope == new.scope) {
+                let old = &self.windows[i];
+                let seen = self.observed.get(&old.scope).copied().or(self.read_at_ms);
+                if old.remaining_percent.is_some() && seen >= Some(at) {
+                    continue;
+                }
+                new.resets_at_ms = new.resets_at_ms.or(old.resets_at_ms.filter(|&t| t > at));
+                self.windows.remove(i);
+            }
+            self.observed.insert(new.scope.clone(), at);
+            self.windows.push(new);
+            used = true;
+        }
+        self.read_at_ms = self.read_at_ms.or(Some(latest));
+        used
+    }
+
     fn provider(mut self, backend: &str, source: &str, at: u64) -> Provider {
+        let mut partial = false;
         if backend == "claude" {
-            let observed = |w: &Window| self.observed.get(&w.scope).copied().or(self.read_at_ms);
-            let fresh = |w: &Window| {
-                observed(w).is_some_and(|t| recent(t, at)) && w.resets_at_ms.is_none_or(|t| t > at)
-            };
-            // A partial event cannot establish recovery of a low sibling.
-            // Freshness belongs to the provider in the public API, so date
-            // a mixed result by its oldest retained measurement.
-            if self.windows.iter().any(fresh) {
+            let read = self.read_at_ms;
+            let observed = &self.observed;
+            let seen = |w: &Window| observed.get(&w.scope).copied().or(read);
+            // An unnamed limit may never be reported again. Do not let it
+            // mark the regular windows as stale forever.
+            if self.windows.iter().any(|w| w.duration_ms().is_some()) {
                 self.windows.retain(|w| {
-                    fresh(w)
-                        || (observed(w).is_some_and(|t| w.is_low(t))
-                            && w.resets_at_ms.is_none_or(|t| t > at))
+                    w.duration_ms().is_some()
+                        || (!w.renewed(seen(w), at)
+                            && seen(w).is_some_and(|t| {
+                                recent(t, at) || (w.resets_at_ms.is_some() && w.is_low(t))
+                            }))
                 });
             }
-            self.read_at_ms = self.windows.iter().filter_map(observed).min();
+            // Usage since a reset was never measured, so that window is
+            // unknown, neither low nor full. Its siblings remain valid.
+            let has_current = self
+                .windows
+                .iter()
+                .any(|w| w.remaining_percent.is_some() && !w.renewed(seen(w), at));
+            self.windows.retain_mut(|w| {
+                if !w.renewed(seen(w), at) {
+                    return true;
+                }
+                // Preserve the stale status of a previously measured provider
+                // when all readings expired, without advertising old amounts.
+                w.remaining_percent = None;
+                w.resets_at_ms = None;
+                partial = !has_current;
+                !has_current
+            });
+            // Freshness belongs to the provider in the public API, so date
+            // a mixed result by its oldest retained measurement.
+            let known = || {
+                self.windows
+                    .iter()
+                    .filter(|w| w.remaining_percent.is_some())
+            };
+            partial |= known().next().is_some() && known().count() < self.windows.len();
+            let oldest = known().filter_map(seen).min();
+            self.read_at_ms = oldest.or(read);
         }
         let status = match self.read_at_ms {
             _ if backend == "pi" => Status::Local,
             None => Status::Unknown,
             _ if self.windows.is_empty() => Status::Unknown,
             Some(ts)
-                if !recent(ts, at)
+                if partial
+                    || !recent(ts, at)
                     || self
                         .windows
                         .iter()
@@ -208,12 +302,17 @@ pub fn cached() -> Vec<Provider> {
         ("pi", "local"),
     ]
     .into_iter()
-    .map(|(backend, source)| {
-        let record = dir
-            .as_ref()
-            .filter(|_| backend != "pi")
+    .map(|(backend, mut source)| {
+        let dir = dir.as_ref().filter(|_| backend != "pi");
+        let mut record = dir
             .and_then(|d| Record::load(d, backend))
             .unwrap_or_default();
+        if backend == "claude"
+            && let Some(probe) = dir.and_then(|d| Record::load(d, USAGE))
+            && record.combine(probe)
+        {
+            source = "api/oauth/usage";
+        }
         record.provider(backend, source, now())
     })
     .collect()
@@ -250,6 +349,15 @@ impl Window {
         n.checked_mul(minutes * 60_000).filter(|&ms| ms > 0)
     }
 
+    // Without a known deadline a window still ends after its full length.
+    fn renewed(&self, read: Option<u64>, at: u64) -> bool {
+        match (self.resets_at_ms, read, self.duration_ms()) {
+            (Some(end), ..) => end <= at,
+            (None, Some(t), Some(length)) => at.saturating_sub(t) >= length,
+            _ => false,
+        }
+    }
+
     pub fn is_low(&self, at: u64) -> bool {
         let fraction = match (self.resets_at_ms, self.duration_ms()) {
             (Some(end), Some(length)) => end.saturating_sub(at).min(length) as f64 / length as f64,
@@ -265,7 +373,49 @@ impl Provider {
     pub fn low_window(&self, w: &Window, at: u64) -> bool {
         match w.resets_at_ms {
             Some(end) => end > at && self.read_at_ms.is_some_and(|t| t <= at && w.is_low(t)),
-            None => self.status == Status::Ok && w.is_low(at),
+            // A Claude window of known length is cleared once it must have ended.
+            None => {
+                (self.status == Status::Ok || (self.estimated(at) && w.duration_ms().is_some()))
+                    && w.is_low(at)
+            }
+        }
+    }
+
+    // Without a usable login nothing refreshes Claude between its turns.
+    // Ignoring an older reading would keep work away from it, and the reading
+    // would never be renewed.
+    // For other providers a stale reading means that a refresh has failed.
+    fn estimated(&self, at: u64) -> bool {
+        self.backend == "claude"
+            && self.status == Status::Stale
+            && self.read_at_ms.is_some_and(|t| t <= at)
+    }
+
+    /// The smallest measured remainder, if this provider can take new work.
+    fn spare(&self, at: u64) -> Option<f64> {
+        let estimate = self.estimated(at);
+        if self.status != Status::Ok && !estimate {
+            return None;
+        }
+        let mut least: Option<f64> = None;
+        for w in &self.windows {
+            let was_low = estimate && self.read_at_ms.is_some_and(|t| w.is_low(t));
+            if was_low || self.low_window(w, at) {
+                return None;
+            }
+            match w.remaining_percent {
+                Some(n) => least = Some(least.map_or(n, |m| m.min(n))),
+                None if estimate => {}
+                None => return None,
+            }
+        }
+        least
+    }
+
+    fn mention(&self, at: u64) -> String {
+        match self.read_at_ms.filter(|_| self.estimated(at)) {
+            Some(t) => format!("{} (szacunek sprzed {})", self.backend, reset_in(at - t)),
+            None => self.backend.clone(),
         }
     }
 
@@ -308,7 +458,7 @@ impl Provider {
             _ if self.low_window(w, at) && w.remaining_percent == Some(0.) => "exhausted",
             _ if self.low_window(w, at) => "low",
             Status::Ok if self.windows.iter().all(|v| v.remaining_percent.is_some()) => "ok",
-            Status::Stale => "stale",
+            Status::Stale if w.remaining_percent.is_some() => "stale",
             _ => "unknown",
         };
         let age = self.read_at_ms.and_then(|t| at.checked_sub(t));
@@ -324,6 +474,22 @@ impl Provider {
 
 pub fn low(p: &Provider, at: u64) -> Option<&Window> {
     p.tightest(at).filter(|w| p.low_window(w, at))
+}
+
+// Providers with more room than `left`, the largest remainder first.
+fn roomier(
+    providers: &[Provider],
+    left: f64,
+    at: u64,
+    installed: impl Fn(&str) -> bool,
+) -> Vec<(&Provider, f64)> {
+    let mut found: Vec<_> = providers
+        .iter()
+        .filter_map(|q| Some((q, q.spare(at)?)))
+        .filter(|(q, n)| *n > left && installed(&q.backend))
+        .collect();
+    found.sort_by(|a, b| b.1.total_cmp(&a.1));
+    found
 }
 
 pub(super) fn check(team: &mut Team, providers: &[Provider], at: u64) -> Value {
@@ -342,23 +508,21 @@ pub(super) fn check(team: &mut Team, providers: &[Provider], at: u64) -> Value {
         let Some(tightest) = low(p, at) else { continue };
         for w in p.windows.iter().filter(|w| p.low_window(w, at)) {
             let left = w.remaining_percent.unwrap();
-            let alternatives: Vec<_> = providers
-                .iter()
-                .filter(|q| {
-                    q.status == Status::Ok
-                        && !q.windows.is_empty()
-                        && q.windows.iter().all(|v| {
-                            !q.low_window(v, at) && v.remaining_percent.is_some_and(|n| n > left)
-                        })
-                        && config::installed(&q.backend, &team.registry)
-                })
-                .map(|q| q.backend.as_str())
-                .collect();
+            let others = roomier(providers, left, at, |b| {
+                config::installed(b, &team.registry)
+            });
             if used {
-                changed |= alert(&mut team.events, p, w, at, &alternatives);
+                let names: Vec<_> = others.iter().map(|(q, _)| q.mention(at)).collect();
+                changed |= alert(&mut team.events, p, w, at, &names);
             }
             if std::ptr::eq(w, tightest) {
-                row["alternatives"] = json!(alternatives);
+                // Names stay plain backend IDs. Estimates are marked beside them.
+                let names: Vec<_> = others.iter().map(|(q, _)| &q.backend).collect();
+                row["alternatives"] = json!(names);
+                for (q, n) in others.iter().filter(|(q, _)| q.estimated(at)) {
+                    let age = q.read_at_ms.map(|t| at.saturating_sub(t) / 1000);
+                    row["estimates"][&q.backend] = json!({"remaining_percent":n,"age_s":age});
+                }
             }
         }
     }
@@ -369,7 +533,7 @@ pub(super) fn check(team: &mut Team, providers: &[Provider], at: u64) -> Value {
 }
 
 // Keep the first known deadline even when subsequent readings fluctuate.
-fn alert(events: &mut Events, p: &Provider, w: &Window, at: u64, others: &[&str]) -> bool {
+fn alert(events: &mut Events, p: &Provider, w: &Window, at: u64, others: &[String]) -> bool {
     let left = w.remaining_percent.unwrap();
     let empty = left == 0.0;
     let key = format!("{}:{}:{}", p.backend, w.scope, w.period());
@@ -448,7 +612,7 @@ pub fn refresh_in_background() {
         };
         if ACTIVE
             .iter()
-            .all(|b| Record::load(&dir, b).is_some_and(|r| recent(r.attempted_at_ms, now())))
+            .all(|b| Record::load(&dir, b).is_some_and(|r| r.waiting(now())))
         {
             return;
         }
@@ -463,8 +627,7 @@ pub(super) fn refresh_for_models() -> Option<std::sync::mpsc::Receiver<()>> {
     let at = now();
     if ACTIVE.iter().all(|backend| {
         Record::load(&dir, backend).is_some_and(|r| {
-            recent(r.attempted_at_ms, at)
-                && (r.failure.is_some() || r.read_at_ms >= Some(r.attempted_at_ms))
+            r.waiting(at) && (r.failure.is_some() || r.read_at_ms >= Some(r.attempted_at_ms))
         })
     }) {
         return None;
@@ -483,7 +646,9 @@ fn run_refresh() {
     if let Ok(exe) = std::env::current_exe() {
         // Pass the owner's PID before spawn. The server may already be
         // gone by the time the helper initializes its first probe.
-        let _ = Command::new(exe)
+        let mut cmd = Command::new(exe);
+        super::strip_hook_env(&mut cmd);
+        let _ = cmd
             .args(["team", "refresh-quota", &std::process::id().to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -529,8 +694,19 @@ struct Budget {
 }
 
 impl Budget {
+    fn cancelled(self) -> bool {
+        interrupted() || self.parent.is_some_and(|p| unsafe { libc::getppid() } != p)
+    }
+
+    fn within(self, limit: Duration) -> Self {
+        Self {
+            deadline: self.deadline.min(Instant::now() + limit),
+            ..self
+        }
+    }
+
     fn check(self) -> io::Result<()> {
-        if interrupted() || self.parent.is_some_and(|p| unsafe { libc::getppid() } != p) {
+        if self.cancelled() {
             return Err(io::Error::other("cancelled"));
         }
         if Instant::now() >= self.deadline {
@@ -540,16 +716,40 @@ impl Budget {
     }
 }
 
+/// The explicit `parley quota` command. Only a person at a terminal may be
+/// asked for access to the keychain, never an agent that runs this command.
 pub fn refresh() -> Vec<Provider> {
-    refresh_for(unsafe { libc::getppid() });
+    let manual = io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && io::stderr().is_terminal()
+        && !session::private()
+        && ["PARLEY_COORDINATOR", "PARLEY_WORKER", "PARLEY_RUN"]
+            .iter()
+            .all(|key| std::env::var_os(key).is_none());
+    refresh_all(unsafe { libc::getppid() }, manual);
     cached()
 }
 
 pub(super) fn refresh_for(parent: libc::pid_t) {
-    let budget = Budget {
-        deadline: Instant::now() + TIMEOUT,
+    refresh_all(parent, false);
+}
+
+fn refresh_all(parent: libc::pid_t, manual: bool) {
+    // This process and curl hold the token in memory, so neither may leave a
+    // core dump. Only `parley quota` and `team refresh-quota` get here, and
+    // both exit right after the reading.
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    unsafe {
+        libc::setrlimit(libc::RLIMIT_CORE, &none);
+    }
+    let long = Budget {
+        deadline: Instant::now() + DIALOG + TIMEOUT,
         parent: Some(parent),
     };
+    let budget = long.within(TIMEOUT);
     if budget.check().is_ok()
         && let Ok(dir) = session::private_dir("quota")
     {
@@ -557,7 +757,14 @@ pub(super) fn refresh_for(parent: libc::pid_t) {
             for backend in ACTIVE {
                 let dir = &dir;
                 scope.spawn(move || {
-                    let _ = update(dir, backend, budget);
+                    let _ = if backend == USAGE {
+                        let budget = if manual { long } else { budget };
+                        update(dir, backend, manual, budget, || {
+                            claude_usage(dir, &Access::current(), manual, budget)
+                        })
+                    } else {
+                        update(dir, backend, manual, budget, || fetch(backend, budget))
+                    };
                 });
             }
         });
@@ -578,20 +785,29 @@ fn writer_lock(dir: &Path, backend: &str, budget: Budget) -> Result<std::fs::Fil
     }
 }
 
-fn update(dir: &Path, backend: &str, budget: Budget) -> Result<()> {
+fn update(
+    dir: &Path,
+    backend: &str,
+    manual: bool,
+    budget: Budget,
+    read: impl FnOnce() -> Result<(Vec<Window>, u64)>,
+) -> Result<()> {
     let _lock = writer_lock(dir, backend, budget)?;
     let mut record = Record::load(dir, backend).unwrap_or_default();
     let at = now();
-    if recent(record.attempted_at_ms, at) {
+    // The advice to run `parley quota` must work right after a background try.
+    let consent = manual && record.failure == Some(Reason::Consent);
+    if record.waiting(at) && !consent {
         return Ok(());
     }
     record.attempted_at_ms = at;
     record.failure = None;
     record.save(dir, backend)?;
-    match fetch(backend, budget) {
-        Ok(windows) => {
+    match read() {
+        Ok((windows, read_at)) if backend == USAGE => record.merge_claude(windows, read_at),
+        Ok((windows, read_at)) => {
             record.windows = windows;
-            record.read_at_ms = Some(now());
+            record.read_at_ms = Some(read_at);
         }
         Err(error) => record.failure = Some(Reason::classify(&error)),
     }
@@ -664,7 +880,11 @@ fn optional<'a>(object: &'a Value, key: &str) -> Option<&'a Value> {
 }
 
 fn claude(info: &Value) -> Vec<Window> {
-    let scope = info["rateLimitType"].as_str().unwrap_or_default();
+    let scope = match &info["rateLimitType"] {
+        Value::Null => "",
+        Value::String(scope) => scope.as_str(),
+        _ => return vec![],
+    };
     let Some(unified) = optional(info, "unifiedWindows") else {
         return claude_window(scope, info, false).into_iter().collect();
     };
@@ -698,7 +918,9 @@ fn claude_window(scope: &str, info: &Value, unified: bool) -> Option<Window> {
     let (scope, label) = match scope {
         "five_hour" => ("five_hour", "5 h"),
         "seven_day" => ("seven_day", "7 dni"),
-        _ => ("current", "bieżący limit"),
+        "" => ("current", "bieżący limit"),
+        // A named model pool cannot exhaust all models.
+        _ => return None,
     };
     let remaining_percent = if status == Some("rejected") {
         Some(0.0)
@@ -718,6 +940,245 @@ fn claude_window(scope: &str, info: &Value, unified: bool) -> Option<Window> {
         remaining_percent,
         resets_at_ms,
     })
+}
+
+// Here utilization is a used percentage (0-100), unlike in rate_limit_event.
+// Other keys and the limits array cover single models. They must not change
+// the assessment of Claude as a whole, so they are skipped.
+fn usage(data: &Value, at: u64) -> Option<Vec<Window>> {
+    let mut windows = Vec::new();
+    for (scope, label) in [("five_hour", "5 h"), ("seven_day", "7 dni")] {
+        let Some(used) = optional(&data[scope], "utilization") else {
+            continue;
+        };
+        let used = used.as_f64().filter(|&n| n >= 0.0)?;
+        let resets_at_ms = match optional(&data[scope], "resets_at") {
+            Some(v) => Some(timestamp(v.as_str()?)?),
+            None => None,
+        };
+        if resets_at_ms.is_some_and(|end| end <= at) {
+            continue;
+        }
+        windows.push(Window {
+            scope: scope.into(),
+            label: label.into(),
+            remaining_percent: Some(((100.0 - used).max(0.0) * 100.0).round() / 100.0),
+            resets_at_ms,
+        });
+    }
+    (!windows.is_empty()).then_some(windows)
+}
+
+const DIALOG: Duration = Duration::from_secs(60);
+const SILENT: Duration = Duration::from_millis(1500);
+#[cfg(target_os = "macos")]
+mod keychain;
+type Lookup = Box<dyn Fn(bool, Budget) -> Result<Vec<u8>, Reason>>;
+// Empty file. It only says that the keychain answers without a dialog.
+const CONSENT: &str = "claude-keychain-consent";
+
+// Where Claude Code keeps its login. Parley only reads it: it never renews,
+// stores or changes the token. System tools have fixed paths, so a program
+// from PATH cannot receive the token.
+struct Access {
+    installed: bool,
+    file: Option<PathBuf>,
+    lookup: Option<Lookup>,
+    curl: PathBuf,
+}
+
+impl Access {
+    fn current() -> Self {
+        let dir = |key: &str| {
+            std::env::var_os(key)
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        };
+        // Claude Code adds a suffix to the keychain service of a custom
+        // directory. Do not guess it.
+        let custom = std::env::var_os("CLAUDE_CONFIG_DIR").is_some_and(|v| !v.is_empty());
+        let config = if custom {
+            dir("CLAUDE_CONFIG_DIR")
+        } else {
+            dir("HOME").map(|home| home.join(".claude"))
+        };
+        #[cfg(not(target_os = "macos"))]
+        let lookup = None;
+        #[cfg(target_os = "macos")]
+        let lookup = (!custom).then(|| {
+            let account = std::env::var("USER")
+                .ok()
+                .filter(|name| {
+                    !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                })
+                .unwrap_or_else(|| "claude-code-user".into());
+            Box::new(move |interactive, budget| keychain::read(&account, interactive, budget))
+                as Lookup
+        });
+        Self {
+            installed: config::installed("claude", &config::Registry::new()),
+            file: config.map(|dir| dir.join(".credentials.json")),
+            lookup,
+            curl: "/usr/bin/curl".into(),
+        }
+    }
+
+    fn token(&self, dir: &Path, manual: bool, budget: Budget) -> Result<String, Reason> {
+        let mut missing = Reason::NoLogin;
+        if let Some(bytes) = self.file.as_deref().and_then(login_file) {
+            match token(&bytes, now()) {
+                Ok(token) => return Ok(token),
+                Err(reason) => missing = reason,
+            }
+        }
+        let Some(find) = &self.lookup else {
+            return Err(missing);
+        };
+        let marker = dir.join(CONSENT);
+        let consent = journal::open(&marker, false).is_ok();
+        if !manual && !consent {
+            return Err(Reason::Consent);
+        }
+        if manual && !consent {
+            eprintln!(
+                "Parley · Jeśli macOS zapyta o dostęp do logowania Claude Code, zgoda posłuży tylko do odczytu limitu, a „Zawsze pozwalaj” włączy go także w tle."
+            );
+        }
+        let limit = if manual { DIALOG } else { SILENT };
+        let secret = match find(manual, budget.within(limit)) {
+            Ok(data) => data,
+            Err(reason) => {
+                if consent && reason == Reason::Consent && !budget.cancelled() {
+                    let _ = std::fs::remove_file(&marker);
+                }
+                return Err(if reason == Reason::NoLogin {
+                    missing
+                } else {
+                    reason
+                });
+            }
+        };
+        // Save the user's choice first. It stays valid when the login expired.
+        if manual {
+            match find(false, budget.within(SILENT)) {
+                Ok(_) => {
+                    let _ = journal::open(&marker, true);
+                }
+                // A one-time grant is sufficient for this command only.
+                Err(Reason::Consent) if consent => {
+                    let _ = std::fs::remove_file(&marker);
+                }
+                Err(_) => {}
+            }
+        }
+        token(&secret, now())
+    }
+}
+
+fn login_file(path: &Path) -> Option<Vec<u8>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.len() > MAX_BYTES as u64
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES as u64).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+// Errors carry only a reason, never a fragment of the login.
+fn token(bytes: &[u8], at: u64) -> Result<String, Reason> {
+    let data: Value = serde_json::from_slice(bytes).map_err(|_| Reason::InvalidFormat)?;
+    let login = &data["claudeAiOauth"];
+    let token = login["accessToken"].as_str().ok_or(Reason::NoLogin)?;
+    if login["expiresAt"].as_f64().is_some_and(|t| t <= at as f64) {
+        return Err(Reason::Expired);
+    }
+    // The token is quoted in a curl config. Refuse anything that could end
+    // the quotes or add another option.
+    if token.is_empty()
+        || token.len() > 4096
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b))
+    {
+        return Err(Reason::InvalidFormat);
+    }
+    Ok(token.into())
+}
+
+// A plain request for limits, without a model. The token goes to curl only
+// through its standard input. Redirects stay off.
+fn claude_usage(
+    dir: &Path,
+    access: &Access,
+    manual: bool,
+    budget: Budget,
+) -> Result<(Vec<Window>, u64)> {
+    // A login left behind by a removed Claude Code is not ours to use.
+    ensure!(access.installed, Reason::NotInstalled);
+    let token = access.token(dir, manual, budget)?;
+    let config = format!(
+        r#"url = "https://api.anthropic.com/api/oauth/usage"
+proto = "=https"
+silent
+max-time = {}
+user-agent = "parley/{}"
+header = "Authorization: Bearer {token}"
+header = "anthropic-beta: oauth-2025-04-20"
+write-out = "\n%{{http_code}}"
+"#,
+        TIMEOUT.as_secs(),
+        env!("CARGO_PKG_VERSION"),
+    );
+    let mut cmd = Command::new(&access.curl);
+    // -q has to come first. It ignores the user's curl configuration.
+    cmd.args(["-q", "--config", "-"]).env_clear();
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    let budget = budget.within(TIMEOUT);
+    let started = ChildGroup::start(cmd.stdin(Stdio::piped()), budget);
+    let (mut child, mut reader) = started.map_err(|error| match Reason::classify(&error) {
+        Reason::NotInstalled => anyhow::Error::from(Reason::NoCurl),
+        _ => error,
+    })?;
+    let mut input = child.0.stdin.take().context("missing stdin")?;
+    input.write_all(config.as_bytes())?;
+    drop(input);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    child.finish(budget, false)?;
+    let end = bytes
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .ok_or(Reason::InvalidFormat)?;
+    match &bytes[end + 1..] {
+        b"200" => {}
+        b"401" => return Err(Reason::Expired.into()),
+        b"429" => return Err(Reason::RateLimited.into()),
+        _ => return Err(Reason::Rejected.into()),
+    }
+    let data: Value = serde_json::from_slice(&bytes[..end]).map_err(|_| Reason::InvalidFormat)?;
+    let at = now();
+    Ok((usage(&data, at).ok_or(Reason::InvalidFormat)?, at))
 }
 
 // AGY serializes a timestamp as RFC 3339. Accept UTC and numeric zone
@@ -927,6 +1388,7 @@ impl ChildGroup {
 
     fn start(cmd: &mut Command, budget: Budget) -> Result<(Self, BufReader<Output>)> {
         budget.check()?;
+        super::strip_hook_env(cmd);
         let mut child = Self::spawn(cmd.stdout(Stdio::piped()).stderr(Stdio::null()))?;
         let reader = BufReader::new(Output {
             pipe: child.0.stdout.take().context("missing stdout")?,
@@ -1027,7 +1489,8 @@ fn capture(cmd: &mut Command, budget: Budget) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn fetch(backend: &str, budget: Budget) -> Result<Vec<Window>> {
+// Returns the windows and the time when they were measured.
+fn fetch(backend: &str, budget: Budget) -> Result<(Vec<Window>, u64)> {
     let mut cmd = Command::new(backend);
     for key in [
         "PARLEY_SELF",
@@ -1038,8 +1501,6 @@ fn fetch(backend: &str, budget: Budget) -> Result<Vec<Window>> {
         "PARLEY_WAKE",
         "PARLEY_COORDINATOR",
         "PARLEY_PENDING_REQUESTS",
-        "PARLEY_HOOK_SESSION",
-        "PARLEY_HOOK_BINDING",
         "PARLEY_LOG",
         "PARLEY_WORKER",
     ] {
@@ -1052,7 +1513,8 @@ fn fetch(backend: &str, budget: Budget) -> Result<Vec<Window>> {
             data["error"].is_null() && optional(&data, "status").is_none_or(|s| s == "SUCCESS"),
             "usage failed"
         );
-        return agy(&data).context(io::Error::from(io::ErrorKind::InvalidData));
+        let windows = agy(&data).context(io::Error::from(io::ErrorKind::InvalidData))?;
+        return Ok((windows, now()));
     }
     cmd.arg("app-server").stdin(Stdio::piped());
     let (mut child, mut reader) = ChildGroup::start(&mut cmd, budget)?;
@@ -1068,7 +1530,7 @@ fn fetch(backend: &str, budget: Budget) -> Result<Vec<Window>> {
     let windows = codex(&reply(&mut reader, 2)?["result"])
         .context(io::Error::from(io::ErrorKind::InvalidData))?;
     child.finish(budget, true)?;
-    Ok(windows)
+    Ok((windows, now()))
 }
 
 #[cfg(test)]
@@ -1256,7 +1718,589 @@ mod tests {
         let saved = serde_json::to_string(&record).unwrap();
         assert!(!saved.contains("PRIVATE") && !saved.contains("usageScopes"));
         let p = record.provider("claude", "rate_limit_event", start + INTERVAL_MS);
-        assert_eq!(p.windows.len(), 1);
+        // The weekly reading is older than its sibling, but still counts.
+        assert_eq!(p.windows.len(), 2);
+        assert!(p.status == Status::Stale);
+        assert_eq!(p.read_at_ms, Some(start));
         assert_eq!(low(&p, start + INTERVAL_MS).unwrap().scope, "five_hour");
+    }
+
+    const AT: u64 = 1_798_400_000_000;
+    const AGE: u64 = 40 * 60_000;
+
+    // Read 40 minutes ago. The five-hour window has been renewed since.
+    fn older_claude(weekly_used: f64) -> Provider {
+        let mut record = Record::default();
+        record.merge_claude(
+            claude(&json!({"unifiedWindows":{
+                "five_hour":{"utilization":0.95,"resetsAt":AT/1000-600},
+                "seven_day":{"utilization":weekly_used,"resetsAt":AT/1000+3*86_400}
+            }})),
+            AT - AGE,
+        );
+        record.provider("claude", "rate_limit_event", AT)
+    }
+
+    fn fresh_codex(used: u64) -> Provider {
+        Record {
+            windows: codex(&json!({"rateLimits":{"primary":{"usedPercent":used,
+                "windowDurationMins":10080,"resetsAt":AT/1000+3*86_400}}}))
+            .unwrap(),
+            read_at_ms: Some(AT),
+            ..Default::default()
+        }
+        .provider("codex", "test", AT)
+    }
+
+    fn names(providers: &[Provider], left: f64) -> Vec<&str> {
+        roomier(providers, left, AT, |_| true)
+            .into_iter()
+            .map(|(p, _)| p.backend.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_renewed_window_does_not_hide_the_older_weekly_reading() {
+        let p = older_claude(0.12);
+        assert!(p.status == Status::Stale);
+        assert_eq!(p.windows.len(), 1);
+        assert_eq!(p.windows[0].scope, "seven_day");
+        assert!(low(&p, AT).is_none());
+        let row = p.summary(AT);
+        assert_eq!(row["status"], "stale");
+        assert_eq!(row["window"], "7 dni");
+        assert_eq!(row["remaining_percent"], 88.0);
+        assert_eq!(row["age_s"], AGE / 1000);
+    }
+
+    #[test]
+    fn an_older_claude_reading_is_offered_as_an_estimate() {
+        let mut all = vec![fresh_codex(27), older_claude(0.12)];
+        assert_eq!(names(&all, 8.0), ["claude", "codex"]);
+        assert_eq!(names(&all, 80.0), ["claude"]);
+        assert!(names(&all, 88.0).is_empty());
+        let installed = roomier(&all, 8.0, AT, |b| b != "claude");
+        assert_eq!(installed.len(), 1);
+        assert_eq!(all[0].mention(AT), "codex");
+        assert_eq!(all[1].mention(AT), "claude (szacunek sprzed 40 min)");
+        let low_codex = fresh_codex(95);
+        let mut events = Events::default();
+        let w = low(&low_codex, AT).unwrap();
+        assert!(alert(&mut events, &low_codex, w, AT, &[all[1].mention(AT)]));
+        let summary = &events.pending[0].event.summary;
+        assert!(
+            summary.ends_with("Więcej: claude (szacunek sprzed 40 min)"),
+            "{summary}"
+        );
+        // A failed refresh of an actively read provider is not an estimate.
+        all[0].status = Status::Stale;
+        assert_eq!(names(&all, 8.0), ["claude"]);
+    }
+
+    #[test]
+    fn missing_claude_measurements_are_never_offered_as_full() {
+        let never = Record::default().provider("claude", "rate_limit_event", AT);
+        assert!(never.status == Status::Unknown);
+        assert_eq!(never.summary(AT), json!({"status":"unknown"}));
+        let mut record = Record::default();
+        record.merge_claude(
+            claude(&json!({"unifiedWindows":{
+                "five_hour":{"utilization":0.1,"resetsAt":AT/1000-600},
+                "seven_day":{"utilization":0.1}
+            }})),
+            AT - 8 * 86_400_000,
+        );
+        let expired = record.provider("claude", "rate_limit_event", AT);
+        let row = expired.summary(AT);
+        assert_eq!(row["status"], "unknown");
+        assert!(row["remaining_percent"].is_null());
+        assert!(names(&[never, expired], 0.0).is_empty());
+    }
+
+    #[test]
+    fn a_low_older_claude_reading_still_warns() {
+        let p = older_claude(0.95);
+        let w = low(&p, AT).unwrap();
+        assert_eq!(w.scope, "seven_day");
+        assert_eq!(p.summary(AT)["status"], "low");
+        assert!(alert(&mut Events::default(), &p, w, AT, &[]));
+        assert!(names(&[p], 1.0).is_empty());
+        // An older sibling must not silence a fresh shortage without a deadline.
+        let mut record = Record::default();
+        let old = json!({"unifiedWindows":{"seven_day":{"utilization":0.12}}});
+        record.merge_claude(claude(&old), AT - AGE);
+        let new = json!({"unifiedWindows":{"five_hour":{"utilization":0.95}}});
+        record.merge_claude(claude(&new), AT);
+        let p = record.provider("claude", "rate_limit_event", AT);
+        assert_eq!(low(&p, AT).unwrap().scope, "five_hour");
+    }
+
+    #[test]
+    fn an_old_unnamed_claude_limit_does_not_make_regular_windows_stale() {
+        let mut record = Record::default();
+        let old = json!({"rateLimitType":"other","status":"allowed","utilization":0.4});
+        record.merge_claude(claude(&old), AT - AGE);
+        let new = json!({"unifiedWindows":{
+            "five_hour":{"utilization":0.2},"seven_day":{"utilization":0.12}}});
+        record.merge_claude(claude(&new), AT);
+        let p = record.provider("claude", "rate_limit_event", AT);
+        assert!(p.status == Status::Ok);
+        assert_eq!(p.windows.len(), 2);
+        assert_eq!(p.read_at_ms, Some(AT));
+    }
+
+    fn usage_sample() -> Value {
+        json!({
+            "five_hour":{"utilization":9.0,"resets_at":"2026-12-28T02:20:00.123456+00:00"},
+            "seven_day":{"utilization":13,"resets_at":"2027-01-01T19:00:00+00:00"},
+            "seven_day_fable":{"utilization":100,"resets_at":"2027-01-01T19:00:00+00:00"},
+            "limits":[{"kind":"model","utilization":100,"account":"PRIVATE"}]
+        })
+    }
+
+    fn usage_record(data: &Value) -> Record {
+        Record {
+            windows: usage(data, AT).unwrap(),
+            read_at_ms: Some(AT),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn usage_is_a_used_percentage_and_ignores_limits_of_single_models() {
+        let record = usage_record(&usage_sample());
+        assert_eq!(record.windows.len(), 2);
+        assert_eq!(record.windows[0].remaining_percent, Some(91.0));
+        assert_eq!(record.windows[0].resets_at_ms, Some(1_798_424_400_123));
+        assert_eq!(record.windows[1].remaining_percent, Some(87.0));
+        let p = record.provider("claude", "test", AT);
+        assert!(p.status == Status::Ok);
+        assert!(low(&p, AT).is_none());
+        assert_eq!(p.spare(AT), Some(87.0));
+        for (path, value) in [
+            ("/five_hour/utilization", json!("9")),
+            ("/five_hour/utilization", json!(-1)),
+            ("/seven_day/resets_at", json!("soon")),
+            ("/seven_day/resets_at", json!(1_798_830_000)),
+        ] {
+            let mut data = usage_sample();
+            *data.pointer_mut(path).unwrap() = value;
+            assert!(usage(&data, AT).is_none(), "{path}: {data}");
+        }
+        let mut data = usage_sample();
+        data["five_hour"] = Value::Null;
+        data["seven_day"]["utilization"] = json!(104);
+        let windows = usage(&data, AT).unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].remaining_percent, Some(0.0));
+        data["seven_day"] = Value::Null;
+        assert!(usage(&data, AT).is_none());
+        assert!(usage(&json!([]), AT).is_none());
+    }
+
+    #[test]
+    fn a_login_is_checked_before_it_reaches_curl() {
+        let login = |token: Value, expires: Value| {
+            let data = json!({"claudeAiOauth":{"accessToken":token,"expiresAt":expires}});
+            super::token(data.to_string().as_bytes(), AT)
+        };
+        assert_eq!(login(json!("sk-a_1.b"), json!(AT + 1)).unwrap(), "sk-a_1.b");
+        assert_eq!(login(json!("sk"), json!(AT)), Err(Reason::Expired));
+        assert_eq!(login(Value::Null, Value::Null), Err(Reason::NoLogin));
+        for bad in [
+            "",
+            "a\"b",
+            "a\\b",
+            "a\nb",
+            "a b",
+            "ą",
+            "a\rurl=evil",
+            "a#b",
+            "a\0b",
+            &"a".repeat(4097),
+        ] {
+            assert_eq!(
+                login(json!(bad), Value::Null),
+                Err(Reason::InvalidFormat),
+                "invalid token accepted"
+            );
+        }
+        assert_eq!(super::token(b"sk-CANARY", AT), Err(Reason::InvalidFormat));
+    }
+
+    // Stand-ins for the system tools. Production code has fixed paths.
+    struct Fixture {
+        dir: tempfile::TempDir,
+        access: Access,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = |name: &str| dir.path().join(name);
+            std::fs::create_dir(path("cache")).unwrap();
+            let access = Access {
+                installed: true,
+                file: Some(path("login")),
+                lookup: None,
+                curl: path("curl"),
+            };
+            let fixture = Self { dir, access };
+            fixture.script(
+                "curl",
+                r#"echo "$*" >> "$0.args"; /usr/bin/env > "$0.env"; /bin/cat > "$0.in"; /bin/cat "$0.out""#,
+            );
+            fixture
+        }
+
+        fn keychain(&mut self, once: bool) {
+            let dir = self.dir.path().to_owned();
+            self.access.lookup = Some(Box::new(move |interactive, _| {
+                let mut calls = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("lookups"))
+                    .unwrap();
+                writeln!(calls, "{interactive}").unwrap();
+                for (name, reason) in [
+                    ("missing", Reason::NoLogin),
+                    ("slow", Reason::Timeout),
+                    ("locked", Reason::Failed),
+                ] {
+                    if dir.join(name).exists() {
+                        return Err(reason);
+                    }
+                }
+                if once && !interactive {
+                    return Err(Reason::Consent);
+                }
+                std::fs::read(dir.join("security.out")).map_err(|_| Reason::Consent)
+            }));
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.dir.path().join(name)
+        }
+
+        fn script(&self, name: &str, body: &str) {
+            use std::os::unix::fs::PermissionsExt;
+            let path = self.path(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        fn write(&self, name: &str, text: &str) {
+            std::fs::write(self.path(name), text).unwrap();
+        }
+
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.path(name)).unwrap_or_default()
+        }
+
+        fn login(expires: u64) -> String {
+            json!({"claudeAiOauth":{"accessToken":"sk-CANARY","refreshToken":"CANARY",
+                "expiresAt":expires}})
+            .to_string()
+        }
+
+        // Dates of a live request are relative to the real clock.
+        fn reply(status: &str) -> String {
+            let body = json!({
+                "five_hour":{"utilization":9,"resets_at":"2100-01-01T00:00:00Z"},
+                "seven_day":{"utilization":13,"resets_at":"2100-01-01T00:00:00Z"},
+                "limits":[{"utilization":100,"account":"PRIVATE"}]});
+            format!("{body}\n{status}")
+        }
+
+        fn update(&self, manual: bool) -> Record {
+            let budget = Budget {
+                deadline: Instant::now() + Duration::from_secs(20),
+                parent: None,
+            };
+            let cache = self.path("cache");
+            update(&cache, USAGE, manual, budget, || {
+                let result = claude_usage(&cache, &self.access, manual, budget);
+                if let Err(error) = &result {
+                    assert!(!format!("{error:?} {error:#}").contains("CANARY"));
+                }
+                result
+            })
+            .unwrap();
+            for entry in std::fs::read_dir(&cache).unwrap() {
+                let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+                assert!(!text.contains("CANARY") && !text.contains("PRIVATE"));
+            }
+            Record::load(&cache, USAGE).unwrap()
+        }
+
+        // Let the next update start at once, but keep everything else.
+        fn rewind(&self) {
+            let cache = self.path("cache");
+            let mut record = Record::load(&cache, USAGE).unwrap();
+            record.attempted_at_ms = 1;
+            record.save(&cache, USAGE).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_token_reaches_curl_only_through_stdin() {
+        let f = Fixture::new();
+        f.write("login", &Fixture::login(now() + 3_600_000));
+        f.write("curl.out", &Fixture::reply("200"));
+        for _ in 0..2 {
+            let record = f.update(false);
+            assert!(record.failure.is_none());
+            assert_eq!(record.windows.len(), 2);
+            assert_eq!(record.windows[0].remaining_percent, Some(91.0));
+            assert_eq!(record.windows[1].remaining_percent, Some(87.0));
+        }
+        // The second reading is throttled.
+        assert_eq!(f.read("curl.args"), "-q --config -\n");
+        assert!(!f.read("curl.env").contains("CANARY"));
+        let config = f.read("curl.in");
+        for line in [
+            "url = \"https://api.anthropic.com/api/oauth/usage\"",
+            "proto = \"=https\"",
+            "header = \"Authorization: Bearer sk-CANARY\"",
+            "header = \"anthropic-beta: oauth-2025-04-20\"",
+            concat!("user-agent = \"parley/", env!("CARGO_PKG_VERSION"), "\""),
+            "write-out = \"\\n%{http_code}\"",
+        ] {
+            assert!(config.lines().any(|l| l == line), "missing {line}");
+        }
+        assert!(!config.contains("location") && !config.contains("refresh"));
+        assert_eq!(f.read("login").matches("CANARY").count(), 2);
+        assert!(f.read("lookups").is_empty());
+    }
+
+    #[test]
+    fn failed_requests_keep_the_last_reading() {
+        let f = Fixture::new();
+        f.write("login", &Fixture::login(now() + 3_600_000));
+        f.write("curl.out", &Fixture::reply("200"));
+        let good = f.update(false);
+        for (reply, reason) in [
+            (Fixture::reply("401"), Reason::Expired),
+            (Fixture::reply("403"), Reason::Rejected),
+            (Fixture::reply("302"), Reason::Rejected),
+            ("PRIVATE\n200".into(), Reason::InvalidFormat),
+            ("{}\n200".into(), Reason::InvalidFormat),
+            (String::new(), Reason::InvalidFormat),
+            (Fixture::reply("429"), Reason::RateLimited),
+        ] {
+            f.rewind();
+            f.write("curl.out", &reply);
+            let record = f.update(false);
+            assert_eq!(record.failure, Some(reason), "{reply}");
+            assert_eq!(record.read_at_ms, good.read_at_ms);
+            assert_eq!(record.windows[0].remaining_percent, Some(91.0));
+        }
+        let mut record = f.update(false);
+        assert!(record.waiting(record.attempted_at_ms + INTERVAL_MS));
+        assert!(!record.waiting(record.attempted_at_ms + BACKOFF_MS));
+        record.failure = Some(Reason::Expired);
+        assert!(!record.waiting(record.attempted_at_ms + INTERVAL_MS));
+    }
+
+    #[test]
+    fn an_expired_login_is_neither_sent_nor_renewed() {
+        let f = Fixture::new();
+        let login = Fixture::login(now() - 1);
+        f.write("login", &login);
+        assert_eq!(f.update(false).failure, Some(Reason::Expired));
+        assert!(f.read("curl.args").is_empty());
+        assert_eq!(f.read("login"), login);
+        f.rewind();
+        std::fs::remove_file(f.path("login")).unwrap();
+        assert_eq!(f.update(false).failure, Some(Reason::NoLogin));
+        assert!(f.read("curl.args").is_empty());
+    }
+
+    #[test]
+    fn the_keychain_is_read_in_the_background_only_after_consent() {
+        let mut f = Fixture::new();
+        f.keychain(false);
+        f.write("curl.out", &Fixture::reply("200"));
+        f.write("security.out", &Fixture::login(now() + 3_600_000));
+        let marker = f.path("cache").join(CONSENT);
+        assert_eq!(f.update(false).failure, Some(Reason::Consent));
+        assert!(f.read("lookups").is_empty());
+        assert!(f.read("curl.args").is_empty() && !marker.exists());
+        // The manual command does not wait for the next interval.
+        assert!(f.update(true).failure.is_none());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"");
+        assert_eq!(f.read("lookups"), "true\nfalse\n");
+        f.rewind();
+        assert!(f.update(false).failure.is_none());
+        // Revoked access is tried once and then waits for the user again.
+        f.rewind();
+        std::fs::remove_file(f.path("security.out")).unwrap();
+        assert_eq!(f.update(false).failure, Some(Reason::Consent));
+        assert!(!marker.exists());
+        let calls = f.read("lookups").lines().count();
+        f.rewind();
+        assert_eq!(f.update(false).failure, Some(Reason::Consent));
+        assert_eq!(f.read("lookups").lines().count(), calls);
+        // A refused manual read does not count as consent.
+        assert_eq!(f.update(true).failure, Some(Reason::Consent));
+        assert!(!marker.exists());
+        f.rewind();
+        f.write("missing", "");
+        assert_eq!(f.update(true).failure, Some(Reason::NoLogin));
+    }
+
+    #[test]
+    fn access_granted_only_once_is_not_consent_for_the_background() {
+        let mut f = Fixture::new();
+        f.keychain(true);
+        f.write("curl.out", &Fixture::reply("200"));
+        f.write("security.out", &Fixture::login(now() + 3_600_000));
+        assert!(f.update(true).failure.is_none());
+        assert!(!f.path("cache").join(CONSENT).exists());
+    }
+
+    #[test]
+    fn consent_is_saved_even_when_the_login_expired() {
+        for once in [false, true] {
+            let mut f = Fixture::new();
+            f.keychain(once);
+            f.write("security.out", &Fixture::login(now() - 1));
+            let marker = f.path("cache").join(CONSENT);
+            if once {
+                // A one-time grant also withdraws an earlier consent.
+                journal::open(&marker, true).unwrap();
+            }
+            assert_eq!(f.update(true).failure, Some(Reason::Expired));
+            assert_eq!(marker.exists(), !once);
+            assert_eq!(f.read("lookups"), "true\nfalse\n");
+            assert!(f.read("curl.args").is_empty());
+        }
+    }
+
+    #[test]
+    fn only_a_refusal_withdraws_consent() {
+        let mut f = Fixture::new();
+        f.keychain(false);
+        let marker = f.path("cache").join(CONSENT);
+        journal::open(&marker, true).unwrap();
+        for (name, reason) in [
+            ("missing", Reason::NoLogin),
+            ("slow", Reason::Timeout),
+            ("locked", Reason::Failed),
+        ] {
+            f.write(name, "");
+            for manual in [false, true] {
+                assert_eq!(f.update(manual).failure, Some(reason));
+                assert!(marker.exists(), "{name}, manual: {manual}");
+                f.rewind();
+            }
+            std::fs::remove_file(f.path(name)).unwrap();
+        }
+        // Without security.out the stand-in refuses access.
+        assert_eq!(f.update(false).failure, Some(Reason::Consent));
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn missing_curl_is_not_reported_as_missing_claude() {
+        let f = Fixture::new();
+        f.write("login", &Fixture::login(now() + 3_600_000));
+        std::fs::remove_file(f.path("curl")).unwrap();
+        let reason = f.update(false).failure.unwrap();
+        assert_eq!(reason, Reason::NoCurl);
+        assert!(reason.message().contains("/usr/bin/curl"));
+    }
+
+    #[test]
+    fn a_login_left_by_a_removed_claude_is_not_used() {
+        let mut f = Fixture::new();
+        f.keychain(false);
+        f.access.installed = false;
+        f.write("login", &Fixture::login(now() + 3_600_000));
+        f.write("security.out", &Fixture::login(now() + 3_600_000));
+        let marker = f.path("cache").join(CONSENT);
+        journal::open(&marker, true).unwrap();
+        for manual in [false, true] {
+            assert_eq!(f.update(manual).failure, Some(Reason::NotInstalled));
+            f.rewind();
+        }
+        assert!(f.read("lookups").is_empty() && f.read("curl.args").is_empty());
+        assert!(marker.exists());
+    }
+
+    #[test]
+    fn a_model_rejection_does_not_exhaust_claude() {
+        let mut info = json!({"status":"rejected","rateLimitType":"seven_day_opus"});
+        assert!(claude(&info).is_empty());
+        info["unifiedWindows"] = json!({"seven_day":{"utilization":0.12},
+            "seven_day_opus":{"utilization":1.0}});
+        let mut r = Record::default();
+        r.merge_claude(claude(&info), AT);
+        let p = r.provider("claude", "test", AT);
+        assert_eq!(p.spare(AT), Some(88.0));
+        assert!(low(&p, AT).is_none());
+    }
+
+    #[test]
+    fn a_reset_leaves_a_fresh_weekly_reading_available() {
+        let mut r = Record::default();
+        r.merge_claude(
+            claude(&json!({"unifiedWindows":{
+                "five_hour":{"utilization":1.0,"resetsAt":AT/1000-1},
+                "seven_day":{"utilization":0.13}
+            }})),
+            AT - 60_000,
+        );
+        let p = r.provider("claude", "test", AT);
+        assert!(p.status == Status::Ok);
+        assert_eq!(p.summary(AT)["status"], "ok");
+        assert_eq!(p.summary(AT)["window"], "7 dni");
+        assert_eq!(p.spare(AT), Some(87.0));
+        assert_eq!(names(&[p], 10.0), ["claude"]);
+    }
+
+    #[test]
+    fn a_partial_api_update_keeps_the_weekly_reading_and_its_age() {
+        let f = Fixture::new();
+        f.write("login", &Fixture::login(now() + 3_600_000));
+        f.write("curl.out", &Fixture::reply("200"));
+        let original = f.update(false);
+        f.rewind();
+        f.write("curl.out", "{\"five_hour\":{\"utilization\":25}}\n200");
+        let next = f.update(false);
+        assert_eq!(next.observed["seven_day"], original.read_at_ms.unwrap());
+        let mut r = Record::default();
+        assert!(r.combine(next));
+        assert_eq!(r.observed["seven_day"], original.read_at_ms.unwrap());
+        assert_eq!(r.windows.len(), 2);
+    }
+
+    #[test]
+    fn a_direct_reading_never_replaces_a_newer_event() {
+        let events = |at| {
+            let mut record = Record::default();
+            let info = json!({"unifiedWindows":{
+                "five_hour":{"utilization":0.95,"resetsAt":1_798_424_400}}});
+            record.merge_claude(claude(&info), at);
+            record
+        };
+        let later = AT + 60_000;
+        for (event_at, expected) in [(later, 5.0), (AT - AGE, 91.0)] {
+            let mut record = events(event_at);
+            assert!(record.combine(usage_record(&usage_sample())));
+            let p = record.provider("claude", "test", later);
+            assert!(p.status == Status::Ok);
+            assert_eq!(p.read_at_ms, Some(AT));
+            let left = |scope: &str| {
+                let w = p.windows.iter().find(|w| w.scope == scope).unwrap();
+                w.remaining_percent.unwrap()
+            };
+            assert_eq!(left("five_hour"), expected);
+            assert_eq!(left("seven_day"), 87.0);
+        }
+        // A failed first request leaves the events untouched.
+        let mut record = events(AT);
+        assert!(!record.combine(Record::default()));
+        assert_eq!(record.windows.len(), 1);
     }
 }

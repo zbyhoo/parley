@@ -7,6 +7,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
+pub(super) mod access;
 mod claude;
 mod codex;
 mod pi;
@@ -32,10 +33,12 @@ const HELP: &str = "parley  ·  jeden czat i zespół agentów
   parley logs [id] --agent NAME  Historia agenta, opcjonalnie --json
   parley logs [id] --path        Ścieżka do pliku JSONL
   parley sessions                Zapisane zespoły w tym katalogu
-  parley requests list | link KATALOG | unlink KLUCZ
-                                 Połączone projekty automatycznie podejmują zgłoszenia
-                                 przy starcie zarządcy w dokładnie wskazanym katalogu
-  parley resume [id]             Wznów zespół i czat koordynatora
+  parley requests list | link KATALOG | unlink KLUCZ | block KLUCZ|KATALOG | unblock KLUCZ|KATALOG
+                                 Pierwsze zgłoszenie na Twoje polecenie łączy projekty.
+                                 Odbiorca podejmuje pracę w swoim katalogu.
+  parley resume [id]             Wznów zespół i czat koordynatora. Start tylko do odczytu
+                                 obowiązuje, dopóki nie podasz innego trybu,
+                                 np. --sandbox workspace-write
   parley demo [model [effort]]   Przykładowe zadanie dla dwóch agentów Pi
   parley memory --help          Pamięć projektu i wyszukiwanie (domyślnie wł.)
   parley stats [--json]         Statystyki modeli w tym katalogu
@@ -277,34 +280,30 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
             })
         }
         "resume" => {
-            let (flags, ids): (Vec<_>, Vec<_>) = rest
+            let own =
+                |s: &String| matches!(s.as_str(), "--private" | "--background" | "--team-write");
+            let mut rest = rest.to_vec();
+            // The ID comes before the CLI options, whose values depend on the CLI.
+            let id = rest
                 .iter()
-                .cloned()
-                .partition(|s| matches!(s.as_str(), "--private" | "--background" | "--team-write"));
+                .position(|s| !own(s))
+                .filter(|&i| !rest[i].starts_with('-'))
+                .map(|i| rest.remove(i));
+            let saved = session::select(id.as_deref())?;
+            let options: Vec<_> = rest.iter().filter(|s| !own(s)).cloned().collect();
             ensure!(
-                ids.len() <= 1 && flags.len() <= 3,
-                "parley resume [id] [--private] [--background] [--team-write]"
+                access::resumable(&saved.coordinator, &options),
+                "parley resume [id] [--private] [--background] [opcje uprawnień CLI] [--add-dir KATALOG]"
             );
-            let saved = session::select(ids.first().map(String::as_str))?;
-            launch(&saved.coordinator, &flags, Some(&saved), auto)
+            launch(&saved.coordinator, &rest, Some(&saved), auto)
         }
         "serve" if alias => {
-            // Older workers could inherit their parent's observer token.
-            // Re-exec only that case, before creating any server state.
-            if std::env::var_os("PARLEY_WORKER").is_some()
-                && (std::env::var_os("PARLEY_LAUNCH").is_some()
-                    || std::env::var_os("PARLEY_RUN").is_some())
-            {
-                return Err(Command::new(std::env::current_exe()?)
-                    .arg("team")
-                    .args(&args)
-                    .env_remove("PARLEY_RUN")
-                    .env_remove("PARLEY_LAUNCH")
-                    .env_remove("PARLEY_PROJECT")
-                    .env_remove("PARLEY_WAKE")
-                    .exec()
-                    .into());
-            }
+            // Delegation uses the parent's action protocol. Reject even legacy
+            // workers before binding a session, publishing state or starting hooks.
+            ensure!(
+                std::env::var_os("PARLEY_WORKER").is_none(),
+                "Parley workers cannot start a team server"
+            );
             let consultations = rest.last().is_some_and(|s| s == "--consult-only");
             let read_only = rest.last().is_some_and(|s| s == "--read-only");
             // Sessions opened before an upgrade can still pass --team-write.
@@ -337,6 +336,10 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
                 _ => "Codex · MCP",
             })?;
             team.coordinator = host.into();
+            if !consultations {
+                team.native = access::Access::current(host);
+                team.native.refresh();
+            }
             team.write = !consultations && !read_only;
             if let Some(id) = run_id {
                 team.id = id;
@@ -419,6 +422,8 @@ fn host_command(host: &str, private: bool) -> Command {
     cmd.env("PARLEY_COORDINATOR", "1")
         .env_remove("PARLEY_HOOK_SESSION")
         .env_remove("PARLEY_HOOK_BINDING")
+        .env_remove("PARLEY_HOOK_ACCESS")
+        .env_remove(access::OPTIONS)
         .env_remove("PARLEY_WAKE")
         .env_remove("PARLEY_PENDING_REQUESTS")
         .env_remove("PARLEY_LAUNCH")
@@ -435,20 +440,63 @@ fn host_command(host: &str, private: bool) -> Command {
     cmd
 }
 
-fn codex_team(cmd: &mut Command, exe: &std::path::Path, args: &[&str]) -> Result<()> {
-    let wake = if cmd
+// Codex gives an MCP server only basic variables and the ones listed by name.
+const CODEX_ENV: [&str; 23] = [
+    "PARLEY_LAUNCH",
+    "PARLEY_HOOK_ACCESS",
+    "PARLEY_WORKER",
+    "PARLEY_COORDINATOR",
+    "PARLEY_PRIVATE",
+    "PARLEY_RUN",
+    "PARLEY_PROJECT",
+    "PARLEY_LOG",
+    "PARLEY_SCREEN",
+    "PATH",
+    "PI_CODING_AGENT_DIR",
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "TERM_PROGRAM",
+    "REX_BLOCK",
+    "STY",
+    "TMUX",
+    "TERM",
+    "KITTY_WINDOW_ID",
+    "HERDR_ENV",
+    "HERDR_PANE_ID",
+    "ZELLIJ",
+    "ZELLIJ_SESSION_NAME",
+];
+
+fn codex_team(
+    cmd: &mut Command,
+    exe: &std::path::Path,
+    args: &[&str],
+    options: Option<&str>,
+) -> Result<()> {
+    // Agents need the same environment as a CLI started in this terminal,
+    // e.g. tokens, the SSH agent and proxies. Pass names, never values.
+    let mut names: std::collections::BTreeSet<String> = std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .filter(|name| !name.is_empty() && !name.starts_with("PARLEY_"))
+        .collect();
+    names.extend(CODEX_ENV.map(String::from));
+    if cmd
         .get_envs()
         .any(|(key, value)| key == "PARLEY_WAKE" && value.is_some())
     {
-        "\"PARLEY_WAKE\","
-    } else {
-        ""
-    };
+        names.insert("PARLEY_WAKE".into());
+    }
+    let names: Vec<_> = names.iter().map(|name| codex::quote(name)).collect();
+    // These options are already in the arguments of this very process.
+    let env = options.map_or(String::new(), |value| {
+        format!("env={{{}={}}},", access::OPTIONS, codex::quote(value))
+    });
     let config = format!(
-        "mcp_servers.parley_team={{command={},args={},cwd={},env_vars=[\"PARLEY_LAUNCH\",{wake}\"PARLEY_WORKER\",\"PARLEY_COORDINATOR\",\"PARLEY_PRIVATE\",\"PARLEY_RUN\",\"PARLEY_PROJECT\",\"PATH\",\"PI_CODING_AGENT_DIR\",\"CODEX_HOME\",\"CLAUDE_CONFIG_DIR\",\"PARLEY_LOG\",\"TERM_PROGRAM\",\"REX_BLOCK\",\"STY\",\"TMUX\",\"PARLEY_SCREEN\",\"TERM\",\"KITTY_WINDOW_ID\",\"HERDR_ENV\",\"HERDR_PANE_ID\",\"ZELLIJ\",\"ZELLIJ_SESSION_NAME\"],tool_timeout_sec=75,required=true}}",
+        "mcp_servers.parley_team={{command={},args={},cwd={},{env}env_vars=[{}],tool_timeout_sec=75,required=true}}",
         json!(exe),
         json!(args),
-        json!(std::env::current_dir()?)
+        json!(std::env::current_dir()?),
+        names.join(",")
     );
     cmd.args([
         "--no-daemon",
@@ -470,6 +518,7 @@ pub(super) fn service_codex(id: &str) -> Result<Command> {
         &mut cmd,
         &std::env::current_exe()?,
         &["team", "serve", "--id", id, "--consult-only"],
+        None,
     )?;
     Ok(cmd)
 }
@@ -551,11 +600,7 @@ fn interactive(host: &str, opts: &[String]) -> bool {
                     args.next_if(|v| !v.starts_with('-'));
                 }
             }
-            (
-                "claude",
-                "--add-dir" | "--allowedTools" | "--allowed-tools" | "--disallowedTools"
-                | "--disallowed-tools" | "--betas" | "--file" | "--mcp-config" | "--tools",
-            ) => {
+            _ if takes_list(host, key) => {
                 // Lists end at the next option, even with an inline first value.
                 while args.next_if(|v| !v.starts_with('-')).is_some() {}
             }
@@ -585,6 +630,22 @@ fn interactive(host: &str, opts: &[String]) -> bool {
         }
     }
     true
+}
+
+fn takes_list(host: &str, key: &str) -> bool {
+    host == "claude"
+        && matches!(
+            key,
+            "--add-dir"
+                | "--allowedTools"
+                | "--allowed-tools"
+                | "--disallowedTools"
+                | "--disallowed-tools"
+                | "--betas"
+                | "--file"
+                | "--mcp-config"
+                | "--tools"
+        )
 }
 
 // Single required values from the host CLIs. Keep optional and variadic
@@ -677,6 +738,24 @@ fn subcommand(host: &str, arg: &str) -> bool {
     }
 }
 
+// A read-only launch also limits later resumes. Keyed by the Parley ID,
+// because a new Codex chat gets its native ID only after the first message.
+fn limit_file(run_id: &str) -> Result<std::path::PathBuf> {
+    Ok(session::private_dir("teams")?.join(format!("{run_id}.read-only")))
+}
+
+fn save_limit(run_id: &str) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(limit_file(run_id)?)?;
+    Ok(())
+}
+
 fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: bool) -> Result<()> {
     let resume = saved.map(|s| s.id.as_str());
     let mut cli = cli.to_vec();
@@ -694,7 +773,8 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
     };
     let private = take_flag("--private");
     let background = take_flag("--background");
-    let explicit_write = take_flag("--team-write");
+    // Legacy spelling is accepted, but cannot lift the native read-only ceiling.
+    take_flag("--team-write");
     let worker = std::env::var_os("PARLEY_WORKER").is_some();
     let run_id = match saved.and_then(|s| s.parley_id.as_deref()) {
         Some(id) => {
@@ -733,41 +813,58 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
         );
     }
     if background {
-        if explicit_write {
-            cli.insert(0, "--team-write".into());
-        }
         return super::background::start(host, &cli, private, &run_id, resume);
+    }
+    let limited = resume.is_some() && limit_file(&run_id)?.try_exists()?;
+    if limited && !access::Access::parse(host, &cli).chooses_mode() {
+        let mode = match host {
+            "claude" => ["--permission-mode", "plan"],
+            _ => ["--sandbox", "read-only"],
+        };
+        cli.splice(0..0, mode.map(String::from));
     }
     // Only explicit launch options count, never a prompt or a configuration file.
     let opts = &cli[..cli.iter().position(|v| v == "--").unwrap_or(cli.len())];
     let interactive = interactive(host, opts);
-    if host == "claude"
-        && opts
-            .iter()
-            .any(|arg| arg.split('=').next() == Some("--settings"))
-    {
+    let mut native = access::Access::parse(host, opts);
+    if !native.unsupported.is_empty() {
         eprintln!(
-            "Parley · Claude Code używa ostatniego --settings. Twoje ustawienia zastąpią hooki Parley dla tej rozmowy."
+            "Parley · Te opcje dotyczą tylko zarządcy i nie ograniczą agentów: {}. Zapis całego zespołu wyłączysz przez update({{\"team_permissions\":\"read-only\"}}).",
+            native.unsupported.join(", ")
         );
     }
-    let native_read_only = opts.iter().enumerate().any(|(i, arg)| {
-        let (key, value) = arg
-            .split_once('=')
-            .unwrap_or_else(|| (arg.as_str(), opts.get(i + 1).map_or("", String::as_str)));
-        matches!(
-            (host, key, value),
-            ("codex", "--sandbox" | "-s", "read-only") | ("claude", "--permission-mode", "plan")
-        )
-    });
     let claude_version = if host == "claude" && !private && !worker {
         claude::version()?
     } else {
         None
     };
     let lock = super::service::coordinator::worktree_lock(false)?;
-    let read_only = native_read_only && !explicit_write;
+    let read_only = native.read_only();
+    if read_only {
+        if save_limit(&run_id).is_err() {
+            eprintln!(
+                "Parley · Nie udało się zapisać trybu tylko do odczytu. Przy wznowieniu podaj go ponownie."
+            );
+        }
+    } else if limited {
+        std::fs::remove_file(limit_file(&run_id)?)?;
+    }
+    if let Some(id) = resume {
+        let revoked = session::Store::open(id, true)
+            .ok()
+            .and_then(|(_, state)| state)
+            .is_some_and(|state| state.read_only);
+        let mode = if revoked && !read_only {
+            "tylko odczyt · team_permissions".into()
+        } else {
+            native.describe()
+        };
+        eprintln!("Parley · Uprawnienia zespołu: {mode}");
+    }
     let exe = std::env::current_exe()?;
     let mut cmd = host_command(host, private);
+    native.attach(&mut cmd)?;
+    let options = native.server_options()?;
     super::service::inherit_lock(&mut cmd, &lock);
     let launch = if private || worker {
         None
@@ -795,7 +892,6 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
             "Parley · zachowuję ustawienia developer_instructions Codexa. Rola zarządcy może nie dotrzeć."
         );
     }
-    let cli = &cli[..];
     let open_monitor = || {
         // exec replaces this process (including its threads). Keep refresh independent
         // of the host and never let it inherit the terminal or MCP streams.
@@ -808,14 +904,21 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 .stderr(Stdio::null())
                 .status();
         }
-        // Hosts can be alive before, between and after their MCP connections.
-        let _ = monitor::host_marker(host, &run_id, private);
         if io::stderr().is_terminal() {
             eprintln!("[parley] {host} · {run_id}   /   parley monitor {run_id}");
         }
         if auto && interactive {
             pane::automatic(&exe, &run_id);
         }
+    };
+    let start_session = || {
+        // The host can run before, between and after its MCP connections.
+        let shared = interactive && !private && !worker;
+        if shared {
+            let _ = super::requests::remember_project();
+        }
+        let _ = monitor::host_marker(host, &run_id, private || worker, shared);
+        open_monitor();
     };
     match host {
         "codex" => {
@@ -832,7 +935,7 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
             if read_only {
                 args.push("--read-only");
             }
-            codex_team(&mut cmd, &exe, &args)?;
+            codex_team(&mut cmd, &exe, &args, options.as_deref())?;
             super::hooks::bind(&mut cmd, resume)?;
             super::hooks::attach(&mut cmd, host, &run_id, private, claude_version)?;
             if let Some(id) = resume {
@@ -863,6 +966,9 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
             if let Some(path) = &channel {
                 env["PARLEY_WAKE"] = json!(path);
             }
+            if let Some(value) = &options {
+                env[access::OPTIONS] = json!(value);
+            }
             let mut args = vec![
                 "team",
                 "serve",
@@ -883,6 +989,16 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
             }
             super::hooks::bind(&mut cmd, Some(&id))?;
             super::hooks::attach(&mut cmd, host, &run_id, private, claude_version)?;
+            if let Some((i, start)) = access::settings_value(&cli) {
+                let merged = super::hooks::merge(&cmd, &cli[i][start..]);
+                if let Some(value) = merged {
+                    cli[i].replace_range(start.., &value);
+                } else {
+                    eprintln!(
+                        "Parley · Claude Code używa ostatniego --settings. Twoje ustawienia zastąpią hooki Parley dla tej rozmowy. Późniejsze przejście w plan nie ograniczy agentów. Poproś wtedy zarządcę o update({{\"team_permissions\":\"read-only\"}}). Ustawienia podane w wierszu poleceń jako JSON zachowują hooki."
+                    );
+                }
+            }
             if resume.is_some() {
                 cmd.arg("--resume").arg(&id);
             }
@@ -899,6 +1015,9 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                     .suffix(".mjs")
                     .tempfile()?;
                 super::hooks::attach(&mut cmd, host, &run_id, private, claude_version)?;
+                if let Some(value) = &options {
+                    cmd.env(access::OPTIONS, value);
+                }
                 extension.write_all(
                     super::hooks::pi_extension(&exe, &run_id, private, channel.is_some())
                         .as_bytes(),
@@ -908,10 +1027,10 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                     cmd.args(["--session", id]);
                 }
                 if !private {
-                    super::wake::startup(&mut cmd, &run_id, cli, read_only, resume);
+                    super::wake::startup(&mut cmd, &run_id, &cli, read_only, resume);
                 }
-                open_monitor();
-                let result = pi::run(cmd.args(cli));
+                start_session();
+                let result = pi::run(cmd.args(&cli));
                 if let Ok(dir) = monitor::directory() {
                     let _ = std::fs::remove_file(dir.join(format!("{}.host", std::process::id())));
                 }
@@ -921,10 +1040,10 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
         _ => unreachable!(),
     }
     if !private {
-        super::wake::startup(&mut cmd, &run_id, cli, read_only, resume);
+        super::wake::startup(&mut cmd, &run_id, &cli, read_only, resume);
     }
-    open_monitor();
-    Err(cmd.args(cli).exec()).with_context(|| format!("starting {host}"))
+    start_session();
+    Err(cmd.args(&cli).exec()).with_context(|| format!("starting {host}"))
 }
 
 #[test]

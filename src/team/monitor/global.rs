@@ -327,7 +327,7 @@ impl Index {
                 r.host = host(&s.coordinator);
             }
             r.time(0, ms);
-            r.private |= s.private;
+            r.private |= s.private.unwrap_or_default();
             r.saved.push((s.id.clone(), signature));
             cache.insert(path, (signature, s, ms));
         }
@@ -383,14 +383,98 @@ pub(super) fn service_jobs(dir: &Path) -> Result<Vec<String>> {
 
 #[derive(Deserialize)]
 struct Saved {
-    #[serde(default)]
-    private: bool,
+    private: Option<bool>,
     version: u8,
     cwd: PathBuf,
     id: String,
     parley_id: Option<String>,
     #[serde(default)]
     coordinator: String,
+}
+
+// Request discovery needs a verifiable cwd. Journal and monitor labels alone
+// are insufficient. Never infer public visibility from a missing privacy flag.
+pub(in crate::team) fn public_project_paths() -> Vec<PathBuf> {
+    let Ok(Some(root)) = state() else {
+        return vec![];
+    };
+    let mut paths = Vec::new();
+    let teams = root.join("teams");
+    if private_dir(&teams).unwrap_or(false)
+        && let Ok(entries) = fs::read_dir(teams)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|s| s == "json")
+                && let Ok(file) = super::open_snapshot(&path)
+                && let Ok(saved) = serde_json::from_reader::<_, Saved>(BufReader::new(file))
+                && saved.version == 1
+                && saved.private == Some(false)
+                && valid_id(&saved.id)
+                && path.file_stem() == Some(saved.id.as_ref())
+                && saved.cwd.is_absolute()
+            {
+                paths.push(saved.cwd);
+            }
+        }
+    }
+    // Only public interactive launches call events::attach. Service jobs
+    // and their specs are deliberately outside this query.
+    if let Ok(launches) = database::snapshot(&root.join("service"), "state.sqlite", |db| {
+        db.rows(
+            "SELECT DISTINCT cwd FROM launches WHERE host IN ('codex','claude','pi')",
+            &[],
+        )
+    }) {
+        paths.extend(launches.into_iter().map(PathBuf::from));
+    }
+    paths
+}
+
+pub(in crate::team) fn public_session_active(key: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Presence {
+        pid: u32,
+        start: u64,
+        id: Option<String>,
+        private: bool,
+        shared: Option<bool>,
+        root: String,
+    }
+    let dir = runtime(key);
+    if !private_dir(&dir).unwrap_or(false) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        let marker = path.extension().is_some_and(|s| s == "host");
+        if (marker || path.extension().is_some_and(|s| s == "json"))
+            && super::process::candidate(&path)
+            && let Ok(file) = super::open_snapshot(&path)
+            && let Ok(p) = serde_json::from_reader::<_, Presence>(BufReader::new(file))
+            && !p.private
+            && super::process::matches(&path, p.pid, p.start)
+        {
+            if marker {
+                crate::team::launcher::HOSTS.contains(&p.root.as_str())
+                    && p.shared.unwrap_or_else(|| {
+                        p.id.as_deref()
+                            .is_some_and(|id| crate::team::requests::registered_owner(key, id))
+                    })
+            } else {
+                p.shared == Some(true)
+                    && matches!(
+                        p.root.as_str(),
+                        "Codex · MCP" | "Claude Code · MCP" | "Pi · MCP"
+                    )
+            }
+        } else {
+            false
+        }
+    })
 }
 
 pub(super) fn private_dir(path: &Path) -> Result<bool> {

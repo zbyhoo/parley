@@ -1,5 +1,27 @@
 # Zmiany w Parley
 
+## Niewydane
+
+- Agenci w `workspace-write` korzystają z powłoki, MCP, rozszerzeń i reguł
+  uprawnień swojego CLI. W `read-only` MCP pozostaje niedostępne.
+  Zarządca widzi nazwy skonfigurowanych serwerów i wskazówki po odmowie.
+  Agenci tego samego CLI dziedziczą tryb uprawnień i katalogi `--add-dir`.
+  Opcja `--team-write` nie znosi już ograniczeń `plan` i `read-only`.
+
+- Zarządca widzi projekty znane Parley także po zakończeniu sesji. Pierwsze
+  zgłoszenie na Twoje polecenie łączy projekty automatycznie. Sesje
+  `--private` pozostają niewidoczne dla innych projektów.
+- `parley requests block KLUCZ` blokuje cały projekt do `unblock KLUCZ`.
+  `unlink KLUCZ` blokuje jedną parę do ponownego `link KATALOG`.
+  Blokady zmieniasz wyłącznie w swoim terminalu.
+- Zarządca bierze pod uwagę Claude także przy starszym odczycie limitu.
+  Taki Claude może trafić do `alternatives`, zawsze z procentem i wiekiem
+  pomiaru w nowym polu `estimates`. Odnowione okno nie ukrywa pozostałych,
+  a nieznany limit nie jest traktowany jak pełny.
+  Parley pobiera też limit Claude z API Anthropic, najwyżej co 5 minut.
+  Korzysta z logowania Claude Code tylko do odczytu. Na macOS uruchom raz
+  `parley quota` w swoim terminalu, aby zezwolić na odczyt w tle.
+
 ## 1.0.1 (2026-12-27)
 
 - Monitor pokazuje agentów w zwykłym drzewie rodzic–dziecko bez nagłówków grup.

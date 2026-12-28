@@ -121,7 +121,10 @@ impl<'a> Word<'a> {
 
 /// Places of secret values, each with its name. The look of the value decides.
 fn secrets(s: &str) -> Vec<Range<usize>> {
-    const NAMES: [&str; 25] = [
+    const NAMES: [&str; 27] = [
+        // A bare "key" is too common. In a URL query it carries an API key.
+        "?key",
+        "&key",
         "token",
         "password",
         "passwd",
@@ -964,6 +967,13 @@ mod tests {
             "parley --token abcd-1234-efgh",
             "my key is sk-CANARY-012345",
             "https://u:CANARY@host",
+            "GET https://host/v1?token=abc123def failed",
+            "https://host/v1?a=1&access_token=abc123def",
+            "https://host/v1?key=abc123def",
+            "Authorization: Bearer abc123def",
+            "unknown option in --api-key abc123def",
+            "TOKEN=abc123def",
+            r#"{"token":"abc123def"}"#,
             "curl -u login:CANARY https://host",
             "a\n-----BEGIN PRIVATE KEY-----\nCANARY",
             "hasło: tajne123",

@@ -293,6 +293,7 @@ command="true"
         !flags.contains("--ignore-user-config")
             && flags.contains("--disable plugins")
             && flags.contains("--disable apps")
+            && flags.contains("--ignore-rules")
             && flags.contains("--sandbox read-only"),
         "{flags}"
     );
@@ -303,6 +304,10 @@ command="true"
 }
 
 fn run_worker(backend: &str, events: &[Value], exit: u8) -> Value {
+    run_worker_with_stderr(backend, events, exit, "")
+}
+
+fn run_worker_with_stderr(backend: &str, events: &[Value], exit: u8, stderr: &str) -> Value {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
     let model = match backend {
@@ -318,12 +323,14 @@ fn run_worker(backend: &str, events: &[Value], exit: u8) -> Value {
 test "$PARLEY_WORKER" = 1 || exit 1
 /bin/cat >/dev/null
 /bin/cat events
+/bin/cat diagnostic >&2
 exit {exit}
 "#
         ),
     )
     .unwrap();
     fs::set_permissions(cli, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(p.join("diagnostic"), stderr).unwrap();
     let mut file = fs::File::create(p.join("events")).unwrap();
     for event in events {
         writeln!(file, "{event}").unwrap();
@@ -348,7 +355,58 @@ exit {exit}
     };
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
+    // Raw stderr must not outlive the turn in the journal or saved state.
+    if stderr.contains("STDERR_CANARY") {
+        let saved = Command::new("grep")
+            .env("LC_ALL", "C")
+            .args(["-r", "-l", "STDERR_CANARY"])
+            .arg(p.join(".local"))
+            .output()
+            .unwrap();
+        assert_eq!(saved.status.code(), Some(1), "{saved:?}");
+    }
     reply
+}
+
+#[test]
+fn builtin_cli_failure_reports_its_cause_without_raw_stderr() {
+    for backend in ["claude", "codex", "agy", "pi"] {
+        for (stderr, cause) in [
+            (
+                "Error: Not logged in. Run login STDERR_CANARY",
+                "not logged in",
+            ),
+            ("error: unknown option '--STDERR_CANARY'", "unknown option"),
+            (
+                "OAuth token has expired. STDERR_CANARY",
+                "token has expired",
+            ),
+            ("You've hit your usage limit STDERR_CANARY", "usage limit"),
+            (
+                "STDERR_CANARY\nAuthorization: Bearer short\nhttps://host/STDERR_CANARY\nModel sample is not supported",
+                "Model sample is not supported",
+            ),
+            (
+                "Model sample is not supported\nnext = STDERR_CANARY",
+                "Model sample is not supported",
+            ),
+            (
+                "password=STDERR_CANARY\n{\"token\": \"STDERR_CANARY\"}",
+                "Uruchom to CLI w terminalu",
+            ),
+            (
+                "Error loading config.toml: STDERR_CANARY\n  token = STDERR_CANARY1",
+                "error loading config",
+            ),
+        ] {
+            let reply = run_worker_with_stderr(backend, &[], 2, stderr);
+            assert_eq!(reply["status"], "failed", "{reply}");
+            let text = reply.to_string();
+            assert!(text.contains("exit status: 2"), "{backend}: {text}");
+            assert!(text.contains(cause), "{backend}: {text}");
+            assert!(!text.contains("STDERR_CANARY"), "{backend}: {text}");
+        }
+    }
 }
 
 fn pi_message(reason: &str, text: &str) -> Value {
@@ -683,5 +741,123 @@ fn pi_rejects_missing_reason_and_nonfinal_agent_end() {
     ] {
         let reply = run_worker("pi", &events, 0);
         assert_eq!(reply["code"], "stream_error", "{reply}");
+    }
+}
+
+#[test]
+fn headless_tool_refusals_report_only_an_identifier_and_remediation() {
+    for (backend, refusal, answer, expected) in [
+        (
+            "codex",
+            json!({"type":"item.completed","item":{"type":"mcp_tool_call","server":"Ray","tool":"ping","status":"failed","error":{"code":"permission_denied","message":"PRIVATE_VALUE"},"arguments":{"url":"PRIVATE_VALUE"}}}),
+            json!({"type":"turn.completed"}),
+            "Ray/ping",
+        ),
+        (
+            "agy",
+            json!({"event":"init"}),
+            json!({"event":"result","result":{"status":"SUCCESS","response":"ok","denied_actions":[{"action":"read_file /PRIVATE_VALUE/file"}]}}),
+            "read_file",
+        ),
+        (
+            "codex",
+            json!({"type":"item.completed","item":{"type":"command_execution","status":"declined","command":"echo PRIVATE_VALUE"}}),
+            json!({"type":"turn.completed"}),
+            "command_execution",
+        ),
+        (
+            "pi",
+            json!({"type":"tool_execution_end","toolName":"mcp__Ray__ping","isError":true,"result":{"details":{"code":"permission_denied"},"content":[{"type":"text","text":"PRIVATE_VALUE"}]}}),
+            json!({"type":"message_end","message":pi_message("stop","ok")}),
+            "mcp__Ray__ping",
+        ),
+        (
+            "claude",
+            json!({"type":"system","subtype":"permission_denied","tool_name":"mcp__Ray__ping","tool_input":{"path":"PRIVATE_VALUE"}}),
+            json!({"type":"result","result":"ok"}),
+            "mcp__Ray__ping",
+        ),
+        (
+            "agy",
+            json!({"event":"step_update","step_update":{"step_type":"tool","tool_name":"mcp__Ray__ping","state":"PERMISSION_DENIED","tool_info":{"parameters":{"url":"PRIVATE_VALUE"}}}}),
+            json!({"event":"result","result":{"status":"SUCCESS","response":"ok"}}),
+            "mcp__Ray__ping",
+        ),
+    ] {
+        let mut events = vec![refusal];
+        if backend == "codex" {
+            events
+                .push(json!({"type":"item.completed","item":{"type":"agent_message","text":"ok"}}));
+        }
+        events.push(answer);
+        let reply = run_worker(backend, &events, 0);
+        assert_eq!(reply["result"], "ok", "{reply}");
+        assert_eq!(reply["denied"], true, "{reply}");
+        assert_eq!(reply["denied_action"], expected, "{reply}");
+        assert!(
+            reply["denial_hint"]
+                .as_str()
+                .unwrap()
+                .contains("CLI permission"),
+            "{reply}"
+        );
+        assert!(!reply.to_string().contains("PRIVATE_VALUE"), "{reply}");
+    }
+}
+
+#[test]
+fn worker_stderr_restores_a_safe_cause_without_exposing_mcp_values() {
+    let diagnostic = format!(
+        "{}\nError: connection refused: https://PRIVATE_HOST/PRIVATE_PATH\nAuthorization: Bearer PRIVATE_HEADER\nMCP_ENV=PRIVATE_ENV\nPRIVATE_LINE\n",
+        "PRIVATE_START".repeat(8192)
+    );
+    for backend in ["codex", "claude", "pi", "agy"] {
+        let reply = run_worker_with_stderr(backend, &[], 2, &diagnostic);
+        assert_eq!(reply["code"], "exit_nonzero", "{reply}");
+        assert_eq!(reply["exit_code"], 2, "{reply}");
+        assert!(
+            reply["result"]
+                .as_str()
+                .unwrap()
+                .contains("connection refused"),
+            "{reply}"
+        );
+        assert!(!reply.to_string().contains("PRIVATE"), "{reply}");
+    }
+    let success = run_worker_with_stderr(
+        "claude",
+        &[json!({"type":"result","result":"ok"})],
+        0,
+        &diagnostic,
+    );
+    assert_eq!(success["result"], "ok");
+    let unknown = run_worker_with_stderr("codex", &[], 2, "MCP_ENV=PRIVATE\npassword=short");
+    assert!(!unknown.to_string().contains("PRIVATE"));
+    assert!(!unknown.to_string().contains("short"));
+}
+
+#[test]
+fn provider_errors_never_relay_mcp_diagnostics() {
+    for (backend, error) in [
+        (
+            "codex",
+            json!({"type":"turn.failed","error":{"message":"PRIVATE_VALUE"}}),
+        ),
+        (
+            "pi",
+            json!({"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"PRIVATE_VALUE"}}),
+        ),
+        (
+            "claude",
+            json!({"type":"result","is_error":true,"result":"PRIVATE_VALUE"}),
+        ),
+        (
+            "agy",
+            json!({"event":"result","result":{"status":"ERROR","error":"PRIVATE_VALUE"}}),
+        ),
+    ] {
+        let reply = run_worker(backend, &[error], 1);
+        assert_eq!(reply["status"], "failed", "{reply}");
+        assert!(!reply.to_string().contains("PRIVATE_VALUE"), "{reply}");
     }
 }

@@ -525,7 +525,8 @@ fn private_launcher_and_session_scoped_hooks() {
         let private = run(tmp.path(), &[host, "--private"]);
         assert!(private.contains("SessionStart") && private.contains("UserPromptSubmit"));
         assert!(private.contains("--role-only"));
-        for event in ["PreToolUse", "PostToolUse", "Stop", "PermissionRequest"] {
+        assert!(private.contains("PreToolUse"));
+        for event in ["PostToolUse", "Stop", "PermissionRequest"] {
             assert!(!private.contains(event));
         }
     }
@@ -1965,6 +1966,8 @@ fn manager_role_survives_session_events_and_private_hooks_are_stateless() {
             }
             if id.is_none() {
                 assert!(!context.contains("memory") && !context.contains("activity"));
+                assert!(invoke(json!({"session_id":"abc","hook_event_name":"PreToolUse",
+                    "permission_mode":"plan","tool_name":"Read","tool_input":{"path":"PRIVATE_CANARY"}})).is_empty());
                 assert!(invoke(json!({"session_id":"abc","hook_event_name":"Stop","last_assistant_message":"PRIVATE_CANARY"})).is_empty());
                 assert!(!d.join(".local").exists());
                 assert!(!d.join("downloads").exists());

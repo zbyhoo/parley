@@ -22,6 +22,7 @@ pub(super) struct Stream {
     claude_limit_id: Option<String>,
     pi_running: bool,
     pub denied_action: Option<String>,
+    mcp_calls: std::collections::HashSet<String>,
     pub completed: bool,
     pub changed_session: bool,
 }
@@ -82,6 +83,14 @@ fn assistant_text(msg: &Value) -> String {
         .join("\n")
 }
 
+fn provider_error(error: &Value, fallback: &str) -> String {
+    error["message"]
+        .as_str()
+        .or_else(|| error.as_str())
+        .and_then(super::diagnostics::cli_error)
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
 fn denied(code: &Value) -> bool {
     matches!(
         code.as_str(),
@@ -89,6 +98,20 @@ fn denied(code: &Value) -> bool {
             "permission_denied" | "PERMISSION_DENIED" | "access_denied" | "tool_permission_denied"
         )
     )
+}
+
+fn identifier(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        && super::diagnostics::clean(name, 128) == name
+}
+
+fn mcp_tool(name: &Value) -> bool {
+    name.as_str()
+        .is_some_and(|s| s.starts_with("mcp_") || s == "mcp")
 }
 
 fn tool(activity: &mut Activity, name: &str, args: &Value) {
@@ -111,6 +134,83 @@ fn tool(activity: &mut Activity, name: &str, args: &Value) {
 }
 
 impl Stream {
+    // Monitor traces keep tool arguments and results for local inspection.
+    // MCP errors can contain config values such as URLs and HTTP headers.
+    // Retain protocol identifiers and status only, even for failed calls.
+    fn hide_mcp_payloads(&mut self, event: &mut Value) {
+        if event["item"]["type"] == "mcp_tool_call" {
+            let item = &mut event["item"];
+            let failed = item["status"] == "failed" && item["result"].is_null();
+            item["arguments"] = Value::Null;
+            item["result"] = Value::Null;
+            item["aggregated_output"] = Value::Null;
+            if let Some(error) = item["error"].as_object_mut() {
+                // Codex exec 0.180 reports approval failures without a code.
+                // Match only the CLI's own error envelope, never server output.
+                if let Some(Value::String(message)) = error.remove("message")
+                    && failed
+                    && !error.contains_key("code")
+                    && (message
+                        == "MCP tool call cancelled: interactive approval is unavailable in exec mode"
+                        || message.starts_with("Automatic approval review failed: "))
+                {
+                    error.insert("code".into(), Value::from("permission_denied"));
+                }
+            }
+        }
+        if event["event"] == "step_update" && mcp_tool(&event["step_update"]["tool_name"]) {
+            let step = &mut event["step_update"];
+            step["result"] = Value::Null;
+            if let Some(info) = step["tool_info"].as_object_mut() {
+                for key in ["parameters", "result", "output"] {
+                    info.remove(key);
+                }
+            }
+        }
+        match event["type"].as_str() {
+            Some("assistant" | "user") => {
+                if let Some(blocks) = event
+                    .pointer_mut("/message/content")
+                    .and_then(Value::as_array_mut)
+                {
+                    for block in blocks {
+                        if block["type"] == "tool_use" && mcp_tool(&block["name"]) {
+                            if let Some(id) = block["id"].as_str() {
+                                self.mcp_calls.insert(id.to_owned());
+                            }
+                            block["input"] = Value::Null;
+                        } else if block["type"] == "tool_result"
+                            && block["tool_use_id"]
+                                .as_str()
+                                .is_some_and(|id| self.mcp_calls.remove(id))
+                        {
+                            block["content"] = Value::Null;
+                        }
+                    }
+                }
+            }
+            Some("tool_execution_start") if mcp_tool(&event["toolName"]) => {
+                if let Some(id) = event["toolCallId"].as_str() {
+                    self.mcp_calls.insert(id.to_owned());
+                }
+                event["args"] = Value::Null;
+            }
+            Some("tool_execution_end")
+                if mcp_tool(&event["toolName"])
+                    || event["toolCallId"]
+                        .as_str()
+                        .is_some_and(|id| self.mcp_calls.contains(id)) =>
+            {
+                if let Some(id) = event["toolCallId"].as_str() {
+                    self.mcp_calls.remove(id);
+                }
+                let code = event["result"]["details"]["code"].clone();
+                event["result"] = serde_json::json!({"details":{"code":code}});
+            }
+            _ => {}
+        }
+    }
+
     pub fn check_exit(&mut self, backend: &str, success: bool) {
         if backend == "claude" && !self.completed && self.rejected_window {
             self.limit_code.get_or_insert("usage_limit");
@@ -164,7 +264,8 @@ impl Stream {
     }
 
     fn consume(&mut self, a: &mut Activity, backend: Option<&str>) {
-        if let Ok(v) = serde_json::from_slice::<Value>(&self.partial) {
+        if let Ok(mut v) = serde_json::from_slice::<Value>(&self.partial) {
+            self.hide_mcp_payloads(&mut v);
             if let Some(backend) = backend {
                 super::quota::observe(backend, &v);
             }
@@ -248,12 +349,7 @@ impl Stream {
                 if result["status"] == "SUCCESS" {
                     self.error.clear();
                 } else {
-                    self.error = result["error"]["message"]
-                        .as_str()
-                        .or_else(|| result["error"].as_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("Antigravity task failed")
-                        .into();
+                    self.error = provider_error(&result["error"], "Antigravity task failed");
                 }
             }
             _ => {}
@@ -297,51 +393,65 @@ impl Stream {
         };
         let refused = actions.is_some_and(|items| !items.is_empty());
         let claude_warning = kind == "system" && v["subtype"] == "permission_denied";
-        self.denied |= refused || claude_warning;
+        let item = &v["item"];
+        let step = &v["step_update"];
+        let item_refused = kind == "item.completed"
+            && (denied(&item["error"]["code"])
+                || matches!(
+                    item["status"].as_str(),
+                    Some("declined" | "denied" | "permission_denied")
+                ));
+        let pi_refused = kind == "tool_execution_end"
+            && (denied(&v["result"]["details"]["code"]) || denied(&v["error"]["code"]));
+        let agy_refused = v["event"] == "step_update"
+            && step["step_type"] == "tool"
+            && (denied(&step["tool_info"]["error"]["code"])
+                || denied(&step["error"]["code"])
+                || denied(&step["state"]));
+        self.denied |= refused || claude_warning || item_refused || pi_refused || agy_refused;
         let action = if claude_warning {
             v["tool_name"].as_str()
+        } else if item_refused {
+            item["tool"].as_str().or(item["type"].as_str())
+        } else if pi_refused {
+            v["toolName"].as_str()
+        } else if agy_refused {
+            step["tool_name"].as_str()
         } else {
             actions.and_then(|items| {
-                items
-                    .iter()
-                    .find_map(|item| item["action"].as_str().or(item["tool_name"].as_str()))
+                items.iter().find_map(|item| {
+                    item["tool_name"]
+                        .as_str()
+                        .or_else(|| {
+                            // AGY can append the target to the operation name.
+                            let action = item["action"].as_str().or(item.as_str())?;
+                            action.split([' ', '(']).next()
+                        })
+                        .filter(|s| identifier(s))
+                })
             })
         };
-        if self.denied_action.is_none()
-            && let Some(name) = action.filter(|s| {
-                !s.is_empty()
-                    && s.len() <= 64
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            })
-        {
-            self.denied_action = Some(name.to_owned());
-        }
-        // Only inspect protocol metadata, never tool output, prompts or answers.
-        self.denied |= match kind {
-            "item.completed" => denied(&v["item"]["error"]["code"]),
-            "tool_execution_end" => {
-                denied(&v["result"]["details"]["code"]) || denied(&v["error"]["code"])
-            }
-            _ => false,
-        };
-        if v["event"] == "step_update" && v["step_update"]["step_type"] == "tool" {
-            let step = &v["step_update"];
-            self.denied |= denied(&step["tool_info"]["error"]["code"])
-                || denied(&step["error"]["code"])
-                || denied(&step["state"]);
+        if self.denied_action.is_none() {
+            let server = item["server"]
+                .as_str()
+                .filter(|s| item_refused && identifier(s));
+            self.denied_action = action.filter(|s| identifier(s)).map(|name| {
+                server.map_or_else(|| name.to_owned(), |server| format!("{server}/{name}"))
+            });
         }
         let pi_end = kind == "message_end" && msg["role"] == "assistant";
         if pi_end {
-            self.error = msg["errorMessage"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(match msg["stopReason"].as_str() {
-                    Some("error") => "Pi reported an error",
-                    Some("aborted") => "Pi aborted the response",
-                    _ => "",
-                })
-                .into();
+            self.error = if msg["stopReason"] == "aborted" {
+                "Pi aborted the response".into()
+            } else if msg["stopReason"] == "error"
+                || msg["errorMessage"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty())
+            {
+                provider_error(&msg["errorMessage"], "Pi reported an error")
+            } else {
+                String::new()
+            };
         }
         if kind == "turn.completed" {
             self.completed = true;
@@ -394,6 +504,17 @@ impl Stream {
                         .iter()
                         .all(|c| c.is_null() || c.as_str() == Some("")));
             self.denied |= self.terminal_denial;
+            if self.terminal_denial && self.denied_action.is_none() {
+                self.denied_action = [
+                    &v["tool_name"],
+                    &v["error"]["tool"],
+                    &v["error"]["tool_name"],
+                ]
+                .into_iter()
+                .filter_map(Value::as_str)
+                .find(|s| identifier(s))
+                .map(str::to_owned);
+            }
             self.limit_code = codes
                 .iter()
                 .filter_map(|c| c.as_str())
@@ -437,6 +558,7 @@ impl Stream {
                                     .trim_start_matches(['\'', '"'])
                                     .split_whitespace()
                                     .next()
+                                    .filter(|s| !s.contains('='))
                                     .unwrap_or("polecenie");
                                 format!("terminal · {name}")
                             }
@@ -461,15 +583,10 @@ impl Stream {
                 }
             }
             "error" => {
-                self.error = v["message"].as_str().unwrap_or("Codex error").into();
+                self.error = provider_error(&v["message"], "CLI reported an error");
                 a.note("błąd połączenia");
             }
-            "turn.failed" => {
-                self.error = v["error"]["message"]
-                    .as_str()
-                    .unwrap_or("Codex task failed")
-                    .into()
-            }
+            "turn.failed" => self.error = provider_error(&v["error"], "Codex task failed"),
             "model_change" => {
                 if let Some(model) = v["modelId"].as_str() {
                     a.report(Some(model), None);
@@ -590,12 +707,7 @@ impl Stream {
                 self.completed = true;
                 let text = v["result"].as_str().unwrap_or_default();
                 if v["is_error"] == true {
-                    self.error = if text.trim().is_empty() {
-                        v["subtype"].as_str().unwrap_or("Claude Code error")
-                    } else {
-                        text
-                    }
-                    .into();
+                    self.error = provider_error(&v["result"], "Claude Code task failed");
                 } else {
                     self.error.clear();
                     if self.limit_code != Some("output_limit") || !text.trim().is_empty() {
@@ -798,7 +910,7 @@ fn captured_denials_distinguish_tool_warning_from_terminal_failure() {
     let mut recovered = Stream::default();
     recovered.event(&json!({"event":"result","result":{"status":"SUCCESS","response":"ok","denied_actions":[{"action":"read_file /private/location"}]}}),&mut activity);
     assert!(recovered.denied && !recovered.terminal_denial);
-    assert!(recovered.denied_action.is_none());
+    assert_eq!(recovered.denied_action.as_deref(), Some("read_file"));
     let mut codex = Stream::default();
     codex.event(&json!({"type":"item.completed","item":{"type":"command_execution","status":"failed","output":"permission denied"}}),&mut activity);
     assert!(!codex.denied);
@@ -923,4 +1035,70 @@ fn failure_envelopes_keep_limits_but_success_clears_them() {
             }
         }
     }
+}
+
+#[test]
+fn codex_exec_reports_blocked_mcp_approval_without_relaying_cli_errors() {
+    use serde_json::json;
+    for (message, blocked) in [
+        (
+            "MCP tool call cancelled: interactive approval is unavailable in exec mode",
+            true,
+        ),
+        ("Automatic approval review failed: PRIVATE_DETAIL", true),
+        (
+            "server failed: Automatic approval review failed: PRIVATE_DETAIL",
+            false,
+        ),
+    ] {
+        let mut event = json!({"type":"item.completed","item":{"type":"mcp_tool_call","server":"Ray","tool":"ping","status":"failed","error":{"message":message}}});
+        let mut stream = Stream::default();
+        stream.hide_mcp_payloads(&mut event);
+        assert!(event["item"]["error"]["message"].is_null());
+        stream.event(&event, &mut Activity::new("probe"));
+        assert_eq!(stream.denied, blocked);
+        assert_eq!(
+            stream.denied_action.as_deref(),
+            blocked.then_some("Ray/ping")
+        );
+    }
+}
+
+#[test]
+fn codex_server_result_cannot_impersonate_an_approval_failure() {
+    let mut event = serde_json::json!({"type":"item.completed","item":{
+        "type":"mcp_tool_call","server":"Ray","tool":"ping","status":"failed",
+        "error":{"message":"Automatic approval review failed: PRIVATE_DETAIL"},
+        "result":{"content":[{"type":"text","text":"PRIVATE_RESULT"}]}
+    }});
+    let mut stream = Stream::default();
+    stream.hide_mcp_payloads(&mut event);
+    assert!(!event.to_string().contains("PRIVATE"));
+    stream.event(&event, &mut Activity::new("probe"));
+    assert!(!stream.denied);
+}
+
+#[test]
+fn monitor_omits_mcp_parameters_results_and_error_details() -> Result<()> {
+    use serde_json::json;
+    use std::io::Write;
+    let mut f = tempfile::tempfile()?;
+    for event in [
+        json!({"type":"item.completed","item":{"id":"a","type":"mcp_tool_call","tool":"ping","arguments":{"url":"PRIVATE_URL"},"error":{"message":"PRIVATE_ERROR"},"result":{"content":[{"type":"text","text":"PRIVATE_RESULT"}]}}}),
+        json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"b","name":"mcp__Ray__ping","input":{"path":"PRIVATE_PATH"}}]}}),
+        json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b","content":"PRIVATE_RESULT"}]}}),
+        json!({"type":"tool_execution_start","toolCallId":"c","toolName":"mcp__Ray__ping","args":{"path":"PRIVATE_PATH"}}),
+        json!({"type":"tool_execution_end","toolCallId":"c","result":{"content":[{"type":"text","text":"PRIVATE_RESULT"}]}}),
+        json!({"event":"step_update","step_update":{"step_index":1,"step_type":"tool","tool_name":"mcp__Ray__ping","state":"DONE","tool_info":{"parameters":{"url":"PRIVATE_URL"},"result":"PRIVATE_RESULT"}}}),
+    ] {
+        writeln!(f, "{event}")?;
+    }
+    let mut activity = Activity::new("probe");
+    Stream::default().read(&f, true, &mut activity)?;
+    assert_eq!(activity.trace.ops.len(), 4);
+    for op in activity.trace.ops {
+        assert!(op.what.contains("ping"), "{}", op.what);
+        assert!(!format!("{}{}{}", op.what, op.brief, op.result).contains("PRIVATE_"));
+    }
+    Ok(())
 }

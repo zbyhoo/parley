@@ -79,7 +79,8 @@ opcje CLI, np. `parley codex --no-monitor --sandbox read-only`.
 Nie wstawiaj między nimi `--`. Parley przekazuje go do CLI i nie rozpozna
 po nim ograniczenia zapisu dla zespołu.
 
-`parley resume` przyjmuje tylko opcjonalne ID i opcje Parley.
+`parley resume` przyjmuje opcjonalne ID, opcje Parley, a po nich opcje
+uprawnień danego CLI i `--add-dir`.
 Listę poleceń znajdziesz w `parley --help`.
 
 **Dalej w instrukcji**
@@ -117,12 +118,39 @@ dla jednej roli z jej podagentami albo dla całego zespołu. Zmiana praw
 zespołu dotyczy kolejnych uruchomień. Już działający proces zachowuje
 dotychczasowe prawa. Ograniczenia narzędzi egzekwuje zewnętrzne CLI.
 
-Parley rozpoznaje jawne opcje `--sandbox read-only` Codexa i
-`--permission-mode plan` Claude Code. Jeśli przy starcie dodasz
-`--team-write`, pozwolisz agentom edytować pliki mimo takiej opcji
-zarządcy. Sam opis zadania ani ustawienie zapisane w konfiguracji CLI
-nie zastępują ograniczenia zespołu. Zespołowi uruchomionemu tylko do
-odczytu nie można przyznać zapisu w trakcie tej sesji.
+Opcje `--sandbox read-only` i `-c 'default_permissions=":read-only"'`
+Codexa oraz `--permission-mode plan` Claude Code
+ograniczają cały zespół do odczytu na czas sesji, również z dawną opcją
+`--team-write`. Jeśli hook zarządcy zgłosi przejście w tryb planowania
+w trakcie rozmowy, ograniczenie obejmuje kolejne zadania do wyjścia z tego trybu.
+
+W `workspace-write` agent tego samego CLI dziedziczy tryb uprawnień
+i dodatkowe katalogi podane przy starcie zarządcy przez `--add-dir`.
+Claude Code przekazuje też bieżący tryb przez hooki, w tym `auto`.
+Codex przekazuje wybrany profil oraz opcje piaskownicy i zgód. Pi przekazuje
+jawny wybór zaufania do projektu. W pozostałych przypadkach obowiązują
+ustawienia danego CLI. Reguły odmowy nadal mogą blokować odczyt poza projektem.
+
+Agent tego samego CLI dostaje też opcje narzędzi zarządcy.
+
+| CLI | Przekazywane opcje |
+|---|---|
+| Claude Code | `--allowedTools`, `--disallowedTools`, `--tools`, `--mcp-config`, `--plugin-dir` i pełne `--settings` w trybie `workspace-write`. Reguły `deny` i `ask` z tych ustawień blokują narzędzia także w `read-only`. |
+| Codex | `-c`, `--enable`, `--disable`, `--search`, `--yolo` |
+| Pi | `--tools`, `--exclude-tools`, `--no-tools`, `--extension`, `--no-extensions`, `--skill` |
+
+Model, wysiłek, instrukcje i opcje rozmowy zostają u zarządcy. Jeśli
+ograniczenia nie da się przekazać, Parley wypisze jego nazwę przy starcie.
+Agenci widzą te same zmienne środowiska co zarządca, np. tokeny i proxy.
+
+Opcje startowe dotyczą bieżącego uruchomienia. Wyjątkiem jest start tylko
+do odczytu. `parley resume` zachowuje go i pokazuje obowiązujący tryb.
+Zapis przywrócisz, podając inny tryb, np. `parley resume ID --sandbox
+workspace-write` albo `parley resume ID --permission-mode default`.
+
+Własny plik w `--settings` zastępuje hooki Parley w Claude Code. Przejście
+w plan nie ograniczy wtedy agentów. Ustaw `team_permissions` na `read-only`
+albo podaj ustawienia jako JSON, wtedy Parley dołączy do nich hooki.
 
 Pi nie ma w Parley opcji startu tylko do odczytu. Jeśli projekt przyjmuje
 zgłoszenia, uruchom `parley pi --private`, żeby zespół nie podjął
@@ -222,39 +250,59 @@ Parley czyta też lokalne katalogi Codexa i Claude Code. W przypadku Pi
 może zapytać lokalny serwer LM Studio o listę modeli. `available: false`
 dotyczy agenta Pi. Nadal możesz uruchomić Pi jako zarządcę.
 
-**Narzędzia agentów** zależą od CLI. Zarządca może mieć inne możliwości
-niż agent uruchomiony tym samym programem.
+**Narzędzia agentów.** W trybie `workspace-write` o dostępie do powłoki,
+MCP, wtyczek, skilli i hooków decydują ustawienia CLI użytkownika i projektu.
+Agent działa w bieżącym katalogu bez okna. Parley nie zatwierdza próśb
+o dostęp ani nie nadaje projektowi zaufania. Zależnie od konfiguracji CLI
+narzędzia mogą też działać poza katalogiem projektu.
 
-| Agent | Dostęp |
+| Agent | Działanie bez okna |
 |---|---|
-| Codex | Powłoka w piaskownicy. Sieć i wyszukiwanie zależą od CLI i ustawień. Parley wyłącza serwery MCP użytkownika, aplikacje i wtyczki agenta. |
-| Claude Code | Wyszukiwanie i odczyt plików, z prawem zapisu również edycja. Bez powłoki i narzędzi sieciowych. |
-| Pi | Narzędzia plikowe i modele LM Studio. Bez powłoki i narzędzi sieciowych. |
-| Antigravity (`agy`) | Bez powłoki, MCP i narzędzi do obsługi URL. Pliki potrzebne do pracy umieść w projekcie. Gdy piaskownica blokuje dostęp, AGY nie odczyta pliku spoza projektu nawet przy zadaniu tylko do odczytu. |
+| Codex | Jeśli zarządca, konfiguracja i wybrany profil nie określają piaskownicy, Parley przekazuje `--sandbox workspace-write`. Obowiązują zasady zgód i zaufania Codexa. Parley oznacza wykryte wymagane serwery jako opcjonalne na czas uruchomienia. |
+| Claude Code | `--permission-prompts none` zachowuje tryb uprawnień, reguły i hooki. Nierozstrzygnięte prośby kończą się odmową. Wymaga Claude Code 2.1.259 lub nowszego. |
+| Pi | Używa LM Studio. Pi stosuje zapisane zaufanie i ustawienie `defaultProjectTrust`. Polecenia powłoki mogą działać z prawami konta użytkownika. |
+| Antigravity (`agy`) | Stosuje własny tryb i reguły. Od wersji 1.5.14 tryb `auto` pozwala czytać pliki poza projektem. Operacja wymagająca interaktywnej zgody może zostać odrzucona mimo poprawnego zakończenia procesu. |
 
-Parley zbiera nazwy serwerów MCP z konfiguracji systemu, użytkownika
-i aktywnego profilu oraz z plików `.codex/config.toml` w katalogu roboczym
-i wszystkich katalogach nadrzędnych. Wyłącza te serwery u agenta Codex.
-O tym, którym projektom ufać, decyduje Codex.
+**MCP wymaga `workspace-write`.** W trybie `read-only` agent nie może
+wywoływać MCP, bo serwer mógłby zapisywać pliki poza piaskownicą.
+W tym trybie Codex pomija pliki `.rules` przez `--ignore-rules`, bo reguła
+`allow` może uruchomić polecenie poza piaskownicą.
+`models` i `list` pokazują wykryte lokalnie nazwy serwerów bez nawiązywania
+połączeń z tymi serwerami. Lista może być niepełna i obejmować wpisy
+z projektów, którym CLI jeszcze nie ufa. Agent nie uruchomi własnego
+`parley_team` ani hooków zarządcy. Ustawienie `delegate` steruje tworzeniem
+podagentów w zespole Parley. O dostępności natywnych podagentów decyduje CLI.
+Takie procesy nie pojawiają się w monitorze jako osobni agenci Parley.
 
-Przy zbieraniu nazw Parley pomija błędne pliki projektu. Błąd składni
-w konfiguracji użytkownika zatrzymuje start agenta. Parley wskazuje plik
-do poprawienia. Codex może też zgłosić błąd przy starcie, jeśli dla tej
-samej nazwy serwera jeden plik projektu podaje adres (`url`), a drugi
-polecenie (`command`).
-
-Codex przy błędzie polecenia nie podaje przyczyny odmowy w osobnym polu.
-Gdy w danych z `codex exec --json` brakuje wyraźnego oznaczenia odmowy,
-Parley nie rozpozna jej po samym kodzie wyjścia ani tekście odpowiedzi.
+Gdy CLI oznaczy odmowę w strumieniu zdarzeń, zarządca zobaczy
+`denied`, podaną przez CLI nazwę narzędzia w `denied_action` oraz
+`denial_hint`. Sam kod wyjścia polecenia nie wystarcza do wykrycia odmowy.
+Gdy tura kończy się błędem, Parley podaje krótką rozpoznaną przyczynę,
+np. `not logged in`. Gdy nie rozpozna przyczyny lub używasz własnego
+adaptera, pokazuje do pięciu ostatnich wierszy stderr bez wierszy, które
+wyglądają na sekret. Jeśli pominie wszystkie, uruchom to CLI w terminalu.
 
 ### Ile zostało do wykorzystania
 
 `parley quota` odświeża dostępne pomiary i pokazuje pozostały procent
 oraz czas odnowienia dla każdego znanego okresu. Parley pyta AGY
 (`agy usage --json`) i Codexa (`codex app-server`) najwyżej raz na pięć
-minut. W Claude Code korzysta z danych przekazanych w trakcie pracy agenta.
-Pi z LM Studio działa lokalnie. Odczyt może połączyć się z dostawcą
-przez jego CLI, bez wysyłania zadania do modelu.
+minut. Limit Claude pobiera z API Anthropic, również najwyżej raz na pięć
+minut, i łączy z danymi przekazanymi w trakcie pracy agenta. Pi z LM Studio
+działa lokalnie. Odczyt nie wysyła zadania do modelu.
+
+Do pobrania limitu Claude Parley czyta token Claude Code z pliku
+`~/.claude/.credentials.json` (lub z katalogu `CLAUDE_CONFIG_DIR`), a na
+macOS także z pęku kluczy. Token trafia tylko do systemowego `curl`, który
+łączy się z `api.anthropic.com`. Parley go nie zapisuje ani nie odnawia.
+
+**Jeśli Claude Code przechowuje logowanie w pęku kluczy macOS, uruchom
+`parley quota` w swoim terminalu.** Możesz zezwolić na pojedynczy odczyt
+lub wybrać „Zawsze pozwalaj”, aby włączyć odczyty w tle. Parley sprawdza,
+czy system pozwala odczytać wpis bez wyświetlania okna. W tle dopuszcza
+tylko taki odczyt. Gdy zgody brakuje, logowanie wygasło
+lub odczyt się nie uda, zostaje ostatni znany pomiar. Przy własnym
+`CLAUDE_CONFIG_DIR` Parley nie korzysta z pęku kluczy.
 
 Monitor i sesje tego samego użytkownika korzystają ze wspólnych pomiarów.
 `ok` oznacza aktualny odczyt, `stale` starsze dane, `unknown` brak
@@ -268,8 +316,9 @@ Przy kolejnych wiadomościach skrót wraca po istotnej zmianie. Zarządca
 sam dobiera skład do zadania, możliwości modeli i zapasu u dostawców.
 Gdy brakuje pomiaru lub jest stary, przed `set_team` albo `spawn` ma
 wywołać `models`. To narzędzie czeka do 3 sekund na odświeżenie limitów
-AGY i Codexa. W przypadku Claude Code `models` pokaże ostatni pomiar
-z pracy agenta. Samo wywołanie nie odświeży tego pomiaru.
+AGY, Codexa i Claude. Jeśli limitu Claude nie da się odświeżyć, `models`
+podaje przyczynę i ostatni pomiar. Starszy pomiar Claude nadal liczy się
+przy wyborze dostawcy, jako szacunek z podanym wiekiem.
 
 Skrót znajdziesz też w odpowiedzi `list` oraz po `spawn`, `set_team`,
 `send` i `round`. Parley korzysta z ostatnich zapisanych odczytów.
@@ -384,23 +433,26 @@ od terminala, wystarczy odłączenie.
 
 ### Zgłoszenie do innego projektu
 
-Połącz dwa zaufane katalogi na tym samym komputerze. W zwykłym terminalu
-użytkownika, w katalogu pierwszego projektu, wpisz na przykład
+Twoje niezablokowane projekty na tym samym komputerze mogą przyjmować
+zgłoszenia i od razu podjąć pracę. **Każda wysyłka wymaga Twojego
+bezpośredniego polecenia w czacie.** Pierwsza wysyłka łączy projekty.
+Zarządca poda Ci wtedy nazwę odbiorcy i polecenia blokady. Uruchomione
+w katalogu nadawcy `parley requests unlink KLUCZ` blokuje tylko tę parę,
+a `parley requests block KLUCZ` odcina odbiorcę od wszystkich projektów.
 
-```bash
-parley requests link ../importer
-parley requests list
-```
-
-Oba katalogi muszą należeć do Ciebie. **Łącząc projekty, zgadzasz się,
-żeby zarządcy obu projektów od razu realizowali zgłoszenia.** `requests list`
-pokazuje nazwy i klucze połączonych projektów. Przy powtarzających się
-nazwach wybierz adresata po kluczu.
-
-Teraz w czacie możesz powiedzieć
+Możesz na przykład napisać
 
 > Zgłoś do projektu importer błąd w wersji 1.4. Plik CSV bez końcowego
 > znaku nowej linii traci ostatni rekord. Przykład to jeden wiersz „a,b”.
+
+Zarządca sprawdza listę projektów znanych Parley, także po zamknięciu
+sesji. Widzi nazwę, klucz i informację, czy działa zwykła sesja. Lista
+nie ujawnia ścieżek, plików ani zadań. Sesje `--private` nie dodają
+projektu do listy, nie zmieniają znacznika aktywności i nie uczestniczą
+w wymianie. Parley pomija przy automatycznym wyszukiwaniu sam katalog
+domowy, katalog główny systemu, katalogi tymczasowe oraz katalogi stanu
+i konfiguracji Parley, Codexa i Claude Code. Przy jednakowych
+nazwach wskaż klucz projektu, także gdy jeden z nich jest zablokowany.
 
 1. Zarządca wysyła zgłoszenie wyłącznie na Twoje bezpośrednie polecenie.
    Możesz zgłosić błąd, poprawkę, nową funkcję albo pytanie. Do błędu
@@ -424,9 +476,28 @@ Przejęcie porzuconej sprawy przez inny zespół wymaga Twojej zgody.
 Między parą projektów może być otwartych łącznie pięć spraw.
 Parley odrzuca zgłoszenia wracające do projektu w tym samym łańcuchu.
 
-`parley requests unlink KLUCZ` z dowolnej strony wyłącza połączenie
-dla obu projektów. Oczekujące dostawy nie wrócą po ponownym połączeniu.
-Rozłączenie nie cofa wykonanych zmian. Powiązania pamięci są osobne.
+Oba katalogi muszą istnieć i należeć do Ciebie. Jeśli brakuje projektu,
+uruchom tam Parley bez `--private` albo połącz go ręcznie. Jeśli działa
+tam sesja starszej wersji Parley, uruchom ją ponownie. W zwykłym
+terminalu w katalogu swojego projektu możesz użyć następujących poleceń.
+
+- `parley requests list` pokazuje nazwy, klucze i stan połączeń.
+  Tylko w Twoim terminalu pokazuje też pełne ścieżki. Każdy podkatalog
+  i każde drzewo robocze mają osobny klucz. Po usunięciu katalogu
+  połączenie nadal widać z oznaczeniem `available: false`. Możesz je
+  rozłączyć po kluczu.
+- `parley requests unlink KLUCZ` blokuje kontakt między bieżącym projektem
+  i wskazanym projektem. Tylko `parley requests link ../importer`
+  przywraca kontakt tej pary.
+- `parley requests block KLUCZ` blokuje wysyłanie i odbieranie zgłoszeń
+  przez wskazany projekt we wszystkich parach. Tylko
+  `parley requests unblock KLUCZ` zdejmuje tę blokadę. Zamiast klucza
+  oba polecenia przyjmują też istniejący katalog, na przykład `.`. Osobne blokady
+  par pozostają w mocy.
+
+Oba rodzaje blokad wycofują oczekujące dostawy. Po odblokowaniu dawne
+zgłoszenia nie wracają. Wykonane zmiany pozostają. Powiązania pamięci
+są osobne.
 
 ### Dwa zespoły w jednym katalogu
 

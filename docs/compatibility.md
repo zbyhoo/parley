@@ -18,7 +18,8 @@ w kierunku aktualizacji.
 | Budzenia czatu w Claude Code | Nasłuch trwa około godziny od zakończenia tury zarządcy. Później nadal działają powiadomienia systemowe. |
 | Budzenia czatu w Codexie | Po aktualizacji do 1.0 zatwierdź ponownie hooki Parley, gdy Codex o to poprosi. Sprawdź ich stan przez `/hooks`. Bez zatwierdzenia zarządca się nie obudzi, ale nadal działa domyślne powiadomienie systemowe. |
 | Powiadomień | Domyślnie tylko zwykłe sesje przypominają o nieodebranym zdarzeniu po 60 sekundach od jego wystąpienia. `parley notify on` włącza natychmiastowe powiadomienia we wszystkich sesjach. W sesjach prywatnych i w usłudze pomijane są nazwy projektu i agenta. `parley notify off` wyłącza wszystkie powiadomienia systemowe w projekcie. |
-| Prywatności | `--private` wyłącza także zgłoszenia i budzenie bezczynnego czatu. Statystyki MCP pomijają prywatne tury i dawne wpisy bez informacji o udostępnieniu. Agenci Codex pracują bez serwerów MCP użytkownika. |
+| Prywatności | `--private` wyłącza także zgłoszenia i budzenie bezczynnego czatu. Statystyki MCP pomijają prywatne tury i dawne wpisy bez informacji o udostępnieniu. Wbudowani agenci w `workspace-write` korzystają z konfiguracji CLI, także w sesji prywatnej. Tryb `read-only` wyłącza dostęp do MCP. |
+| Narzędzi agentów | `models` zwraca `configured_mcp_servers`, a `list` dodaje `access`. Nazwy pochodzą z plików i nie potwierdzają połączenia. Claude Code w `workspace-write` wymaga wersji 2.1.259 lub nowszej. Odmowa może zawierać `denied_action` i `denial_hint`. Do obsługi błędów używaj pola `code`, bo surowe komunikaty CLI mogą zawierać sekrety. |
 | Współpracy między sesjami | Zwykła sesja 0.19.0 pozostaje widoczna po aktualizacji. Jeśli starszy serwer pomija pole `private`, nowe sesje nie widzą jego zespołu w `activity` i nie mogą do niego pisać przez `message`. Uruchom wtedy sesję ponownie w nowej wersji Parley. |
 
 ## Kopia i powrót do 0.19.0
@@ -56,17 +57,27 @@ wycieków mogą być zaostrzane także w poprawkach.
 
 | Zakres | Co pozostaje dostępne |
 |---|---|
-| Start | `parley`, `--help`, `--version`, `codex`, `claude`, `pi`, `demo [model [effort]]`, `sessions`, `resume [id]`. Opcje Parley to `--private`, `--no-monitor`, `--team-write`, `--background`. Przy starcie podaj je przed opcjami CLI. `resume` przyjmuje tylko opcjonalne ID i opcje Parley. AGY i adaptery są wykonawcami. |
+| Start | `parley`, `--help`, `--version`, `codex`, `claude`, `pi`, `demo [model [effort]]`, `sessions`, `resume [id]`. Opcje Parley to `--private`, `--no-monitor`, `--team-write`, `--background`. Przy starcie podaj je przed opcjami CLI. `resume` przyjmuje opcjonalne ID i opcje Parley, a po 1.0.1 także następujące po nich opcje uprawnień CLI i `--add-dir`. AGY i adaptery są wykonawcami. |
 | Zgodność CLI | Prefiks `parley team` dla wcześniejszych wywołań, m.in. `team sessions`, `team resume`, `team codex -- …`. Obsługa ponownego połączenia istniejących launcherów z `team serve`. |
 | Obserwacja | `monitor [id\|--local\|--all]`, `--project TEKST` (fragment nazwy lub co najmniej 8 początkowych znaków klucza), `--history`, `--once`, `logs [id]` z `--path`, `--agent`, `--json`, `stats [--json]`, `models [--json]`, `models --refresh`, `quota [--json]`. |
 | Tło | `ps`, `attach ID`, `detach ID`, `stop ID`, `notify on\|off\|status`. Identyfikatory właściwe dla projektu. |
-| Stan projektu | `memory`, `schedule`, `service`, `wait --id ID --json` według sekcji poniżej. Od 1.0 `requests link KATALOG\|list\|unlink KLUCZ`. |
+| Stan projektu | `memory`, `schedule`, `service`, `wait --id ID --json` według sekcji poniżej. Od 1.0 `requests link KATALOG\|list\|unlink KLUCZ`. Dodano `requests block KLUCZ` i `requests unblock KLUCZ`. |
 
 W poleceniach `parley codex`, `parley claude` i `parley pi` samodzielne
-`--` trafia do CLI. Parley rozpoznaje `--sandbox read-only` Codexa i
-`--permission-mode plan` Claude Code tylko przed `--`. Pi nie ma takiej
+`--` trafia do CLI. Parley rozpoznaje `--sandbox read-only`
+i `-c 'default_permissions=":read-only"'` Codexa oraz
+`--permission-mode plan` Claude Code tylko przed `--`. Dawne `--team-write`
+nie znosi tych ograniczeń. W `workspace-write` agenci tego samego CLI
+dziedziczą dostępne informacje o trybie i opcje `--add-dir` zarządcy.
+Bez hooków zmiany trybu w trakcie sesji mogą być niewidoczne. Pi nie ma takiej
 opcji startu. Przed zleceniem pracy można ograniczyć dostęp agentów przez
 `update({"team_permissions":"read-only"})`.
+
+Po 1.0.1 agenci tego samego CLI dostają też opcje narzędzi zarządcy, a przy
+Codexie i Pi jego pełne środowisko. Start tylko do odczytu zapisuje plik
+`teams/<parley-id>.read-only` i obowiązuje przy `resume`, dopóki nie podasz
+innego trybu. Zespoły zapisane wcześniej nie mają takiego pliku. W sesjach
+prywatnych dochodzi hook `PreToolUse`. Codex może poprosić o jego zatwierdzenie.
 
 Stabilne są udokumentowane odpowiedzi JSON i JSONL. Kolejność pól obiektu,
 układ tabel, klawisze i wygląd monitora, treść wskazówek, wybór dostępnych
@@ -86,6 +97,12 @@ grupy, zgłoszenia i kolejność odczytu pytań. Po dostarczeniu końcowego
 wyniku imienne `wait` potwierdza tylko zdarzenie kończące daną turę.
 Pozostałe zdarzenia potwierdź przez `wait` z tablicą `ack` zawierającą
 od 1 do 10 różnych numerów. Samo `ack` nie odczytuje pytania.
+
+Po 1.0.1 `alternatives` w `quota` i `quota_warning` może zawierać Claude
+na podstawie starszego odczytu. Taki wpis zawsze ma odpowiednik w nowym
+polu `estimates` z procentem i wiekiem pomiaru. `alternatives` pozostaje
+tablicą nazw dostawców. Klient, który potrzebuje tylko aktualnych odczytów,
+powinien pominąć nazwy obecne w `estimates`.
 
 | Zakres | Narzędzia |
 |---|---|
@@ -237,12 +254,45 @@ do zespołów, numery i źródła. Brak pliku stosuje domyślne ustawienia,
 uszkodzona polityka nie włącza udostępniania. Prywatne sesje nie uczestniczą
 w pamięci projektu, poczcie ani zgłoszeniach. Pamięć może działać bez modelu
 semantycznego. Link pamięci jest jednokierunkowy, uwzględnia polityki obu
-stron. Zachowaj prefiks `klucz:id` również w read i context. Link zgłoszeń
-wymaga odrębnej zgody opisanej w [kontrakcie](events.md).
-`parley requests link KATALOG` łączy projekty w obu kierunkach.
-`parley requests list` pokazuje ich nazwy i klucze. Po
-`parley requests unlink KLUCZ` oczekujące dostawy zostają wycofane.
-Ponowne połączenie nie przywraca dawnych zgłoszeń.
+stron. Zachowaj prefiks `klucz:id` również w read i context.
+
+Każde [zgłoszenie](events.md) wymaga
+bezpośredniego polecenia użytkownika w czacie. Pierwsza wysyłka tworzy
+połączenie dwustronne i zwraca `linked: true` oraz nazwę odbiorcy.
+Każdy wynik `request_send` ma pole `active`. Mówi ono tylko, czy w projekcie
+odbiorcy działa zwykła sesja.
+Niezablokowane projekty mogą od razu podjąć pracę. W `request_list`
+pole `projects` zachowuje znaczenie połączonych projektów, a `available`
+zawiera pozostałe znane projekty. Oba pola mają wpisy z `name`, `key`
+i `active` oraz wspólne [stronicowanie](events.md).
+`parley requests list` pokazuje też stan połączeń. Dla połączeń pole
+`available` w CLI określa, czy udało się potwierdzić katalog. Gdy katalogu
+już nie ma, wpis z kluczem pozostaje dostępny do rozłączenia przez `unlink`.
+Pełne ścieżki są dostępne tylko w terminalu użytkownika.
+
+Baza zgłoszeń zachowuje `user_version=1`, identyfikatory i dane 1.0.x.
+Tabele `blocks`, `blocked_projects` i `link_paths` oraz wyzwalacze
+powstają w transakcji przy pierwszym nowym połączeniu lub zmianie
+ustawień z terminala. Sam odczyt nie zmienia schematu.
+Wyzwalacz blokuje także próbę dodania zakazanego połączenia przez 1.0.1.
+`parley requests unlink KLUCZ` blokuje parę do jawnego `link KATALOG`.
+`parley requests block KLUCZ` blokuje cały projekt do `unblock KLUCZ`.
+`block` i `unblock` przyjmują też ścieżkę istniejącego katalogu. Dla
+katalogu o nazwie wyglądającej jak klucz użyj ścieżki z prefiksem `./`.
+`unlink` i `block` wycofują dostawy bez wznawiania dawnych spraw.
+Stare zgłoszenia bez bieżącego połączenia chronią przed automatycznym
+połączeniem po aktualizacji. W 1.0.1 rozłączenie pary bez zgłoszeń
+nie pozostawiało śladu.
+
+Stare połączenia zachowują adresy i dostęp do spraw. W 1.0.x zapisano
+tylko nazwę i klucz. Parley sprawdza katalogi znane ze zwykłych sesji
+oraz katalog o zapisanej nazwie w bieżącym katalogu i na kolejnych
+poziomach nadrzędnych. Jeśli nie da się potwierdzić ścieżki, przed
+wysyłką uruchom Parley w docelowym katalogu bez `--private` albo powtórz
+ręczne `link`. Nowe zwykłe sesje zapisują ścieżkę lokalnie
+w `request-projects/<klucz>`. Przy automatycznym wyszukiwaniu Parley
+pomija sam katalog domowy, `/`, drzewa katalogów tymczasowych oraz katalogi
+stanu i konfiguracji Parley, Codexa i Claude Code.
 
 ## Kontrola przed wydaniem
 

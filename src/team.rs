@@ -36,6 +36,16 @@ use std::time::{Duration, Instant};
 
 pub(super) use launcher::run;
 
+// Coordinator hook options may contain private CLI settings. Neither
+// workers nor background quota and catalog probes need this channel.
+fn strip_hook_env(cmd: &mut std::process::Command) {
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"PARLEY_HOOK_") {
+            cmd.env_remove(key);
+        }
+    }
+}
+
 fn validate_name(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
@@ -54,6 +64,7 @@ struct Worker {
     stream: stream::Stream,
     child: Child,
     background: bool,
+    interrupt_codex: bool,
     out: File,
     err: File,
     started: Instant,
@@ -98,11 +109,50 @@ impl Worker {
         self.stop_group();
         self.child.wait().map(Some)
     }
+
+    // Codex owns stdio MCP servers in separate process groups. Interrupt
+    // every leader before waiting so they can clean up concurrently.
+    fn stop_all<'a>(workers: impl IntoIterator<Item = &'a mut Self>) {
+        let mut waiting = Vec::new();
+        for w in workers {
+            if w.background
+                && w.interrupt_codex
+                && matches!(w.try_wait(), Ok(None))
+                && unsafe { libc::kill(w.child.id() as i32, libc::SIGINT) } == 0
+            {
+                waiting.push(w);
+            } else {
+                w.stop_group();
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !waiting.is_empty() && Instant::now() < deadline {
+            waiting.retain_mut(|w| match w.try_wait() {
+                Ok(None) => true,
+                _ => {
+                    w.stop_group();
+                    false
+                }
+            });
+            if !waiting.is_empty() {
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(10)),
+                );
+            }
+        }
+        for w in waiting {
+            w.stop_group();
+        }
+    }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.stop_group();
+        if self.background {
+            Self::stop_all([&mut *self]);
+        }
         if matches!(self.child.try_wait(), Ok(None)) {
             let _ = self.child.kill();
             let _ = self.child.wait();
@@ -243,11 +293,6 @@ impl Job {
             }
             if codex && !w.stream.completed && w.stream.error.is_empty() {
                 w.stream.error = "Codex stream ended without turn.completed".into();
-                let stderr =
-                    output(&w.err).inspect_err(|_| self.info["code"] = json!("stream_error"))?;
-                if !stderr.is_empty() {
-                    w.stream.error.push_str(&format!(": {stderr}"));
-                }
             }
             if exit.success()
                 && !w.plain
@@ -294,8 +339,16 @@ impl Job {
                     std::mem::take(&mut w.stream.error)
                 };
 
-                if reason.is_empty() {
-                    reason = output(&w.err)?;
+                if w.plain && reason.is_empty() {
+                    reason = diagnostics::adapter_stderr(&w.err).unwrap_or_default();
+                } else if !w.plain
+                    && let Some(detail) = diagnostics::stderr(&w.err)
+                    && !reason.contains(&detail)
+                {
+                    if !reason.is_empty() {
+                        reason.push_str(": ");
+                    }
+                    reason.push_str(&detail);
                 }
                 if reason.is_empty() {
                     reason = if w.stream.limit_code == Some("output_limit") {
@@ -444,6 +497,7 @@ mod tests {
             stream: stream::Stream::default(),
             child,
             background: false,
+            interrupt_codex: false,
             out,
             err: tempfile::tempfile().unwrap(),
             started: Instant::now() - Duration::from_secs(3 * 86400),

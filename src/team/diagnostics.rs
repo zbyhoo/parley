@@ -68,6 +68,160 @@ pub(super) fn clean(text: &str, max_bytes: usize) -> String {
     clean
 }
 
+// A CLI can echo an arbitrary config value, even without a recognizable
+// credential prefix. Keep a diagnostic phrase, never the surrounding values,
+// command lines, server names, headers or configuration excerpts.
+pub(super) fn cli_error(raw: &str) -> Option<String> {
+    let text = trace::clean(raw).to_ascii_lowercase();
+    let mut fallback = None;
+    for line in text.lines().rev() {
+        let line = line.trim();
+        let line = line.strip_prefix("error: ").unwrap_or(line);
+        if line.starts_with("approval_policy = ") && line.contains("is no longer supported") {
+            return Some("unsupported approval_policy".into());
+        }
+        let head = line.split(':').next()?.trim_end_matches(['.', ' ']);
+        // Short diagnostics can be a single failure word or a phrase like
+        // "connection reset by peer". Don't pass through unknown words.
+        let mut failure = false;
+        if head.len() <= 160
+            && head.split_ascii_whitespace().all(|word| {
+                match word {
+                    "aborted" | "blocked" | "broken" | "cancelled" | "closed" | "denied"
+                    | "disconnected" | "error" | "expired" | "failed" | "failure" | "forbidden"
+                    | "interrupted" | "invalid" | "lost" | "missing" | "refused" | "rejected"
+                    | "reset" | "timeout" | "truncated" | "unauthorized" | "unavailable"
+                    | "unknown" | "unreachable" | "unsupported" => failure = true,
+                    "access" | "api" | "argument" | "authentication" | "authorization" | "by"
+                    | "client" | "command" | "config" | "configuration" | "connection"
+                    | "database" | "file" | "http" | "input" | "internal" | "login" | "mcp"
+                    | "model" | "network" | "option" | "output" | "peer" | "permission"
+                    | "pipe" | "provider" | "request" | "response" | "sandbox" | "server"
+                    | "service" | "session" | "startup" | "stream" | "temporarily" | "test"
+                    | "to" | "tool" | "upstream" => {}
+                    _ => return false,
+                }
+                true
+            })
+            && failure
+        {
+            return Some(head.to_owned());
+        }
+        // Longer messages often quote filenames or rejected option values.
+        // Return only a known cause, never a slice containing those details.
+        if fallback.is_none() {
+            fallback = [
+                "permission denied",
+                "operation not permitted",
+                "authentication failed",
+                "not logged in",
+                "invalid api key",
+                "token has expired",
+                "token expired",
+                "rate limit",
+                "usage limit",
+                "quota exceeded",
+                "insufficient quota",
+                "model not found",
+                "unknown model",
+                "connection refused",
+                "connection reset",
+                "timed out",
+                "broken pipe",
+                "no such file or directory",
+                "no space left on device",
+                "out of memory",
+                "error loading config",
+                "invalid configuration",
+                "parse error",
+                "unexpected argument",
+                "unknown option",
+                "invalid value",
+                "failed to initialize",
+            ]
+            .into_iter()
+            .find(|cause| line.contains(cause));
+        }
+    }
+    fallback.map(str::to_owned)
+}
+
+fn tail(file: &std::fs::File) -> Option<String> {
+    use std::os::unix::fs::FileExt;
+    // Read only the end after exit. Don't disturb a still-open inherited
+    // descriptor or accept a fragment of a cut-off first line.
+    let mut buf = [0; 4096];
+    let offset = file.metadata().ok()?.len().saturating_sub(buf.len() as u64);
+    let n = file.read_at(&mut buf, offset).ok()?;
+    let text = String::from_utf8_lossy(&buf[..n]);
+    Some(if offset == 0 {
+        text.into_owned()
+    } else {
+        text.split_once('\n')?.1.to_owned()
+    })
+}
+
+pub(super) fn stderr(file: &std::fs::File) -> Option<String> {
+    let text = tail(file)?;
+    cli_error(&text).or_else(|| last_lines(&text, true))
+}
+
+// Users write their own adapters, so no list of known phrases fits them.
+pub(super) fn adapter_stderr(file: &std::fs::File) -> Option<String> {
+    last_lines(&tail(file)?, false)
+}
+
+// Unknown built-in CLI errors may contain arbitrary MCP configuration.
+// Keep plain sentences, not individual values, headers, URLs or config
+// excerpts. Standard diagnostics (including single words) were handled above.
+fn diagnostic_sentence(line: &str) -> bool {
+    let message = line
+        .strip_prefix("Error: ")
+        .or_else(|| line.strip_prefix("error: "))
+        .unwrap_or(line);
+    if message.split_whitespace().nth(1).is_none()
+        || !message
+            .chars()
+            .all(|c| c.is_alphabetic() || " .,!-".contains(c))
+    {
+        return false;
+    }
+    !message.to_ascii_lowercase().split_whitespace().any(|word| {
+        matches!(
+            word,
+            "bearer" | "authorization" | "password" | "secret" | "key" | "token" | "cookie"
+        )
+    })
+}
+
+// Keep the last lines and drop every line in which clean hid something.
+fn last_lines(text: &str, config: bool) -> Option<String> {
+    const OMITTED: &str = "[line omitted: possible secret]";
+    let text = trace::clean(text);
+    let mut lines: Vec<_> = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(5)
+        .map(|line| {
+            if line.contains("[ukryto]") || (config && !diagnostic_sentence(line)) {
+                OMITTED
+            } else {
+                line
+            }
+        })
+        .collect();
+    if !lines.is_empty() && lines.iter().all(|line| *line == OMITTED) {
+        return Some("CLI podało błąd, którego nie pokazuję, bo może zawierać sekret. Uruchom to CLI w terminalu".into());
+    }
+    lines.reverse();
+    let text = lines.join("\n");
+    let skip = text.chars().count().saturating_sub(500);
+    let text: String = text.chars().skip(skip).collect();
+    (!text.is_empty()).then_some(text)
+}
+
 /// The current or last turn, newest first.
 pub(super) fn operations(job: &Job, limit: usize) -> Vec<Value> {
     let ops = job.activity.trace.ops.iter().rev().take(limit);
@@ -138,6 +292,33 @@ mod tests {
         assert!(m.open && m.repeats == 0);
         // Nothing runs, so there is no silence to measure.
         assert!(m.silent_ms.is_none() && !m.stalled());
+    }
+
+    #[test]
+    fn unsupported_policy_does_not_echo_the_value() {
+        assert_eq!(
+            cli_error(r#"Error: approval_policy = "PRIVATE" is no longer supported"#).as_deref(),
+            Some("unsupported approval_policy")
+        );
+    }
+
+    #[test]
+    fn adapter_stderr_keeps_the_last_lines_without_secrets() {
+        use std::io::Write;
+        let read = |text: &str| {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+            adapter_stderr(&file)
+        };
+        assert_eq!(read("\n \n"), None);
+        assert_eq!(
+            read("1\n2\n3\n\n4\nuse token=CANARY\nmodel sample is not loaded\n").unwrap(),
+            "2\n3\n4\n[line omitted: possible secret]\nmodel sample is not loaded"
+        );
+        let long = read(&format!("{}\nend", "ż x".repeat(3000))).unwrap();
+        assert_eq!(long, "end");
+        let long = read(&format!("{}\nend", "ż x".repeat(300))).unwrap();
+        assert!(long.chars().count() == 500 && long.ends_with("\nend"));
     }
 
     #[test]

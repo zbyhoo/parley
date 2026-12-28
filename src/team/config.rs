@@ -98,7 +98,35 @@ fn codex_layer(path: &Path) -> Result<toml::Table> {
         .map_err(|_| anyhow::anyhow!("Invalid TOML in Codex configuration: {}", path.display()))
 }
 
-fn codex_server_keys(user: &Path, system: &Path, cwd: &Path) -> Result<Option<String>> {
+#[derive(Default, PartialEq)]
+enum Transport {
+    Known,
+    #[default]
+    Unknown,
+    Stdio,
+    Http,
+}
+
+#[derive(Default)]
+struct CodexServer {
+    transport: Transport,
+    required: bool,
+    disabled: bool,
+    trusted_project: bool,
+}
+
+#[derive(Default)]
+pub(super) struct CodexSettings {
+    servers: BTreeMap<String, CodexServer>,
+    pub sandbox_configured: bool,
+}
+
+fn codex_settings(
+    user: &Path,
+    system: &Path,
+    cwd: &Path,
+    selected: Option<&str>,
+) -> Result<CodexSettings> {
     let cwd = cwd
         .canonicalize()
         .context("Cannot resolve Codex project directory")?;
@@ -111,23 +139,27 @@ fn codex_server_keys(user: &Path, system: &Path, cwd: &Path) -> Result<Option<St
     // A known transport takes precedence over any optional project layer.
     // Codex merges overrides, so inserting a command over an HTTP URL
     // would otherwise make even a disabled server invalid.
-    #[derive(PartialEq)]
-    enum Transport {
-        Known,
-        Unknown,
-        Stdio,
-        Http,
-    }
-    let mut names = std::collections::BTreeMap::new();
-    let mut collect = |layer: &toml::Table, project: bool| {
+    let mut settings = CodexSettings::default();
+    let mut collect = |layer: &toml::Table, project: bool, trusted: bool| {
+        // An explicit permission profile also selects the sandbox. Never
+        // override it with the legacy sandbox_mode flag.
+        if !project || trusted {
+            settings.sandbox_configured |=
+                layer.contains_key("sandbox_mode") || layer.contains_key("default_permissions");
+        }
         if let Some(servers) = layer.get("mcp_servers").and_then(toml::Value::as_table) {
             for (name, server) in servers {
-                // A closer layer may set only a timeout. Keep looking until
-                // the first explicit transport, from the cwd upwards.
-                let slot = names.entry(name.clone()).or_insert(Transport::Unknown);
+                let info = settings.servers.entry(name.clone()).or_default();
+                info.required |=
+                    server.get("required").and_then(toml::Value::as_bool) == Some(true);
+                info.disabled |=
+                    server.get("enabled").and_then(toml::Value::as_bool) == Some(false);
+                // Only an active transport can accept a partial required=false override.
+                let slot = &mut info.transport;
                 if *slot != Transport::Unknown {
                     continue;
                 }
+                info.trusted_project = trusted;
                 if !project {
                     *slot = Transport::Known;
                 } else if server.get("url").is_some() {
@@ -138,14 +170,14 @@ fn codex_server_keys(user: &Path, system: &Path, cwd: &Path) -> Result<Option<St
             }
         }
     };
-    collect(&base, false);
-    collect(&global, false);
+    collect(&base, false, false);
+    collect(&global, false, false);
     // Compatibility with CLIs that accepted the legacy selector.
-    if let Some(name) = base
-        .get("profile")
-        .or_else(|| global.get("profile"))
-        .and_then(toml::Value::as_str)
-    {
+    if let Some(name) = selected.or_else(|| {
+        base.get("profile")
+            .or_else(|| global.get("profile"))
+            .and_then(toml::Value::as_str)
+    }) {
         ensure!(
             !name.trim().is_empty()
                 && !name.contains(['/', '\\'])
@@ -159,24 +191,39 @@ fn codex_server_keys(user: &Path, system: &Path, cwd: &Path) -> Result<Option<St
                 .and_then(|v| v.get(name))
                 .and_then(toml::Value::as_table)
             {
-                collect(layer, false);
+                collect(layer, false, false);
             }
         }
         let profile = user.with_file_name(format!("{name}.config.toml"));
-        collect(&codex_layer(&profile)?, false);
+        collect(&codex_layer(&profile)?, false, false);
     }
-    // Let Codex decide trust and root boundaries. A disabled project-only
-    // entry needs an inert transport even when Codex ignores the layer.
+    // Never set trust. Outside a trusted project, overriding a project-only
+    // "required" key would create an invalid entry with no transport.
+    let root = cwd
+        .ancestors()
+        .find(|p| p.join(".git").exists())
+        .unwrap_or(&cwd);
+    let trusted = [cwd.as_path(), root].into_iter().find_map(|dir| {
+        base.get("projects")?
+            .get(dir.to_str()?)?
+            .get("trust_level")?
+            .as_str()
+    }) == Some("trusted");
     for dir in cwd.ancestors() {
         let path = dir.join(".codex/config.toml");
         if path != user
             && let Ok(layer) = codex_layer(&path)
         {
-            collect(&layer, true);
+            collect(&layer, true, trusted && dir.starts_with(root));
         }
     }
+    Ok(settings)
+}
+
+fn codex_server_flags(names: BTreeMap<String, CodexServer>, write: bool) -> Result<Option<String>> {
     let mut entries = Vec::new();
-    for (name, transport) in names {
+    for (name, server) in names {
+        let transport = server.transport;
         // Codex splits even quoted dotted -c paths and retains only the
         // last override of a key. Merge every literal key in one inline table.
         // Codex accepts empty and control-containing names. JSON quotes
@@ -184,6 +231,12 @@ fn codex_server_keys(user: &Path, system: &Path, cwd: &Path) -> Result<Option<St
         let key = serde_json::to_string(&name)?
             .replace('\u{7f}', "\\u007F")
             .replace('\u{85}', "\\u0085");
+        if write && name != "parley_team" {
+            if server.required && (transport == Transport::Known || server.trusted_project) {
+                entries.push(format!("{key}.required=false"));
+            }
+            continue;
+        }
         entries.push(format!("{key}.enabled=false"));
         match transport {
             Transport::Known => {}
@@ -196,20 +249,108 @@ fn codex_server_keys(user: &Path, system: &Path, cwd: &Path) -> Result<Option<St
     Ok((!entries.is_empty()).then(|| format!("mcp_servers={{{}}}", entries.join(","))))
 }
 
-pub(super) fn disable_codex_servers(cmd: &mut Command) -> Result<()> {
+pub(super) fn local_codex_settings(selected: Option<&str>) -> Result<CodexSettings> {
     let dir = match std::env::var_os("CODEX_HOME").filter(|p| !p.is_empty()) {
         Some(path) => PathBuf::from(path),
         None => home()?.join(".codex"),
     };
-    let cwd = std::env::current_dir()?;
-    if let Some(flags) = codex_server_keys(
+    codex_settings(
         &dir.join("config.toml"),
         Path::new("/etc/codex/config.toml"),
-        &cwd,
-    )? {
-        cmd.arg("-c").arg(flags);
+        &std::env::current_dir()?,
+        selected,
+    )
+}
+
+impl CodexSettings {
+    pub fn configure_servers(self, cmd: &mut Command, write: bool) -> Result<()> {
+        if let Some(flags) = codex_server_flags(self.servers, write)? {
+            cmd.arg("-c").arg(flags);
+        }
+        Ok(())
     }
-    Ok(())
+}
+
+// Names only. Never invoke an MCP discovery command, interpolate variables,
+// report parse errors with snippets, or copy server definitions to argv.
+fn server_names(backend: &str) -> Result<Vec<String>> {
+    let home = home()?;
+    let cwd = std::env::current_dir()?;
+    let mut names = BTreeMap::new();
+    let mut add = |servers: &Value| {
+        if let Some(servers) = servers.as_object() {
+            for (name, def) in servers {
+                names.insert(
+                    name.clone(),
+                    def["enabled"] != false && def["disabled"] != true,
+                );
+            }
+        }
+    };
+    let read = |path: PathBuf| {
+        if path.is_file() {
+            cache(path)
+        } else {
+            Value::Null
+        }
+    };
+    match backend {
+        "codex" => {
+            for (name, server) in
+                local_codex_settings(super::launcher::access::Access::current("codex").profile())?
+                    .servers
+            {
+                names.insert(name, !server.disabled);
+            }
+        }
+        "claude" => {
+            let path = std::env::var_os("CLAUDE_CONFIG_DIR")
+                .map(|dir| PathBuf::from(dir).join(".claude.json"))
+                .unwrap_or_else(|| home.join(".claude.json"));
+            let config = read(path);
+            add(&config["mcpServers"]);
+            for dir in cwd.ancestors().collect::<Vec<_>>().into_iter().rev() {
+                add(&read(dir.join(".mcp.json"))["mcpServers"]);
+            }
+            add(&config["projects"][cwd.to_string_lossy().as_ref()]["mcpServers"]);
+        }
+        "pi" => {
+            add(&read(pi_dir()?.join("mcp.json"))["mcpServers"]);
+            add(&read(cwd.join(".pi/mcp.json"))["mcpServers"]);
+        }
+        "agy" => {
+            add(&read(home.join(".gemini/config/mcp_config.json"))["mcpServers"]);
+            add(&read(cwd.join(".agents/mcp_config.json"))["mcpServers"]);
+        }
+        _ => {}
+    }
+    Ok(names
+        .into_iter()
+        .filter_map(|(name, enabled)| {
+            (enabled
+                && name != "parley_team"
+                && name.len() <= 128
+                && super::validate_name(&name).is_ok()
+                && super::diagnostics::clean(&name, 128) == name)
+                .then_some(name)
+        })
+        .collect())
+}
+
+pub(super) fn agent_tools(backend: &str, write: bool) -> Value {
+    if !BUILTINS.contains(&backend) {
+        return json!({"shell":"adapter-dependent","mcp":"adapter-dependent"});
+    }
+    if !write {
+        let shell = if backend == "codex" {
+            "read-only sandbox"
+        } else {
+            "disabled"
+        };
+        return json!({"shell":shell,"mcp":"disabled (requires workspace-write)"});
+    }
+    json!({"shell":"CLI policy","mcp":"CLI policy and project trust",
+        "configured_mcp_servers":server_names(backend).ok()})
 }
 
 fn dir() -> Result<PathBuf> {
@@ -542,6 +683,9 @@ pub fn models(reg: &Registry, refresh: bool) -> Result<Value> {
         }
     }
     let mut out = catalog(reg)?;
+    for backend in BUILTINS {
+        out[backend]["configured_mcp_servers"] = json!(server_names(backend).ok());
+    }
     if let Some(served) = lmstudio_models() {
         let local = out["pi"]["models"].as_array().unwrap();
         out["pi"]["available"] = json!(
@@ -647,24 +791,12 @@ pub fn catalog(reg: &Registry) -> Result<Value> {
         out[backend]["installed"] = json!(installed(backend, reg));
         out[backend]["coordinator"] = json!(super::launcher::HOSTS.contains(&backend));
         out[backend]["write"] = json!(true);
-        // Task::command determines agent tools. No live connectivity check.
-        let (shell, network, search) = match backend {
-            "claude" | "pi" => ("unavailable", "no network tools", "unavailable"),
-            "agy" => (
-                "unavailable",
-                "URL tools denied",
-                "CLI-dependent, unverified",
-            ),
-            "codex" => (
-                "sandboxed, CLI-dependent",
-                "sandbox-dependent, unverified",
-                "CLI-dependent, unverified",
-            ),
-            _ => unreachable!(),
-        };
-        out[backend]["shell"] = json!(shell);
-        out[backend]["network"] = json!(network);
-        out[backend]["web_search"] = json!(search);
+        out[backend]["shell"] = json!("CLI policy (workspace-write)");
+        out[backend]["network"] = json!("CLI-dependent, unverified");
+        out[backend]["web_search"] = json!("CLI-dependent, unverified");
+        out[backend]["mcp"] = json!(
+            "Requires workspace-write. Disabled in read-only. Subject to CLI policy and project trust."
+        );
     }
     for (name, a) in reg {
         out[name] = json!({"models":a.models,"efforts":a.efforts,"installed":installed(name,reg),"coordinator":false,"write":a.edits(),"shell":"adapter-dependent","network":"adapter-dependent","web_search":"adapter-dependent","source":"adapters.json"});
@@ -1023,6 +1155,11 @@ mod agy_tests {
     }
 }
 
+#[cfg(test)]
+fn codex_server_keys(user: &Path, system: &Path, cwd: &Path) -> Result<Option<String>> {
+    codex_server_flags(codex_settings(user, system, cwd, None)?.servers, false)
+}
+
 #[test]
 fn codex_reads_local_layers_without_disclosing_values() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -1188,5 +1325,51 @@ command='private'"#,
     for name in ["", "a\nb\u{1}\u{7f}\u{85}"] {
         assert_eq!(data["mcp_servers"][name]["enabled"].as_bool(), Some(false));
     }
+    Ok(())
+}
+
+#[test]
+fn writable_codex_only_disables_parley_and_relaxes_required_startup() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let user = root.join("user.toml");
+    let project = root.join(".codex/config.toml");
+    fs::create_dir(root.join(".codex"))?;
+    fs::write(
+        &project,
+        "[mcp_servers.project]\ncommand='PRIVATE_PROGRAM'\nrequired=true",
+    )?;
+    let config = r#"
+[mcp_servers.parley_team]
+command="PRIVATE_PROGRAM"
+[mcp_servers."dead.local"]
+url="http://127.0.0.1:1/PRIVATE_URL"
+required=true
+[mcp_servers.Ray]
+command="PRIVATE_PROGRAM"
+env={token="PRIVATE_TOKEN"}
+"#;
+    let flags = || {
+        codex_server_flags(
+            codex_settings(&user, &root.join("system"), &root, None)?.servers,
+            true,
+        )
+    };
+    fs::write(&user, config)?;
+    let args = flags()?.unwrap();
+    assert_eq!(
+        args,
+        r#"mcp_servers={"dead.local".required=false,"parley_team".enabled=false}"#
+    );
+    fs::write(
+        &user,
+        format!(
+            "{config}\n[projects.{}]\ntrust_level='trusted'",
+            serde_json::to_string(&root)?
+        ),
+    )?;
+    let args = flags()?.unwrap();
+    assert!(args.contains(r#""project".required=false"#));
+    assert!(!args.contains("PRIVATE_") && !args.contains("Ray"));
     Ok(())
 }

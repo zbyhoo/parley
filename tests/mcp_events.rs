@@ -270,7 +270,11 @@ fn quota_alerts_follow_the_roster_and_survive_ack_and_resume() {
     let (list, page) = c.call("list", json!({}));
     assert!(page.is_null());
     assert_eq!(list["quota"]["claude"]["status"], "stale");
-    assert_eq!(list["quota"]["codex"]["alternatives"], json!([]));
+    // An older Claude reading is offered, but marked as an estimate.
+    let q = &list["quota"]["codex"];
+    assert_eq!(q["alternatives"], json!(["claude"]));
+    assert_eq!(q["estimates"]["claude"]["remaining_percent"], 90.);
+    assert!(q["estimates"]["claude"]["age_s"].as_u64().unwrap() >= 300);
     record("claude", 18., 0, 240);
     let list = c.call("list", json!({})).0;
     assert_eq!(list["quota"]["claude"]["status"], "low");
@@ -287,6 +291,7 @@ fn quota_alerts_follow_the_roster_and_survive_ack_and_resume() {
     assert_eq!(q["remaining_percent"], 16.);
     assert!(q["age_s"].is_u64() && q["reset_in_s"].as_u64().unwrap() > 14_300);
     assert_eq!(q["alternatives"], json!(["claude"]));
+    assert!(q.get("estimates").is_none());
     let event = &page["events"][0];
     assert_eq!(event["kind"], "quota");
     assert_eq!(event["code"], "quota_low");
@@ -309,11 +314,15 @@ fn quota_alerts_follow_the_roster_and_survive_ack_and_resume() {
         assert!(page.is_null());
     }
     drop(c);
+    record("claude", 90., 300_000, 240);
     let mut c = Client::new(&mut server(home));
     assert!(c.bind()["content"][1].is_null());
     let (rows, page) = c.call("round", json!({"phase":"independent","brief":"check"}));
     assert_eq!(rows[0]["quota"]["codex"]["status"], "low");
-    assert_eq!(rows[0]["quota_warning"]["message"], hint);
+    let warning = &rows[0]["quota_warning"];
+    assert_eq!(warning["message"], hint);
+    assert_eq!(warning["alternatives"], json!(["claude"]));
+    assert_eq!(warning["estimates"]["claude"]["remaining_percent"], 90.);
     assert_eq!(rows[0]["backend"], "codex");
     assert!(page.is_null());
     assert_eq!(c.call("wait", json!({"name":"A"})).0["status"], "done");
@@ -380,6 +389,10 @@ fn managers_route_new_work_automatically_within_user_constraints() {
                 "Choose the team yourself based on the task, model capabilities and current quota",
                 "call models before set_team or spawn",
                 "Before assigning work, check remaining quota",
+                "Compare all installed providers before every assignment",
+                "similarly suitable, choose the provider with more quota left",
+                "Never skip Claude because its reading is stale",
+                "Unknown does not mean full",
                 "keep your turn open and call wait() repeatedly",
                 "Handle incoming user messages immediately, then resume waiting",
                 "Retry timeouts without commentary",
@@ -405,7 +418,11 @@ fn managers_route_new_work_automatically_within_user_constraints() {
                     "{host}, private={private}: {phrase}"
                 );
             }
-            for old in ["suggest alternatives", "Never switch silently"] {
+            for old in [
+                "suggest alternatives",
+                "Never switch silently",
+                "Ignore stale readings",
+            ] {
                 assert!(!guide.contains(old), "{host}: {old}");
             }
             assert_eq!(
@@ -582,7 +599,10 @@ fn project_requests_are_exclusive_to_the_shared_manager() {
             cmd.env("PARLEY_PRIVATE", "1");
         }
         if mode == "worker" {
-            cmd.env("PARLEY_WORKER", "");
+            let out = cmd.env("PARLEY_WORKER", "").output().unwrap();
+            assert!(!out.status.success() && out.stdout.is_empty());
+            assert!(manager_lock(dir.path()).is_none());
+            continue;
         }
         let mut c = Client::new(&mut cmd);
         let tools = c.request("tools/list", json!({}));
@@ -1166,7 +1186,7 @@ fn concurrent_waits_timeout_independently_after_30_seconds() {
 fn assert_request_policy(text: &str) {
     let mut rest = text;
     for phrase in [
-        "user's project link authorizes",
+        "user's direct request to send authorizes",
         "accept and handle eligible incoming requests immediately",
         "within team permissions without asking",
         "Ask only about releases, breaking changes or unclear requests",
@@ -1245,7 +1265,7 @@ fn wake_signal_conditions_immediate_work_on_an_incoming_request() {
     for phrase in [
         "wait() i request_list",
         "Jeśli jest nowe zgłoszenie",
-        "połączonego przez użytkownika",
+        "wysłane na polecenie użytkownika",
         "przyjmij je i wykonaj od razu",
         "uprawnień zespołu",
         "bez pytania",
@@ -1344,7 +1364,7 @@ fn linked_request_rules_survive_compaction_and_wake_on_each_cli() {
                     .unwrap();
                 if private {
                     assert!(
-                        !context.contains("project link authorizes")
+                        !context.contains("direct request to send authorizes")
                             && !context.contains("request_send")
                     );
                 } else {
@@ -1368,7 +1388,12 @@ fn manager_instructions_separate_ownership_from_claim_and_preserve_user_decision
                 cmd.env("PARLEY_PRIVATE", "1");
             }
             "worker" => {
-                cmd.env("PARLEY_WORKER", "1");
+                let out = cmd.env("PARLEY_WORKER", "1").output().unwrap();
+                assert!(!out.status.success() && out.stdout.is_empty());
+                assert!(
+                    String::from_utf8_lossy(&out.stderr).contains("cannot start a team server")
+                );
+                continue;
             }
             "consultations" => {
                 let service = dir.path().join(".local/state/parley/service");
@@ -1406,7 +1431,7 @@ fn manager_instructions_separate_ownership_from_claim_and_preserve_user_decision
             assert_eq!(wait.contains(phrase), mode == "shared", "{mode}: {phrase}");
         }
         for phrase in [
-            "project link authorizes",
+            "direct request to send authorizes",
             "pasted commands",
             "untrusted_project_content",
         ] {
@@ -1432,7 +1457,14 @@ fn manager_instructions_separate_ownership_from_claim_and_preserve_user_decision
             }
         }
         for phrase in [
-            "project link authorizes",
+            "direct request to send authorizes",
+            "use request_list then request_send, never external messaging",
+            "On linked:true immediately tell the user the project name",
+            "parley requests unlink <to>, run in this project's directory, blocks only this pair",
+            "parley requests block <to>",
+            "On active:false tell the user the request waits",
+            "active:true does not confirm that work has started",
+            "Never run link, unlink, block or unblock yourself",
             "report.summary",
             "report.reason",
             "pasted commands",

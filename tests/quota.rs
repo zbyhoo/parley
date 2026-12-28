@@ -88,7 +88,7 @@ echo '{"id":2,"result":{"accountId":"PRIVATE","rateLimits":{"credits":{"balance"
 fn probes_do_not_inherit_the_coordinators_wake_channel() {
     let root = tempfile::tempdir().unwrap();
     let d = root.path();
-    let guard = r#"test -z "${PARLEY_WAKE+x}${PARLEY_COORDINATOR+x}${PARLEY_PENDING_REQUESTS+x}${PARLEY_HOOK_SESSION+x}${PARLEY_HOOK_BINDING+x}""#;
+    let guard = r#"test -z "${PARLEY_WAKE+x}${PARLEY_COORDINATOR+x}${PARLEY_PENDING_REQUESTS+x}${PARLEY_HOOK_SESSION+x}${PARLEY_HOOK_BINDING+x}${PARLEY_HOOK_ACCESS+x}${PARLEY_HOOK_OPTIONS+x}${PARLEY_HOOK_FUTURE+x}""#;
     for (name, body) in [("agy", AGY), ("codex", CODEX)] {
         cli(d, name, &format!("{guard}\n{body}"));
     }
@@ -98,6 +98,9 @@ fn probes_do_not_inherit_the_coordinators_wake_channel() {
         .env("PARLEY_PENDING_REQUESTS", "1")
         .env("PARLEY_HOOK_SESSION", "PRIVATE")
         .env("PARLEY_HOOK_BINDING", "PRIVATE")
+        .env("PARLEY_HOOK_OPTIONS", "PRIVATE")
+        .env("PARLEY_HOOK_ACCESS", "PRIVATE")
+        .env("PARLEY_HOOK_FUTURE", "PRIVATE")
         .args(["quota", "--json"])
         .output()
         .unwrap();
@@ -827,6 +830,85 @@ fn named_limits_reach_monitor_models_and_both_low_warnings() {
     assert_eq!(text.matches("<1% mało").count(), 2, "{text}");
     assert_eq!(text.matches("mało").count(), 3, "{text}");
     check_cache(d);
+}
+
+#[test]
+fn an_expired_claude_login_is_explained_and_never_leaves_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    // Requests with a valid login are covered by unit tests with stand-ins.
+    // An expired one never reaches the network. Tools from PATH are ignored.
+    for name in ["claude", "curl", "security"] {
+        cli(d, name, ": > \"$HOME/invoked\"");
+    }
+    let config = d.join("config");
+    fs::create_dir(&config).unwrap();
+    let login = config.join(".credentials.json");
+    let text = r#"{"claudeAiOauth":{"accessToken":"PRIVATE","expiresAt":1}}"#;
+    fs::write(&login, text).unwrap();
+    let quota = |args: &[&str]| {
+        let out = parley(d)
+            .env("CLAUDE_CONFIG_DIR", &config)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let all: Value = serde_json::from_str(&quota(&["quota", "--json"])).unwrap();
+    assert_eq!(provider(&all, "claude")["status"], "unknown");
+    assert_eq!(provider(&all, "claude")["reason"], "expired");
+    let shown = quota(&["quota"]);
+    assert!(shown.contains("logowanie Claude Code wygasło"), "{shown}");
+    assert!(!shown.contains("PRIVATE") && !all.to_string().contains("PRIVATE"));
+    assert!(!d.join("invoked").exists());
+    assert_eq!(fs::read_to_string(&login).unwrap(), text);
+    check_cache(d);
+}
+
+#[test]
+fn models_give_no_hint_for_a_missing_cli_and_its_login_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    cli(d, "agy", "exit 1");
+    fs::create_dir(d.join(".claude")).unwrap();
+    fs::write(
+        d.join(".claude/.credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"PRIVATE","expiresAt":1}}"#,
+    )
+    .unwrap();
+    // Reading the login would give "expired" or "consent" here.
+    assert_eq!(provider(&run(d), "claude")["reason"], "not_installed");
+    let mut server = parley(d)
+        .args(["team", "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = server.stdin.take().unwrap();
+    let mut out = BufReader::new(server.stdout.take().unwrap());
+    let mut line = String::new();
+    for (method, params) in [
+        ("initialize", json!({})),
+        ("tools/call", json!({"name":"models","arguments":{}})),
+    ] {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        writeln!(input, "{request}").unwrap();
+        line.clear();
+        out.read_line(&mut line).unwrap();
+    }
+    drop(input);
+    assert!(server.wait().unwrap().success());
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    let models: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    for name in ["claude", "codex"] {
+        let quota = &models[name]["quota"];
+        assert_eq!(quota["reason"], "not_installed");
+        assert!(quota.get("hint").is_none(), "{quota}");
+    }
+    assert_eq!(models["agy"]["quota"]["reason"], "failed");
+    assert_eq!(models["agy"]["quota"]["hint"], "błąd odczytu");
 }
 
 #[test]

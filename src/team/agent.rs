@@ -224,50 +224,50 @@ impl Task {
             cmd.stdin(input);
             return Ok(cmd);
         }
+        // A writable profile uses the CLI's own headless permission policy.
+        // Never pass a blanket approval, project trust or sandbox bypass.
         match backend {
             "pi" => {
-                cmd.args([
-                    "--mode",
-                    "json",
-                    "--offline",
-                    "--no-extensions",
-                    "--no-mcp",
-                    "--no-skills",
-                    "--no-context-files",
-                    "--no-prompt-templates",
-                    "--no-approve",
-                    "--tools",
-                    if write {
-                        "read,grep,find,ls,edit,write"
-                    } else {
-                        "read,grep,find,ls"
-                    },
-                    "--provider",
-                    "lmstudio",
-                ]);
+                cmd.args(["--mode", "json", "--provider", "lmstudio"]);
+                if write {
+                    if !cmd.get_args().any(|a| a == "--exclude-tools") {
+                        cmd.args(["--exclude-tools", "mcp__parley_team__*"]);
+                    }
+                } else {
+                    cmd.args([
+                        "--offline",
+                        "--no-extensions",
+                        "--no-mcp",
+                        "--no-skills",
+                        "--no-context-files",
+                        "--no-prompt-templates",
+                        "--no-approve",
+                        "--tools",
+                        "read,grep,find,ls",
+                    ]);
+                }
             }
             "codex" => {
-                cmd.args([
-                    "--no-daemon",
-                    "exec",
-                    "--disable",
-                    "plugins",
-                    "--disable",
-                    "apps",
-                    "--json",
-                    // --no-subagents is rejected by codex exec resume.
-                    "--disable",
-                    "multi_agent",
-                    "--disable",
-                    "multi_agent_v2",
-                    "--sandbox",
-                    if write {
-                        "workspace-write"
-                    } else {
-                        "read-only"
-                    },
-                    "--skip-git-repo-check",
-                ]);
+                // A shared daemon could carry the coordinator's MCP and hooks.
+                cmd.arg("--no-daemon");
+                if !write {
+                    cmd.args(["--ask-for-approval", "never"]);
+                }
+                cmd.args(["exec", "--json", "--skip-git-repo-check"]);
+                if !write {
+                    for feature in ["plugins", "apps", "hooks", "multi_agent", "multi_agent_v2"] {
+                        cmd.args(["--disable", feature]);
+                    }
+                    // An allow rule can execute a command outside the sandbox.
+                    // Some exec versions also ignore the top-level approval flag.
+                    cmd.args([
+                        "--sandbox",
+                        "read-only",
+                        "--ignore-rules",
+                        "-c",
+                        "approval_policy=\"never\"",
+                    ]);
+                }
             }
             "claude" => {
                 cmd.args([
@@ -275,45 +275,53 @@ impl Task {
                     "stream-json",
                     "--verbose",
                     "--include-partial-messages",
-                    "--strict-mcp-config",
-                    "--safe-mode",
-                    "--restricted",
-                    "--disable-slash-commands",
-                    "--permission-mode",
-                    if write { "acceptEdits" } else { "dontAsk" },
-                    "--tools",
-                    if write {
-                        "Read,Grep,Glob,Edit,Write"
-                    } else {
-                        "Read,Grep,Glob"
-                    },
                 ]);
+                if write {
+                    // Rules, permission mode and PermissionRequest hooks still apply.
+                    cmd.args(["--permission-prompts", "none"]);
+                    // Claude takes the last --settings. Access::limit adds
+                    // the Parley tool denial when the manager supplies one.
+                    if !cmd.get_args().any(|a| a == "--settings") {
+                        cmd.args([
+                            "--settings",
+                            r#"{"deniedMcpServers":[{"serverName":"parley_team"}]}"#,
+                        ]);
+                    }
+                } else {
+                    cmd.args([
+                        "--strict-mcp-config",
+                        "--safe-mode",
+                        "--restricted",
+                        "--disable-slash-commands",
+                        "--permission-mode",
+                        "dontAsk",
+                        "--tools",
+                        "Read,Grep,Glob",
+                    ]);
+                }
             }
             "agy" => {
-                let mut deny = vec![
-                    "command(*)",
-                    "mcp(*)",
-                    "read_url(*)",
-                    "execute_url(*)",
-                    "download_url(*)",
-                ];
-                if !write {
-                    deny.extend(["write_file(*)", "edit_file(*)"]);
-                }
-                let settings = json!({"permissions":{"deny":deny}}).to_string();
                 cmd.args([
                     "--no-server",
-                    "--sandbox",
-                    "--mode",
-                    if write { "accept-edits" } else { "plan" },
-                    "--settings",
-                    &settings,
-                    "--disable-slash-commands",
                     "--input-format",
                     "stream-json",
                     "--output-format",
                     "stream-json",
                 ]);
+                if !write {
+                    let settings = json!({"permissions":{"deny":[
+                        "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)",
+                        "download_url(*)", "write_file(*)", "edit_file(*)"
+                    ]}});
+                    cmd.args([
+                        "--sandbox",
+                        "--mode",
+                        "plan",
+                        "--disable-slash-commands",
+                        "--settings",
+                    ])
+                    .arg(settings.to_string());
+                }
             }
             _ => bail!("unsupported backend"),
         }
@@ -380,10 +388,31 @@ impl Task {
         reg: &Registry,
         background: bool,
         session: Option<&str>,
+        native: &super::launcher::access::Access,
     ) -> Result<Worker> {
         let mut cmd = Command::new(&self.backend);
-        if self.backend == "codex" && !reg.contains_key("codex") {
-            super::config::disable_codex_servers(&mut cmd)?;
+        if !reg.contains_key(&self.backend) {
+            let write = self.writable();
+            let mut sandbox_configured = false;
+            if self.backend == "codex" {
+                let profile = if write { native.profile() } else { None };
+                let settings = super::config::local_codex_settings(profile)?;
+                sandbox_configured = settings.sandbox_configured;
+                // Codex applies -c overrides in order. The table must precede
+                // the coordinator's dotted mcp_servers.* overrides.
+                settings.configure_servers(&mut cmd, write)?;
+            }
+            if write {
+                native.apply(&self.backend, &mut cmd);
+                if self.backend == "codex"
+                    && !sandbox_configured
+                    && !native.codex_sandbox_selected()
+                {
+                    cmd.args(["--sandbox", "workspace-write"]);
+                }
+            } else {
+                native.limit(&self.backend, &mut cmd);
+            }
         }
         let mut cmd = self.command(cmd, prompt, reg, session)?;
         let out = tempfile::tempfile()?;
@@ -393,11 +422,7 @@ impl Task {
         }
         super::service::inherit_slot(&mut cmd);
         super::background::inherit_runner_lock(&mut cmd);
-        for (key, _) in std::env::vars_os() {
-            if key.as_encoded_bytes().starts_with(b"PARLEY_HOOK_") {
-                cmd.env_remove(key);
-            }
-        }
+        super::strip_hook_env(&mut cmd);
         let launching = Instant::now();
         let child = cmd
             .env("PARLEY_WORKER", "1")
@@ -412,6 +437,8 @@ impl Task {
             .env_remove("PARLEY_RUN")
             .env_remove("PARLEY_PROJECT")
             .stdout(out.try_clone()?)
+            // Anonymous file, like stdout. Only inspect a bounded diagnostic
+            // on failure. Never inherit a terminal or block on a full pipe.
             .stderr(err.try_clone()?)
             .spawn()
             .with_context(|| format!("starting {}", self.backend))?;
@@ -419,6 +446,7 @@ impl Task {
             stream: stream::Stream::default(),
             child,
             background,
+            interrupt_codex: self.backend == "codex" && self.writable(),
             out,
             err,
             started: Instant::now(),
@@ -454,7 +482,7 @@ fn legacy_and_grouped_profiles_round_trip() {
 }
 
 #[test]
-fn codex_resume_isolates_user_servers_with_both_sandboxes() {
+fn codex_resume_respects_access_without_changing_user_config() {
     let registry = Registry::new();
     for sandbox in ["read-only", "workspace-write"] {
         let task: Task = serde_json::from_value(serde_json::json!({
@@ -471,9 +499,22 @@ fn codex_resume_isolates_user_servers_with_both_sandboxes() {
                 .map(|arg| arg.to_str().unwrap())
                 .collect::<Vec<_>>();
             assert!(!args.contains(&"--ignore-user-config"));
-            assert!(args.windows(2).any(|pair| pair == ["--disable", "plugins"]));
-            assert!(args.windows(2).any(|pair| pair == ["--disable", "apps"]));
-            assert!(args.windows(2).any(|pair| pair == ["--sandbox", sandbox]));
+            let read = sandbox == "read-only";
+            for feature in ["plugins", "apps", "hooks", "multi_agent", "multi_agent_v2"] {
+                assert_eq!(
+                    args.windows(2).any(|pair| pair == ["--disable", feature]),
+                    read
+                );
+            }
+            assert_eq!(args.contains(&"--sandbox"), read);
+            assert_eq!(args.contains(&"--ask-for-approval"), read);
+            assert_eq!(args.contains(&"--ignore-rules"), read);
+            assert_eq!(args.contains(&"approval_policy=\"never\""), read);
+            assert_eq!(
+                args.windows(2)
+                    .any(|pair| pair == ["--sandbox", "read-only"]),
+                read
+            );
             assert!(args.windows(2).any(|pair| pair == ["--model", "fixture"]));
             assert_eq!(args.contains(&"resume"), session.is_some());
             assert!(!cmd.get_envs().any(|(key, _)| key == "CODEX_HOME"));

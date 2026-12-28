@@ -4,7 +4,7 @@ mod agy;
 mod global;
 
 mod live;
-pub(super) use global::existing_project_dir;
+pub(super) use global::{existing_project_dir, public_project_paths, public_session_active};
 pub(super) use live::Preview;
 mod pages;
 mod process;
@@ -284,7 +284,7 @@ pub(super) fn key_for(path: &std::path::Path) -> Result<String> {
     Ok(path_key(&path.canonicalize()?))
 }
 
-fn path_key(path: &std::path::Path) -> String {
+pub(super) fn path_key(path: &std::path::Path) -> String {
     let mut hash = DefaultHasher::new();
     path.hash(&mut hash);
     format!("{:016x}", hash.finish())
@@ -307,14 +307,14 @@ fn project_name() -> Option<String> {
 
 // exec replaces the launcher, retaining its PID. An abandoned marker is
 // never evidence of life by itself, even if the OS reuses that PID.
-pub(super) fn host_marker(host: &str, id: &str, private: bool) -> Result<()> {
+pub(super) fn host_marker(host: &str, id: &str, private: bool, shared: bool) -> Result<()> {
     let pid = std::process::id();
     let dir = directory()?;
     let file = tempfile::NamedTempFile::new_in(&dir)?;
     serde_json::to_writer(
         &file,
         &serde_json::json!({
-            "pid":pid, "id":id, "private":private, "start":now(), "project":project_name(), "root":host
+            "pid":pid, "id":id, "private":private, "shared":shared, "start":now(), "project":project_name(), "root":host
         }),
     )?;
     file.persist(dir.join(format!("{pid}.host")))?;

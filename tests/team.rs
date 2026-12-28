@@ -84,6 +84,7 @@ esac
         .current_dir(dir)
         .env("HOME", dir)
         .env("PI_CODING_AGENT_DIR", dir)
+        .env_remove("PARLEY_WORKER")
         .env_remove("CODEX_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env("PATH", format!("{}:/bin:/usr/bin", dir.display()));
@@ -206,6 +207,9 @@ fn each_role_requires_a_backend_even_with_a_configured_pi_model() {
     );
     assert!(profile["properties"]["backend"].get("default").is_none());
     assert!(!spawn.to_string().contains("sample/local"));
+    let description = spawn["description"].as_str().unwrap();
+    assert!(description.contains("workspace-write") && description.contains("MCP"));
+    assert!(description.to_ascii_lowercase().contains("read-only"));
 
     c.reject(
         "spawn",
@@ -283,7 +287,10 @@ fn parallel_wait_stop_and_collect() {
     assert_eq!(result["status"], "done");
     assert_eq!(result["result"], "ok");
     let args = fs::read_to_string(d.path().join("pi.args")).unwrap();
-    assert!(args.contains("--provider\nlmstudio\n--model\nsample/local\n--thinking\nhigh"));
+    assert!(
+        args.contains("--provider\nlmstudio")
+            && args.contains("--model\nsample/local\n--thinking\nhigh")
+    );
     assert!(
         fs::read_to_string(d.path().join("pi.in"))
             .unwrap()
@@ -312,6 +319,7 @@ fn rejects_unapproved_programs_and_reports_failed_jobs() {
     let result = c.call("wait_agent", json!({"name":"one"}));
     assert_eq!(result["status"], "failed");
     assert!(result["result"].as_str().unwrap().contains("test failure"));
+    assert_eq!(result["code"], "exit_nonzero");
     c.send(
         1,
         "tools/call",
@@ -331,7 +339,8 @@ fn claude_uses_the_requested_settings_and_demo_runs_without_codex() {
     let result = c.call("wait_agent", json!({"name":"review"}));
     assert_eq!(result["result"], "ok");
     let args = fs::read_to_string(d.path().join("claude.args")).unwrap();
-    assert!(args.contains("Read,Grep,Glob,Edit,Write\n--model\nsonnet\n--effort\nhigh"));
+    assert!(args.contains("--model\nsonnet\n--effort\nhigh"));
+    assert!(!args.contains("--tools"));
     let demo = command(d.path()).arg("demo").output().unwrap();
     assert!(demo.status.success());
     assert_eq!(
@@ -472,10 +481,190 @@ fn dynamic_agent_roles_are_idle_until_assigned_and_reusable() {
         assert!(input.contains(task) && input.contains("Architekt API"));
     }
     let args = fs::read_to_string(d.join("codex.args")).unwrap();
-    assert!(args.contains(
-        "exec\n--disable\nplugins\n--disable\napps\n--json\n--disable\nmulti_agent\n--disable\nmulti_agent_v2\n--sandbox\nworkspace-write"
-    ));
+    assert!(args.contains("exec\n--json"));
+    assert!(!args.contains("--disable"));
+    assert!(args.contains("--sandbox\nworkspace-write\n"), "{args}");
     assert!(args.contains("--model\ntest-gpt\n--effort\nxhigh\nresume\ntest\n-"));
+}
+
+#[test]
+fn codex_workspace_fallback_respects_config_profile_and_coordinator() {
+    for (config, profile, mode, override_arg, fallback) in [
+        ("sandbox_mode='read-only'", None, None, None, false),
+        ("default_permissions=':read-only'", None, None, None, false),
+        (
+            "profile='audit'\n[profiles.audit]\nsandbox_mode='read-only'",
+            None,
+            None,
+            None,
+            false,
+        ),
+        (
+            "[profiles.other]\nsandbox_mode='read-only'",
+            None,
+            None,
+            None,
+            true,
+        ),
+        ("", Some("sandbox_mode='read-only'"), None, None, false),
+        ("", Some("model='test'"), None, None, true),
+        ("", None, Some("workspace-write"), None, false),
+        (
+            "[profiles.audit]\nsandbox_mode='read-only'",
+            None,
+            None,
+            Some("profile='audit'"),
+            false,
+        ),
+        (
+            "[profiles.other]\nsandbox_mode='read-only'",
+            None,
+            None,
+            Some("profile='audit'"),
+            true,
+        ),
+        (
+            "",
+            None,
+            None,
+            Some("profiles.audit.sandbox_mode='read-only'"),
+            false,
+        ),
+        (
+            "",
+            Some("model='test'"),
+            None,
+            Some("profiles.audit.default_permissions=':read-only'"),
+            false,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let home = d.join("isolated");
+        fs::create_dir(&home).unwrap();
+        fs::write(home.join("config.toml"), config).unwrap();
+        if let Some(text) = profile {
+            fs::write(home.join("audit.config.toml"), text).unwrap();
+        }
+        let access = json!({"host":"codex","mode":mode,"profile":profile.map(|_| "audit"),
+            "has_options":override_arg.is_some(), "dirs":[],"bypass":false,"approve_for_me":false});
+        let mut cmd = command(d);
+        cmd.arg("serve")
+            .env("CODEX_HOME", home)
+            .env("PARLEY_HOOK_ACCESS", access.to_string());
+        if let Some(value) = override_arg {
+            cmd.env(
+                "PARLEY_HOOK_OPTIONS",
+                json!({"deny":[],"args":["-c",value]}).to_string(),
+            );
+        }
+        let mut c = Client::start(cmd);
+        c.call("spawn",json!({"agents":[{"name":"agent","backend":"codex","model":"test","effort":"high","task":"check"}]}));
+        assert_eq!(c.call("wait", json!({"name":"agent"}))["status"], "done");
+        let args = fs::read_to_string(d.join("codex.args")).unwrap();
+        assert_eq!(
+            args.contains("--sandbox\nworkspace-write\n"),
+            fallback,
+            "{config} {profile:?} {args}"
+        );
+        assert_eq!(
+            args.contains("--sandbox=workspace-write"),
+            mode.is_some(),
+            "{args}"
+        );
+        assert_eq!(
+            args.contains("--profile=audit"),
+            profile.is_some(),
+            "{args}"
+        );
+        if let Some(value) = override_arg {
+            assert!(args.contains(&format!("-c\n{value}\n")), "{args}");
+        }
+        assert!(!args.contains("--ignore-rules"));
+    }
+}
+
+#[test]
+fn codex_read_only_permission_profile_limits_other_backends() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut launch = command(d);
+    install_cli(
+        d.join("codex"),
+        r#"#!/bin/sh
+printf '%s\n' "$PARLEY_HOOK_ACCESS" "$@"
+"#,
+    )
+    .unwrap();
+    let host = launch
+        .args([
+            "codex",
+            "--no-monitor",
+            "--",
+            "-c",
+            "default_permissions=':read-only'",
+        ])
+        .output()
+        .unwrap();
+    assert!(host.status.success(), "{host:?}");
+    let flags = String::from_utf8(host.stdout).unwrap();
+    assert!(flags.contains("\"--read-only\""), "{flags}");
+    let mut cmd = command(d);
+    cmd.arg("serve")
+        .env("PARLEY_HOOK_ACCESS", flags.lines().next().unwrap());
+    let mut c = Client::start(cmd);
+    let jobs = c.call("spawn",json!({"agents":[{"name":"agent","backend":"claude","model":"test","effort":"high","task":"check","permissions":"workspace-write"}]}));
+    assert_eq!(jobs[0]["permissions"], "read-only");
+    assert_eq!(c.call("wait", json!({"name":"agent"}))["status"], "done");
+    assert!(
+        fs::read_to_string(d.join("claude.args"))
+            .unwrap()
+            .contains("--strict-mcp-config")
+    );
+}
+
+#[test]
+fn worker_merges_manager_tool_options_on_start_and_resume() {
+    for backend in ["codex", "pi"] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let mut cmd = command(d);
+        cmd.arg("serve");
+        let arg = r#"mcp_servers.Ray.env.PROBE="value""#;
+        let options = if backend == "codex" {
+            fs::create_dir(d.join(".codex")).unwrap();
+            fs::write(d.join(".codex/config.toml"),
+                "[mcp_servers.Ray]\ncommand='fixture'\nrequired=true\n[mcp_servers.parley_team]\ncommand='false'").unwrap();
+            json!({"deny":[],"args":["-c",arg]})
+        } else {
+            cmd.args(["--coordinator", "pi", "probe"]);
+            json!({"deny":["bash","edit"],"args":["-ne"]})
+        };
+        let access = json!({"host":backend,"dirs":[],"bypass":false,"approve_for_me":false,"has_options":true});
+        cmd.env("PARLEY_HOOK_ACCESS", access.to_string())
+            .env("PARLEY_HOOK_OPTIONS", options.to_string());
+        let mut c = Client::start(cmd);
+        c.call("spawn",json!({"agents":[{"name":"agent","backend":backend,"model":"test","effort":"high","task":"check"}]}));
+        for resume in [false, true] {
+            if resume {
+                c.call("send", json!({"name":"agent","message":"again"}));
+            }
+            assert_eq!(c.call("wait", json!({"name":"agent"}))["status"], "done");
+            let args = fs::read_to_string(d.join(format!("{backend}.args"))).unwrap();
+            if backend == "codex" {
+                let table = args.find("mcp_servers={").unwrap();
+                assert!(table < args.find(arg).unwrap(), "{args}");
+                assert!(args.contains(r#""parley_team".enabled=false"#));
+                assert!(args.contains(r#""Ray".required=false"#));
+                assert_eq!(args.lines().any(|a| a == "resume"), resume);
+            } else {
+                assert_eq!(args.matches("--exclude-tools").count(), 1);
+                assert!(args.contains("--exclude-tools\nbash,edit,mcp__parley_team__*\n"));
+                assert!(args.lines().any(|a| a == "-ne"));
+                assert_eq!(args.lines().any(|a| a == "--session"), resume);
+            }
+        }
+    }
 }
 
 #[test]
@@ -530,7 +719,7 @@ fn mixed_batch_starts_immediately_and_only_shares_requested_diff() {
     }
     let args = fs::read_to_string(d.join("agy.args")).unwrap();
     assert!(args.contains("--model\norbit-4-wave-high"));
-    assert!(args.contains("--sandbox") && args.contains("command(*)"));
+    assert!(!args.contains("--sandbox") && !args.contains("command(*)"));
     assert!(!args.contains("write_file(*)"));
     for cli in ["codex", "claude", "agy"] {
         let prompt = fs::read_to_string(d.join(format!("{cli}.in"))).unwrap();
@@ -835,19 +1024,115 @@ fn permissions_map_to_cli_flags_and_default_to_workspace_write() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let mut c = Client::new(d);
+    let mut tools = json!({"mcpServers":{
+        "Ray":{"command":"PRIVATE_COMMAND","env":{"KEY":"PRIVATE_TOKEN"}},
+        "dead":{"url":"http://127.0.0.1:1/PRIVATE_URL"},
+        "parley_team":{"command":"unused"},
+        "off":{"enabled":false,"disabled":true},
+        "https://private.example/PRIVATE_TOKEN":{"command":"unused"}
+    }});
+    for path in [".claude.json", "mcp.json", ".gemini/config/mcp_config.json"] {
+        let path = d.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, tools.to_string()).unwrap();
+    }
+    tools = json!({"mcpServers":{"project":{"command":"PRIVATE_PROJECT"}}});
+    for path in [".mcp.json", ".pi/mcp.json", ".agents/mcp_config.json"] {
+        let path = d.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, tools.to_string()).unwrap();
+    }
+    fs::create_dir_all(d.join(".codex")).unwrap();
+    let config = r#"
+[mcp_servers.Ray]
+command="PRIVATE_COMMAND"
+env={KEY="PRIVATE_TOKEN"}
+[mcp_servers.dead]
+url="http://127.0.0.1:1/PRIVATE_URL"
+required=true
+[mcp_servers.parley_team]
+command="PRIVATE_COMMAND"
+[mcp_servers.project]
+command="PRIVATE_PROJECT"
+[mcp_servers.off]
+command="false"
+enabled=false
+"#;
+    fs::write(d.join(".codex/config.toml"), config).unwrap();
     let models = c.call("models", json!({}));
+    assert!(!models.to_string().contains("PRIVATE_"));
     for (backend, read, write) in [
-        ("pi", "read,grep,find,ls\n", "read,grep,find,ls,edit,write"),
+        (
+            "pi",
+            vec![
+                "--offline",
+                "--no-approve",
+                "--no-extensions",
+                "--no-mcp",
+                "--no-skills",
+                "--no-context-files",
+                "--no-prompt-templates",
+                "--tools",
+                "read,grep,find,ls",
+            ],
+            vec!["--exclude-tools", "mcp__parley_team__*"],
+        ),
         (
             "codex",
-            "--sandbox\nread-only",
-            "--sandbox\nworkspace-write",
+            vec![
+                "--ignore-rules",
+                "read-only",
+                "--disable",
+                "apps",
+                "plugins",
+                "hooks",
+                "multi_agent",
+                "multi_agent_v2",
+                "--ask-for-approval",
+                "never",
+                r#""Ray".enabled=false"#,
+            ],
+            vec![
+                r#""dead".required=false"#,
+                r#""parley_team".enabled=false"#,
+                "--sandbox\nworkspace-write\n",
+            ],
         ),
-        ("agy", "--mode\nplan", "--mode\naccept-edits"),
+        (
+            "agy",
+            vec![
+                "--mode",
+                "plan",
+                "--sandbox",
+                "--disable-slash-commands",
+                "command(*)",
+                "mcp(*)",
+                "read_url(*)",
+                "execute_url(*)",
+                "download_url(*)",
+                "write_file(*)",
+                "edit_file(*)",
+            ],
+            vec!["--no-server", "stream-json"],
+        ),
         (
             "claude",
-            "dontAsk\n--tools\nRead,Grep,Glob",
-            "acceptEdits\n--tools\nRead,Grep,Glob,Edit,Write",
+            vec![
+                "--strict-mcp-config",
+                "--safe-mode",
+                "--restricted",
+                "--disable-slash-commands",
+                "--permission-mode",
+                "dontAsk",
+                "--tools",
+                "Read,Grep,Glob",
+            ],
+            vec![
+                "--permission-prompts",
+                "none",
+                "deniedMcpServers",
+                "parley_team",
+            ],
         ),
     ] {
         let job = c.call(
@@ -855,40 +1140,94 @@ fn permissions_map_to_cli_flags_and_default_to_workspace_write() {
             json!({"agents":[{"name":backend,"backend":backend,"model":"test","effort":"high","task":"check"}]}),
         );
         assert_eq!(job[0]["permissions"], "workspace-write");
-        c.call("wait", json!({"name":backend}));
-        let flags = || fs::read_to_string(d.join(format!("{backend}.args"))).unwrap();
-        assert!(flags().contains(write), "{backend}");
-        assert!(!flags().contains("dangerously"));
         let capabilities = &models[backend];
         assert_eq!(capabilities["write"], true);
-        if backend == "codex" {
-            assert_eq!(capabilities["shell"], "sandboxed, CLI-dependent");
-            assert_eq!(capabilities["network"], "sandbox-dependent, unverified");
-        } else {
-            assert_eq!(capabilities["shell"], "unavailable");
-            if backend == "agy" {
-                assert_eq!(capabilities["network"], "URL tools denied");
-                for denied in [
-                    "command(*)",
-                    "read_url(*)",
-                    "execute_url(*)",
-                    "download_url(*)",
-                ] {
-                    assert!(flags().contains(denied));
-                }
+        let names = json!(["Ray", "dead", "project"]);
+        assert_eq!(capabilities["configured_mcp_servers"], names, "{backend}");
+        assert!(
+            capabilities["mcp"]
+                .as_str()
+                .unwrap()
+                .contains("workspace-write")
+        );
+        assert!(capabilities["mcp"].as_str().unwrap().contains("read-only"));
+        for access in ["default", "read-only", "workspace-write"] {
+            if access != "default" {
+                c.call("update", json!({"team_permissions":access}));
+                c.call("send", json!({"name":backend,"message":"check"}));
+            }
+            let page = c.event_page(json!({}));
+            let event = &page["events"][0];
+            assert_eq!(event["agent"], backend, "{page}");
+            assert_eq!(
+                event["may_have_changed_files"],
+                access != "read-only",
+                "{event}"
+            );
+            let reply = c.call("wait", json!({"name":backend}));
+            assert_eq!(reply["status"], "done", "{reply}");
+            let flags = fs::read_to_string(d.join(format!("{backend}.args"))).unwrap();
+            let list = c.call("list", json!({}));
+            assert!(!format!("{flags}{reply}{list}").contains("PRIVATE_"));
+            assert!(
+                !flags.contains("dangerously")
+                    && !flags.contains("--trust")
+                    && !flags.contains("--approve")
+            );
+            let row = list["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["name"] == backend)
+                .unwrap();
+            let readonly = access == "read-only";
+            if backend == "codex" {
+                assert_eq!(
+                    flags.contains("--sandbox\nread-only\n"),
+                    readonly,
+                    "{flags}"
+                );
+            }
+            for arg in &read {
+                assert_eq!(
+                    if arg.starts_with("--") {
+                        flags.lines().any(|f| f == *arg)
+                    } else {
+                        flags.contains(arg)
+                    },
+                    readonly,
+                    "{backend} {access} {arg} {flags}"
+                );
+            }
+            if readonly {
+                assert!(row["access"]["mcp"].as_str().unwrap().contains("disabled"));
+                assert!(row["access"]["configured_mcp_servers"].is_null());
             } else {
-                assert_eq!(capabilities["network"], "no network tools");
-                assert_eq!(capabilities["web_search"], "unavailable");
+                for arg in &write {
+                    assert!(flags.contains(arg), "{backend} {access} {arg} {flags}");
+                }
+                assert_eq!(row["access"]["configured_mcp_servers"], names);
+                assert_eq!(row["access"]["shell"], "CLI policy");
             }
         }
-        for (access, expected) in [("read-only", read), ("workspace-write", write)] {
-            let settings = c.call("update", json!({"team_permissions":access}));
-            assert_eq!(settings["team_permissions"], access);
-            c.call("send", json!({"name":backend,"message":"check"}));
-            c.call("wait", json!({"name":backend}));
-            assert!(flags().contains(expected), "{backend} {access}");
-        }
     }
+    assert_eq!(
+        fs::read_to_string(d.join(".codex/config.toml")).unwrap(),
+        config
+    );
+    assert!(!snapshot(d).contains("PRIVATE_"));
+}
+
+#[test]
+fn workers_cannot_start_a_nested_team_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = command(dir.path())
+        .arg("serve")
+        .env("PARLEY_WORKER", "1")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot start a team server"));
 }
 
 #[test]
@@ -1831,9 +2170,10 @@ fn setting_a_roster_validates_all_members_before_replacing_idle_sessions() {
     assert_eq!(actual["agents"][0]["session_id"], Value::Null);
     assert_eq!(actual["agents"][1]["name"], "new");
     let mut list = c.call("list", json!({"detail":true}));
-    // Only list adds turn diagnostics to these idle profiles.
+    // Only list adds access and turn diagnostics to these idle profiles.
     for row in list["agents"].as_array_mut().unwrap() {
         let fields = row.as_object_mut().unwrap();
+        assert!(fields.remove("access").unwrap()["mcp"].is_string());
         assert_eq!(fields.remove("silent_ms"), Some(Value::Null));
         for key in ["turn", "tools", "repeats"] {
             assert_eq!(fields.remove(key), Some(json!(0)), "{key}");
@@ -3151,6 +3491,88 @@ esac
 }
 
 #[test]
+fn codex_shutdown_shares_one_grace_period_for_stop_all_and_eof() {
+    for eof in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let mut c = Client::new(d);
+        install_cli(
+            d.join("codex"),
+            r#"#!/bin/sh
+test "$PARLEY_WORKER" = 1 || exit 1
+trap 'touch "int.$$"' INT
+touch "ready.$$"
+while :; do sleep 0.02; done
+"#,
+        )
+        .unwrap();
+        let agents: Vec<_> = (0..4).map(|i| json!({
+            "name":format!("worker{i}"),"backend":"codex","model":"test","effort":"high","task":"check"
+        })).collect();
+        let jobs = c.call("spawn", json!({"agents":agents}));
+        let pids: Vec<_> = jobs
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|j| j["pid"].as_u64().unwrap())
+            .collect();
+        assert_eq!(pids.len(), 4);
+        until(|| {
+            pids.iter()
+                .all(|pid| d.join(format!("ready.{pid}")).exists())
+        });
+        let start = std::time::Instant::now();
+        if eof {
+            drop(c);
+        } else {
+            c.call("stop", json!({"name":"all"}));
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(1200),
+            "eof={eof}, {elapsed:?}"
+        );
+        for pid in pids {
+            assert!(d.join(format!("int.{pid}")).exists());
+            assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
+        }
+    }
+}
+
+#[test]
+fn stopping_codex_allows_mcp_shutdown_but_bounds_the_wait() {
+    for cooperative in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let mut c = Client::new(d);
+        let handler = if cooperative {
+            "sleep 0.05; touch cleaned; exit 0"
+        } else {
+            ""
+        };
+        install_cli(
+            d.join("codex"),
+            &format!(
+                r#"#!/bin/sh
+test "$PARLEY_WORKER" = 1 || exit 1
+trap '{handler}' INT
+touch ready
+while :; do sleep 0.02; done
+"#
+            ),
+        )
+        .unwrap();
+        c.call("spawn",json!({ "agents":[{"name":"agent","backend":"codex","model":"test","effort":"high","task":"check"}]}));
+        until(|| d.join("ready").exists());
+        let start = std::time::Instant::now();
+        let result = c.call("stop", json!({"name":"agent"}));
+        assert_eq!(result["status"], "stopped");
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(d.join("cleaned").exists(), cooperative);
+    }
+}
+
+#[test]
 fn worker_exit_cleans_its_process_group() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
@@ -3657,13 +4079,21 @@ fn manager_role_never_reaches_worker_prompts_or_cli_arguments() {
         let prompt = fs::read_to_string(d.join(format!("{cli}.in"))).unwrap();
         assert!(prompt.contains("Return your answer to the coordinator"));
         let args = fs::read_to_string(d.join(format!("{cli}.args"))).unwrap();
+        assert!(!prompt.contains("parley_team"));
+        for arg in args.lines().filter(|arg| arg.contains("parley_team")) {
+            assert!(matches!(
+                arg,
+                r#"{"deniedMcpServers":[{"serverName":"parley_team"}]}"# | "mcp__parley_team__*"
+            ));
+        }
         for phrase in [
             "Parley manager",
             "Parley launched this session",
             "developer_instructions=",
             "team hook",
             "--extension\n",
-            "parley_team",
+            "team serve",
+            "--mcp-config",
         ] {
             assert!(
                 !prompt.contains(phrase) && !args.contains(phrase),
@@ -4417,6 +4847,7 @@ fn production_code_has_no_agent_model_families() {
                 let line = line
                     .to_ascii_lowercase()
                     .replace(".gemini/antigravity-cli/log", "")
+                    .replace(".gemini/config/mcp_config.json", "")
                     .replace("potion-multilingual-128m", "")
                     .replace("potion-38ebd7f", "");
                 for word in line.split(|c: char| !c.is_ascii_alphanumeric()) {

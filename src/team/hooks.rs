@@ -138,9 +138,11 @@ pub fn attach(
         && cmd
             .get_envs()
             .any(|(key, value)| key == "PARLEY_WAKE" && value.is_some());
-    let mut events = vec!["SessionStart", "UserPromptSubmit"];
+    // PreToolUse reports a mode changed in the middle of a turn, also to
+    // private teams. A private hook exits before it touches project data.
+    let mut events = vec!["SessionStart", "UserPromptSubmit", "PreToolUse"];
     if !private {
-        events.extend(["PreToolUse", "PostToolUse", "Stop"]);
+        events.extend(["PostToolUse", "Stop"]);
         if host == "claude" {
             events.push("SessionEnd");
             // Event support predates safe asyncRewake. Unknown names can
@@ -180,15 +182,39 @@ pub fn attach(
     Ok(())
 }
 
+/// Add the attached hooks to the user's inline settings, as Claude only reads
+/// the last --settings. Never copy the contents of a file to the arguments.
+pub(super) fn merge(cmd: &Command, own: &str) -> Option<String> {
+    let ours = cmd.get_args().skip_while(|a| *a != "--settings").nth(1)?;
+    let ours: Value = serde_json::from_str(ours.to_str()?).ok()?;
+    let mut own: Value = serde_json::from_str(own).ok()?;
+    let settings = own.as_object_mut()?;
+    if settings.get("disableAllHooks") == Some(&json!(true)) {
+        return None;
+    }
+    let hooks = settings
+        .entry("hooks")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()?;
+    for (event, groups) in ours["hooks"].as_object()? {
+        hooks
+            .entry(event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()?
+            .extend(groups.as_array()?.iter().cloned());
+    }
+    Some(own.to_string())
+}
+
 // Pi rebuilds the system prompt before each run, including after compaction.
 // Private launches omit the event bridge and never pass a prompt to a hook.
 pub fn pi_extension(exe: &std::path::Path, id: &str, private: bool, wake_enabled: bool) -> String {
     let env = if private {
-        r#"{PARLEY_PRIVATE:"1"}"#
+        r#"{...inherited("PARLEY_HOOK_ACCESS","PARLEY_HOOK_OPTIONS"),PARLEY_PRIVATE:"1"}"#
     } else if wake_enabled {
-        r#"{PARLEY_RUN:"__PARLEY_ID__",...(process.env.PARLEY_LAUNCH ? {PARLEY_LAUNCH:process.env.PARLEY_LAUNCH} : {}),PARLEY_WAKE:process.env.PARLEY_WAKE}"#
+        r#"{...inherited("PARLEY_HOOK_ACCESS","PARLEY_HOOK_OPTIONS","PARLEY_LAUNCH","PARLEY_WAKE"),PARLEY_RUN:"__PARLEY_ID__"}"#
     } else {
-        r#"{PARLEY_RUN:"__PARLEY_ID__",...(process.env.PARLEY_LAUNCH ? {PARLEY_LAUNCH:process.env.PARLEY_LAUNCH} : {})}"#
+        r#"{...inherited("PARLEY_HOOK_ACCESS","PARLEY_HOOK_OPTIONS","PARLEY_LAUNCH"),PARLEY_RUN:"__PARLEY_ID__"}"#
     };
     let bridge = if private { PI_PRIVATE } else { PI_EVENTS };
     PI.replace("__PARLEY_EVENTS__", bridge)
@@ -210,6 +236,8 @@ import {execFileSync} from "node:child_process";
 import {createConnection} from "node:net";
 export default function(pi) {
   const exe = __PARLEY_EXE__;
+  // Agents need the environment of this terminal. Select our own variables by name.
+  const inherited = (...own) => Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.startsWith("PARLEY_") || own.includes(k)));
   let native;
   const same = ctx => ctx.sessionManager.getSessionId() === native;
   pi.on("session_start",(_,ctx)=>{
@@ -369,6 +397,12 @@ pub fn run(host: &str, role_only: bool) -> Result<()> {
         }
         changed_session(host, event, private);
         return Ok(());
+    }
+    if matches!(host, "claude" | "codex")
+        && matches!(event, "SessionStart" | "UserPromptSubmit" | "PreToolUse")
+        && let Some(mode) = input["permission_mode"].as_str()
+    {
+        let _ = super::launcher::access::Access::observe(host, mode);
     }
     // Some hosts can clear context without allocating a new session ID.
     let notice = (event == "SessionStart" && input["source"] == "clear").then(|| {

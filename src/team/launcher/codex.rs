@@ -6,26 +6,29 @@ use std::path::{Path, PathBuf};
 
 const LEGACY: &str = "The separate parley skill (PARLEY_SELF, PARLEY_DIR) describes a legacy messaging mode. Ignore it here. Its session check says nothing about parley_team.";
 
+pub(super) fn takes_value(arg: &str) -> bool {
+    matches!(arg, "-p" | "--profile" | "-c" | "--config" | "-C" | "--cd")
+        || matches!(
+            arg,
+            "-m" | "--model" | "-i" | "--image" | "-s" | "--sandbox"
+        )
+        || matches!(
+            arg,
+            "-a" | "--ask-for-approval" | "--enable" | "--disable" | "--add-dir"
+        )
+        || matches!(
+            arg,
+            "--remote" | "--remote-auth-token-env" | "--env" | "--local-provider"
+        )
+}
+
 // A queued message is only meaningful in a TUI. Check the command before
 // Parley inserts its own flags. In particular, -p is a profile, not print,
 // and its value can itself be the name of a command (e.g. "review").
 pub(super) fn interactive(opts: &[String]) -> bool {
     let mut args = opts.iter().map(String::as_str);
     while let Some(arg) = args.next() {
-        let takes_value = matches!(arg, "-p" | "--profile" | "-c" | "--config" | "-C" | "--cd")
-            || matches!(
-                arg,
-                "-m" | "--model" | "-i" | "--image" | "-s" | "--sandbox"
-            )
-            || matches!(
-                arg,
-                "-a" | "--ask-for-approval" | "--enable" | "--disable" | "--add-dir"
-            )
-            || matches!(
-                arg,
-                "--remote" | "--remote-auth-token-env" | "--env" | "--local-provider"
-            );
-        if takes_value {
+        if takes_value(arg) {
             args.next();
             continue;
         }
@@ -63,6 +66,14 @@ fn string(value: &str) -> Option<String> {
         None | Some('#')
     )
     .then_some(s)
+}
+
+// JSON quotes C0 controls, but TOML also requires DEL to be escaped.
+pub(super) fn quote(text: &str) -> String {
+    serde_json::Value::from(text)
+        .to_string()
+        .replace('\u{7f}', "\\u007F")
+        .replace('\u{85}', "\\u0085")
 }
 
 fn read(path: &Path, user_file: bool) -> Option<String> {

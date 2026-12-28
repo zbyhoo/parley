@@ -2,6 +2,7 @@
 //! gets a prompt on stdin and returns one public answer per turn.
 use super::agent::Permissions;
 use super::events::{Events, TurnSummary};
+use super::launcher::access::Access;
 use super::{Task, Usage, Worker, agent, config, diagnostics, journal::Journal, monitor, session};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -341,6 +342,7 @@ impl Job {
         reg: &config::Registry,
         background: bool,
         can_delegate: bool,
+        native: &Access,
         shared_id: Option<&str>,
     ) {
         self.denied = false;
@@ -428,7 +430,7 @@ impl Job {
             }
         }
         self.current = Some(turn);
-        match p.launch(&prompt, reg, background, self.session_id.as_deref()) {
+        match p.launch(&prompt, reg, background, self.session_id.as_deref(), native) {
             Ok(mut worker) => {
                 if self.session_id.is_some() {
                     // A missing final report breaks continuity, particularly
@@ -573,6 +575,7 @@ struct SaveFailure {
 #[cfg_attr(test, derive(Default))]
 pub(super) struct Team {
     pub coordinator: String,
+    pub native: Access,
     pub id: String,
     pub jobs: Vec<Job>,
     pub events: Events,
@@ -595,6 +598,7 @@ impl Team {
     pub fn new(root: &'static str) -> Result<Self> {
         Ok(Self {
             coordinator: "codex".into(),
+            native: Access::default(),
             id: super::launcher::short_id()?,
             jobs: vec![],
             events: Events::default(),
@@ -724,7 +728,7 @@ impl Team {
     }
 
     pub(super) fn writable(&self) -> bool {
-        self.write && !self.read_only
+        self.write && !self.read_only && !self.native.read_only()
     }
 
     fn refresh_access(&mut self) {
@@ -744,7 +748,7 @@ impl Team {
 
     fn grant(&mut self, write: bool) -> Result<Value> {
         ensure!(
-            !write || self.write,
+            !write || (self.write && !self.native.read_only()),
             "this session was started read-only. To allow team edits, start or resume it without that option"
         );
         ensure!(
@@ -765,7 +769,16 @@ impl Team {
         Ok(self.settings())
     }
 
+    pub(super) fn refresh_mode(&mut self) {
+        if self.native.refresh() {
+            self.refresh_access();
+        }
+    }
+
     fn schedule(&mut self) {
+        if self.jobs.iter().any(|j| !j.inbox.is_empty()) {
+            self.refresh_mode();
+        }
         // A parent waiting for children holds no process slot.
         loop {
             if let Some(i) = self
@@ -821,6 +834,7 @@ impl Team {
                 &self.registry,
                 self.background,
                 can_delegate,
+                &self.native,
                 shared.then_some(&self.id),
             );
             let event = match job.info["status"].as_str() {
@@ -1398,6 +1412,12 @@ impl Team {
                 break;
             }
         }
+        Worker::stop_all(
+            self.jobs
+                .iter_mut()
+                .filter(|j| names.contains(&j.profile.name))
+                .filter_map(|j| j.running.as_mut()),
+        );
         for j in &mut self.jobs {
             if suspended.contains(&j.profile.name) {
                 j.paused = true;
@@ -2043,6 +2063,7 @@ impl Drop for Team {
         }
         self.journal
             .event("team_closed", None, json!({"usage":self.usage()}));
+        Worker::stop_all(self.jobs.iter_mut().filter_map(|j| j.running.as_mut()));
     }
 }
 

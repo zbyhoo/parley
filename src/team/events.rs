@@ -124,9 +124,14 @@ impl Events {
             && let Some(action) = job.and_then(|j| j.info["denied_action"].as_str())
             && (1..=64).contains(&action.len())
             && !action.starts_with('-')
-            && action
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+            // At most one slash, between an MCP server and its tool.
+            && action.split('/').count() <= 2
+            && action.split('/').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+            })
             && diagnostics::clean(action, 64) == action
         {
             summary.push_str(&format!(" ({action})"));
@@ -348,12 +353,14 @@ mod tests {
             event.summary
         };
         assert_eq!(summary(json!("read_file")), "odmowa uprawnień (read_file)");
+        assert_eq!(summary(json!("Ray/ping")), "odmowa uprawnień (Ray/ping)");
         assert!(summary(json!("x".repeat(64))).contains(&"x".repeat(64)));
         for unsafe_action in [
             Value::Null,
             json!(""),
             json!("read_file /private/location"),
-            json!("dir/file"),
+            json!("/file"),
+            json!("dir/sub/file"),
             json!("--verbose"),
             json!("read_file(arg)"),
             json!("sk-testExample123"),

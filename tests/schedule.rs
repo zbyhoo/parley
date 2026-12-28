@@ -127,7 +127,10 @@ fn failure_keeps_last_answer_across_retries() {
         let v = wait_for(p, "failed");
         assert_eq!(v["previous"]["result"], "old");
         assert!(v["previous"].get("previous").is_none());
+        assert_eq!(v["reason"], "exit");
+        assert!(v["error"].as_str().unwrap().contains("exit status: 2"));
         assert!(v["error"].as_str().unwrap().contains("broken"));
+        assert!(!v.to_string().contains("SECRET123"));
         sql(
             p,
             "UPDATE jobs SET due=0,result=json_set(result,'$.status','running')",

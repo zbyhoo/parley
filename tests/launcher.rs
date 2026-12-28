@@ -90,8 +90,9 @@ fn catalog_uses_local_sources_and_refreshes_missing_agy() {
     assert_eq!(catalog["codex"]["installed"], false);
     assert_eq!(catalog["claude"]["models"], json!(["claude-test"]));
     assert_eq!(catalog["pi"]["models"], json!(["local"]));
-    assert_eq!(catalog["claude"]["web_search"], "unavailable");
-    assert_eq!(catalog["pi"]["web_search"], "unavailable");
+    for backend in ["claude", "codex", "pi", "agy"] {
+        assert_eq!(catalog[backend]["web_search"], "CLI-dependent, unverified");
+    }
     assert_eq!(catalog["agy"]["models"], json!(["orbit-test-high"]));
     let refreshed = run(d, &["models", "--refresh"]);
     assert!(refreshed.contains("orbit-test-high"));
@@ -382,6 +383,7 @@ fn only_an_explicit_read_only_launch_limits_the_team() {
             out.contains("\"--read-only\"")
         };
         assert!(limited(&[flag, read]));
+        assert!(limited(&["--team-write", flag, read]));
         assert!(limited(&[&format!("{flag}={read}"), "--private"]));
         for args in [
             &[][..],
@@ -389,7 +391,6 @@ fn only_an_explicit_read_only_launch_limits_the_team() {
             &["--team-write"],
             &[flag, write],
             &["--", flag, read],
-            &["--team-write", flag, read],
         ] {
             assert!(!limited(args), "{args:?}");
         }
@@ -1909,4 +1910,340 @@ fn nested_launch_never_inherits_a_parent_observer_or_run_id() {
         assert!(out.status.success(), "{name}: {out:?}");
         assert!(!String::from_utf8_lossy(&out.stdout).contains("\"parent\""));
     }
+}
+
+#[test]
+fn codex_server_gets_the_names_of_the_whole_environment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    cli(d, "codex", r#"printf '%s\n' "$@""#);
+    let names = [
+        "GITHUB_TOKEN",
+        "SSH_AUTH_SOCK",
+        "HTTPS_PROXY",
+        "ODD \"NAME\\ ]\u{7f}",
+    ];
+    let out = parley(d)
+        .envs(names.map(|name| (name, "PRIVATE_CANARY")))
+        .env("PARLEY_OTHER", "PRIVATE_CANARY")
+        .args(["codex", "--no-monitor"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!text.contains("PRIVATE_CANARY"));
+    let config: toml::Table = text
+        .lines()
+        .find(|line| line.starts_with("mcp_servers.parley_team="))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let server = &config["mcp_servers"]["parley_team"];
+    let listed: Vec<_> = server["env_vars"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    for name in names.iter().chain(&["HOME", "PATH", "PARLEY_RUN"]) {
+        assert!(listed.contains(name), "{name}");
+    }
+    assert!(!listed.contains(&"PARLEY_OTHER"));
+    assert!(server.get("env").is_none());
+
+    // Option values go to the server only, as they are already in argv.
+    let text = run(d, &["codex", "--no-monitor", "-c", "notice=\"a $B\""]);
+    let config: toml::Table = text
+        .lines()
+        .find(|line| line.starts_with("mcp_servers.parley_team="))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let options = config["mcp_servers"]["parley_team"]["env"]["PARLEY_HOOK_OPTIONS"]
+        .as_str()
+        .unwrap();
+    let options: Value = serde_json::from_str(options).unwrap();
+    assert_eq!(options["args"], json!(["-c", "notice=\"a $B\""]));
+}
+
+#[test]
+fn resume_keeps_a_read_only_start_until_another_mode_is_chosen() {
+    for (host, flag, read, write) in [
+        ("codex", "--sandbox", "read-only", "workspace-write"),
+        ("claude", "--permission-mode", "plan", "acceptEdits"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        cli(d, host, r#"printf '%s\n' "$@""#);
+        run(d, &["sessions"]);
+        write_saved(
+            d,
+            json!({"version":1,"id":"saved","coordinator":host,"parley_id":"team-y",
+            "cwd":d.canonicalize().unwrap(),"jobs":[]})
+            .to_string(),
+        )
+        .unwrap();
+        let start = |args: &[&str]| {
+            let out = parley(d)
+                .env("PARLEY_SCREEN", "team-y")
+                .args(args)
+                .arg("--no-monitor")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?} {out:?}");
+            (
+                String::from_utf8(out.stdout).unwrap(),
+                String::from_utf8(out.stderr).unwrap(),
+            )
+        };
+        let limited = |args: &[&str]| {
+            let (args, status) = start(args);
+            let read_only = args.contains("\"--read-only\"");
+            assert_eq!(args.contains(&format!("{flag}\n{read}\n")), read_only);
+            assert_eq!(
+                status.contains("Uprawnienia zespołu: tylko odczyt"),
+                read_only
+            );
+            (read_only, status)
+        };
+        assert!(!limited(&["resume", "saved"]).0);
+        start(&[host, flag, read]);
+        assert!(limited(&["resume", "saved"]).0);
+        assert!(limited(&["resume"]).0);
+        assert!(limited(&["resume", "saved", "--add-dir", "/one"]).0);
+        let (read_only, status) = limited(&["resume", "saved", flag, write]);
+        assert!(
+            !read_only && status.contains(&format!("zapis · {write}")),
+            "{status}"
+        );
+        assert!(!limited(&["resume", "saved"]).0);
+        assert!(limited(&["resume", "saved", flag, read]).0);
+        assert!(limited(&["resume", "saved"]).0);
+        for args in [&["--model", "x"][..], &["prompt"], &["--", flag, write]] {
+            let args = [&["resume", "saved"], args].concat();
+            assert!(!parley(d).args(&args).output().unwrap().status.success());
+        }
+        assert!(limited(&["resume", "saved"]).0);
+        // A restriction set in the chat is shown even after a writable start.
+        write_saved(
+            d,
+            json!({"version":1,"id":"saved","coordinator":host,"parley_id":"team-y",
+            "cwd":d.canonicalize().unwrap(),"jobs":[],"read_only":true})
+            .to_string(),
+        )
+        .unwrap();
+        let (_, status) = start(&["resume", "saved", flag, write]);
+        assert!(
+            status.contains("tylko odczyt · team_permissions"),
+            "{status}"
+        );
+    }
+}
+
+#[test]
+fn inline_claude_settings_keep_parley_hooks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    cli(d, "claude", r#"printf '%s\n' "$@""#);
+    let start = |settings: &str| {
+        let out = parley(d)
+            .args(["claude", "--no-monitor", "--settings", settings])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        let last = text.lines().last().unwrap().to_owned();
+        (last, String::from_utf8(out.stderr).unwrap())
+    };
+    let (last, status) = start(r#"{"env":{"A":"B"}}"#);
+    let merged: Value = serde_json::from_str(&last).unwrap();
+    assert_eq!(merged["env"], json!({"A":"B"}));
+    assert!(merged["hooks"]["PreToolUse"][0]["hooks"][0]["command"].is_string());
+    assert!(!status.contains("--settings"), "{status}");
+
+    let own = json!({"hooks":[{"type":"command","command":"own"}]});
+    let (last, status) = start(&json!({"hooks":{"PreToolUse":[own]}}).to_string());
+    let merged: Value = serde_json::from_str(&last).unwrap();
+    let hooks = merged["hooks"]["PreToolUse"].as_array().unwrap();
+    assert!(hooks.len() == 2 && hooks[0] == own);
+    assert!(merged["hooks"]["UserPromptSubmit"].is_array());
+    assert!(!status.contains("--settings"), "{status}");
+
+    fs::write(d.join("own.json"), r#"{"env":{"A":"PRIVATE_CANARY"}}"#).unwrap();
+    for settings in ["own.json", r#"{"disableAllHooks":true}"#] {
+        let (last, status) = start(settings);
+        assert_eq!(last, settings);
+        assert!(status.contains("team_permissions") && status.contains("plan"));
+        assert!(!status.contains("PRIVATE_CANARY"));
+    }
+}
+
+#[test]
+fn private_hooks_and_pi_report_the_mode_to_the_team() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    for host in ["claude", "codex"] {
+        cli(d, host, r#"printf '%s\n' "$@""#);
+        let text = run(d, &[host, "--private"]);
+        assert!(text.contains("PreToolUse") && text.contains("--role-only"));
+        assert!(!text.contains("PostToolUse"));
+    }
+    cli(
+        d,
+        "pi",
+        r#"printf '%s\n' "$PARLEY_HOOK_ACCESS" "$PARLEY_HOOK_OPTIONS"; /bin/cat "$2""#,
+    );
+    for mode in ["--private", "--no-monitor"] {
+        let text = run(d, &["pi", mode, "--no-approve", "--tools", "read,grep"]);
+        let mut lines = text.lines();
+        let access: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(access["trust"], false);
+        let options: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(options["args"], json!(["--tools", "read,grep"]));
+        assert!(
+            text.contains(r#"inherited("PARLEY_HOOK_ACCESS","PARLEY_HOOK_OPTIONS""#),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn private_claude_hook_updates_the_team_and_never_grants_bypass() {
+    check_modes(
+        &["--permission-mode", "acceptEdits"],
+        &[
+            ("", "--permission-mode\nacceptEdits\n"),
+            ("auto", "--permission-mode\nauto\n"),
+            ("bypassPermissions", "--permission-mode\nmanual\n"),
+            ("plan", "--permission-mode\ndontAsk\n"),
+            ("bypassPermissions", "--permission-mode\nmanual\n"),
+            ("default", "--permission-mode\nmanual\n"),
+        ],
+    );
+}
+
+#[test]
+fn leaving_plan_restores_a_bypass_from_the_start() {
+    let bypass = "--dangerously-skip-permissions\n";
+    check_modes(
+        &["--dangerously-skip-permissions"],
+        &[
+            ("", bypass),
+            ("plan", "--permission-mode\ndontAsk\n"),
+            ("bypassPermissions", bypass),
+            ("default", "--permission-mode\nmanual\n"),
+        ],
+    );
+}
+
+fn check_modes(start: &[&str], steps: &[(&str, &str)]) {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    cli(
+        d,
+        "claude",
+        r#"if test -n "$PARLEY_WORKER"; then
+        test -z "${PARLEY_HOOK_ACCESS+x}${PARLEY_HOOK_OPTIONS+x}" || exit 1
+        printf '%s\n' "$@" > flags
+        echo '{"type":"result","subtype":"success","result":"ok"}'
+    else
+        printf '%s\n' "$PARLEY_HOOK_ACCESS" "$PARLEY_HOOK_SESSION" "${PARLEY_HOOK_OPTIONS-unset}" "$@"
+    fi"#,
+    );
+    let settings = r#"{"permissions":{"deny":["Read(.env)"]},"env":{"KEY":"PRIVATE_VALUE"}}"#;
+    let options = [
+        "--add-dir",
+        "/one",
+        "/two",
+        "--disallowedTools",
+        "WebFetch",
+        "--settings",
+        settings,
+    ];
+    let initial = run(d, &[&["claude", "--private"], start, &options].concat());
+    let mut lines = initial.lines();
+    let access = lines.next().unwrap();
+    assert!(!access.contains("PRIVATE_VALUE"));
+    let session = lines.next().unwrap();
+    // The manager's own shell must not see the values.
+    assert_eq!(lines.next(), Some("unset"));
+    assert_eq!(lines.next(), Some("--mcp-config"));
+    let config: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let options = config["mcpServers"]["parley_team"]["env"]["PARLEY_HOOK_OPTIONS"]
+        .as_str()
+        .unwrap();
+    let mut server = parley(d)
+        .args(["team", "serve", "--coordinator", "claude", session])
+        .env("PARLEY_PRIVATE", "1")
+        .env("PARLEY_HOOK_ACCESS", access)
+        .env("PARLEY_HOOK_OPTIONS", options)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(server.stdout.take().unwrap());
+    let mut rpc = |name: &str, args: Value| {
+        writeln!(server.stdin.as_mut().unwrap(),"{}",json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{line}");
+        serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    let hook = |event: &str, mode: &str, agent: Value| {
+        let mut child = parley(d)
+            .args(["team", "hook", "claude", "--role-only"])
+            .env("PARLEY_HOOK_ACCESS", access)
+            .env("PARLEY_HOOK_SESSION", session)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(),"{}",json!({"session_id":session,"agent_id":agent,"permission_mode":mode,"hook_event_name":event})).unwrap();
+        assert!(child.wait().unwrap().success());
+    };
+    for (i, &(mode, expected)) in steps.iter().enumerate() {
+        // A mode changed in the middle of a turn arrives with a tool call.
+        let event = ["UserPromptSubmit", "PreToolUse"][i % 2];
+        if i > 0 {
+            hook(event, mode, Value::Null);
+        }
+        hook(event, "plan", json!("subagent"));
+        let name = format!("agent{i}");
+        let job = rpc(
+            "spawn",
+            json!({"agents":[{"name":name,"backend":"claude","model":"test","effort":"high","persistent":false,"task":"check"}]}),
+        );
+        let read = mode == "plan";
+        assert_eq!(
+            job[0]["permissions"],
+            if read { "read-only" } else { "workspace-write" }
+        );
+        let end = rpc("wait", json!({"name":name}));
+        assert_eq!(end["result"], "ok", "{end}");
+        let flags = fs::read_to_string(d.join("flags")).unwrap();
+        assert!(flags.contains(expected), "{flags}");
+        assert_eq!(flags.contains("--add-dir\n/one\n--add-dir\n/two\n"), !read);
+        assert_eq!(flags.contains("--strict-mcp-config"), read);
+        assert_eq!(
+            flags.contains("dangerously"),
+            expected.contains("dangerously")
+        );
+        assert!(
+            flags.contains("--disallowedTools\nWebFetch\nRead(.env)\nmcp__parley_team\n"),
+            "{flags}"
+        );
+        assert_eq!(
+            flags.lines().filter(|s| *s == "--settings").count(),
+            usize::from(!read)
+        );
+        assert_eq!(flags.lines().any(|s| s == settings), !read);
+        assert_eq!(
+            rpc("list", json!({}))["settings"]["team_permissions"],
+            job[0]["permissions"]
+        );
+    }
+    drop(server.stdin.take());
+    assert!(server.wait().unwrap().success());
 }
