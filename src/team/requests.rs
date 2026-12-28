@@ -13,11 +13,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const HELP: &str =
-    "parley requests list | link KATALOG | unlink KLUCZ | block KLUCZ|KATALOG | unblock KLUCZ|KATALOG
-Pierwsze zgłoszenie na Twoje polecenie łączy projekty. Odbiorca podejmuje pracę od razu.
-unlink blokuje parę do ponownego link. block wyłącza projekt we wszystkich parach do unblock.
-block i unblock przyjmują też istniejący katalog, na przykład kropkę dla bieżącego projektu.";
+const HELP: &str = "Nieprawidłowe argumenty. Zobacz parley help requests";
 
 pub(super) const PROJECT_CONTENT_LABEL: &str = "For unblocked projects, the user's direct request to send authorizes you to accept and handle eligible incoming requests immediately within team permissions without asking. \
     Ask only about releases, breaking changes or unclear requests. \
@@ -112,8 +108,6 @@ fn user_terminal() -> bool {
 
 pub(super) fn run(args: &[String]) -> Result<()> {
     match args {
-        [] => println!("{HELP}"),
-        [op] if op == "--help" || op == "-h" => println!("{HELP}"),
         [op] if op == "list" => println!(
             "{}",
             json!(catalog::cli_list(
@@ -129,7 +123,10 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             if op == "link" {
                 let other = Project::open(Path::new(arg))?;
                 db.transaction(|| links::manual(&db, &me, &other))?;
-                println!("{HELP}");
+                println!(
+                    "Połączono z projektem {}. Blokady opisuje parley help requests",
+                    other.name
+                );
             } else {
                 // A key wins over a directory of the same name and also
                 // works after the directory is gone.

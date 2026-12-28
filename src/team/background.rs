@@ -1024,11 +1024,7 @@ fn print_schedule_row(row: &str) -> Result<()> {
     Ok(())
 }
 
-const HELP:&str="parley schedule add INTERWAŁ CLI MODEL EFFORT 'polecenie'   np. 30m, 4h, 1d
-Modele i poziomy: parley models --json. Pomiń EFFORT tylko dla modelu bez obsługi effortu.
-parley schedule list | remove ID | result ID
-parley schedule start | run | stop
-Zadania tylko do odczytu. Pierwsze wykonanie po interwale. Start używa GNU Screen, run działa na pierwszym planie. CLI może wysyłać dane do dostawcy i zużywać płatne tokeny.";
+const HELP: &str = "Nieprawidłowe argumenty. Zobacz parley help schedule";
 fn schedules() -> Result<super::db::Db> {
     let path = project::dir()?.join("schedule.sqlite");
     let db = super::db::Db::open_v1(&path, 300, true)?;
@@ -1068,8 +1064,7 @@ fn stopping() -> bool {
 
 fn schedule(args: &[String]) -> Result<()> {
     let Some((op, args)) = args.split_first() else {
-        println!("{HELP}");
-        return Ok(());
+        bail!(HELP);
     };
     match (op.as_str(), args) {
         ("add", [period, cli, selection @ .., task]) if selection.len() <= 2 => {
@@ -1193,7 +1188,6 @@ fn schedule(args: &[String]) -> Result<()> {
                 }
             }
         }
-        ("--help" | "-h", _) => println!("{HELP}"),
         _ => bail!(HELP),
     }
     Ok(())

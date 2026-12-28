@@ -81,7 +81,12 @@ po nim ograniczenia zapisu dla zespołu.
 
 `parley resume` przyjmuje opcjonalne ID, opcje Parley, a po nich opcje
 uprawnień danego CLI i `--add-dir`.
-Listę poleceń znajdziesz w `parley --help`.
+Listę poleceń znajdziesz w `parley --help`. `parley help KOMENDA` lub
+`parley KOMENDA --help` podaje składnię, wartości domyślne, zasięg, przykłady
+i typowe błędy oraz mówi, czy polecenie może wykonać agent. Są też tematy,
+np. `parley help rozmowy`. Agenci i programy mogą czytać to samo z
+`parley help --json`. Pomoc samego CLI pokażą `claude --help`,
+`codex --help` i `pi --help`.
 
 **Dalej w instrukcji**
 

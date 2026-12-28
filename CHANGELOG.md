@@ -40,6 +40,15 @@
   sam, gdy zwolni go inne okno.
 - `parley resume ID` mówi wprost, że agenci zespołu kończą jeszcze pracę.
 
+- Każda komenda i podkomenda ma opis w `parley help KOMENDA` i `--help`:
+  składnia, wartości domyślne, zasięg, przykłady, błędy i kto może ją
+  wykonać. `parley help --json` podaje to samo w wersjonowanym formacie.
+  Pomoc niczego nie uruchamia ani nie zapisuje. Nieznana komenda podpowiada
+  najbliższą nazwę.
+- `parley codex --help`, `parley claude --help` i `parley pi --help`
+  pokazują opcje Parley. Pomoc samego CLI wywołasz bez `parley`,
+  np. `claude --help`.
+
 ## 1.1.0 (2026-12-28)
 
 - Agenci w `workspace-write` korzystają z powłoki, MCP, rozszerzeń i reguł

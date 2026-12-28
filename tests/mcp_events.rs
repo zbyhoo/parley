@@ -413,6 +413,7 @@ fn managers_route_new_work_automatically_within_user_constraints() {
                 "explicit provider or model choice, privacy or cost",
                 "act without asking",
                 "one sentence afterward",
+                "Before answering how to use Parley, run parley help",
             ] {
                 assert!(
                     guide.contains(phrase),

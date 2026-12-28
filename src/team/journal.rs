@@ -304,16 +304,9 @@ fn profile(p: &Task) -> Value {
         "delegate":p.delegate,"peers":p.peers})
 }
 
-const USAGE: &str = "parley logs [id] [--agent name] [--json]
-parley logs [id] --path";
+const USAGE: &str = "Nieprawidłowe argumenty. Zobacz parley help logs";
 
 pub(super) fn show(args: &[String]) -> Result<()> {
-    if args == ["--help"] || args == ["-h"] {
-        println!(
-            "{USAGE}\n\nBez ID wyświetla ostatnio aktualizowany dziennik w tym katalogu.\n--json  Po jednym obiekcie JSON na zdarzenie\n--path  Ścieżka do pliku JSONL"
-        );
-        return Ok(());
-    }
     let (mut id, mut agent, mut raw, mut path_only) = (None, None, false, false);
     let mut args = args.iter();
     while let Some(arg) = args.next() {

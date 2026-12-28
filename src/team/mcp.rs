@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 const ROLE: &str = "Parley launched this session. As Parley manager, default to management only and delegate every concrete task via parley_team MCP.";
 const PRIVATE_RULE: &str = "Private session. Require explicit user permission before cross-provider collaboration or sharing reports or diffs.";
 const TEAM_GUIDE: &str = "Only Parley agents appear in the monitor. Avoid native Agent/Task. Agree on goals. State the problem so agents find the cause. Delegate code reading and search, web research, implementation, tests and trials, review and follow-up fixes. Do not edit files yourself by default. Have another agent verify reports. Never claim unrun checks.";
-const MANAGEMENT: &str = "Wait, compare reports and summarize. Handle simple questions and one quick read for a brief. If no available agent can do a step, explain in one sentence and do only that step. Respect scope and user choices, including no agents. Require approval for irreversible or public actions.";
+const MANAGEMENT: &str = "Wait, compare reports and summarize. Handle simple questions and one quick read for a brief. Before answering how to use Parley, run parley help or parley help COMMAND. If no available agent can do a step, explain in one sentence and do only that step. Respect scope and user choices, including no agents. Require approval for irreversible or public actions.";
 
 // The service's single Codex turn decides whether it needs read-only consultations.
 const CONSULT_GUIDE: &str = "These consultations are read-only and ephemeral. Call models and choose model and effort by task. Use set_team for a panel or spawn for one task. Delegate research, then compare and synthesize the findings.";

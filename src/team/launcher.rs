@@ -14,50 +14,6 @@ mod pi;
 
 pub const HOSTS: [&str; 3] = ["claude", "codex", "pi"];
 
-const HELP: &str = "parley  ·  jeden czat i zespół agentów
-
-  parley                         Wybierz zainstalowanego koordynatora
-  parley codex [argumenty]       Codex
-  parley claude [argumenty]      Claude Code
-  parley pi [argumenty]          Pi z obsługą MCP
-  parley models [--json]         Lokalne katalogi CLI i modeli
-  parley models --refresh        Odśwież katalog przez agy models
-  parley quota [--json]          Pozostałe limity dostawców
-  parley monitor [--history]     Aktywne sesje lub historia ze wszystkich projektów
-                                 Enter → sesja → agent → szczegóły, Esc cofa o poziom
-  parley monitor --project TEKST Filtr projektu lub klucza
-  parley monitor [id|--local|--all]  Lokalny podgląd zespołu lub zespołów
-  parley monitor --once          Migawka dowolnego widoku
-  parley codex --no-monitor      Bez automatycznego panelu w Rex i Herdr
-  parley logs [id]               Historia zespołu (domyślnie ostatni log)
-  parley logs [id] --agent NAME  Historia agenta, opcjonalnie --json
-  parley logs [id] --path        Ścieżka do pliku JSONL
-  parley sessions                Zapisane zespoły w tym katalogu
-  parley requests list | link KATALOG | unlink KLUCZ | block KLUCZ|KATALOG | unblock KLUCZ|KATALOG
-                                 Pierwsze zgłoszenie na Twoje polecenie łączy projekty.
-                                 Odbiorca podejmuje pracę w swoim katalogu.
-  parley resume [id]             Wznów zespół i czat koordynatora. Start tylko do odczytu
-                                 obowiązuje, dopóki nie podasz innego trybu,
-                                 np. --sandbox workspace-write
-  parley demo [model [effort]]   Przykładowe zadanie dla dwóch agentów Pi
-  parley memory --help          Pamięć projektu i wyszukiwanie (domyślnie wł.)
-  parley stats [--json]         Statystyki modeli w tym katalogu
-  parley codex --sandbox read-only
-  parley claude --permission-mode plan
-                                 Zespół też tylko czyta. Domyślnie może edytować
-                                 pliki projektu, bez flag i pytań o zgodę
-  parley codex --private        Bez pamięci i kontaktu z innymi zespołami
-  parley codex --background     Sesja w GNU Screen, w tle
-  parley ps | attach ID | detach ID | stop ID
-  parley notify on|off|status   Powiadomienia z tego projektu
-  parley schedule --help        Cykliczne zadania tylko do odczytu
-  parley service --help         Lokalna kolejka i zdarzenia koordynatora
-  parley wait --id ID --json    Zdarzenia od kursora
-  parley --version               Wersja Parley
-
-Podagenci: agy (Antigravity), claude, codex, pi (LM Studio) i własne adaptery.
-Treść zadań i wyniki mogą trafiać do dostawców wybranych CLI.";
-
 fn ids(entry: &Value) -> Vec<&str> {
     entry["models"]
         .as_array()
@@ -222,6 +178,9 @@ fn quota(args: &[String]) -> Result<()> {
 }
 
 pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
+    if super::help::handle(args, alias)? {
+        return Ok(());
+    }
     if let [action, rest @ ..] = args
         && action == "quota"
     {
@@ -241,10 +200,6 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
         return menu(auto);
     };
     match action.as_str() {
-        "help" | "--help" | "-h" => {
-            println!("{HELP}");
-            Ok(())
-        }
         "monitor" => monitor::run(rest),
         "models" => models(rest),
         "service" => super::service::run(rest),

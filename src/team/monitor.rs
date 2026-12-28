@@ -582,37 +582,9 @@ impl Scope {
     }
 }
 
-const HELP: &str = "parley monitor [--history] [--project TEKST] [--once]
-parley monitor [ID | --local | --all] [--once]
-Bez opcji pokazuje aktywne sesje i kolejkę ze wszystkich projektów.
---history  pełna zachowana historia sesji i tur
---project  fragment nazwy projektu lub początek klucza (min. 8 znaków)
---once     wypisz raz bez interfejsu (także przy przekierowaniu)
---local    wybór lokalnego zespołu, --all pokazuje wszystkie lokalne drzewa
-ID         lokalny monitor wybranej sesji
-W globalnym widoku h przełącza historię, / filtruje.
-Enter otwiera sesję. ↑/↓ wybiera agenta, koordynatora lub usługę.
-
-Drugi Enter pokazuje prywatne szczegóły tylko w terminalu właściciela.
-Esc cofa o poziom, PgUp/PgDn i g/G przewijają, r odświeża, q zamyka.
-Tokeny Δ 60 s dotyczą dostępnych raportów. Możliwa pętla oznacza 4 identyczne
-operacje z rzędu w 60 s. Cisza oznacza brak zdarzeń CLI od 5 min, a przy otwartej
-operacji od 30 min. Monitor nie zatrzymuje pracy.
-Dane na żywo lub ostatni zapis. — oznacza brak danych.
-Limity dostawców: ile zostało w najciaśniejszym oknie, ↻ czas do odnowienia.
-Globalna lista, --once i przekierowanie pomijają szczegóły agentów.
-Sesje prywatne są tylko w interaktywnym terminalu właściciela, także w historii.
---once i przekierowanie pomijają je lokalnie i globalnie, podobnie jak sesje
-starszych serwerów, które nie podają prywatności. Zlecenia usługi zostają na
-liście bez szczegółów.
-Globalne --once podaje przyczyny błędów i ostrzeżenia z liczbą
-agentów, bez ich nazw.";
+const HELP: &str = "Nieprawidłowe argumenty. Zobacz parley help monitor";
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
-    if matches!(args, [a] if matches!(a.as_str(),"-h"|"--help")) {
-        println!("{HELP}");
-        return Ok(());
-    }
     let mut scope = None;
     let mut once = false;
     let mut history = false;

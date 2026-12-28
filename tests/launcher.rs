@@ -314,7 +314,7 @@ fn rex_pins_each_new_monitor_to_its_coordinator_and_can_be_disabled() {
     for args in [
         vec!["codex", "--no-monitor"],
         vec!["--no-monitor", "codex"],
-        vec!["codex", "--help"],
+        vec!["codex", "--version"],
         vec!["codex", "exec", "test"],
     ] {
         interactive(d, &args, &env);

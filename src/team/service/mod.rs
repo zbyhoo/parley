@@ -15,25 +15,13 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const HELP: &str = "parley service run [--idle-seconds N]
-parley service install|uninstall|status [--dry-run [macos|linux]]
-parley service submit PROJEKT ZADANIE KLUCZ
-parley service status [ID] | history | result ID | cancel ID
-parley wait --json --id ID [--cursor N] [--timeout SEKUNDY]
-parley service mcp [--submit]
-Każdy agent w policy.json wymaga model i effort (jeśli obsługiwany). Katalog: parley models --json.
-Konfiguracja i instrukcje w README.md. Brak domyślnych zadań.";
+const HELP: &str = "Nieprawidłowe argumenty. Zobacz parley help service lub parley help wait";
 
 pub(super) fn run(args: &[String]) -> Result<()> {
     let Some((op, rest)) = args.split_first() else {
-        println!("{HELP}");
-        return Ok(());
+        bail!(HELP);
     };
     let req = match (op.as_str(), rest) {
-        ("--help" | "-h", []) => {
-            println!("{HELP}");
-            return Ok(());
-        }
         ("install" | "uninstall" | "status", [dry, ..]) if dry == "--dry-run" => {
             return units::manage(op, &rest[1..], true);
         }

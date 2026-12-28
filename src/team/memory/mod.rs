@@ -10,16 +10,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const HELP: &str = "Pamięć, podpowiedzi dla CLI i wyszukiwanie semantyczne są domyślnie włączone.
-parley memory enable [--local-only|--share-local|--share] [--no-semantic]
-  enable          przywróć ustawienia domyślne
-  --local-only    zapis i wyszukiwanie dla użytkownika bez podpowiedzi dla CLI
-  --share-local   udostępniaj wyniki tylko podagentom Pi z LM Studio
-  --share         udostępniaj także koordynatorom i zewnętrznym CLI (domyślnie)
-  --no-semantic   korzystaj tylko z wyszukiwania tekstowego
-parley memory status | disable | recent | search TEKST | read ID | context ID
-parley memory forget ID_ZESPOŁU | clear --yes | index
-parley memory link KATALOG | unlink KLUCZ";
+const HELP: &str = "Nieprawidłowe argumenty. Zobacz parley help memory";
 const DB: &str = "memory.sqlite";
 fn policy() -> Option<Value> {
     policy_at(&project::dir().ok()?)
@@ -510,8 +501,7 @@ pub fn query(op: &str, arg: &str, through_model: bool) -> Result<Value> {
 }
 pub fn run(args: &[String]) -> Result<()> {
     let Some((op, rest)) = args.split_first() else {
-        println!("{HELP}");
-        return Ok(());
+        bail!(HELP);
     };
     match (op.as_str(), rest) {
         ("enable", opts) => {
@@ -566,7 +556,6 @@ pub fn run(args: &[String]) -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&lookup(op, &rest.join(" "))?)?
         ),
-        ("--help" | "-h", _) => println!("{HELP}"),
         _ => bail!(HELP),
     }
     Ok(())

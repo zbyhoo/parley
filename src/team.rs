@@ -7,6 +7,7 @@ mod db;
 mod diagnostics;
 mod events;
 mod guard;
+mod help;
 mod hooks;
 mod journal;
 mod launcher;
