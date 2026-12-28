@@ -29,14 +29,9 @@ także cwd, wyłącznie syntetyczne polecenia i odpowiedzi. W PATH przed
   dla reader, list do zakończenia review, update save_template=compat.
   Drugi zespół wysłał „fixture note” przez message. Zamknięcie stdin obu
   procesów dało team.json, template.json, journal.jsonl, mail i memory.
-- `schedule add 5m codex fixture-model "fixture scheduled task"` w 0.18.1,
-  w 0.19.0 dodatkowe `medium` przed zadaniem. Bez uruchamiania harmonogramu.
-- Lokalna `service run` z syntetycznym policy.json i jednym agentem reader.
-  `service submit demo scan fixture-key`, następnie wait do done i zamknięcie
-  usługi. W 0.19.0 dodano effort=medium. Zachowano oryginalne id i seq.
 
-JSON sformatowano, katalog tymczasowy zastąpiono przez /fixture także w spec
-usługi. Dzienniki zachowują testowe PID i czasy. Pliki SQL to logiczne
+JSON sformatowano, katalog tymczasowy zastąpiono przez /fixture.
+Dzienniki zachowują testowe PID i czasy. Pliki SQL to logiczne
 zrzuty `sqlite3 .dump` z dopisanym odczytanym user_version. Pominięto
 writable_schema i tworzenie automatycznej tabeli sqlite_sequence. Dla FTS5
 zamiast wewnętrznych stron indeksu wyeksportowano oryginalny CREATE VIRTUAL

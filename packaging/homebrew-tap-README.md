@@ -24,6 +24,9 @@ uruchom `parley monitor` w drugim panelu. Listę wykrytych modeli pokaże `parle
 
 ## Aktualizacja / odinstalowanie
 
+Przed aktualizacją z 1.x wyłącz autostart usługi i zatrzymaj harmonogramy.
+Kroki opisuje [przejście z 1.x](https://github.com/zbyhoo/parley/blob/main/docs/compatibility.md).
+
 ```bash
 brew upgrade parley
 brew uninstall parley && brew untap zbyhoo/parley

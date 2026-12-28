@@ -164,8 +164,7 @@ impl Journal {
         // Interactive owners decide once for the whole turn, after Stop.
         // This includes parked teams, which must not interrupt another chat.
         self.managed = shared || std::env::var_os(super::route::KEY).is_some();
-        // A schedule announces its own outcome, `background::notify` skips it.
-        self.private = session::private() && coordinator != "schedule";
+        self.private = session::private();
         if std::env::var("PARLEY_LOG").as_deref() == Ok("0") {
             return;
         }
@@ -213,7 +212,7 @@ impl Journal {
 
     fn announce(&self, kind: &str, name: &str, status: &str) -> bool {
         if !self.private {
-            return super::background::notify(kind, name, status);
+            return super::notify::notify(kind, name, status);
         }
         let what = match (kind, status) {
             ("agent_question", _) => "question",
@@ -222,7 +221,7 @@ impl Journal {
             _ => "error",
         };
         // Unlike `notify`, attention also works without the setting.
-        notifications_on() && super::background::attention("Parley", None, what)
+        notifications_on() && super::notify::attention("Parley", None, what)
     }
 
     fn write(&mut self, kind: &str, job: Option<&Job>, extra: Value) {
@@ -300,7 +299,7 @@ impl Journal {
 
 fn profile(p: &Task) -> Value {
     json!({"role":p.role,"parent":p.parent,"backend":p.backend,"model":p.model,
-        "effort":p.effort,"permissions":p.permissions,"persistent":p.persistent,
+        "effort":p.effort,"persistent":p.persistent,
         "delegate":p.delegate,"peers":p.peers})
 }
 

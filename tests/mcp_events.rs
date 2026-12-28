@@ -367,6 +367,143 @@ fn quota_alerts_follow_the_roster_and_survive_ack_and_resume() {
 }
 
 #[test]
+fn every_quota_view_shows_the_headroom_of_the_worst_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let cache = home.join(".local/state/parley/quota");
+    fs::create_dir_all(&cache).unwrap();
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let window = |scope: &str, label: &str, left: f64, hours: u64| json!({"scope":scope,"label":label,"remaining_percent":left,"resets_at_ms":now+hours*3_600_000});
+    for (backend, windows) in [
+        (
+            "claude",
+            json!([
+                window("five_hour", "5 h", 90., 1),
+                window("seven_day", "7 dni", 81., 4 * 24 + 5)
+            ]),
+        ),
+        (
+            "codex",
+            json!([window("primary", "7 dni", 96., 6 * 24 + 11)]),
+        ),
+    ] {
+        let path = cache.join(format!("{backend}.json"));
+        let record = json!({"attempted_at_ms":now,"read_at_ms":now,"windows":windows});
+        fs::write(&path, record.to_string()).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut cmd = server(home);
+    fs::copy(home.join("codex"), home.join("claude")).unwrap();
+    let mut c = Client::new(&mut cmd);
+    let init = c.request("initialize", json!({}));
+    let guide = init["instructions"].as_str().unwrap();
+    let start = |name: &str| -> Value {
+        let prefix = format!("Quota {name} ");
+        let row = guide.lines().find_map(|s| s.strip_prefix(&prefix)).unwrap();
+        serde_json::from_str(row).unwrap()
+    };
+    let check = |claude: &Value, codex: &Value| {
+        assert_eq!(claude["headroom"], 21, "{claude}");
+        assert_eq!(codex["headroom"], 4, "{codex}");
+        let weekly = &claude["pace"][1];
+        assert_eq!(weekly["window"], "7 dni");
+        assert_eq!(weekly["remaining_percent"], 81.);
+        assert_eq!(weekly["headroom"], 21);
+    };
+    check(&start("claude"), &start("codex"));
+    c.bind();
+    let list = c.call("list", json!({})).0;
+    check(&list["quota"]["claude"], &list["quota"]["codex"]);
+    let models = c.call("models", json!({})).0;
+    check(&models["claude"]["quota"], &models["codex"]["quota"]);
+    let role = json!({"name":"A","backend":"codex","model":"fixture","effort":"high"});
+    let rows = c.call("spawn", json!({"agents":[role]})).0;
+    check(&rows[0]["quota"]["claude"], &rows[0]["quota"]["codex"]);
+}
+
+#[test]
+fn an_agy_agent_is_judged_by_the_pool_of_its_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let cache = home.join(".local/state/parley/quota");
+    fs::create_dir_all(&cache).unwrap();
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let window = |scope: &str, label: &str, left: f64, hours: u64| json!({"scope":scope,"label":label,"remaining_percent":left,"resets_at_ms":now+hours*3_600_000});
+    let mut full = window("Claude and GPT models", "5 h", 100., 0);
+    full["resets_at_ms"] = Value::Null;
+    for (backend, windows) in [
+        (
+            "agy",
+            json!([
+                window("Gemini Models", "5 h", 5., 4),
+                window("Claude and GPT models", "7 dni", 62., 24),
+                full
+            ]),
+        ),
+        ("claude", json!([window("seven_day", "7 dni", 81., 101)])),
+        ("codex", json!([window("primary", "7 dni", 96., 155)])),
+    ] {
+        let path = cache.join(format!("{backend}.json"));
+        let record = json!({"attempted_at_ms":now,"read_at_ms":now,"windows":windows});
+        fs::write(&path, record.to_string()).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut cmd = server(home);
+    fs::copy(home.join("codex"), home.join("claude")).unwrap();
+    let agy = home.join("agy");
+    let script = "#!/bin/sh\ntest \"$1\" = models || exit 1\necho claude-opus-5-5-high\necho gemini-4-neon-high\n";
+    fs::write(&agy, script).unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut c = Client::new(&mut cmd);
+    c.bind();
+    let role = |name: &str, model: &str| json!({"agents":[{"name":name,"backend":"agy","model":model,"effort":"high"}]});
+    // The other pool is low, which does not concern this agent.
+    let (rows, page) = c.call("spawn", role("A", "claude-opus-5-5-high"));
+    assert!(page.is_null(), "{page}");
+    assert!(rows[0].get("quota_warning").is_none(), "{rows}");
+    let order = json!(["claude", "codex", "agy (Claude and GPT models)"]);
+    let room = json!({"claude":21,"codex":4,"agy (Claude and GPT models)":null});
+    let check = |pools: &Value| {
+        assert_eq!(pools[0]["scope"], "Claude and GPT models");
+        assert_eq!(pools[0]["status"], "ok");
+        assert_eq!(pools[0]["remaining_percent"], 62.);
+        assert!(pools[0]["headroom"].is_null());
+        assert_eq!(pools[1]["scope"], "Gemini Models");
+        assert_eq!(pools[1]["status"], "low");
+        assert_eq!(pools[1]["headroom"], -75);
+    };
+    let pools = &rows[0]["quota"]["agy"]["pools"];
+    check(pools);
+    assert_eq!(pools[1]["alternatives"], order);
+    assert_eq!(pools[1]["alternative_headroom"], room);
+    let models = c.call("models", json!({})).0;
+    check(&models["agy"]["quota"]["pools"]);
+    assert!(models["agy"]["quota"].get("headroom").is_none());
+    let (rows, page) = c.call("spawn", role("B", "gemini-4-neon-high"));
+    let warning = &rows[0]["quota_warning"];
+    assert_eq!(warning["window"]["scope"], "Gemini Models");
+    assert_eq!(warning["alternatives"], order);
+    assert_eq!(warning["alternative_headroom"], room);
+    assert_eq!(page["events"].as_array().unwrap().len(), 1);
+    let summary = page["events"][0]["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("agy Gemini Models (5 h)")
+            && summary.ends_with(
+                "Do wyboru: claude, codex, agy (Claude and GPT models) (zapas nieznany)"
+            ),
+        "{summary}"
+    );
+}
+
+#[test]
 fn managers_route_new_work_automatically_within_user_constraints() {
     for host in ["claude", "codex", "pi"] {
         for private in [false, true] {
@@ -391,7 +528,10 @@ fn managers_route_new_work_automatically_within_user_constraints() {
                 "call models before set_team or spawn",
                 "Before assigning work, check remaining quota",
                 "Compare all installed providers before every assignment",
-                "similarly suitable, choose the provider with more quota left",
+                "similarly suitable, choose the provider with the larger headroom, even if its remaining_percent is lower",
+                "headroom:null means unknown",
+                "Judge an AGY agent only by the pool whose scope names its model family",
+                "alternatives lists those available, largest headroom first",
                 "Never skip Claude because its reading is stale",
                 "Unknown does not mean full",
                 "keep your turn open and call wait() repeatedly",
@@ -405,7 +545,7 @@ fn managers_route_new_work_automatically_within_user_constraints() {
                 "Spawn an agent if needed",
                 "check completed work and file changes first",
                 "new agent finish only what remains",
-                "Preserve the role and permissions",
+                "Preserve the role. Choose model and effort",
                 "Choose model and effort",
                 "self-contained brief",
                 "different CLI from the author's for review",
@@ -1379,7 +1519,7 @@ fn linked_request_rules_survive_compaction_and_wake_on_each_cli() {
 
 #[test]
 fn manager_instructions_separate_ownership_from_claim_and_preserve_user_decisions() {
-    for mode in ["shared", "private", "worker", "standalone", "consultations"] {
+    for mode in ["shared", "private", "worker", "standalone"] {
         let dir = tempfile::tempdir().unwrap();
         let mut cmd = server(dir.path());
         if mode != "standalone" {
@@ -1396,22 +1536,6 @@ fn manager_instructions_separate_ownership_from_claim_and_preserve_user_decision
                     String::from_utf8_lossy(&out.stderr).contains("cannot start a team server")
                 );
                 continue;
-            }
-            "consultations" => {
-                let service = dir.path().join(".local/state/parley/service");
-                fs::create_dir_all(&service).unwrap();
-                fs::set_permissions(&service, fs::Permissions::from_mode(0o700)).unwrap();
-                let db = service.join("state.sqlite");
-                assert!(
-                    Command::new("sqlite3")
-                        .arg(&db)
-                        .arg("PRAGMA user_version=1; CREATE TABLE consultations(id,server,state);")
-                        .status()
-                        .unwrap()
-                        .success()
-                );
-                fs::set_permissions(db, fs::Permissions::from_mode(0o600)).unwrap();
-                cmd.arg("--consult-only");
             }
             _ => {}
         }
@@ -1493,44 +1617,6 @@ fn manager_instructions_separate_ownership_from_claim_and_preserve_user_decision
             ),
             matches!(mode, "private" | "worker" | "standalone")
         );
-        if mode == "consultations" {
-            assert!(manager_lock(dir.path()).is_none());
-            assert!(guide.contains("read-only") && guide.contains("ephemeral"));
-            assert!(guide.contains("Use wait for results. If a consultant returns question:true, never answer for the user. Stop and report the question for a user decision."));
-            for phrase in [
-                "save_template",
-                "team_permissions",
-                "resume_pending",
-                "workspace-write",
-            ] {
-                assert!(!tools.to_string().contains(phrase), "{phrase}");
-            }
-            assert!(tool("set_team")["description"].as_str().unwrap().len() < 150);
-            for name in ["set_team", "spawn", "update"] {
-                let props = &tool(name)["inputSchema"]["properties"];
-                let permissions = if name == "update" {
-                    &props["permissions"]
-                } else {
-                    &props["agents"]["items"]["properties"]["permissions"]
-                };
-                assert_eq!(permissions["enum"], json!(["inherit", "read-only"]));
-                assert!(
-                    permissions["description"]
-                        .as_str()
-                        .unwrap()
-                        .contains("read-only")
-                );
-            }
-            for phrase in [
-                "resume_pending",
-                "inherit edit rights",
-                "team_permissions",
-                "on resume",
-            ] {
-                assert!(!guide.contains(phrase), "{phrase}");
-            }
-            continue;
-        }
         for phrase in [
             "Tell the user promptly about failures, denials and stalled agents. For provider limits, follow the quota rules below.",
             "Read it with wait(name), ask the user and never answer for them.",
@@ -1554,7 +1640,7 @@ fn agy_denied_action_reaches_the_event_without_raw_arguments() {
 case "$1" in usage|models) exit 1 ;; esac
 cat >/dev/null
 echo '{"event":"init","conversation_id":"fixture"}'
-echo '{"event":"result","result":{"status":"SUCCESS","response":"ok","denied_actions":[{"action":"read_file","path":"private_argument"}]}}'
+echo '{"event":"result","result":{"status":"SUCCESS","response":"ok","denied_actions":[{"action":"read_file","path":"private_argument"},{"action":"command(curl private_argument)"},{"action":"read_file"}]}}'
 "#).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     let mut c = Client::new(&mut cmd);
@@ -1566,7 +1652,15 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"ok","denied_act
         event["summary"].as_str().unwrap().contains("read_file"),
         "{page}"
     );
-    assert!(!event.to_string().contains("private_argument"));
+    // The second tool gets its own event, the repeated one does not.
+    let second = &page["events"][1];
+    assert_eq!(second["kind"], "permission_denied", "{page}");
+    assert!(
+        second["summary"].as_str().unwrap().contains("command"),
+        "{page}"
+    );
+    assert_eq!(page["events"][2]["kind"], "result", "{page}");
+    assert!(!page.to_string().contains("private_argument"));
 }
 
 #[test]

@@ -343,13 +343,7 @@ set -euo pipefail
 
 # Sprawdzanie wersji kanału używa Pythona na lokalnych danych.
 if [ "$1" = -I ] && [ "$2" = - ]; then exec "$REAL_PYTHON" "$@"; fi
-echo "python3 $*" >> "$MOCK_STATE/python3.log"
-echo "python_test $*" >> "$MOCK_STATE/events.log"
-[ "$#" = 4 ] && [ "$*" = "-B -m unittest tests/test_parley_inbox.py" ] || exit 2
-if [ "${MOCK_FAIL_PYTHON_TEST:-0}" = 1 ]; then
-  echo "mock python3: symulowany błąd unittest" >&2
-  exit 1
-fi
+exit 2
 MOCK_PYTHON
 
 for provider in claude codex agy; do
@@ -469,9 +463,6 @@ EOF
   cat > "$WORK/src/main.rs" <<'EOF'
 fn main() {}
 EOF
-  cat > "$WORK/tests/test_parley_inbox.py" <<'EOF'
-# stub
-EOF
   # W kopii działa tylko atrapa. Nawet przy wywołaniu z prawdziwego
   # skryptu wydania nie uruchomi rekurencyjnie całego zestawu.
   cat > "$WORK/tests/release.sh" <<'EOF'
@@ -507,7 +498,6 @@ EOF
   export MOCK_FAIL_GH_CREATE=0
   export MOCK_FAIL_BREW=0
   export MOCK_FAIL_CARGO_TEST=0
-  export MOCK_FAIL_PYTHON_TEST=0
   export MOCK_FAIL_RELEASE_TEST=0
 }
 
@@ -553,7 +543,6 @@ test_dry_run_changes_nothing_outside() {
   assert_eq "$(event_count 'forbidden_git ')" 0 "brak zdalnych operacji git w dry-run"
   assert_eq "$(event_count 'cargo_metadata --locked --format-version 1')" 1 "kontrola Cargo.lock"
   assert_eq "$(event_count 'cargo_test ')" 0 "brak cargo test w dry-run"
-  assert_eq "$(event_count 'python_test ')" 0 "brak unittest w dry-run"
   assert_eq "$(event_count 'release_test')" 0 "brak testów wydania w dry-run"
   assert_contains "$(cat "$WORK/target/release-dry/aur/.SRCINFO")" "sha256sums = $expected_sha"
   echo "ok - dry-run nie zmienia niczego na zewnątrz"
@@ -574,18 +563,6 @@ test_aborts_before_tag_when_tests_fail() {
     || fail "tag w origin nie powinien powstać po błędzie cargo test"
 
   setup_fixture
-  export MOCK_FAIL_PYTHON_TEST=1
-  expect_fail "błąd testów Pythona" bash "$WORK/packaging/release.sh"
-  assert_contains "$LAST_OUT" "mock python3: symulowany błąd"
-
-  assert_eq "$(event_count 'cargo_test --locked')" "1" "cargo test wywołany"
-  assert_eq "$(event_count 'python_test -B -m unittest tests/test_parley_inbox.py')" "1" "python unittest wywołany"
-  assert_eq "$(event_count 'git_tag ')" "0" "brak tagowania po błędzie pythona"
-  assert_eq "$(event_count 'git_push:')" "0" "brak pusha po błędzie pythona"
-  ! "$REAL_GIT" -C "$WORK" rev-parse -q --verify refs/tags/v0.19.0 >/dev/null \
-    || fail "tag lokalny nie powinien powstać po błędzie testów Pythona"
-
-  setup_fixture
   export MOCK_FAIL_RELEASE_TEST=1
   # Zmienna odziedziczona po starszej wersji nie może pomijać testów.
   PARLEY_IN_RELEASE_TEST=1 expect_fail "błąd testów wydania" bash "$WORK/packaging/release.sh"
@@ -599,16 +576,14 @@ test_aborts_before_tag_when_tests_fail() {
 }
 
 test_missing_tests_abort_before_tag() {
-  local script
-  for script in tests/release.sh tests/test_parley_inbox.py; do
-    setup_fixture
-    "$REAL_GIT" -C "$WORK" mv "$script" "$script.missing"
-    "$REAL_GIT" -C "$WORK" commit --quiet -m "przeniesiono $script"
-    expect_fail "brak $script" bash "$WORK/packaging/release.sh"
-    assert_contains "$LAST_OUT" "$script"
-    assert_eq "$(event_count 'git_tag ')" 0 "brak tagowania bez $script"
-    assert_pushes 0 0 0
-  done
+  local script=tests/release.sh
+  setup_fixture
+  "$REAL_GIT" -C "$WORK" mv "$script" "$script.missing"
+  "$REAL_GIT" -C "$WORK" commit --quiet -m "przeniesiono $script"
+  expect_fail "brak $script" bash "$WORK/packaging/release.sh"
+  assert_contains "$LAST_OUT" "$script"
+  assert_eq "$(event_count 'git_tag ')" 0 "brak tagowania bez $script"
+  assert_pushes 0 0 0
   echo "ok - brak wymaganego pliku testów blokuje tagowanie"
 }
 
@@ -619,16 +594,15 @@ test_retry_after_homebrew_failure() {
   assert_contains "$LAST_OUT" "symulowany błąd (tap)"
   assert_pushes 1 1 0
 
-  local l_cargo l_py l_release l_tag l_push l_gh
+  local l_cargo l_release l_tag l_push l_gh
   l_cargo="$(event_line 'cargo_test --locked')"
-  l_py="$(event_line 'python_test -B -m unittest tests/test_parley_inbox.py')"
   l_release="$(event_line 'release_test')"
   l_tag="$(event_line 'git_tag ')"
   l_push="$(event_line 'git_push:origin ')"
   l_gh="$(event_line 'gh_release_create:')"
-  [ -n "$l_cargo" ] && [ -n "$l_py" ] && [ -n "$l_release" ] && [ -n "$l_tag" ] && [ -n "$l_push" ] && [ -n "$l_gh" ] \
+  [ -n "$l_cargo" ] && [ -n "$l_release" ] && [ -n "$l_tag" ] && [ -n "$l_push" ] && [ -n "$l_gh" ] \
     || fail "brak oczekiwanych kroków w events.log"
-  [ "$l_cargo" -lt "$l_tag" ] && [ "$l_py" -lt "$l_tag" ] && [ "$l_release" -lt "$l_tag" ] &&
+  [ "$l_cargo" -lt "$l_tag" ] && [ "$l_release" -lt "$l_tag" ] &&
     [ "$l_tag" -lt "$l_push" ] && [ "$l_push" -lt "$l_gh" ] \
     || fail "nieprawidłowa kolejność kroków przed błędem Homebrew"
 
@@ -655,6 +629,7 @@ test_retry_after_homebrew_failure() {
   local formula aur_pkgbuild
   formula="$("$REAL_GIT" --git-dir="$CASE_DIR/tap.git" show HEAD:Formula/parley.rb)"
   assert_contains "$formula" "tags/v0.19.0.tar.gz"
+  assert_contains "$formula" "wyłącz autostart usługi"
   aur_pkgbuild="$("$REAL_GIT" --git-dir="$CASE_DIR/aur.git" show refs/heads/master:PKGBUILD)"
   assert_contains "$aur_pkgbuild" "pkgver=0.19.0"
   echo "ok - bezpieczne ponowienie po błędzie Homebrew przy istniejącym tagu i GitHub Release"

@@ -155,16 +155,8 @@ pub fn attach(
             events.push("SessionEnd");
             // Event support predates safe asyncRewake. Unknown names can
             // invalidate the entire hook configuration in older clients.
-            for (event, since) in [
-                ("PermissionRequest", [2, 0, 45]),
-                ("PostToolUseFailure", [2, 0, 56]),
-                ("StopFailure", [2, 1, 78]),
-                ("PermissionDenied", [2, 1, 89]),
-                ("PostToolBatch", [2, 1, 118]),
-            ] {
-                if claude_version >= Some(since) {
-                    events.push(event);
-                }
+            if claude_version >= Some([2, 1, 78]) {
+                events.push("StopFailure");
             }
         }
     }
@@ -187,6 +179,34 @@ pub fn attach(
         cmd.arg("--settings")
             .arg(json!({"hooks":hooks}).to_string());
     }
+    Ok(())
+}
+
+/// Give the attached hooks to Claude as a plugin of this session. The user's
+/// settings file stays in use: a copy could expose its values and would move
+/// the rules that Claude resolves from the directory of the file.
+pub(super) fn plugin(cmd: &mut Command, id: &str) -> Result<()> {
+    let ours = cmd
+        .get_args()
+        .skip_while(|a| *a != "--settings")
+        .nth(1)
+        .and_then(|a| a.to_str())
+        .context("missing hooks")?
+        .to_owned();
+    let dir = monitor::directory()?.join(format!("{id}.plugin"));
+    let manifest = json!({"name":"parley-hooks","version":env!("CARGO_PKG_VERSION"),
+        "description":"Parley hooks of this session"});
+    for (folder, file, text) in [
+        (".claude-plugin", "plugin.json", manifest.to_string()),
+        ("hooks", "hooks.json", ours),
+    ] {
+        let folder = dir.join(folder);
+        std::fs::create_dir_all(&folder)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&folder)?;
+        tmp.write_all(text.as_bytes())?;
+        tmp.persist(folder.join(file))?;
+    }
+    cmd.arg("--plugin-dir").arg(dir);
     Ok(())
 }
 
@@ -220,9 +240,9 @@ pub fn pi_extension(exe: &std::path::Path, id: &str, private: bool, wake_enabled
     let env = if private {
         r#"{...inherited("PARLEY_HOOK_ACCESS","PARLEY_HOOK_OPTIONS","PARLEY_HOOK_ROUTE"),PARLEY_PRIVATE:"1"}"#
     } else if wake_enabled {
-        r#"{...inherited("PARLEY_HOOK_ACCESS","PARLEY_HOOK_OPTIONS","PARLEY_HOOK_ROUTE","PARLEY_LAUNCH","PARLEY_WAKE"),PARLEY_RUN:"__PARLEY_ID__"}"#
+        r#"{...inherited("PARLEY_HOOK_ACCESS","PARLEY_HOOK_OPTIONS","PARLEY_HOOK_ROUTE","PARLEY_WAKE"),PARLEY_RUN:"__PARLEY_ID__"}"#
     } else {
-        r#"{...inherited("PARLEY_HOOK_ACCESS","PARLEY_HOOK_OPTIONS","PARLEY_HOOK_ROUTE","PARLEY_LAUNCH"),PARLEY_RUN:"__PARLEY_ID__"}"#
+        r#"{...inherited("PARLEY_HOOK_ACCESS","PARLEY_HOOK_OPTIONS","PARLEY_HOOK_ROUTE"),PARLEY_RUN:"__PARLEY_ID__"}"#
     };
     let bridge = if private { PI_PRIVATE } else { PI_EVENTS };
     PI.replace("__PARLEY_EVENTS__", bridge)
@@ -253,6 +273,8 @@ export default function(pi) {
   const inherited = (...own) => Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.startsWith("PARLEY_") || own.includes(k)));
   let native,team;
   const same = ctx => ctx.sessionManager.getSessionId() === native;
+  // Set by pi-permission-modes in this process. Without it Pi has no modes.
+  const mode = () => process.env.PI_PERMISSION_MODE ?? "none";
   const route = data => {
     try {return JSON.parse(execFileSync(exe,["team","hook","pi"],{input:JSON.stringify({...data,route:true}),encoding:"utf8",timeout:1500,stdio:["pipe","pipe","ignore"]})) ?? {}}
     catch {return {}}
@@ -299,25 +321,32 @@ const PI_PRIVATE: &str = r#"
     if(same(ctx) && ctx.isIdle() && !ctx.hasPendingMessages())
       route({hook_event_name:"Stop",session_id:native});
   });
-  let first=true;
+  let first=true, sent;
+  const hook = hook_event_name => {
+    sent=mode();
+    const input=JSON.stringify({hook_event_name,session_id:native,first,permission_mode:sent});
+    return execFileSync(exe,["team","hook","pi","--role-only"],{input,encoding:"utf8",timeout:1500,stdio:["pipe","pipe","ignore"]});
+  };
+  pi.on("tool_call",(_,ctx)=>{
+    if(same(ctx) && mode()!==sent) try {hook("PreToolUse")} catch {}
+  });
   pi.on("before_agent_start",(_,ctx)=>{
     if(!same(ctx)) return;
-    const input=JSON.stringify({hook_event_name:"Quota",session_id:native,first});
     try {
-      const out=execFileSync(exe,["team","hook","pi","--role-only"],{input,encoding:"utf8",timeout:1500,stdio:["pipe","pipe","ignore"]});
+      const out=hook("Quota");
       first=false;
       if(out) return {message:{customType:"parley",content:JSON.parse(out).hookSpecificOutput.additionalContext,display:false}};
     } catch {}
   });
 "#;
 const PI_EVENTS: &str = r#"
-  let turn="", reason="", listener;
+  let turn="", listener;
   const cancel = () => {listener?.destroy(); listener=undefined};
   pi.on("session_shutdown",cancel);
   const run = (ctx,hook_event_name,data={}) => {
     if(!same(ctx)) return "";
     try {
-      const input = JSON.stringify({hook_event_name,turn_id:turn,session_id:ctx.sessionManager.getSessionId(),model:ctx.model?.id,...data});
+      const input = JSON.stringify({hook_event_name,turn_id:turn,session_id:ctx.sessionManager.getSessionId(),model:ctx.model?.id,permission_mode:mode(),...data});
       const out = execFileSync(exe,["team","hook","pi"],{input,encoding:"utf8",timeout:1500,stdio:["pipe","pipe","ignore"]});
       return out ? JSON.parse(out).hookSpecificOutput?.additionalContext : "";
     } catch {return ""}
@@ -330,19 +359,18 @@ const PI_EVENTS: &str = r#"
   });
   pi.on("before_agent_start",(ev,ctx)=>{
     cancel();
-    turn=randomUUID(); reason=""; answer="";
+    turn=randomUUID(); answer="";
     const text=run(ctx,"UserPromptSubmit",{prompt:ev.prompt});
     if(text) return {message:{customType:"parley",content:text,display:false}};
   });
   pi.on("tool_call",(ev,ctx)=>{run(ctx,"PreToolUse",{tool_name:ev.toolName,tool_input:{path:ev.input?.path}})});
   pi.on("tool_result",(_,ctx)=>{run(ctx,"PostToolUse")});
   pi.on("message_end",ev=>{
-    if(ev.message.role==="assistant") reason=ev.message.stopReason || "";
     if(ev.message.role==="assistant") answer=ev.message.content.filter(b=>b.type==="text").map(b=>b.text).join("\n");
   });
   pi.on("agent_settled",(_,ctx)=>{
     cancel();
-    run(ctx,"Stop",{last_assistant_message:answer,stop_reason:reason,pending:!ctx.isIdle() || ctx.hasPendingMessages()}); answer="";
+    run(ctx,"Stop",{last_assistant_message:answer,pending:!ctx.isIdle() || ctx.hasPendingMessages()}); answer="";
     __PARLEY_WAKE__
   });
 "#;
@@ -383,11 +411,13 @@ pub(super) fn quota_context(host: &str, native: &str, first: bool) -> String {
         for p in pools {
             let row = p.summary(at);
             text.push_str(&format!("\nQuota {name} {row}"));
-            let bucket = row["remaining_percent"].as_f64().map(|n| (n / 5.) as u8);
-            let key = p
-                .tightest(at)
-                .map(|w| (&w.scope, w.resets_at_ms, &row["window"]));
-            (name, &row["status"], key, bucket).hash(&mut hash);
+            let tightest = p.tightest(at).map(|w| (&w.scope, &row["window"]));
+            (name, &row["status"], tightest).hash(&mut hash);
+            // Any window can decide the headroom, not only the tightest one.
+            for w in &p.windows {
+                let bucket = w.remaining_percent.map(|n| (n / 5.) as u8);
+                (&w.scope, w.period(), w.resets_at_ms, bucket).hash(&mut hash);
+            }
         }
     }
     if let Ok(dir) = monitor::directory() {
@@ -492,8 +522,8 @@ pub fn run(host: &str, role_only: bool) -> Result<()> {
         changed_session(host, event, private);
         return Ok(());
     }
-    if matches!(host, "claude" | "codex")
-        && matches!(event, "SessionStart" | "UserPromptSubmit" | "PreToolUse")
+    if (matches!(event, "SessionStart" | "UserPromptSubmit" | "PreToolUse")
+        || (host == "pi" && event == "Quota"))
         && let Some(mode) = input["permission_mode"].as_str()
     {
         let _ = super::launcher::access::Access::observe(host, mode);
@@ -528,7 +558,7 @@ pub fn run(host: &str, role_only: bool) -> Result<()> {
         context.push('\n');
         context.push_str(wake::PREVIOUS);
     }
-    // Exit before touching project data, memory or the service, even on resume.
+    // Exit before touching project data or memory, even on resume.
     if private {
         if !context.is_empty() {
             emit(event, &context, notice.as_deref());
@@ -549,7 +579,6 @@ pub fn run(host: &str, role_only: bool) -> Result<()> {
         };
         let _ = wake::hook(host, &id, native, phase, turn);
     }
-    let _ = super::service::events::hook(host, &id, native, turn, &input);
     let mut activity = json!({"at":project::now(),"status":"working","model":input["model"]});
     let mut memory_result = Ok(());
     match event {
@@ -600,7 +629,6 @@ pub fn run(host: &str, role_only: bool) -> Result<()> {
                 &input["model"],
             );
         }
-        // Tool outcomes update the service but do not replace the active file.
         _ => return Ok(()),
     }
     let presence = project::write(&format!("live-{id}.json"), &activity);

@@ -2,7 +2,7 @@
 #
 # Wydaje parley: JEDEN tag vX.Y.Z w repo źródłowym, z którego budują wszystkie kanały.
 #
-#   pełne testy (--locked + inbox + release)
+#   pełne testy (--locked + release)
 #        └──► tag vX.Y.Z (zbyhoo/parley) ──► tarball źródeł z GitHuba (jedna suma sha256)
 #               ├─► GitHub Release w repo źródłowym
 #               ├─► Homebrew: formuła budująca ze źródeł (macOS i Linux) → repo tapa
@@ -68,12 +68,9 @@ sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else sh
 
 run_tests() {
   echo "==> testy przed wydaniem"
-  [ -f tests/test_parley_inbox.py ] || die "brak tests/test_parley_inbox.py"
   [ -f tests/release.sh ] || die "brak tests/release.sh"
-  command -v python3 >/dev/null 2>&1 || die "brak 'python3' do uruchomienia tests/test_parley_inbox.py"
+  command -v python3 >/dev/null 2>&1 || die "brak python3 do sprawdzenia wersji kanału"
   cargo test --locked || die "testy Rust (cargo test --locked) nie powiodły się"
-  python3 -B -m unittest tests/test_parley_inbox.py \
-    || die "testy Pythona (tests/test_parley_inbox.py) nie powiodły się"
   bash tests/release.sh \
     || die "testy wydania (tests/release.sh) nie powiodły się"
 }
@@ -282,6 +279,13 @@ class Parley < Formula
 
   def install
     system "cargo", "install", "--bin", "parley", *std_cargo_args
+  end
+
+  def caveats
+    <<~EOS
+      Przed aktualizacją z 1.x wyłącz autostart usługi i zatrzymaj harmonogramy.
+      https://github.com/zbyhoo/parley/blob/main/docs/compatibility.md
+    EOS
   end
 
   test do

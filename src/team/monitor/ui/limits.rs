@@ -2,7 +2,7 @@
 //! and never asks a provider. A missing reading is not a measured zero.
 use super::line::{Line, WARN, len};
 use super::{BOLD, DIM, Lines, NORMAL, clock, fit, label};
-use crate::team::quota::{Provider, Status, Window};
+use crate::team::quota::{Provider, Status, Window, split};
 
 /// Below this height the compact line shares an existing row.
 pub(super) const TALL: usize = 28;
@@ -38,8 +38,29 @@ fn age(p: &Provider, now: u64) -> Option<String> {
     p.read_at_ms.map(|t| clock(now.saturating_sub(t) / 1000))
 }
 
-fn short(p: &Provider, now: u64, full: bool) -> Line {
-    let mut line = Line::new(NORMAL, format!("{} ", label(&p.backend, 20)));
+// AGY pools are separate limits. Name them when there is more than one.
+fn name(p: &Provider, all: &[Provider]) -> String {
+    let backend = label(&p.backend, 20);
+    let Some(scope) = p.scope() else {
+        return backend;
+    };
+    let word = |s: &str| s.split(' ').next().unwrap_or_default().to_owned();
+    let others: Vec<_> = all
+        .iter()
+        .filter_map(Provider::scope)
+        .filter(|s| *s != scope)
+        .collect();
+    if others.is_empty() {
+        backend
+    } else if others.iter().any(|s| word(s) == word(scope)) {
+        format!("{backend} {}", label(scope, 20))
+    } else {
+        format!("{backend} {}", label(&word(scope), 20))
+    }
+}
+
+fn short(p: &Provider, name: &str, now: u64, full: bool) -> Line {
+    let mut line = Line::new(NORMAL, format!("{name} "));
     let Some((n, window)) = tightest(p, now) else {
         let state = if matches!(p.status, Status::Local) {
             "lokalny"
@@ -69,6 +90,7 @@ fn short(p: &Provider, now: u64, full: bool) -> Line {
 
 /// The most detailed variant that fits in `w` cells, or an empty line.
 pub(super) fn compact(limits: &[Provider], now: u64, w: usize) -> Line {
+    let limits = split(limits);
     let all: Vec<&Provider> = limits.iter().collect();
     let known: Vec<&Provider> = limits
         .iter()
@@ -96,7 +118,7 @@ pub(super) fn compact(limits: &[Provider], now: u64, w: usize) -> Line {
             if i > 0 {
                 line.put(DIM, " · ");
             }
-            line.append(short(p, now, full));
+            line.append(short(p, &name(p, &limits), now, full));
         }
         if line.cells <= w {
             return line;
@@ -149,10 +171,10 @@ pub(super) fn provider(p: &Provider, now: u64, w: usize) -> Lines {
             .map(|time| format!(" · {renews} {time}"))
             .unwrap_or_default();
         // A scope is worth the space only when the label alone is ambiguous.
-        let ambiguous = p
-            .windows
-            .iter()
-            .any(|other| other.label == window.label && other.scope != window.scope);
+        // AGY scopes are separate pools, so any second one makes it ambiguous.
+        let ambiguous = p.windows.iter().any(|other| {
+            other.scope != window.scope && (other.label == window.label || p.backend == "agy")
+        });
         if ambiguous {
             // One cell of indent in rows() and three for the separator.
             let room = w.saturating_sub(len(&text) + 4);
@@ -305,7 +327,7 @@ mod tests {
             text(&all[0], 80),
             "Limit inny\n  nieznany  5 h · odnowa za 02h10"
         );
-        assert_eq!(short(&all[0], NOW, true).plain(), "inny nieznany");
+        assert_eq!(short(&all[0], "inny", NOW, true).plain(), "inny nieznany");
         all[0].windows.push(window("7 dni", Some(0.4), None));
         let mixed = text(&all[0], 80);
         assert!(
@@ -349,6 +371,35 @@ mod tests {
     }
 
     #[test]
+    fn agy_pools_are_shown_separately() {
+        let mut p = sample(NOW).remove(2);
+        p.status = Status::Ok;
+        p.read_at_ms = Some(NOW);
+        let pool = |scope: &str, label, left| Window {
+            scope: scope.into(),
+            ..window(label, Some(left), None)
+        };
+        p.windows = vec![
+            pool("Gemini Models", "5 h", 3.),
+            pool("Claude and GPT models", "7 dni", 62.),
+        ];
+        assert_eq!(
+            compact(&[p.clone()], NOW, 80).plain(),
+            "Limity, zostało  agy Claude 62% · agy Gemini 3% mało"
+        );
+        assert_eq!(
+            text(&p, 80),
+            "Limit agy\n  zostało 3% mało  5 h · Gemini Models\n  zostało 62%  7 dni · Claude and GPT models"
+        );
+        p.windows[0].scope = "grupa 1".into();
+        p.windows[1].scope = "grupa 2".into();
+        assert_eq!(
+            compact(&[p], NOW, 80).plain(),
+            "Limity, zostało  agy grupa 1 3% mało · agy grupa 2 62%"
+        );
+    }
+
+    #[test]
     fn rounded_percentage_agrees_with_the_low_mark() {
         let mut p = sample(NOW).remove(0);
         for (left, expected) in [
@@ -362,7 +413,10 @@ mod tests {
             (100.0, "100%"),
         ] {
             p.windows = vec![window("5 h", Some(left), None)];
-            assert_eq!(short(&p, NOW, true).plain(), format!("claude {expected}"));
+            assert_eq!(
+                short(&p, "claude", NOW, true).plain(),
+                format!("claude {expected}")
+            );
             assert_eq!(
                 text(&p, 80),
                 format!("Limit claude\n  zostało {expected}  5 h")

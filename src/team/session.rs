@@ -107,8 +107,6 @@ pub struct Snapshot {
     pub custom_limits: bool,
     pub parallel: Option<usize>,
     pub depth: Option<usize>,
-    #[serde(default)]
-    pub read_only: bool,
     pub jobs: Vec<Job>,
     #[serde(default)]
     pub events: Events,

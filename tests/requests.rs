@@ -69,7 +69,10 @@ impl Fixture {
         let mut c = self.command(p);
         c.args(["team", "serve", "--id", id]);
         if !write {
-            c.arg("--read-only");
+            c.env(
+                "PARLEY_HOOK_ACCESS",
+                r#"{"host":"codex","mode":"read-only"}"#,
+            );
         }
         if private {
             c.env("PARLEY_PRIVATE", "1");

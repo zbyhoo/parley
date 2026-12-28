@@ -92,7 +92,8 @@ fn catalog_uses_local_sources_and_refreshes_missing_agy() {
     assert_eq!(catalog["claude"]["models"], json!(["claude-test"]));
     assert_eq!(catalog["pi"]["models"], json!(["local"]));
     for backend in ["claude", "codex", "pi", "agy"] {
-        assert_eq!(catalog[backend]["web_search"], "CLI-dependent, unverified");
+        let search = catalog[backend]["web_search"].as_str().unwrap();
+        assert_eq!(search.contains("built in"), backend != "pi", "{search}");
     }
     assert_eq!(catalog["agy"]["models"], json!(["orbit-test-high"]));
     let refreshed = run(d, &["models", "--refresh"]);
@@ -100,6 +101,14 @@ fn catalog_uses_local_sources_and_refreshes_missing_agy() {
     cli(d, "agy", "exit 1");
     assert!(run(d, &["models", "--refresh"]).contains("orbit-test-high"));
 }
+
+/// Only the removed service listened to these.
+const REMOVED_HOOKS: [&str; 4] = [
+    "PermissionRequest",
+    "PostToolUseFailure",
+    "PermissionDenied",
+    "PostToolBatch",
+];
 
 #[test]
 fn claude_registers_tool_outcomes_only_for_public_sessions() {
@@ -127,8 +136,11 @@ fn claude_registers_tool_outcomes_only_for_public_sessions() {
             .unwrap()
             .ends_with(" team hook claude")
     );
-    for event in ["PostToolUseFailure", "PostToolBatch", "PermissionDenied"] {
-        assert_eq!(public[event], public["PostToolUse"], "{event}");
+    assert_eq!(public["StopFailure"], public["PostToolUse"]);
+    assert!(private.get("StopFailure").is_none());
+    assert!(!codex.contains("hooks.StopFailure="));
+    for event in REMOVED_HOOKS {
+        assert!(public.get(event).is_none(), "{event}");
         assert!(private.get(event).is_none(), "{event}");
         assert!(!codex.contains(&format!("hooks.{event}=")), "{event}");
     }
@@ -155,9 +167,7 @@ fn direct_coordinators_get_process_local_mcp_and_preserve_arguments() {
                 for key in [
                     "TERM_PROGRAM",
                     "REX_BLOCK",
-                    "STY",
                     "TMUX",
-                    "PARLEY_SCREEN",
                     "TERM",
                     "KITTY_WINDOW_ID",
                     "HERDR_ENV",
@@ -369,37 +379,33 @@ echo '{"result":{"pane":{"pane_id":"source"}}}'"#,
 }
 
 #[test]
-fn only_an_explicit_read_only_launch_limits_the_team() {
+fn the_team_server_gets_no_access_flag() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
-    for (host, flag, read, write) in [
-        ("codex", "--sandbox", "read-only", "workspace-write"),
-        ("claude", "--permission-mode", "plan", "acceptEdits"),
+    for (host, flag, read) in [
+        ("codex", "--sandbox", "read-only"),
+        ("claude", "--permission-mode", "plan"),
     ] {
         cli(d, host, r#"printf '%s\n' "$@""#);
-        let limited = |args: &[&str]| {
-            let args = [&[host], args].concat();
-            let out = run(d, &args);
-            assert!(out.contains("parley_team") && !out.contains("--team-write"));
-            out.contains("\"--read-only\"")
-        };
-        assert!(limited(&[flag, read]));
-        assert!(limited(&["--team-write", flag, read]));
-        assert!(limited(&[&format!("{flag}={read}"), "--private"]));
         for args in [
             &[][..],
             &["--private"],
-            &["--team-write"],
-            &[flag, write],
-            &["--", flag, read],
+            &["--team-write", flag, read],
+            &[flag, read],
         ] {
-            assert!(!limited(args), "{args:?}");
+            let out = run(d, &[&[host], args].concat());
+            assert!(out.contains("parley_team"), "{out}");
+            assert!(
+                !out.contains("--team-write") && !out.contains("\"--read-only\""),
+                "{args:?} {out}"
+            );
         }
     }
     cli(d, "pi", r#"/bin/cat "$2""#);
     for mode in ["--private", "--no-monitor"] {
         let script = run(d, &["pi", "--team-write", mode]);
         assert!(script.contains("registerMcpServer"));
+        assert!(script.contains("PI_PERMISSION_MODE"));
         assert!(!script.contains("--team-write") && !script.contains("--read-only"));
     }
 }
@@ -562,7 +568,7 @@ fn resume_prefers_saved_team_over_inherited_screen_id() {
     for (team, selector, expected) in [
         (Some("team-y"), "team-y", "team-y"),
         (Some("team-y"), "saved", "team-y"),
-        (None, "saved", "screen-x"),
+        (None, "saved", ""),
     ] {
         let mut saved = json!({"version":1,"id":"saved","coordinator":"codex",
             "cwd":d.canonicalize().unwrap(),"jobs":[]});
@@ -577,8 +583,13 @@ fn resume_prefers_saved_team_over_inherited_screen_id() {
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         let text = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(text.lines().next(), Some(expected));
-        let args = json!(["team", "serve", "--session", "saved", "--id", expected]);
+        let id = text.lines().next().unwrap();
+        if expected.is_empty() {
+            assert!(id.len() == 12 && id.bytes().all(|c| c.is_ascii_hexdigit()));
+        } else {
+            assert_eq!(id, expected);
+        }
+        let args = json!(["team", "serve", "--session", "saved", "--id", id]);
         assert!(text.contains(&format!("args={args}")), "{text}");
         assert!(text.ends_with("resume\nsaved\n"), "{text}");
     }
@@ -742,7 +753,8 @@ fn manager_role_reaches_mcp_and_resumed_coordinators_in_both_modes() {
                 "Queue only dependent steps",
                 "Check web_search before promising online research",
                 "recheck fixes",
-                "remaining quota and reset times",
+                "remaining quota, reset times and headroom",
+                "choose the provider with the larger headroom",
                 "Unknown does not mean full",
                 "immediately assign new work to another suitable installed provider",
                 "simple questions",
@@ -1352,13 +1364,9 @@ fn wake_requires_an_interactive_mode_and_both_terminal_descriptors() {
             let stop = &hooks["Stop"][0]["hooks"][0];
             assert_eq!(stop["timeout"], if expected { 3600 } else { 2 });
             assert_eq!(stop.get("asyncRewake").is_some(), expected);
-            for name in [
-                "PostToolUseFailure",
-                "PostToolBatch",
-                "PermissionDenied",
-                "StopFailure",
-            ] {
-                assert!(hooks.get(name).is_some(), "{name}");
+            assert!(hooks.get("StopFailure").is_some());
+            for name in REMOVED_HOOKS {
+                assert!(hooks.get(name).is_none(), "{name}");
             }
         } else if host == "pi" {
             assert!(config.contains("agent_settled"));
@@ -1445,24 +1453,10 @@ fn wake_requires_an_interactive_mode_and_both_terminal_descriptors() {
 }
 
 #[test]
-fn interactive_resume_and_screen_keep_wake_enabled() {
+fn each_resume_gets_its_own_wake_channel() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
     run(d, &["sessions"]);
-    cli(
-        d,
-        "screen",
-        r#"
-        if test "$1" = -ls; then
-            if test -f screen-name; then /bin/cat screen-name; fi
-            exit 0
-        fi
-        test "$3" = -dmS || exit 1
-        echo "123.$4 (Detached)" > screen-name
-        shift 4
-        exec "$@"
-    "#,
-    );
     for host in ["claude", "codex", "pi"] {
         cli(
             d,
@@ -1481,28 +1475,21 @@ fn interactive_resume_and_screen_keep_wake_enabled() {
         )
         .unwrap();
         interactive(d, &["resume", "saved", "--no-monitor"], &[]);
-        let foreground = fs::read_to_string(d.join("channel")).unwrap();
-        interactive(d, &["resume", "saved", "--background"], &[]);
-        assert_ne!(foreground, fs::read_to_string(d.join("channel")).unwrap());
+        let first = fs::read_to_string(d.join("channel")).unwrap();
+        interactive(d, &["resume", "saved", "--no-monitor"], &[]);
+        assert_ne!(first, fs::read_to_string(d.join("channel")).unwrap());
     }
 }
 
 #[test]
 fn claude_hook_names_have_independent_version_gates() {
-    for (version, gates) in [
-        (None, [false; 6]),
-        (Some("2.1.333-rc"), [false; 6]),
-        (Some("2.0.43"), [false; 6]),
-        (Some("2.0.45"), [true, false, false, false, false, false]),
-        (Some("2.0.55"), [true, false, false, false, false, false]),
-        (Some("2.0.56"), [true, true, false, false, false, false]),
-        (Some("2.1.78"), [true, true, true, false, false, false]),
-        (Some("2.1.87"), [true, true, true, false, false, false]),
-        (Some("2.1.89"), [true, true, true, true, false, false]),
-        (Some("2.1.117"), [true, true, true, true, false, false]),
-        (Some("2.1.118"), [true, true, true, true, true, false]),
-        (Some("2.1.332"), [true, true, true, true, true, false]),
-        (Some("2.1.333"), [true; 6]),
+    for (version, failure, rewake) in [
+        (None, false, false),
+        (Some("2.1.333-rc"), false, false),
+        (Some("2.1.77"), false, false),
+        (Some("2.1.78"), true, false),
+        (Some("2.1.332"), true, false),
+        (Some("2.1.333"), true, true),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let d = tmp.path();
@@ -1528,22 +1515,14 @@ fn claude_hook_names_have_independent_version_gates() {
         for event in ["PostToolUse", "Stop", "SessionEnd"] {
             assert!(hooks.get(event).is_some());
         }
-        for (event, expected) in [
-            "PermissionRequest",
-            "PostToolUseFailure",
-            "StopFailure",
-            "PermissionDenied",
-            "PostToolBatch",
-        ]
-        .into_iter()
-        .zip(gates)
-        {
-            assert_eq!(hooks.get(event).is_some(), expected, "{version:?} {event}");
+        assert_eq!(hooks.get("StopFailure").is_some(), failure, "{version:?}");
+        for event in REMOVED_HOOKS {
+            assert!(hooks.get(event).is_none(), "{version:?} {event}");
         }
         let stop = &hooks["Stop"][0]["hooks"][0];
-        assert_eq!(stop.get("asyncRewake").is_some(), gates[5]);
-        assert_eq!(output.contains("wake-enabled"), gates[5]);
-        if !gates[5] {
+        assert_eq!(stop.get("asyncRewake").is_some(), rewake);
+        assert_eq!(output.contains("wake-enabled"), rewake);
+        if !rewake {
             assert_eq!(stop["timeout"], 2);
         }
     }
@@ -1629,13 +1608,12 @@ fn claude_shim_probe_is_bounded_cached_and_invalidated() {
     assert_eq!(fs::read_to_string(d.join("probes")).unwrap(), "probe\n");
     shim("echo 2.1.117");
     let output = launch();
-    assert!(output.contains("PermissionDenied"));
-    assert!(!output.contains("PostToolBatch") && !output.contains("asyncRewake"));
+    assert!(output.contains("StopFailure") && !output.contains("asyncRewake"));
     shim("exec /bin/sleep 8");
     let start = Instant::now();
     for _ in 0..2 {
         let output = launch();
-        assert!(!output.contains("PermissionDenied") && !output.contains("asyncRewake"));
+        assert!(!output.contains("StopFailure") && !output.contains("asyncRewake"));
     }
     assert!(start.elapsed() < Duration::from_secs(3));
     assert_eq!(
@@ -1676,7 +1654,7 @@ fn claude_npm_version_gates_rewake_without_a_probe() {
         let output = interactive_claude(d);
         assert!(!d.join("probed").exists());
         assert_eq!(output.contains("asyncRewake"), enabled);
-        assert!(output.contains("PermissionDenied"));
+        assert!(output.contains("StopFailure"));
     }
 }
 
@@ -1974,6 +1952,8 @@ fn resume_keeps_a_read_only_start_until_another_mode_is_chosen() {
     for (host, flag, read, write) in [
         ("codex", "--sandbox", "read-only", "workspace-write"),
         ("claude", "--permission-mode", "plan", "acceptEdits"),
+        // Without pi-permission-modes only the tools can limit Pi.
+        ("pi", "--tools", "read,grep,find,ls", "read,edit"),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let d = tmp.path();
@@ -1987,12 +1967,7 @@ fn resume_keeps_a_read_only_start_until_another_mode_is_chosen() {
         )
         .unwrap();
         let start = |args: &[&str]| {
-            let out = parley(d)
-                .env("PARLEY_SCREEN", "team-y")
-                .args(args)
-                .arg("--no-monitor")
-                .output()
-                .unwrap();
+            let out = parley(d).args(args).arg("--no-monitor").output().unwrap();
             assert!(out.status.success(), "{args:?} {out:?}");
             (
                 String::from_utf8(out.stdout).unwrap(),
@@ -2001,8 +1976,7 @@ fn resume_keeps_a_read_only_start_until_another_mode_is_chosen() {
         };
         let limited = |args: &[&str]| {
             let (args, status) = start(args);
-            let read_only = args.contains("\"--read-only\"");
-            assert_eq!(args.contains(&format!("{flag}\n{read}\n")), read_only);
+            let read_only = args.contains(&format!("{flag}\n{read}\n"));
             assert_eq!(
                 status.contains("Uprawnienia zespołu: tylko odczyt"),
                 read_only
@@ -2010,13 +1984,15 @@ fn resume_keeps_a_read_only_start_until_another_mode_is_chosen() {
             (read_only, status)
         };
         assert!(!limited(&["resume", "saved"]).0);
-        start(&[host, flag, read]);
+        assert!(limited(&["resume", "saved", flag, read]).0);
         assert!(limited(&["resume", "saved"]).0);
         assert!(limited(&["resume"]).0);
-        assert!(limited(&["resume", "saved", "--add-dir", "/one"]).0);
+        if host != "pi" {
+            assert!(limited(&["resume", "saved", "--add-dir", "/one"]).0);
+        }
         let (read_only, status) = limited(&["resume", "saved", flag, write]);
         assert!(
-            !read_only && status.contains(&format!("zapis · {write}")),
+            !read_only && status.contains("Uprawnienia zespołu: ") && !status.contains("odczyt"),
             "{status}"
         );
         assert!(!limited(&["resume", "saved"]).0);
@@ -2027,7 +2003,7 @@ fn resume_keeps_a_read_only_start_until_another_mode_is_chosen() {
             assert!(!parley(d).args(&args).output().unwrap().status.success());
         }
         assert!(limited(&["resume", "saved"]).0);
-        // A restriction set in the chat is shown even after a writable start.
+        // A limit saved by an older version changes nothing.
         write_saved(
             d,
             json!({"version":1,"id":"saved","coordinator":host,"parley_id":"team-y",
@@ -2036,10 +2012,7 @@ fn resume_keeps_a_read_only_start_until_another_mode_is_chosen() {
         )
         .unwrap();
         let (_, status) = start(&["resume", "saved", flag, write]);
-        assert!(
-            status.contains("tylko odczyt · team_permissions"),
-            "{status}"
-        );
+        assert!(!status.contains("odczyt"), "{status}");
     }
 }
 
@@ -2073,11 +2046,30 @@ fn inline_claude_settings_keep_parley_hooks() {
     assert!(!status.contains("--settings"), "{status}");
 
     fs::write(d.join("own.json"), r#"{"env":{"A":"PRIVATE_CANARY"}}"#).unwrap();
-    for settings in ["own.json", r#"{"disableAllHooks":true}"#] {
+    // Claude reads the user's file itself. The hooks arrive in a plugin.
+    let out = run(d, &["claude", "--no-monitor", "--settings", "own.json"]);
+    let args: Vec<_> = out.lines().collect();
+    assert_eq!(*args.last().unwrap(), "own.json");
+    assert!(!out.contains("PRIVATE_CANARY"));
+    let at = args.iter().position(|a| *a == "--plugin-dir").unwrap();
+    let plugin = std::path::Path::new(args[at + 1]);
+    let read = |file: &str| -> Value {
+        serde_json::from_slice(&fs::read(plugin.join(file)).unwrap()).unwrap()
+    };
+    assert_eq!(read(".claude-plugin/plugin.json")["name"], "parley-hooks");
+    let hooks = read("hooks/hooks.json");
+    assert!(hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"].is_string());
+    assert!(!hooks.to_string().contains("PRIVATE_CANARY"));
+    assert!(!start("own.json").1.contains("hooki Parley"));
+    // Nothing can replace hooks that the user has turned off.
+    fs::write(d.join("off.json"), r#"{"disableAllHooks":true}"#).unwrap();
+    for settings in ["off.json", r#"{"disableAllHooks":true}"#] {
         let (last, status) = start(settings);
         assert_eq!(last, settings);
-        assert!(status.contains("team_permissions") && status.contains("plan"));
-        assert!(!status.contains("PRIVATE_CANARY"));
+        assert!(
+            status.contains("Agenci zachowają tryb ze startu"),
+            "{status}"
+        );
     }
 }
 
@@ -2243,8 +2235,8 @@ fn check_modes(start: &[&str], steps: &[(&str, &str)]) {
         );
         assert_eq!(flags.lines().any(|s| s == settings), !read);
         assert_eq!(
-            rpc("list", json!({}))["settings"]["team_permissions"],
-            job[0]["permissions"]
+            rpc("list", json!({}))["settings"]["mode"] == "read-only",
+            read
         );
     }
     drop(server.stdin.take());
@@ -2328,7 +2320,7 @@ first=os.getenv("PARLEY_HOOK_SESSION","first")
 if claude:
     args=json.loads(sys.argv[2])["mcpServers"]["parley_team"]["args"]
 else:
-    args=["team","serve","--id",os.environ["PARLEY_RUN"],"--read-only"]
+    args=["team","serve","--id",os.environ["PARLEY_RUN"]]
 original=args[args.index("--id")+1]
 pathlib.Path("original").write_text(original)
 nested=subprocess.run(["/bin/sh","-c",'"$@"; exit $?',"nested",exe,*args],input="",text=True,capture_output=True)
@@ -2360,7 +2352,7 @@ def fresh(s,native):
     data=request(s,native)
     assert data["agents"]==[] and "old-agent" not in str(data),data
     info=data["settings"]
-    assert info["thread_id"]==native and info["team_permissions"]=="read-only",info
+    assert info["thread_id"]==native and info["mode"]=="read-only",info
     assert (folder/(info["id"]+".read-only")).exists()
     return info["id"]
 folder=pathlib.Path(".local/state/parley/teams")

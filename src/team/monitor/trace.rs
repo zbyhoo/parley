@@ -923,7 +923,7 @@ mod tests {
             "Błąd tokenu: licznik pokazuje 0",
             "Hasło znika po restarcie",
             "Klucz projektu: niepoprawny",
-            "Nagłówek Authorization znika w src/team/service/ipc.rs",
+            "Nagłówek Authorization znika w src/team/route.rs",
             "Bearer: uwierzytelnianie nie działa",
             "pierwszy token: brak nawiasu",
             "Błędne hasło: zwróć 401",

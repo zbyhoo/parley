@@ -1,6 +1,6 @@
 //! Integration tests run the normal binary, including children started with
 //! a cleared environment. Put the guard in their temporary HOME so it survives
-//! service restarts and CLI environment filtering, without touching notify.
+//! server restarts and CLI environment filtering, without touching notify.
 use std::path::Path;
 
 pub fn home(dir: &Path) -> &Path {

@@ -5,7 +5,6 @@ mod global;
 
 mod live;
 pub(super) use global::{existing_project_dir, public_project_paths, public_session_active};
-pub(super) use live::Preview;
 mod pages;
 pub(super) mod process;
 pub(super) mod trace;
@@ -543,6 +542,7 @@ fn read() -> Result<Vec<Snapshot>> {
             && let Ok(mut board) =
                 serde_json::from_reader::<_, Snapshot>(std::io::BufReader::new(file))
             && process_matches(&path, board.pid, board.start)
+            && !global::retired(&board.root)
         {
             if board.id.is_empty() {
                 board.id = board.pid.to_string();
@@ -557,10 +557,6 @@ fn read() -> Result<Vec<Snapshot>> {
     }
     all.sort_by_key(|s| (s.start, s.pid));
     Ok(all)
-}
-
-fn service_jobs() -> Result<Vec<String>> {
-    global::service_jobs(&runtime(&project_key()?))
 }
 
 enum Scope {

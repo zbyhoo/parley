@@ -84,7 +84,9 @@ const INTERNAL: [&str; 5] = [
 /// They explain in their own words that they are not commands.
 const OTHER_CLI: [&str; 2] = ["agy", "antigravity"];
 /// Without a subcommand these show their description.
-const GROUPS: [&str; 4] = ["memory", "requests", "schedule", "service"];
+const GROUPS: [&str; 2] = ["memory", "requests"];
+/// The only answer to commands and options that Parley used to have.
+pub(super) const REMOVED: &str = "Ta funkcja została usunięta z Parley.";
 
 fn find(name: &str) -> Option<&'static Entry> {
     COMMANDS.iter().find(|e| e.name == name)
@@ -111,10 +113,7 @@ fn is_flag(arg: &str) -> bool {
 pub(super) fn handle(args: &[String], alias: bool) -> Result<bool> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let start = args.iter().take_while(|a| **a == "--no-monitor").count();
-    let args = match &args[start..] {
-        ["service", rest @ ..] if rest.first() == Some(&"wait") => rest,
-        args => args,
-    };
+    let args = &args[start..];
     let Some((&action, rest)) = args.split_first() else {
         return Ok(false);
     };
@@ -132,16 +131,17 @@ pub(super) fn handle(args: &[String], alias: bool) -> Result<bool> {
         return Ok(false);
     }
     let Some(entry) = find(action).filter(|e| !e.name.contains(' ')) else {
+        // An installed 1.x unit restarts the service after a failure. A clean
+        // exit ends that loop.
+        if action == "service" && rest.first() == Some(&"run") {
+            eprintln!("{REMOVED}");
+            return Ok(true);
+        }
         bail!(unknown(action));
     };
     if super::launcher::HOSTS.contains(&action) {
         // Everything after the first argument of the CLI belongs to it.
-        let own = |a: &&&str| {
-            matches!(
-                **a,
-                "--no-monitor" | "--private" | "--background" | "--team-write"
-            )
-        };
+        let own = |a: &&&str| matches!(**a, "--no-monitor" | "--private" | "--team-write");
         let first = rest.iter().find(|a| !own(a));
         if first.is_some_and(|a| is_flag(a)) {
             show(action, false)?;
@@ -151,12 +151,7 @@ pub(super) fn handle(args: &[String], alias: bool) -> Result<bool> {
     }
     let name = match rest.first() {
         Some(op) if find(&format!("{action} {op}")).is_some() => format!("{action} {op}"),
-        Some(op)
-            if children(action).next().is_some()
-                && !op.starts_with('-')
-                // Started only by the service itself.
-                && (action, *op) != ("service", "worker") =>
-        {
+        Some(op) if children(action).next().is_some() && !op.starts_with('-') => {
             bail!(unknown(&format!("{action} {op}")));
         }
         _ => entry.name.to_owned(),
@@ -180,6 +175,14 @@ pub(super) fn handle(args: &[String], alias: bool) -> Result<bool> {
 }
 
 fn unknown(name: &str) -> String {
+    if matches!(
+        name.split_whitespace().next(),
+        Some(
+            "service" | "wait" | "schedule" | "ps" | "attach" | "detach" | "stop" | "--background"
+        )
+    ) {
+        return REMOVED.into();
+    }
     let near = COMMANDS
         .iter()
         .map(|e| e.name)
@@ -215,8 +218,6 @@ fn distance(a: &str, b: &str) -> usize {
 }
 
 fn show(name: &str, json: bool) -> Result<()> {
-    // Another spelling of the same command.
-    let name = if name == "service wait" { "wait" } else { name };
     let text = if json {
         document(name)?.to_string()
     } else if name.is_empty() {
@@ -504,7 +505,7 @@ mod tests {
     #[test]
     fn every_dispatched_command_has_a_description() {
         let names = dispatched();
-        assert!(names.len() > 20, "{names:?}");
+        assert!(names.contains(&"notify") && names.contains(&"resume"));
         for name in &names {
             assert!(
                 find(name).is_some() || INTERNAL.contains(name) || OTHER_CLI.contains(name),

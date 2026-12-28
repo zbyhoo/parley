@@ -109,7 +109,11 @@ fn every_command_explains_itself_without_files_or_processes() {
     let f = Fixture::new();
     let doc = f.json(&["help", "--json"]);
     let all = names(&doc);
-    assert!(all.len() > 50);
+    assert!(
+        ["notify", "resume"]
+            .iter()
+            .all(|n| all.iter().any(|x| x == n))
+    );
     for name in all.iter().filter(|n| !n.is_empty() && !n.starts_with('-')) {
         let words: Vec<_> = name.split(' ').collect();
         let expected = f.text(&[&["help"], &words[..]].concat());
@@ -133,9 +137,6 @@ fn every_command_explains_itself_without_files_or_processes() {
     let resume = f.text(&["help", "resume"]);
     assert_eq!(f.text(&["resume", "abc", "--help"]), resume);
     assert_eq!(f.text(&["--no-monitor", "resume", "-h"]), resume);
-    let wait = f.text(&["help", "wait"]);
-    assert_eq!(f.text(&["service", "wait", "--help"]), wait);
-    assert_eq!(f.text(&["help", "service", "wait"]), wait);
     // Neither a project nor HOME is needed.
     let out = f
         .command(&["resume", "--help"])
@@ -244,13 +245,6 @@ fn groups_tell_reading_from_changing() {
             "tylko na jego wyraźne polecenie",
         ),
         (
-            "schedule",
-            &["list", "result"],
-            "add",
-            "on_user_request",
-            "tylko na jego wyraźne polecenie",
-        ),
-        (
             "requests",
             &["list"],
             "link",
@@ -294,7 +288,6 @@ fn unknown_commands_fail_with_a_hint_and_change_nothing() {
         (vec!["help", "quta", "--json"], "„quota”"),
         (vec!["requests", "lnk", "x"], "„requests link”"),
         (vec!["notify", "onn"], "„notify on”"),
-        (vec!["service", "nope"], "parley help service"),
         (vec!["frobnicate", "--help"], "parley --help"),
         // Used only by Parley itself.
         (vec!["serve"], "Nieznana komenda"),
@@ -303,6 +296,23 @@ fn unknown_commands_fail_with_a_hint_and_change_nothing() {
         assert!(!out.status.success() && out.stdout.is_empty(), "{args:?}");
         let error = String::from_utf8(out.stderr).unwrap();
         assert!(error.contains(hint), "{args:?}: {error}");
+    }
+    f.untouched();
+}
+
+#[test]
+fn removed_commands_only_allow_clean_daemon_exit() {
+    let f = Fixture::new();
+    for (args, ok) in [
+        (&["schedule"][..], false),
+        (&["service", "run", "--idle-seconds", "30"], true),
+    ] {
+        let out = f.run(args);
+        assert_eq!(out.status.success(), ok);
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Ta funkcja została usunięta z Parley.")
+        );
     }
     f.untouched();
 }
@@ -317,7 +327,7 @@ fn only_a_leading_flag_of_a_coordinator_belongs_to_parley() {
         for args in [
             vec![host, "--help"],
             vec![host, "--private", "-h"],
-            vec!["--no-monitor", host, "--background", "--help"],
+            vec!["--no-monitor", host, "--private", "--help"],
         ] {
             let text = f.text(&args);
             assert!(text.contains("--private") && text.contains(&format!("{host} --help")));

@@ -399,7 +399,7 @@ fn active_hosts() -> Result<BTreeSet<String>> {
         pid: u32,
         start: u64,
         id: String,
-        // Service previews share the .host suffix but omit this field.
+        // Missing in markers of older versions, whose privacy is unknown.
         private: Option<bool>,
         shared: Option<bool>,
         root: Option<String>,

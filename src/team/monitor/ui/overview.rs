@@ -24,11 +24,10 @@ fn date(ms: u64) -> String {
 }
 
 fn name(r: &Row) -> String {
-    match (r.project.as_str(), r.alias.as_str()) {
-        ("", "") => r.key.clone(),
-        ("", alias) => alias.into(),
-        (project, alias) if alias.is_empty() || alias == project => project.into(),
-        (project, alias) => format!("{alias} · {project}"),
+    if r.project.is_empty() {
+        r.key.clone()
+    } else {
+        r.project.clone()
     }
 }
 
@@ -52,13 +51,6 @@ fn metadata(r: &Row) -> Vec<String> {
             "Tury agentów   {} · bez sukcesu {}",
             r.turns, r.failures
         ));
-    }
-    if !r.jobs.is_empty() {
-        lines.push("Zadania · ostatni zapis".into());
-        for job in r.jobs.iter().rev() {
-            lines.push(format!("{}  {}", job.id, job.status));
-            lines.push(format!("  {}", date(job.ms)));
-        }
     }
     lines
 }
@@ -86,7 +78,7 @@ fn details(r: &Row, roster: &Roster, width: usize, selected: usize) -> (Vec<Line
     if roster
         .agents
         .iter()
-        .all(|a| matches!(a.origin, Origin::Coordinator | Origin::Service))
+        .all(|a| a.origin == Origin::Coordinator)
     {
         rows.push(Line::new(
             DIM,
@@ -123,10 +115,7 @@ fn details(r: &Row, roster: &Roster, width: usize, selected: usize) -> (Vec<Line
         } else {
             rows.push(Line::new(style, id));
         }
-        let summary = if matches!(
-            a.origin,
-            Origin::Service | Origin::Coordinator | Origin::Queue
-        ) {
+        let summary = if a.origin == Origin::Coordinator {
             format!("  {} · {}", r.status(), a.action)
         } else if m.total.is_none() && m.tools.is_none() && alert.is_empty() {
             format!("  {} · {}", a.state, a.action)
@@ -211,10 +200,7 @@ fn drill(r: &Row, a: &Agent, detail: &Content, w: usize, limits: &[Provider]) ->
         .filter(|&t| t != 0)
         .and_then(|t| sec.checked_sub(t))
         .map(clock);
-    let state = if matches!(
-        a.origin,
-        Origin::Coordinator | Origin::Service | Origin::Queue
-    ) {
+    let state = if a.origin == Origin::Coordinator {
         r.status()
     } else {
         a.state
@@ -290,11 +276,7 @@ fn print(catalog: &mut Catalog, page: Page, history: bool, limits: &[Provider]) 
     writeln!(
         out,
         "PARLEY · {} · {}",
-        if history {
-            "historia"
-        } else {
-            "aktywne i kolejka"
-        },
+        if history { "historia" } else { "aktywne" },
         page.rows.len()
     )?;
     if page.incomplete {
@@ -318,11 +300,6 @@ fn print(catalog: &mut Catalog, page: Page, history: bool, limits: &[Provider]) 
         }
         for line in catalog.summary(&r, history) {
             writeln!(out, "  {line}")?;
-        }
-        if history {
-            for j in r.jobs.iter().rev().filter(|j| j.id != r.id) {
-                writeln!(out, "  {}  {}  {}", date(j.ms), j.id, j.status)?;
-            }
         }
     }
     for line in limits::snapshot(limits, super::super::now_ms()) {
@@ -375,7 +352,7 @@ impl ViewState {
                 self.selected = i;
                 let row = &self.page.rows[self.visible[i]];
                 return self.details.as_ref().is_some_and(|roster| {
-                    self.refresh || !row.jobs.is_empty() || roster.partial || !row.same_archive(old)
+                    self.refresh || roster.partial || !row.same_archive(old)
                 });
             }
             self.close_session();
@@ -399,7 +376,6 @@ impl ViewState {
                     || r.source.contains(&q)
                     || r.id.to_lowercase().contains(&q)
                     || r.status().contains(&q)
-                    || r.jobs.iter().any(|j| j.id.to_lowercase().contains(&q))
             })
             .map(|(i, _)| i)
             .collect();
@@ -611,7 +587,7 @@ impl ViewState {
             if self.history {
                 " Historia"
             } else {
-                " Aktywne i kolejka"
+                " Aktywne"
             },
         );
         if self.page.incomplete || self.details.as_ref().is_some_and(|r| r.partial) {
@@ -669,11 +645,8 @@ impl ViewState {
             let (lines, positions) =
                 if let (Some(detail), Some(a)) = (&self.content, roster.agents.get(self.agent)) {
                     title = if matches!(a.origin, Origin::Board(..))
-                        || (r.live
-                            && matches!(
-                                a.origin,
-                                Origin::Service | Origin::Coordinator | Origin::Queue
-                            )) {
+                        || (r.live && a.origin == Origin::Coordinator)
+                    {
                         "Szczegóły · na żywo"
                     } else {
                         "Szczegóły · zapis"
@@ -741,13 +714,7 @@ impl ViewState {
                 .take(self.room)
             {
                 let r = &self.page.rows[n];
-                let mark = if r.live {
-                    "●"
-                } else if r.active() {
-                    "◷"
-                } else {
-                    "·"
-                };
+                let mark = if r.live { "●" } else { "·" };
                 let style = if i == self.selected { SELECT } else { NORMAL };
                 if narrow {
                     body.push(Line::new(
@@ -955,7 +922,7 @@ mod tests {
                         "demo".into()
                     };
                     r.id = format!("abc{i:03}");
-                    r.host = "service";
+                    r.host = "codex";
                     r
                 })
                 .collect(),
@@ -969,7 +936,7 @@ mod tests {
             assert_eq!(lines.len(), 10);
             assert!(lines.iter().any(|l| l.plain().contains("abc154")));
             if width >= 84 {
-                assert!(lines.iter().any(|l| l.plain().contains("service")));
+                assert!(lines.iter().any(|l| l.plain().contains("codex")));
             }
             v.keys(b"g");
         }

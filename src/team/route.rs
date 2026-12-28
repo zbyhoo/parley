@@ -1,7 +1,7 @@
 //! One terminal can host several native chats. Only a hook launched directly
 //! by that terminal can move the binding. MCP and hooks read the same atomic
 //! snapshot. Never infer a switch from a prompt or a model-supplied argument.
-use super::{journal, launcher, monitor, service, session};
+use super::{journal, launcher, monitor, session};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -14,7 +14,6 @@ pub(super) const KEY: &str = "PARLEY_HOOK_ROUTE";
 pub(super) struct Chat {
     pub native: String,
     pub id: String,
-    token: Option<String>,
     /// Why this window cannot open the team of this chat.
     pub unavailable: Option<String>,
     /// Its agents still worked when the window left this chat, and their end
@@ -97,7 +96,6 @@ pub(super) fn install(
         current: Chat {
             native: native.unwrap_or_default().into(),
             id: id.into(),
-            token: None,
             unavailable: None,
             left: false,
             told: vec![],
@@ -298,21 +296,12 @@ impl Route {
                 Some(id) => id,
                 None => launcher::short_id()?,
             };
-            let mut token = None;
-            if unavailable.is_none() {
-                if new && self.limited {
-                    launcher::save_limit(&id)?;
-                }
-                if std::env::var_os("PARLEY_LAUNCH").is_some() {
-                    token = service::events::attach(&self.host, &id, Some(native))
-                        .ok()
-                        .flatten();
-                }
+            if unavailable.is_none() && new && self.limited {
+                launcher::save_limit(&id)?;
             }
             Chat {
                 native: native.into(),
                 id,
-                token,
                 unavailable,
                 left: false,
                 told: vec![],
@@ -344,19 +333,6 @@ pub(super) fn public(id: &str) -> bool {
             .ok()
             .flatten()
             .is_some_and(|r| r.launch == run && r.belongs(id))
-}
-
-pub(super) fn token(id: &str) -> Result<String> {
-    if let Some(r) = current()?
-        && r.launch != id
-    {
-        return std::iter::once(r.current)
-            .chain(r.previous)
-            .find(|c| c.id == id)
-            .and_then(|c| c.token)
-            .context("no observation token");
-    }
-    Ok(std::env::var("PARLEY_LAUNCH")?)
 }
 
 pub(super) fn hook(
@@ -646,7 +622,6 @@ pub(super) fn fixture(current: &str, left: &[&str]) -> Result<()> {
     let chat = |id: &str, left| Chat {
         native: format!("native-{id}"),
         id: id.into(),
-        token: None,
         unavailable: None,
         left,
         told: vec![],

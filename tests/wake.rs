@@ -55,12 +55,8 @@ fn snapshot(d: &Path, host: &str, count: u64) -> PathBuf {
     path
 }
 
-fn read_only_snapshot(d: &Path, host: &str) {
-    let path = snapshot(d, host, 0);
-    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    state["read_only"] = json!(true);
-    fs::write(path, state.to_string()).unwrap();
-}
+/// The launch of a Claude window started in plan mode.
+const PLAN: &str = r#"{"host":"claude","mode":"plan","marker":"0123456789ab"}"#;
 
 #[track_caller]
 fn until(mut ready: impl FnMut() -> bool) {
@@ -347,8 +343,8 @@ fn read_only_session_leaves_a_fix_for_a_writable_session() {
             ID,
             "--id",
             "host",
-            "--read-only",
         ])
+        .env("PARLEY_HOOK_ACCESS", PLAN)
         .spawn()
         .unwrap();
     until(|| UnixStream::connect(&host.socket).is_ok());
@@ -368,34 +364,57 @@ fn read_only_session_leaves_a_fix_for_a_writable_session() {
 }
 
 #[test]
-fn restored_permissions_gate_notifications_and_wakes_until_granted() {
+fn a_plan_gates_notifications_and_wakes_until_the_user_leaves_it() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
     let host = Host::new(d, "claude");
-    read_only_snapshot(d, "claude");
+    snapshot(d, "claude", 0);
     incoming(&host);
     sql(d, "UPDATE requests SET kind='fix'");
-    let mut server = host.serve();
+    let mut server = host
+        .command()
+        .args([
+            "team",
+            "serve",
+            "--coordinator",
+            "claude",
+            ID,
+            "--id",
+            "host",
+        ])
+        .env("PARLEY_HOOK_ACCESS", PLAN)
+        .spawn()
+        .unwrap();
+    until(|| UnixStream::connect(&host.socket).is_ok());
     let mut stop = host.stop();
     std::thread::sleep(Duration::from_millis(1200));
     assert!(stop.try_wait().unwrap().is_none());
     assert_eq!(sql(d, "SELECT notified,lease FROM notices"), "0|0");
+    let mut hook = host
+        .command()
+        .args(["team", "hook", "claude", "--role-only"])
+        .env("PARLEY_HOOK_ACCESS", PLAN)
+        .spawn()
+        .unwrap();
+    writeln!(
+        hook.stdin.take().unwrap(),
+        "{}",
+        json!({"session_id":ID,"hook_event_name":"PreToolUse","permission_mode":"default"})
+    )
+    .unwrap();
+    assert!(finish(hook).status.success());
     writeln!(
         server.stdin.as_mut().unwrap(),
         "{}",
         json!({"id":1,"method":"tools/call","jsonrpc":"2.0","params":{
-            "name":"update","arguments":{"team_permissions":"workspace-write"}}})
+            "name":"list","arguments":{}}})
     )
     .unwrap();
     let mut response = String::new();
     BufReader::new(server.stdout.take().unwrap())
         .read_line(&mut response)
         .unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&response).unwrap()["result"]["isError"],
-        false,
-        "{response}"
-    );
+    assert!(response.contains(r#"\"mode\":\"ask\""#), "{response}");
     let out = finish(stop);
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), SIGNAL);
@@ -600,25 +619,19 @@ fn claude_print_finishes_even_when_the_host_waits_for_stop() {
 }
 
 #[test]
-fn resume_reserves_only_requests_the_saved_team_can_accept() {
+fn resume_wakes_a_team_that_an_older_version_limited() {
     for name in ["claude", "codex", "pi"] {
         let tmp = tempfile::tempdir().unwrap();
         let d = tmp.path();
         let host = Host::new(d, name);
-        read_only_snapshot(d, name);
+        let path = snapshot(d, name, 0);
+        let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        state["read_only"] = json!(true);
+        fs::write(path, state.to_string()).unwrap();
         incoming(&host);
         cli(d, name, r#"printf '%s\n' "$@" > arguments"#);
         sql(d, "UPDATE requests SET kind='fix'");
         interactive_launch(d, &["resume", ID, "--no-monitor", "--team-write"]);
-        assert_eq!(sql(d, "SELECT lease FROM notices"), "0", "{name}");
-        assert!(
-            !fs::read_to_string(d.join("arguments"))
-                .unwrap()
-                .contains(SIGNAL)
-        );
-
-        sql(d, "UPDATE requests SET kind='question'");
-        interactive_launch(d, &["resume", ID, "--no-monitor"]);
         assert_ne!(sql(d, "SELECT lease FROM notices"), "0", "{name}");
         assert!(
             fs::read_to_string(d.join("arguments"))

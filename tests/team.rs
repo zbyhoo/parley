@@ -218,10 +218,6 @@ fn each_role_requires_a_backend_even_with_a_configured_pi_model() {
     );
     assert!(profile["properties"]["backend"].get("default").is_none());
     assert!(!spawn.to_string().contains("sample/local"));
-    let description = spawn["description"].as_str().unwrap();
-    assert!(description.contains("workspace-write") && description.contains("MCP"));
-    assert!(description.to_ascii_lowercase().contains("read-only"));
-
     c.reject(
         "spawn",
         json!({"agents":[
@@ -595,6 +591,40 @@ fn codex_workspace_fallback_respects_config_profile_and_coordinator() {
     }
 }
 
+/// Unreadable options must stop the team, never narrow it without a word.
+#[test]
+fn lost_launch_options_are_a_clear_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = json!({"name":"a","backend":"codex","model":"test-gpt","effort":"high"});
+    for (access, options) in [
+        (r#"{"host":"codex","has_options":true}"#, None),
+        (r#"{"host":"codex","has_options":true}"#, Some("{")),
+        ("{", None),
+    ] {
+        let mut cmd = command(dir.path());
+        cmd.arg("serve").env("PARLEY_HOOK_ACCESS", access);
+        if let Some(value) = options {
+            cmd.env("PARLEY_HOOK_OPTIONS", value);
+        }
+        let mut c = Client::start(cmd);
+        // Reading the state still works.
+        c.call("list", json!({}));
+        c.send(
+            5,
+            "tools/call",
+            json!({"name":"spawn","arguments":{"agents":[agent]}}),
+        );
+        let reply = c.read();
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("No agent was started") && text.contains("parley resume"),
+            "{text}"
+        );
+        assert_eq!(c.call("list", json!({}))["agents"], json!([]));
+    }
+}
+
 #[test]
 fn codex_read_only_permission_profile_limits_other_backends() {
     let dir = tempfile::tempdir().unwrap();
@@ -619,19 +649,17 @@ printf '%s\n' "$PARLEY_HOOK_ACCESS" "$@"
         .unwrap();
     assert!(host.status.success(), "{host:?}");
     let flags = String::from_utf8(host.stdout).unwrap();
-    assert!(flags.contains("\"--read-only\""), "{flags}");
+    assert!(!flags.contains("\"--read-only\""), "{flags}");
     let mut cmd = command(d);
     cmd.arg("serve")
         .env("PARLEY_HOOK_ACCESS", flags.lines().next().unwrap());
     let mut c = Client::start(cmd);
-    let jobs = c.call("spawn",json!({"agents":[{"name":"agent","backend":"claude","model":"test","effort":"high","task":"check","permissions":"workspace-write"}]}));
+    let jobs = c.call("spawn",json!({"agents":[{"name":"agent","backend":"claude","model":"test","effort":"high","task":"check"}]}));
     assert_eq!(jobs[0]["permissions"], "read-only");
     assert_eq!(c.call("wait", json!({"name":"agent"}))["status"], "done");
-    assert!(
-        fs::read_to_string(d.join("claude.args"))
-            .unwrap()
-            .contains("--strict-mcp-config")
-    );
+    let args = fs::read_to_string(d.join("claude.args")).unwrap();
+    assert!(args.contains("--strict-mcp-config"), "{args}");
+    assert!(args.contains("WebSearch,WebFetch\n"), "{args}");
 }
 
 #[test]
@@ -817,6 +845,18 @@ fn missing_cli_is_visible_alongside_successful_workers() {
 }
 
 impl Client {
+    /// Call a tool from a Codex turn with the given rights.
+    fn call_as(&mut self, sandbox: &str, review: bool, name: &str, args: Value) -> Value {
+        self.send(
+            1,
+            "tools/call",
+            json!({"_meta":{"x-codex-turn-metadata":{"sandbox_mode":sandbox,"auto_review_enabled":review}},
+                "name":name,"arguments":args}),
+        );
+        let reply = self.read();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
     fn reject(&mut self, tool: &str, args: Value) {
         self.send(7, "tools/call", json!({"name":tool,"arguments":args}));
         let value = self.read();
@@ -900,7 +940,10 @@ fn memory_settings_restart_and_private_templates() {
         c.call("wait", json!({"name":"writer"}))["result"],
         "response-writer"
     );
-    c.call("update",json!({"name":"writer","permissions":"workspace-write","role":"Author","model":"second","effort":"fast"}));
+    c.call(
+        "update",
+        json!({"name":"writer","role":"Author","model":"second","effort":"fast"}),
+    );
     c.call("send", json!({"name":"writer","message":"next"}));
     c.call("wait", json!({"name":"writer"}));
     let input = fs::read_to_string(d.join("writer.last")).unwrap();
@@ -936,9 +979,11 @@ fn memory_settings_restart_and_private_templates() {
     c.call("update", json!({"save_template":"group"}));
     let path = d.join(".config/parley/teams/group.json");
     let saved = fs::read_to_string(&path).unwrap();
-    assert!(saved.contains("workspace-write"));
-    // Older versions could save this value.
-    fs::write(&path, saved.replace("workspace-write", "ask")).unwrap();
+    assert!(!saved.contains("permissions"));
+    // Templates of 1.x could limit a role.
+    let mut old: Value = serde_json::from_str(&saved).unwrap();
+    old[0]["permissions"] = json!("read-only");
+    fs::write(&path, old.to_string()).unwrap();
     c.reject("update", json!({"save_template":"group"}));
     c.reject("update", json!({"save_template":"../bad"}));
     let file = fs::read_to_string(d.join(".config/parley/teams/group.json")).unwrap();
@@ -952,7 +997,7 @@ fn memory_settings_restart_and_private_templates() {
     assert_eq!(agents[0]["role"], "Author");
     assert_eq!(
         agents[0]["permissions"], "workspace-write",
-        "a saved ask role can edit"
+        "a saved limit is ignored"
     );
 }
 
@@ -1032,7 +1077,7 @@ fn peer_delivery_is_scoped_and_limited_and_queued_work_survives() {
 }
 
 #[test]
-fn permissions_map_to_cli_flags_and_default_to_workspace_write() {
+fn the_mode_of_the_manager_decides_the_tools_of_every_cli() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let mut c = Client::new(d);
@@ -1084,8 +1129,7 @@ enabled=false
                 "--no-skills",
                 "--no-context-files",
                 "--no-prompt-templates",
-                "--tools",
-                "read,grep,find,ls",
+                "read,grep,find,ls\n",
             ],
             vec!["--exclude-tools", "mcp__parley_team__*"],
         ),
@@ -1093,7 +1137,8 @@ enabled=false
             "codex",
             vec![
                 "--ignore-rules",
-                "read-only",
+                "default_permissions=\"parley_read\"",
+                "permissions.parley_read.network={enabled=true}",
                 "--disable",
                 "apps",
                 "plugins",
@@ -1104,22 +1149,16 @@ enabled=false
                 "never",
                 r#""Ray".enabled=false"#,
             ],
-            vec![
-                r#""dead".required=false"#,
-                r#""parley_team".enabled=false"#,
-                "--sandbox\nworkspace-write\n",
-            ],
+            vec![r#""dead".required=false"#, r#""parley_team".enabled=false"#],
         ),
         (
             "agy",
             vec![
-                "--mode",
-                "plan",
                 "--sandbox",
                 "--disable-slash-commands",
                 "command(*)",
                 "mcp(*)",
-                "read_url(*)",
+                "\"allow\":[\"read_url(*)\"]",
                 "execute_url(*)",
                 "download_url(*)",
                 "write_file(*)",
@@ -1134,10 +1173,10 @@ enabled=false
                 "--safe-mode",
                 "--restricted",
                 "--disable-slash-commands",
-                "--permission-mode",
                 "dontAsk",
                 "--tools",
-                "Read,Grep,Glob",
+                "Read,Grep,Glob,WebSearch,WebFetch",
+                "--allowedTools",
             ],
             vec![
                 "--permission-prompts",
@@ -1147,7 +1186,9 @@ enabled=false
             ],
         ),
     ] {
-        let job = c.call(
+        let job = c.call_as(
+            "workspace-write",
+            false,
             "spawn",
             json!({"agents":[{"name":backend,"backend":backend,"model":"test","effort":"high","task":"check"}]}),
         );
@@ -1156,17 +1197,15 @@ enabled=false
         assert_eq!(capabilities["write"], true);
         let names = json!(["Ray", "dead", "project"]);
         assert_eq!(capabilities["configured_mcp_servers"], names, "{backend}");
-        assert!(
-            capabilities["mcp"]
-                .as_str()
-                .unwrap()
-                .contains("workspace-write")
-        );
-        assert!(capabilities["mcp"].as_str().unwrap().contains("read-only"));
+        assert_eq!(capabilities["mcp"], "CLI policy and project trust");
         for access in ["default", "read-only", "workspace-write"] {
             if access != "default" {
-                c.call("update", json!({"team_permissions":access}));
-                c.call("send", json!({"name":backend,"message":"check"}));
+                c.call_as(
+                    access,
+                    true,
+                    "send",
+                    json!({"name":backend,"message":"check"}),
+                );
             }
             let page = c.event_page(json!({}));
             let event = &page["events"][0];
@@ -1193,13 +1232,6 @@ enabled=false
                 .find(|r| r["name"] == backend)
                 .unwrap();
             let readonly = access == "read-only";
-            if backend == "codex" {
-                assert_eq!(
-                    flags.contains("--sandbox\nread-only\n"),
-                    readonly,
-                    "{flags}"
-                );
-            }
             for arg in &read {
                 assert_eq!(
                     if arg.starts_with("--") {
@@ -1219,7 +1251,7 @@ enabled=false
                     assert!(flags.contains(arg), "{backend} {access} {arg} {flags}");
                 }
                 assert_eq!(row["access"]["configured_mcp_servers"], names);
-                assert_eq!(row["access"]["shell"], "CLI policy");
+                assert_eq!(row["access"]["shell"], "as this session's mode allows");
             }
         }
     }
@@ -1243,7 +1275,7 @@ fn workers_cannot_start_a_nested_team_server() {
 }
 
 #[test]
-fn depth_and_outgoing_permissions_are_checked_before_start() {
+fn depth_is_checked_before_start() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let mut c = fixture(d);
@@ -1251,15 +1283,10 @@ fn depth_and_outgoing_permissions_are_checked_before_start() {
     let mut a = profile("chief");
     a["delegate"] = json!(true);
     a["task"] = json!("delegate");
-    a["permissions"] = json!("read-only");
     let b = profile("receiver");
-    a["peers"] = json!(["receiver"]);
     c.call("spawn", json!({"agents":[a,b]}));
     assert_eq!(c.call("wait", json!({"name":"chief"}))["status"], "failed");
     assert!(!d.join("branch.last").exists());
-    c.call("send", json!({"name":"chief","message":"notify"}));
-    assert_eq!(c.call("wait", json!({"name":"chief"}))["status"], "failed");
-    assert!(!d.join("receiver.last").exists());
     c.reject("update", json!({"name":"chief","parent":"receiver"}));
     c.reject("update", json!({"max_parallel":0}));
     c.reject("update", json!({"name":"chief","backend":"/bin/sh"}));
@@ -1286,7 +1313,6 @@ fn a_worker_question_reaches_the_coordinator_without_a_form() {
     assert!(!c.read().to_string().contains("\"ask\""));
     let mut a = profile("reader");
     a["task"] = json!("question");
-    a["permissions"] = json!("read-only");
     c.call("spawn", json!({"agents":[a]}));
     let state = c.call("wait", json!({"name":"reader"}));
     assert_eq!(state["status"], "done");
@@ -1299,7 +1325,6 @@ fn a_worker_question_reaches_the_coordinator_without_a_form() {
     );
     let state = c.call("wait", json!({"name":"reader"}));
     assert!(state["question"].is_null());
-    assert_eq!(state["permissions"], "read-only");
     assert_eq!(state["result"], "response-reader");
     let input = fs::read_to_string(d.join("reader.last")).unwrap();
     assert!(input.contains("Use option A?") && input.contains("The user chose B"));
@@ -2370,74 +2395,63 @@ fn agy_model_is_visible_before_launch_and_reported_model_wins() {
 }
 
 #[test]
-fn team_write_is_inherited_narrowable_and_revocation_survives_resume() {
+fn every_agent_has_the_rights_of_the_manager_and_no_call_changes_them() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = Client::new(dir.path());
     c.bind("rights");
     c.call(
         "spawn",
         json!({"agents":[
-            {"name":"grandchild","parent":"child","backend":"pi","model":"sample/local","effort":"high"},
             {"name":"child","parent":"root","backend":"codex","model":"test-gpt","effort":"high"},
             {"name":"root","backend":"claude","model":"sonnet","effort":"high"},
-            {"name":"restricted","parent":"root","backend":"agy","model":"orbit-4-wave-high","effort":"high","permissions":"read-only"},
-            {"name":"nested","parent":"restricted","backend":"pi","model":"sample/local","effort":"high","permissions":"workspace-write"}
+            {"name":"limited","parent":"root","backend":"agy","model":"orbit-4-wave-high","effort":"high","permissions":"read-only"},
+            {"name":"nested","parent":"limited","backend":"pi","model":"sample/local","effort":"high","permissions":"nonsense"}
         ]}),
     );
-    let list = c.call("list", json!({}));
-    for i in 0..3 {
-        assert_eq!(list["agents"][i]["permissions"], "workspace-write");
+    let rights = |c: &mut Client, expected: &str| {
+        for agent in c.call("list", json!({}))["agents"].as_array().unwrap() {
+            assert_eq!(agent["permissions"], expected, "{agent}");
+        }
+    };
+    rights(&mut c, "workspace-write");
+    for (args, note) in [
+        (json!({"name":"child","permissions":"read-only"}), true),
+        (json!({"team_permissions":"read-only"}), true),
+        (json!({"team_permissions":"read-only","name":"child"}), true),
+        (
+            json!({"name":"child","permissions":"read-only","role":"Author"}),
+            true,
+        ),
+        (json!({"name":"child","role":"Reviewer"}), false),
+    ] {
+        let reply = c.call("update", args);
+        assert_eq!(reply["note"].is_string(), note, "{reply}");
+        rights(&mut c, "workspace-write");
     }
-    for i in 3..5 {
-        assert_eq!(list["agents"][i]["permissions"], "read-only");
-    }
-    c.call("update", json!({"name":"child","permissions":"read-only"}));
     assert_eq!(
-        c.call("list", json!({}))["agents"][0]["permissions"],
-        "read-only"
+        c.call("list", json!({"detail":true}))["agents"][0]["role"],
+        "Reviewer"
     );
-    c.reject(
-        "update",
-        json!({"team_permissions":"read-only","name":"child"}),
-    );
-    c.reject("update", json!({"team_permissions":"ask"}));
-    c.call("update", json!({"name":"child","permissions":"inherit"}));
-    assert_eq!(
-        c.call("list", json!({}))["agents"][0]["permissions"],
-        "workspace-write"
-    );
-    for access in ["workspace-write", "read-only"] {
-        c.call("update", json!({"team_permissions":access}));
-        drop(c);
-        c = Client::new(dir.path());
-        let restored = c.bind("rights");
-        assert_eq!(restored["settings"]["team_permissions"], access);
-        assert_eq!(restored["agents"][0]["permissions"], access);
-    }
-    let new = c.call("spawn",json!({"agents":[{"name":"another","backend":"pi","model":"sample/local","effort":"high","permissions":"workspace-write","task":"write"}]}));
-    assert_eq!(new[0]["permissions"], "read-only");
-    c.call("wait", json!({"name":"another"}));
-    let args = fs::read_to_string(dir.path().join("pi.args")).unwrap();
-    assert!(args.contains("read,grep,find,ls\n"), "{args}");
+    // Only the mode of the manager counts, also for agents created before.
+    let list = c.call_as("read-only", false, "list", json!({}));
+    assert_eq!(list["settings"]["mode"], "read-only");
+    rights(&mut c, "read-only");
+    let list = c.call_as("workspace-write", true, "list", json!({}));
+    assert_eq!(list["settings"]["mode"], "auto");
+    rights(&mut c, "workspace-write");
 }
 
 #[test]
-fn a_session_started_read_only_cannot_raise_its_team() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut c = Client::serve(dir.path(), &["--read-only"]);
-    let agent = |permissions: &str| json!({"name":permissions,"backend":"codex","model":"test-gpt","effort":"high","permissions":permissions});
-    let jobs = c.call(
-        "spawn",
-        json!({"agents":[agent("inherit"),agent("workspace-write")]}),
-    );
-    assert_eq!(jobs[0]["permissions"], "read-only");
-    assert_eq!(jobs[1]["permissions"], "read-only");
-    c.reject("update", json!({"team_permissions":"workspace-write"}));
-    drop(c);
-    // The former flag stays accepted, also from sessions opened before an upgrade.
-    let mut c = Client::serve(dir.path(), &["--team-write"]);
-    let settings = c.call("list", json!({}))["settings"].clone();
-    assert_eq!(settings["team_permissions"], "workspace-write");
+fn flags_of_older_launchers_do_not_limit_the_team() {
+    for flag in ["--read-only", "--team-write"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Client::serve(dir.path(), &[flag]);
+        let jobs = c.call(
+            "spawn",
+            json!({"agents":[{"name":"a","backend":"codex","model":"test-gpt","effort":"high"}]}),
+        );
+        assert_eq!(jobs[0]["permissions"], "workspace-write", "{flag}");
+    }
 }
 
 #[test]
@@ -2470,8 +2484,7 @@ fn sessions_saved_with_consent_forms_resume_without_them() {
     let d = dir.path();
     let mut c = fixture(d);
     c.bind("legacy-ask");
-    let mut a = profile("editor");
-    a["permissions"] = json!("ask");
+    let a = profile("editor");
     assert_eq!(
         c.call("spawn", json!({"agents":[a]}))[0]["permissions"],
         "workspace-write"
@@ -2479,7 +2492,6 @@ fn sessions_saved_with_consent_forms_resume_without_them() {
     drop(c);
     let path = d.join(".local/state/parley/teams/legacy-ask.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    state.as_object_mut().unwrap().remove("read_only");
     let job = &mut state["jobs"][0];
     job["profile"]["permissions"] = json!("ask");
     job["info"]["permissions"] = json!("ask");
@@ -2489,7 +2501,7 @@ fn sessions_saved_with_consent_forms_resume_without_them() {
     fs::write(&path, state.to_string()).unwrap();
     let mut c = fixture(d);
     let restored = c.bind("legacy-ask");
-    assert_eq!(restored["settings"]["team_permissions"], "workspace-write");
+    assert_eq!(restored["settings"]["mode"], "ask");
     let job = &restored["agents"][0];
     assert_eq!(job["status"], "paused");
     assert_eq!(job["permissions"], "workspace-write");
@@ -2622,7 +2634,7 @@ fn legacy_defaults_are_removed_but_explicit_new_limits_survive_resume() {
     c.bind("legacy");
     c.call(
         "spawn",
-        json!({"agents":[{"name":"old","backend":"codex","model":"test-gpt","effort":"high","permissions":"read-only"}]}),
+        json!({"agents":[{"name":"old","backend":"codex","model":"test-gpt","effort":"high"}]}),
     );
     drop(c);
     let path = d.join(".local/state/parley/teams/legacy.json");
@@ -2634,21 +2646,12 @@ fn legacy_defaults_are_removed_but_explicit_new_limits_survive_resume() {
     let mut c = Client::new(d);
     let settings = c.bind("legacy")["settings"].clone();
     assert!(settings["max_parallel"].is_null() && settings["max_depth"].is_null());
-    assert_eq!(
-        c.call("list", json!({}))["agents"][0]["permissions"],
-        "read-only"
-    );
-    assert_eq!(
-        c.call("update", json!({"name":"old","permissions":"inherit"}))["permissions"],
-        "workspace-write"
-    );
     c.call("update", json!({"max_parallel":4,"max_depth":3}));
     drop(c);
     let mut c = Client::new(d);
     let restored = c.bind("legacy");
     assert_eq!(restored["settings"]["max_parallel"], 4);
     assert_eq!(restored["settings"]["max_depth"], 3);
-    assert_eq!(restored["agents"][0]["permissions"], "workspace-write");
 }
 
 #[test]
@@ -2925,54 +2928,6 @@ fn a_parent_confirmation_reports_the_child_question_blocking_queued_work_once() 
 }
 
 #[test]
-fn work_from_a_read_only_agent_never_gains_write_access() {
-    let dir = tempfile::tempdir().unwrap();
-    let d = dir.path();
-    let mut c = fixture(d);
-    let mut sender = profile("sender");
-    sender["permissions"] = json!("read-only");
-    sender["peers"] = json!(["receiver"]);
-    sender["task"] = json!("slow-notify");
-    let mut receiver = profile("receiver");
-    receiver["permissions"] = json!("read-only");
-    receiver["task"] = json!("slow-work");
-    let mut parent = profile("parent");
-    parent["permissions"] = json!("read-only");
-    parent["delegate"] = json!(true);
-    parent["task"] = json!("slow-spawn");
-    c.call("spawn", json!({"agents":[sender,receiver,parent]}));
-    // The change waits for the end of the turn, so both still look read-only.
-    for name in ["receiver", "parent"] {
-        c.call(
-            "update",
-            json!({"name":name,"permissions":"workspace-write"}),
-        );
-    }
-    fs::write(d.join("release"), "").unwrap();
-    assert_eq!(
-        c.wait_with_alarm("wait", "sender", "parent", "question")["result"],
-        "sent"
-    );
-    let receiver = &c.call("list", json!({}))["agents"][1];
-    assert_eq!(receiver["queued"], 1);
-    fs::write(d.join("finish"), "").unwrap();
-    let flags = |name: &str| fs::read_to_string(d.join(format!("{name}.flags"))).unwrap();
-    assert_eq!(
-        c.wait_with_alarm("wait", "receiver", "parent", "question")["result"],
-        "response-receiver"
-    );
-    let input = fs::read_to_string(d.join("receiver.last")).unwrap();
-    assert!(input.contains("from sender") && input.contains("Read-only."));
-    assert!(flags("receiver").starts_with("read\n"));
-    assert_eq!(c.call("wait", json!({"name":"parent"}))["question"], true);
-    assert!(flags("kid").starts_with("read\n"));
-    // The coordinator's own work uses the new access.
-    c.call("send", json!({"name":"receiver","message":"edit"}));
-    c.call("wait", json!({"name":"receiver"}));
-    assert!(flags("receiver").starts_with("edit\n"));
-}
-
-#[test]
 fn a_parent_closes_only_the_questions_it_received() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
@@ -3044,7 +2999,7 @@ fn a_message_sent_before_reading_a_question_is_not_an_answer() {
 }
 
 #[test]
-fn settings_can_change_during_a_read_only_turn_with_queued_messages() {
+fn settings_can_change_during_a_turn_with_queued_messages() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let mut c = fixture(d);
@@ -3056,102 +3011,81 @@ fn settings_can_change_during_a_read_only_turn_with_queued_messages() {
         a["task"] = json!("slow-work");
         agents.push(a);
     }
-    for a in &mut agents {
-        a["permissions"] = json!("read-only");
-    }
     c.call("spawn", json!({"agents":agents}));
-    c.call(
-        "update",
-        json!({"name":"receiver","permissions":"workspace-write"}),
-    );
     c.call("send", json!({"name":"sender","message":"many-notes"}));
     assert_eq!(c.call("wait", json!({"name":"sender"}))["result"], "sent");
-    // Write access is already scheduled here, so this does not raise it.
     c.call("update", json!({"name":"receiver","model":"second"}));
-    // This one would raise the access of queued messages.
-    c.reject(
-        "update",
-        json!({"name":"locked","permissions":"workspace-write"}),
-    );
     c.call("update", json!({"name":"locked","model":"second"}));
-    // Now a message from the read-only sender runs in a writable profile.
     fs::write(d.join("finish"), "").unwrap();
     until(|| {
         let state = &c.call("list", json!({}))["agents"][1];
         state["status"] == "running" && state["queued"] == 1
     });
-    assert_eq!(
-        c.call("list", json!({}))["agents"][1]["permissions"],
-        "read-only"
-    );
     c.call("update", json!({"name":"receiver","effort":"fast"}));
-    // A scheduled restriction can be withdrawn before it takes effect.
-    for permissions in ["read-only", "inherit"] {
-        c.call(
-            "update",
-            json!({"name":"receiver","permissions":permissions}),
-        );
-    }
     fs::write(d.join("peer-release"), "").unwrap();
     c.call("wait", json!({"name":"receiver"}));
     assert_eq!(
         fs::read_to_string(d.join("receiver.flags")).unwrap(),
-        "read
-second
-fast
-"
+        "edit\nsecond\nfast\n"
     );
 }
 
 #[test]
-fn unmarked_saved_work_from_another_agent_stays_read_only() {
+fn limits_saved_by_older_versions_are_ignored() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let mut c = fixture(d);
-    c.bind("unmarked");
+    c.bind("old");
     let mut kid = profile("kid");
     kid["parent"] = json!("parent");
     c.call(
         "spawn",
-        json!({"agents":[profile("current"),profile("queued"),profile("own"),profile("parent"),kid]}),
+        json!({"agents":[profile("current"),profile("queued"),profile("asked"),profile("parent"),kid]}),
     );
     drop(c);
-    let path = d.join(".local/state/parley/teams/unmarked.json");
+    let path = d.join(".local/state/parley/teams/old.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    // Version 0.17 saved turns without the sender's access.
-    let turn = |from: &str| json!({"text":"work","from":from,"patch":null});
+    // A team narrowed by the manager in 1.2 and earlier.
+    state["read_only"] = json!(true);
+    for (i, access) in [
+        "read-only",
+        "inherit",
+        "ask",
+        "read-only",
+        "workspace-write",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        state["jobs"][i]["profile"]["permissions"] = json!(access);
+        state["jobs"][i]["info"]["permissions"] = json!("read-only");
+    }
+    let turn = |from: &str| json!({"text":"work","from":from,"patch":null,"read_only":true,"process_read_only":true});
     let jobs = &mut state["jobs"];
     jobs[0]["current"] = turn("reader");
     jobs[1]["inbox"] = json!([turn("reader")]);
-    jobs[2]["inbox"] = json!([turn("coordinator")]);
+    jobs[2]["current"] = turn("coordinator");
     jobs[3]["current"] = turn("reader");
     jobs[3]["waiting"] = json!(["kid"]);
     jobs[3]["info"]["status"] = json!("waiting");
     jobs[4]["current"] = turn("parent");
     fs::write(&path, state.to_string()).unwrap();
     let mut c = Client::new(d);
-    c.bind("unmarked");
-    for name in ["current", "queued", "own", "kid"] {
+    let restored = c.bind("old");
+    for agent in restored["agents"].as_array().unwrap() {
+        assert_eq!(agent["permissions"], "workspace-write", "{agent}");
+    }
+    for name in ["current", "queued", "asked", "kid"] {
         c.call("send", json!({"name":name,"resume_pending":true}));
     }
-    // The last turn of "parent" comes from the team, but continues the same work.
-    for (name, mode) in [
-        ("current", "read"),
-        ("queued", "read"),
-        ("own", "edit"),
-        ("kid", "read"),
-        ("parent", "read"),
-    ] {
+    for name in ["current", "queued", "asked", "kid", "parent"] {
         assert_eq!(c.call("wait", json!({"name":name}))["status"], "done");
         let flags = fs::read_to_string(d.join(format!("{name}.flags"))).unwrap();
-        assert!(
-            flags.starts_with(&format!(
-                "{mode}
-"
-            )),
-            "{name}: {flags}"
-        );
+        assert!(flags.starts_with("edit\n"), "{name}: {flags}");
     }
+    drop(c);
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("read_only"), "{saved}");
 }
 
 #[test]
@@ -3341,7 +3275,7 @@ fn legacy_pending_persistence_keeps_the_saved_child_attached_until_resumed() {
         let state = c.bind("waiting");
         assert_eq!(state["agents"][0]["status"], "waiting");
         assert_eq!(state["agents"][2]["status"], "paused");
-        assert_eq!(state["agents"][2]["permissions"], "read-only");
+        assert_eq!(state["agents"][2]["permissions"], "workspace-write");
         let changed = c.call("update", json!({"name":"slow","role":"resumed helper"}));
         assert_eq!(changed["persistent"], true);
         assert_eq!(changed["next"]["persistent"], false);
@@ -3400,30 +3334,19 @@ fn legacy_lost_dependency_pauses_without_replay() {
 }
 
 #[test]
-fn next_profile_applies_to_the_summary_and_unstarted_descendants() {
+fn next_profile_applies_to_the_summary() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let mut c = waiting_team(d);
     c.call(
         "update",
-        json!({"name":"parent","model":"second","effort":"fast","permissions":"read-only"}),
+        json!({"name":"parent","model":"second","effort":"fast"}),
     );
-    assert_eq!(
-        c.call("list", json!({}))["agents"][2]["permissions"],
-        "workspace-write"
-    );
-    c.call("spawn",json!({"agents":[{"name":"extra","parent":"parent","backend":"fixture","model":"first","effort":"slow","task":"check"}]}));
-    c.call("wait", json!({"name":"extra"}));
     fs::write(d.join("release"), "").unwrap();
     c.call("wait", json!({"name":"parent"}));
     assert_eq!(
         fs::read_to_string(d.join("parent.flags")).unwrap(),
-        "read\nsecond\nfast\n"
-    );
-    assert!(
-        fs::read_to_string(d.join("extra.flags"))
-            .unwrap()
-            .starts_with("read\n")
+        "edit\nsecond\nfast\n"
     );
 }
 
@@ -3438,7 +3361,10 @@ fn pending_profile_and_clear_apply_before_explicit_resume() {
     c.call("spawn", json!({"agents":[a]}));
     c.call("wait", json!({"name":"a"}));
     c.call("send", json!({"name":"a","message":"slow-work"}));
-    c.call("update",json!({"name":"a","clear_memory":true,"model":"second","effort":"fast","permissions":"read-only"}));
+    c.call(
+        "update",
+        json!({"name":"a","clear_memory":true,"model":"second","effort":"fast"}),
+    );
     drop(c);
     let mut c = fixture(d);
     c.bind("changes");
@@ -3448,7 +3374,7 @@ fn pending_profile_and_clear_apply_before_explicit_resume() {
     c.call("wait", json!({"name":"a"}));
     assert_eq!(
         fs::read_to_string(d.join("a.flags")).unwrap(),
-        "read\nsecond\nfast\n"
+        "edit\nsecond\nfast\n"
     );
     assert!(
         !fs::read_to_string(d.join("a.last"))
@@ -4116,140 +4042,6 @@ fn manager_role_never_reaches_worker_prompts_or_cli_arguments() {
 }
 
 #[test]
-fn consultation_server_does_not_assign_the_interactive_manager_role() {
-    let dir = tempfile::tempdir().unwrap();
-    let service = dir.path().join(".local/state/parley/service");
-    fs::create_dir_all(&service).unwrap();
-    fs::set_permissions(&service, fs::Permissions::from_mode(0o700)).unwrap();
-    let db = service.join("state.sqlite");
-    assert!(
-        Command::new("sqlite3")
-            .arg(&db)
-            .arg("PRAGMA user_version=1; CREATE TABLE consultations(id,server,state);")
-            .status()
-            .unwrap()
-            .success()
-    );
-    fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
-    let mut c = Client::serve(dir.path(), &["--id", "sample", "--consult-only"]);
-    for method in ["initialize", "tools/list"] {
-        c.send(1, method, json!({}));
-        let reply = c.read();
-        let text = reply["result"].to_string();
-        assert!(text.contains("set_team"));
-        assert!(!text.contains("assign code review to a different CLI"));
-        assert!(!text.contains("cross-provider research and planning"));
-        assert!(text.contains("Cross-provider panel reports require user authorization"));
-        assert!(!text.contains("Parley manager") && !text.contains("Parley launched this session"));
-    }
-}
-
-#[test]
-fn same_poll_spawn_cannot_raise_a_finished_workers_access() {
-    let dir = tempfile::tempdir().unwrap();
-    let d = dir.path();
-    let mut c = fixture(d);
-    fs::write(d.join("fixture"), r#"#!/bin/sh
-task=$(tail -1)
-case "$task" in
-  parent) echo '{"parley":1,"spawn":[{"name":"k","role":"helper","task":"nested"}]}' ;;
-  first|nested)
-    echo "$1" > "$task.ready"
-    while ! test -f release; do sleep 0.01; done
-    echo "{\"parley\":1,\"spawn\":[{\"name\":\"$task-child\",\"role\":\"helper\",\"task\":\"$task-leaf\"}]}"
-    touch "$task.finished" ;;
-  *) echo "$1" > "$task.flags"; echo done ;;
-esac
-"#).unwrap();
-    let mut first = profile("a");
-    first["delegate"] = json!(true);
-    first["task"] = json!("first");
-    let mut parent = profile("p");
-    parent["delegate"] = json!(true);
-    parent["permissions"] = json!("read-only");
-    parent["task"] = json!("parent");
-    c.call("spawn", json!({"agents":[first,parent]}));
-    until(|| d.join("first.ready").exists() && d.join("nested.ready").exists());
-    c.call("update", json!({"name":"p","permissions":"inherit"}));
-    assert_eq!(
-        fs::read_to_string(d.join("nested.ready")).unwrap(),
-        "read\n"
-    );
-
-    // Stop only this test's server, so both results reach the same poll.
-    let pid = c.child.id() as i32;
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
-    let mut status = 0;
-    let stopped = unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) };
-    let released = fs::write(d.join("release"), "");
-    for _ in 0..200 {
-        if d.join("first.finished").exists() && d.join("nested.finished").exists() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
-    assert_eq!(stopped, pid);
-    assert!(libc::WIFSTOPPED(status));
-    released.unwrap();
-    for name in ["a", "p"] {
-        assert_eq!(c.call("wait", json!({"name":name}))["status"], "done");
-    }
-    assert_eq!(
-        fs::read_to_string(d.join("first-leaf.flags")).unwrap(),
-        "edit\n"
-    );
-    assert_eq!(
-        fs::read_to_string(d.join("nested-leaf.flags")).unwrap(),
-        "read\n"
-    );
-}
-
-#[test]
-fn read_only_question_keeps_access_on_resume() {
-    check_restricted_resume(true);
-}
-
-#[test]
-fn interrupted_read_only_turn_keeps_access_on_resume() {
-    check_restricted_resume(false);
-}
-
-fn check_restricted_resume(question: bool) {
-    let dir = tempfile::tempdir().unwrap();
-    let d = dir.path();
-    let mut c = fixture(d);
-    c.bind("restricted");
-    let mut agent = profile("review");
-    agent["permissions"] = json!("read-only");
-    agent["task"] = json!(if question { "question" } else { "slow-work" });
-    c.call("spawn", json!({"agents":[agent]}));
-    if question {
-        asked(&c.call("wait", json!({"name":"review"})), 0);
-    } else {
-        until(|| d.join("review.flags").exists());
-    }
-    c.call("update", json!({"name":"review","permissions":"inherit"}));
-    drop(c);
-    let mut c = fixture(d);
-    c.bind("restricted");
-    c.ack_restored();
-    if question {
-        c.call("send", json!({"name":"review","message":"yes"}));
-    } else {
-        fs::write(d.join("finish"), "").unwrap();
-        c.call("send", json!({"name":"review","resume_pending":true}));
-    }
-    c.call("wait", json!({"name":"review"}));
-    let flags = || fs::read_to_string(d.join("review.flags")).unwrap();
-    assert!(flags().starts_with("read\n"), "question={question}");
-    c.call("send", json!({"name":"review","message":"new work"}));
-    c.call("wait", json!({"name":"review"}));
-    assert!(flags().starts_with("edit\n"));
-}
-
-#[test]
 fn agy_rejects_conflicting_encoded_effort_before_launch() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = Client::new(dir.path());
@@ -4389,36 +4181,30 @@ fn legacy_agy_conflict_resumes_with_the_saved_model() {
 }
 
 #[test]
-fn explicit_restart_resets_only_process_permissions() {
+fn a_new_mode_applies_from_the_next_turn_or_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let mut c = fixture(d);
-    let mut direct = profile("direct");
-    direct["permissions"] = json!("read-only");
-    direct["task"] = json!("slow-work");
-    let mut parent = profile("parent");
-    parent["permissions"] = json!("read-only");
-    parent["delegate"] = json!(true);
-    parent["task"] = json!("two-children");
-    c.call("spawn", json!({"agents":[direct,parent]}));
-    for name in ["direct", "slow"] {
-        let flags = d.join(format!("{name}.flags"));
-        until(|| fs::read_to_string(&flags).is_ok_and(|s| s.starts_with("read\n")));
-        fs::remove_file(flags).unwrap();
-    }
-    c.call("update", json!({"name":"parent","permissions":"inherit"}));
-    for (name, rights) in [("direct", "edit"), ("slow", "read")] {
-        c.call(
-            "update",
-            json!({"name":name,"permissions":"inherit","restart":true}),
-        );
-        let flags = d.join(format!("{name}.flags"));
-        until(|| fs::read_to_string(&flags).is_ok_and(|s| !s.is_empty()));
-        assert_eq!(
-            fs::read_to_string(flags).unwrap().lines().next(),
-            Some(rights)
-        );
-    }
+    let mut a = profile("a");
+    a["task"] = json!("slow-work");
+    let flags = d.join("a.flags");
+    let started = |mode: &str| {
+        until(|| fs::read_to_string(&flags).is_ok_and(|s| s.starts_with(mode)));
+        fs::remove_file(&flags).unwrap();
+    };
+    c.call_as("read-only", false, "spawn", json!({"agents":[a]}));
+    started("read\n");
+    let list = c.call_as("workspace-write", true, "list", json!({}));
+    // The running process keeps its rights until the turn ends.
+    assert_eq!(list["agents"][0]["permissions"], "read-only");
+    c.call("update", json!({"name":"a","restart":true}));
+    started("edit\n");
+    c.call_as("read-only", false, "list", json!({}));
+    fs::write(d.join("finish"), "").unwrap();
+    assert_eq!(c.call("wait", json!({"name":"a"}))["status"], "done");
+    c.call("send", json!({"name":"a","message":"next"}));
+    c.call("wait", json!({"name":"a"}));
+    started("read\n");
 }
 
 #[test]
@@ -5478,7 +5264,7 @@ fn events_coordinator_actions_do_not_emit_worker_outcomes() {
 }
 
 #[test]
-fn events_restore_uses_launched_permissions_and_no_turn_for_queued_work() {
+fn events_restore_uses_no_turn_for_queued_work() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let mut c = Client::new(d);
@@ -5487,12 +5273,11 @@ fn events_restore_uses_launched_permissions_and_no_turn_for_queued_work() {
     c.call("spawn",json!({"agents":[{"name":"later","backend":"codex","model":"test-gpt","effort":"high","task":"first"}]}));
     assert_eq!(c.call("wait", json!({"name":"later"}))["turn"], 1);
     let running = c.call("spawn",json!({"agents":[
-        {"name":"write","backend":"codex","model":"test-gpt","effort":"high","permissions":"workspace-write","task":"watch"},
+        {"name":"write","backend":"codex","model":"test-gpt","effort":"high","task":"watch"},
         {"name":"ephemeral","backend":"pi","model":"sample/local","effort":"high","task":"block","persistent":false}
     ]}));
     assert_eq!(running[0]["permissions"], "workspace-write");
     assert_eq!(running[1]["status"], "running");
-    c.call("update", json!({"name":"write","permissions":"read-only"}));
     assert_eq!(
         c.call("send", json!({"name":"later","message":"next"}))["status"],
         "queued"
@@ -5500,7 +5285,6 @@ fn events_restore_uses_launched_permissions_and_no_turn_for_queued_work() {
     drop(c);
     let mut c = Client::new(d);
     let list = c.bind("rights");
-    assert_eq!(list["agents"][1]["permissions"], "read-only");
     assert_eq!(list["agents"][2]["status"], "idle");
     let page = c.event_page(json!({}));
     let rows = page["events"].as_array().unwrap();
@@ -5524,70 +5308,26 @@ fn remove_fixture_write_args(d: &Path) {
 }
 
 #[test]
-fn events_incomplete_writer_keeps_missing_adapter_after_role_update() {
-    let dir = tempfile::tempdir().unwrap();
-    let d = dir.path();
-    let mut c = fixture(d);
-    c.bind("legacy");
-    let templates = d.join(".config/parley/teams");
-    fs::create_dir_all(&templates).unwrap();
-    fs::write(
-        templates.join("writer.json"),
-        r#"[{"name":"writer","backend":"fixture","permissions":"workspace-write"}]"#,
-    )
-    .unwrap();
-    let added = c.call("spawn", json!({"template":"writer"}));
-    assert_eq!(added[0]["choice_required"], true);
-    drop(c);
-    remove_fixture_write_args(d);
-    let mut c = Client::new(d);
-    c.bind("legacy");
-    let page = c.event_page(json!({}));
-    let event = &page["events"][0];
-    assert_eq!(event["code"], "missing_adapter");
-    c.call("wait", json!({"ack":[event["id"]]}));
-    let changed = c.call("update", json!({"name":"writer","role":"new"}));
-    drop(c);
-    let mut c = Client::new(d);
-    let restored = c.bind("legacy");
-    assert_eq!(restored["agents"][0]["role"], "new");
-    assert_eq!(restored["agents"][0]["code"], "missing_adapter");
-    assert_eq!(c.call("wait", json!({}))["status"], "idle");
-    assert_eq!(changed["unavailable"], "missing_adapter", "{changed}");
-    assert_eq!(changed["code"], "missing_adapter");
-}
-
-#[test]
-fn events_lost_adapter_write_support_disables_only_the_writer() {
+fn an_adapter_without_write_arguments_keeps_reading() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let mut c = fixture(d);
     c.bind("edits");
-    let mut writer = profile("writer");
-    writer["permissions"] = json!("workspace-write");
-    let mut reader = profile("reader");
-    reader["permissions"] = json!("read-only");
-    c.call("spawn", json!({"agents":[writer,reader]}));
+    c.call("spawn", json!({"agents":[profile("a")]}));
     drop(c);
     remove_fixture_write_args(d);
     let mut c = Client::new(d);
     let list = c.bind("edits");
-    assert_eq!(list["agents"][0]["code"], "missing_adapter", "{list}");
-    assert!(list["agents"][1]["code"].is_null());
-    let page = c.event_page(json!({}));
-    assert_eq!(page["events"].as_array().unwrap().len(), 1);
-    assert_eq!(page["events"][0]["agent"], "writer");
-    c.call("wait", json!({"ack":[1]}));
-    drop(c);
-    let mut c = Client::new(d);
-    c.bind("edits");
-    assert_eq!(c.call("wait", json!({}))["status"], "idle");
-    c.reject("send", json!({"name":"writer","message":"edit"}));
-    c.call("send", json!({"name":"reader","message":"read"}));
-    assert_eq!(c.call("wait", json!({"name":"reader"}))["status"], "done");
-    c.call("update", json!({"name":"writer","permissions":"read-only"}));
-    c.call("send", json!({"name":"writer","message":"read"}));
-    assert_eq!(c.call("wait", json!({"name":"writer"}))["status"], "done");
+    assert!(list["agents"][0]["code"].is_null(), "{list}");
+    assert_eq!(list["agents"][0]["permissions"], "read-only");
+    assert_eq!(c.call("models", json!({}))["fixture"]["write"], false);
+    c.call("send", json!({"name":"a","message":"read"}));
+    assert_eq!(c.call("wait", json!({"name":"a"}))["status"], "done");
+    let flags = fs::read_to_string(d.join("a.flags")).unwrap();
+    assert!(flags.starts_with("read\n"), "{flags}");
+    // The manager is not read-only, so the prompt must not say so.
+    let prompt = fs::read_to_string(d.join("a.last")).unwrap();
+    assert!(prompt.contains("This task is read-only."), "{prompt}");
 }
 
 #[test]

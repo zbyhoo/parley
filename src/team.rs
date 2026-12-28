@@ -1,7 +1,6 @@
 //! A session-scoped team. Only the coordinator has a terminal. The stdio MCP
 //! server owns all workers for exactly one coordinator.
 mod agent;
-mod background;
 mod config;
 mod db;
 mod diagnostics;
@@ -15,12 +14,12 @@ mod manager;
 mod mcp;
 mod memory;
 pub(crate) mod monitor;
+mod notify;
 mod pane;
 mod project;
 pub(crate) mod quota;
 mod requests;
 mod route;
-mod service;
 mod session;
 mod stats;
 mod stream;
@@ -179,22 +178,6 @@ impl Job {
         result["turn_usage"] = json!(self.activity.usage);
     }
 
-    fn with_selection(&self, mut result: Value) -> Value {
-        self.add_usage(&mut result);
-        result["model"] = json!(self.activity.model.as_ref().or(self.profile.model.as_ref()));
-        result["effort"] = json!(
-            self.activity
-                .effort
-                .as_ref()
-                .or(self.profile.effort.as_ref())
-        );
-        if self.profile.effort_supported == Some(false) {
-            result["effort_supported"] = json!(false);
-            result["effort_label"] = json!("brak");
-        }
-        result
-    }
-
     fn selection_info(&self) -> Value {
         let mut info = self.info.clone();
         if self.needs_choice() {
@@ -271,8 +254,11 @@ impl Job {
             }
             if let Some(action) = &w.stream.denied_action {
                 self.info["denied_action"] = json!(action);
+                self.info["denied_actions"] = json!(w.stream.denied_actions);
             } else if !self.denied {
-                self.info.as_object_mut().unwrap().remove("denied_action");
+                let info = self.info.as_object_mut().unwrap();
+                info.remove("denied_action");
+                info.remove("denied_actions");
             }
             if self.profile.persistent
                 && let Some(id) = w.stream.session.take()
@@ -468,7 +454,7 @@ mod tests {
     use std::process::{Command, Stdio};
 
     #[test]
-    fn service_worker_result_reports_the_same_counts_as_list() {
+    fn job_usage_counts_prior_and_current_turn_once() {
         let mut job = Job::new(Task::default());
         job.prior_usage = Some(Usage {
             total: 140,
@@ -479,10 +465,9 @@ mod tests {
             ..Usage::default()
         });
         job.session_usage = Some(serde_json::from_value(json!({"total":999})).unwrap());
-        let result = job.with_selection(json!({"agent":"test","answer":"ok"}));
+        let result = job.status();
         assert_eq!(result["usage"]["total"], 157);
         assert_eq!(result["turn_usage"]["total"], 17);
-        assert_eq!(result["usage"], job.status()["usage"]);
         assert!(result.get("session_usage").is_none());
     }
 

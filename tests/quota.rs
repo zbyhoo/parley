@@ -560,9 +560,9 @@ fn wrapped_usage() -> Value {
         "command":{"name":"usage","data":{"description":"PRIVATE","groups":[
             {"name":"Gemini Models","description":"PRIVATE","buckets":[
                 {"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"PRIVATE",
-                 "window":"weekly","remaining_fraction":0.893,"reset_time":"2027-01-01T17:48:39Z"},
+                 "window":"weekly","remaining_fraction":0.893,"reset_time":"2100-01-08T00:00:00Z"},
                 {"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h",
-                 "remaining_fraction":0.937,"reset_time":"2026-12-27T21:21:16Z"}
+                 "remaining_fraction":0.937,"reset_time":"2100-01-01T00:00:00Z"}
             ]},
             {"name":"Claude and GPT models","description":"PRIVATE","buckets":[
                 {"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1},
@@ -578,7 +578,7 @@ fn usage_cli(root: &Path, data: Value) {
         "agy",
         &format!(
             r#"
-        if test "$1" = models; then echo fixture-2; exit 0; fi
+        if test "$1" = models; then echo fixture-2; echo gemini-4-neon-high; echo claude-opus-5-5-high; exit 0; fi
         test "$*" = "usage --json"
         printf '%s\n' '{data}'
     "#
@@ -595,8 +595,8 @@ fn wrapped_agy_usage_keeps_named_groups_and_full_windows_without_resets() {
     let windows = provider(&all, "agy")["windows"].as_array().unwrap();
     assert_eq!(windows.len(), 4);
     for (w, (scope, label, left, reset)) in windows.iter().zip([
-        ("Gemini Models", "7 dni", 89.3, Some(1798825719000u64)),
-        ("Gemini Models", "5 h", 93.7, Some(1798406476000)),
+        ("Gemini Models", "7 dni", 89.3, Some(4103049600000u64)),
+        ("Gemini Models", "5 h", 93.7, Some(4102444800000)),
         ("Claude and GPT models", "7 dni", 100.0, None),
         ("Claude and GPT models", "5 h", 100.0, None),
     ]) {
@@ -684,7 +684,7 @@ fn named_limits_reach_monitor_models_and_both_low_warnings() {
     buckets[0]["reset_time"] = json!("2100-01-01T00:00:00Z");
     buckets[1]["reset_time"] = json!("2100-01-01T01:00:00Z");
     buckets[1]["remaining_fraction"] = json!(0.001);
-    // Each pool gets an alarm. The legacy warning still shows the tightest window.
+    // Each pool gets an alarm and warns the agent that uses it.
     usage["command"]["data"]["groups"][1]["buckets"][1]["remaining_fraction"] = json!(0.095);
     usage_cli(d, usage);
     cli(d, "codex", "exit 1");
@@ -758,11 +758,15 @@ fn named_limits_reach_monitor_models_and_both_low_warnings() {
     let jobs = call(
         "spawn",
         json!({"agents":[
-            {"name":"a","backend":"agy","model":"fixture-2","effort":"high"},
+            {"name":"a","backend":"agy","model":"gemini-4-neon-high","effort":"high"},
+            {"name":"b","backend":"agy","model":"claude-opus-5-5-high","effort":"high"},
             {"name":"c","backend":"claude","model":"fixture","effort":"high","task":"check"}
         ]}),
     );
-    assert_eq!(jobs[0]["quota"]["agy"]["status"], "low");
+    let rows = jobs[0]["quota"]["agy"]["pools"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r["status"] == "low"));
+    assert!(jobs[0]["quota"]["agy"].get("status").is_none());
     assert!(jobs[1].get("quota").is_none());
     // Claude can also report a change before its turn ends.
     let mut answer = call("wait", json!({"name":"c","ack":[1,2]}));
@@ -796,6 +800,8 @@ fn named_limits_reach_monitor_models_and_both_low_warnings() {
     let agy = &jobs[0]["quota_warning"]["window"];
     assert_eq!(agy["scope"], "Gemini Models");
     assert_eq!(agy["remaining_percent"], 0.1);
+    let other = &jobs[1]["quota_warning"]["window"];
+    assert_eq!(other["scope"], "Claude and GPT models");
     let claude = &answer["quota_warning"]["window"];
     assert_eq!(claude["scope"], "seven_day");
     assert_eq!(claude["remaining_percent"], 0.2);

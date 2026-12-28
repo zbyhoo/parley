@@ -512,10 +512,9 @@ echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","c
 }
 
 #[test]
-fn plain_lists_name_service_jobs_but_not_sessions_of_unknown_privacy() {
+fn old_markers_do_not_expose_private_sessions() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
-    // The server of a service job with a coordinator looks like any private one.
     let servers = ["job", "hidden"].map(|id| Client::new(d, id, ("PARLEY_PRIVATE", "1")));
     let dir = monitor_dir(d);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -554,13 +553,11 @@ fn plain_lists_name_service_jobs_but_not_sessions_of_unknown_privacy() {
     assert_eq!(list(&["job", "--once"]), missing("job"));
     marker["root"] = json!("service-codex");
     let host = publish("host", &marker);
-    let heading = "Parley · usługa  #job   szczegóły tylko w terminalu\n";
-    for args in [&["job", "--once"][..], &["--all", "--once"], &["job"]] {
+    assert_eq!(list(&["job", "--once"]), missing("job"));
+    for args in [&["--all", "--once"][..], &["--once"]] {
         let text = list(args);
-        assert_eq!(text.matches(heading).count(), 1, "{text}");
-        assert!(!text.contains("Brak aktywn"), "{text}");
         assert!(
-            !text.contains("Codex") && !text.contains("hidden"),
+            !text.contains("#job") && !text.contains("#hidden"),
             "{text}"
         );
     }
@@ -606,6 +603,36 @@ fn plain_lists_name_service_jobs_but_not_sessions_of_unknown_privacy() {
     assert!(list(&["--once"]).contains("#old"));
     assert!(list(&["old", "--once"]).contains("Codex · MCP  #old"));
     fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn a_damaged_old_journal_is_listed_without_its_content() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let project = d.join(".local/state/parley/logs/1234567890abcdef");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&project)
+        .unwrap();
+    let log = project.join("older.jsonl");
+    let text = "{\"event\":\"team_closed\",\"ts_ms\":1000,\"role\":\"SECRET\"}\n{";
+    fs::write(&log, text).unwrap();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&log, project.join("linked.jsonl")).unwrap();
+    let out = parley(d)
+        .env("PARLEY_MONITOR_DIRS", d)
+        .args(["monitor", "--history", "--once"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let shown = String::from_utf8(out.stdout).unwrap();
+    assert!(shown.contains("older"), "{shown}");
+    assert!(
+        !shown.contains("linked") && !shown.contains("SECRET"),
+        "{shown}"
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap(), text);
 }
 
 #[test]

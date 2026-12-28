@@ -33,7 +33,6 @@ pub(super) struct Page {
 pub(super) struct Row {
     pub key: String,
     pub project: String,
-    pub alias: String,
     pub id: String,
     pub host: &'static str,
     pub source: &'static str,
@@ -42,25 +41,15 @@ pub(super) struct Row {
     pub agents: Option<usize>,
     pub turns: usize,
     pub failures: usize,
-    pub jobs: Vec<JobState>,
     pub live: bool,
     // Source identities only. Revalidate on open, including after a refresh.
     boards: Vec<(u64, u32)>,
-    preview: Option<(u64, u32)>,
     saved: Vec<(String, Stamp)>,
     log_stamp: Option<Stamp>,
-    queue: bool,
     private: bool,
     /// A running server too old to say whether the session is private.
     unverified: bool,
     closed: bool,
-    awaiting_prompt: bool,
-}
-
-pub(super) struct JobState {
-    pub id: String,
-    pub status: String,
-    pub ms: u64,
 }
 
 impl Row {
@@ -76,18 +65,12 @@ impl Row {
     }
 
     /// Whether a plain list may name the session. Private ones are only in the
-    /// terminal of the owner. Jobs of the service come from its own database.
+    /// terminal of the owner.
     pub fn listed(&self) -> bool {
-        self.queue || !(self.private || self.unverified)
+        !(self.private || self.unverified)
     }
 
-    pub fn status(&self) -> &str {
-        if self.awaiting_prompt {
-            return "awaiting_prompt";
-        }
-        if let Some(job) = self.jobs.last() {
-            return &job.status;
-        }
+    pub fn status(&self) -> &'static str {
         if self.live {
             "active"
         } else if self.closed {
@@ -99,41 +82,21 @@ impl Row {
 
     pub fn matches_project(&self, query: &str) -> bool {
         self.project.to_lowercase().contains(query)
-            || self.alias.to_lowercase().contains(query)
             || (query.len() >= 8 && self.key.starts_with(query))
     }
 
-    pub fn summary(&self) -> &str {
-        if self.active() {
-            self.status()
-        } else if self.closed {
-            "team_closed"
-        } else if self.terminal() {
+    pub fn summary(&self) -> &'static str {
+        if self.live || self.closed {
             self.status()
         } else {
             self.state()
         }
     }
 
-    pub fn active(&self) -> bool {
-        self.live || (self.queue && self.status() == "queued")
-    }
-
-    fn terminal(&self) -> bool {
-        self.closed
-            || (self.queue
-                && !matches!(
-                    self.status(),
-                    "running" | "launching" | "cancelling" | "unknown"
-                ))
-    }
-
     pub fn state(&self) -> &'static str {
         if self.live {
             "aktywna"
-        } else if self.active() {
-            "kolejka"
-        } else if self.terminal() {
+        } else if self.closed {
             "zamknięta"
         } else {
             "niepotwierdzona"
@@ -148,12 +111,17 @@ impl Row {
     }
 }
 
+/// Processes of 1.x that ran without a chat. They can outlive an upgrade, and
+/// not all of them said that they were private.
+pub(super) fn retired(root: &str) -> bool {
+    matches!(root, "service-codex" | "Parley · usługa" | "Harmonogram")
+}
+
 fn host(s: &str) -> &'static str {
     match s {
         "codex" | "Codex · MCP" => "codex",
         "claude" | "Claude Code · MCP" => "claude",
         "pi" | "Pi · MCP" | "Demo · Pi" => "pi",
-        "service" | "Parley · usługa" => "service",
         _ => "—",
     }
 }
@@ -222,7 +190,7 @@ impl Index {
                 self.incomplete = true;
                 continue;
             };
-            if !super::process::matches(&path, board.pid, board.start) {
+            if !super::process::matches(&path, board.pid, board.start) || retired(&board.root) {
                 continue;
             }
             if let Some(ref name) = board.project
@@ -237,29 +205,16 @@ impl Index {
                 continue;
             }
             let r = self.row(key, &id);
-            if r.queue && !matches!(r.status(), "launching" | "running" | "cancelling") {
-                continue;
-            }
-            if marker && board.root == "service-codex" {
-                if r.queue && r.host == "codex" {
-                    r.preview = Some((board.start, board.pid));
-                }
-                continue;
-            }
             r.live = true;
             match board.private {
                 Some(private) => r.private |= private,
                 None => r.unverified = true,
             }
-            if !r.queue {
-                r.source = match board.root.as_str() {
-                    "Harmonogram" => "harmonogram",
-                    "Demo · Pi" => "demo",
-                    "Parley · usługa" => "usługa · agenci",
-                    _ => "interaktywna",
-                };
-                r.host = host(&board.root);
-            }
+            r.source = match board.root.as_str() {
+                "Demo · Pi" => "demo",
+                _ => "interaktywna",
+            };
+            r.host = host(&board.root);
             if !marker {
                 r.boards.push((board.start, board.pid));
                 r.agents = r.agents.max(board.agents.map(|a| a.len()));
@@ -356,31 +311,6 @@ impl<A> Board<A> {
     }
 }
 
-/// Running service jobs with a coordinator. Only their marker tells them apart
-/// from private sessions, because both have the same kind of MCP server.
-pub(super) fn service_jobs(dir: &Path) -> Result<Vec<String>> {
-    let mut ids = vec![];
-    if !private_dir(dir)? {
-        return Ok(ids);
-    }
-    for item in fs::read_dir(dir)?.flatten() {
-        let path = item.path();
-        if path.extension().is_some_and(|s| s == "host")
-            && super::process::candidate(&path)
-            && let Ok(file) = super::open_snapshot(&path)
-            && let Ok(board) = serde_json::from_reader::<_, Board>(BufReader::new(file))
-            && board.root == "service-codex"
-            && super::process::matches(&path, board.pid, board.start)
-            && valid_id(&board.session())
-        {
-            ids.push(board.session());
-        }
-    }
-    ids.sort_unstable();
-    ids.dedup();
-    Ok(ids)
-}
-
 #[derive(Deserialize)]
 struct Saved {
     private: Option<bool>,
@@ -417,16 +347,6 @@ pub(in crate::team) fn public_project_paths() -> Vec<PathBuf> {
                 paths.push(saved.cwd);
             }
         }
-    }
-    // Only public interactive launches call events::attach. Service jobs
-    // and their specs are deliberately outside this query.
-    if let Ok(launches) = database::snapshot(&root.join("service"), "state.sqlite", |db| {
-        db.rows(
-            "SELECT DISTINCT cwd FROM launches WHERE host IN ('codex','claude','pi')",
-            &[],
-        )
-    }) {
-        paths.extend(launches.into_iter().map(PathBuf::from));
     }
     paths
 }
@@ -524,7 +444,7 @@ fn project_key(s: &str) -> bool {
 
 fn live_keys() -> Result<Vec<String>> {
     // Limit discovery to explicit worktrees in isolated environments. This
-    // never redirects the publisher, the service or the worktree locks.
+    // never redirects the publisher.
     if let Some(dirs) = std::env::var_os("PARLEY_MONITOR_DIRS") {
         return Ok(std::env::split_paths(&dirs)
             .filter(|p| p.is_absolute())
@@ -720,9 +640,6 @@ impl Catalog {
                 if history && self.logs(&mut index, &root.join("logs")).is_err() {
                     index.incomplete = true;
                 }
-                if database::load(&mut index, &root.join("service")).is_err() {
-                    index.incomplete = true;
-                }
                 if history && index.saved(&root.join("teams"), &mut self.teams).is_err() {
                     index.incomplete = true;
                 }
@@ -748,7 +665,7 @@ impl Catalog {
         let mut rows: Vec<_> = index
             .rows
             .into_values()
-            .filter(|r| history || r.active())
+            .filter(|r| history || r.live)
             .filter_map(|mut row| {
                 row.boards.sort_unstable();
                 if row.project.is_empty() {
@@ -772,20 +689,18 @@ impl Catalog {
 }
 
 #[test]
-fn plain_list_skips_private_and_unknown_sessions_but_keeps_service_jobs() {
+fn plain_list_skips_private_and_unknown_sessions() {
     for (private, unverified, expected) in [
         (false, false, true),
         (true, false, false),
         (false, true, false),
     ] {
-        let mut row = Row {
+        let row = Row {
             private,
             unverified,
             ..Row::default()
         };
         assert_eq!(row.listed(), expected);
-        row.queue = true;
-        assert!(row.listed());
     }
 }
 
@@ -822,18 +737,8 @@ fn runtime_discovery_rejects_stale_and_unsafe_snapshots_without_removing_them() 
     let r = index.rows.values().next().unwrap();
     assert_eq!(r.id, format!("pid-{pid}"));
     assert_eq!(r.agents, Some(1));
-    // It does not say whether it is private, but a job of the service always is.
-    assert!(!r.listed());
-    let mut index = Index::default();
-    index.row(key, &format!("pid-{pid}")).queue = true;
-    index.rows.values_mut().next().unwrap().jobs.push(JobState {
-        id: "job".into(),
-        status: "running".into(),
-        ms: 1,
-    });
-    index.live(key, &dir).unwrap();
-    let r = index.rows.values().next().unwrap();
-    assert!(r.unverified && r.listed());
+    // It does not say whether it is private.
+    assert!(r.unverified && !r.listed());
     let marker = dir.join(format!("{pid}.host"));
     fs::rename(&file, &marker).unwrap();
     symlink(&marker, &file).unwrap();

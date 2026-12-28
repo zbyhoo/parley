@@ -4,7 +4,7 @@ use super::{monitor, takes_list, takes_value};
 use crate::team::journal;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Command;
@@ -13,19 +13,73 @@ const KEY: &str = "PARLEY_HOOK_ACCESS";
 /// Options can carry credentials. Only the team server gets them, never the
 /// environment of the manager's own shell.
 pub(super) const OPTIONS: &str = "PARLEY_HOOK_OPTIONS";
-// Recorded when the manager returns to the bypass it was started with.
-const START: &str = "start";
-// The tools of a read-only Claude agent.
+const BYPASS: &str = "bypassPermissions";
+/// Reported by the Parley extension when Pi has no permission modes.
+const NO_MODES: &str = "none";
+// The local tools of a read-only Claude agent.
 const READ_TOOLS: [&str; 3] = ["Read", "Grep", "Glob"];
+const WEB_TOOLS: [&str; 2] = ["WebSearch", "WebFetch"];
+/// The tools of a read-only Pi agent.
+const PI_READ: [&str; 4] = ["read", "grep", "find", "ls"];
+/// A Codex sandbox that reads everything, writes nothing and keeps the
+/// network. The built-in read-only mode also blocks the network.
+pub(in crate::team) const CODEX_READ: [&str; 6] = [
+    "-c",
+    r#"default_permissions="parley_read""#,
+    "-c",
+    r#"permissions.parley_read.filesystem={":root"="read"}"#,
+    "-c",
+    "permissions.parley_read.network={enabled=true}",
+];
+
+/// What the manager may do without asking the user, from least to most.
+/// Every agent gets the same level, whichever CLI it runs in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::team) enum Level {
+    /// Started or switched by the user to a plan or read-only mode.
+    Read,
+    /// Asks before edits and commands.
+    Ask,
+    /// Edits the project freely, asks before anything beyond it.
+    Edits,
+    /// The CLI reviews risky actions itself instead of asking the user.
+    Auto,
+    Full,
+}
+
+impl Level {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read-only",
+            Self::Ask => "ask",
+            Self::Edits => "edits",
+            Self::Auto => "auto",
+            Self::Full => "full",
+        }
+    }
+}
 
 /// Launch options for agents of the same CLI, without Parley's own entries.
+// A server from a newer Parley can read options of a window opened earlier.
 #[derive(Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 struct Options {
     /// Denied Claude tools or disabled Codex features.
     deny: Vec<String>,
     /// The only built-in Claude tools available.
     tools: Option<Vec<String>>,
     args: Vec<String>,
+}
+
+/// Built-in abilities the user took away from the manager as a whole.
+#[derive(Default)]
+struct Denied {
+    read: bool,
+    shell: bool,
+    edit: bool,
+    write: bool,
+    search: bool,
+    fetch: bool,
 }
 
 struct Opt<'a> {
@@ -227,6 +281,7 @@ pub(super) fn resumable(host: &str, opts: &[String]) -> bool {
                     | "-a"
                     | "--no-approve"
                     | "-na"
+                    | "--perm"
                     | "--tools"
                     | "-t"
                     | "--exclude-tools"
@@ -240,6 +295,7 @@ pub(super) fn resumable(host: &str, opts: &[String]) -> bool {
 }
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(in crate::team) struct Access {
     host: String,
     mode: Option<String>,
@@ -248,21 +304,41 @@ pub(in crate::team) struct Access {
     profile: Option<String>,
     dirs: Vec<PathBuf>,
     bypass: bool,
+    /// The user allowed switching to a bypass during the session.
+    may_bypass: bool,
     approve_for_me: bool,
     trust: Option<bool>,
     marker: Option<String>,
-    #[serde(default)]
     has_options: bool,
     #[serde(skip)]
     options: Options,
-    /// Options were promised but did not arrive. Their limits are unknown.
+    /// The launch options did not arrive or cannot be read.
     #[serde(skip)]
     lost: bool,
     /// Names of limits that cannot reach the agents.
     #[serde(skip)]
     pub(super) unsupported: Vec<String>,
+    /// The latest mode reported by a hook of the manager.
     #[serde(skip)]
     live: Option<String>,
+    /// The latest rights sent by Codex with a tool call.
+    #[serde(skip)]
+    codex: Option<Level>,
+    /// Codex stopped reporting rights that Parley knows.
+    #[serde(skip)]
+    unclear: bool,
+    /// The user's --settings turn off all hooks, so no later mode arrives.
+    pub(super) no_hooks: bool,
+}
+
+/// Whether a Pi tool pattern, where * stands for any text, covers the name.
+fn covers(pattern: &str, name: &str) -> bool {
+    let Some((start, rest)) = pattern.split_once('*') else {
+        return pattern == name;
+    };
+    name.strip_prefix(start).is_some_and(|name| {
+        (0..=name.len()).any(|i| name.is_char_boundary(i) && covers(rest, &name[i..]))
+    })
 }
 
 fn claude_mode(value: &str) -> Option<&str> {
@@ -273,14 +349,23 @@ fn claude_mode(value: &str) -> Option<&str> {
     }
 }
 
-fn read_mode(path: &std::path::Path) -> Option<String> {
+/// Pi modes are defined by the user, so accept any plain name.
+fn pi_mode(value: &str) -> bool {
+    (1..=32).contains(&value.len())
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+
+fn read_mode(host: &str, path: &std::path::Path) -> Option<String> {
     let mut raw = String::new();
     journal::open(path, false)
         .ok()?
-        .take(32)
+        .take(33)
         .read_to_string(&mut raw)
         .ok()?;
-    if raw == START {
+    if raw == BYPASS || (host == "pi" && pi_mode(&raw)) {
         return Some(raw);
     }
     claude_mode(&raw).map(str::to_owned)
@@ -323,6 +408,7 @@ impl Access {
                 {
                     out.bypass = true
                 }
+                ("claude", "--allow-dangerously-skip-permissions") if flag => out.may_bypass = true,
                 ("claude", "--disallowedTools" | "--disallowed-tools") => {
                     out.options.deny.extend(rules(&opt.values))
                 }
@@ -373,7 +459,11 @@ impl Access {
                     if let Some((name, setting)) = value.split_once('=') {
                         let name = name.trim();
                         let plain = setting.trim().trim_matches(['\'', '"']);
-                        if !out.codex_option(name, plain) && !conversation_key(name) {
+                        if let Some(feature) = name.strip_prefix("features.")
+                            && plain == "false"
+                        {
+                            out.options.deny.push(feature.into());
+                        } else if !out.codex_option(name, plain) && !conversation_key(name) {
                             out.options.args.extend(["-c".into(), value.into()]);
                         }
                     }
@@ -382,6 +472,7 @@ impl Access {
                 ("codex", "--disable") => out.options.deny.push(value.into()),
                 // The flag itself only reaches the interactive Codex.
                 ("codex", "--search") if flag => pass(&["-c", "web_search=\"live\""]),
+                ("pi", "--perm") if pi_mode(value) => out.mode = Some(value.into()),
                 ("pi", "--approve" | "-a") => out.trust = Some(true),
                 ("pi", "--no-approve" | "-na") => out.trust = Some(false),
                 ("pi", "--tools" | "-t") => {
@@ -432,6 +523,7 @@ impl Access {
             self.unsupported.push("--settings".into());
             return;
         };
+        self.no_hooks = settings["disableAllHooks"] == true;
         let permissions = &settings["permissions"];
         let list = |key: &str| {
             permissions[key]
@@ -479,28 +571,31 @@ impl Access {
 
     /// Whether the options select a mode, instead of leaving it to the CLI.
     pub(super) fn chooses_mode(&self) -> bool {
-        self.mode.is_some() || self.bypass || self.approve_for_me
+        self.mode.is_some()
+            || self.bypass
+            || self.approve_for_me
+            // Pi without permission modes has only its list of tools.
+            || (self.host == "pi"
+                && self.options.args.iter().any(|a| {
+                    matches!(
+                        a.as_str(),
+                        "--tools" | "--no-tools" | "-nt" | "--no-builtin-tools" | "-nbt"
+                    )
+                }))
     }
 
-    pub(super) fn describe(&self) -> String {
-        if self.read_only() {
-            return "tylko odczyt".into();
-        }
-        let mode = match self.host.as_str() {
-            "codex" if self.bypass => Some("bypass"),
-            "codex" if self.approve_for_me => Some("approve-for-me"),
-            _ => self.mode.as_deref().or(self.bypass.then_some("bypass")),
-        };
-        match mode {
-            Some(mode) => format!("zapis · {mode}"),
-            None => "zapis według ustawień CLI".into(),
+    pub(super) fn describe(&self) -> &'static str {
+        match self.level() {
+            Level::Read => "tylko odczyt",
+            Level::Ask => "zwykły tryb z pytaniami",
+            Level::Edits => "edycja projektu bez pytania",
+            Level::Auto => "tryb automatyczny",
+            Level::Full => "pełny dostęp",
         }
     }
 
     pub(super) fn attach(&mut self, cmd: &mut Command) -> Result<()> {
-        if matches!(self.host.as_str(), "claude" | "codex") {
-            self.marker = Some(super::short_id()?);
-        }
+        self.marker = Some(super::short_id()?);
         self.has_options = self.options != Options::default();
         cmd.env(KEY, serde_json::to_string(self)?);
         Ok(())
@@ -517,19 +612,43 @@ impl Access {
     }
 
     pub(in crate::team) fn current(host: &str) -> Self {
-        let mut access = std::env::var(KEY)
-            .ok()
-            .and_then(|v| serde_json::from_str::<Self>(&v).ok())
-            .filter(|a| a.host == host)
-            .unwrap_or_default();
+        let raw = std::env::var(KEY).ok();
+        Self::restore(host, raw.as_deref(), std::env::var(OPTIONS).ok().as_deref())
+    }
+
+    fn restore(host: &str, raw: Option<&str>, options: Option<&str>) -> Self {
+        let empty = || Self {
+            host: host.into(),
+            ..Self::default()
+        };
+        let Some(raw) = raw else {
+            return empty();
+        };
+        let Ok(mut access) = serde_json::from_str::<Self>(raw) else {
+            return Self {
+                lost: true,
+                ..empty()
+            };
+        };
+        if access.host != host {
+            return empty();
+        }
         if access.has_options {
-            let options = std::env::var(OPTIONS).ok();
-            match options.and_then(|v| serde_json::from_str(&v).ok()) {
+            match options.and_then(|v| serde_json::from_str(v).ok()) {
                 Some(options) => access.options = options,
                 None => access.lost = true,
             }
         }
         access
+    }
+
+    /// Why no agent can start. Never replace unknown rights with a guess.
+    pub(in crate::team) fn check(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.lost,
+            "Parley cannot read the launch options of this window, so the rights of its agents are unknown. No agent was started. Tell the user to close this window and run: parley resume"
+        );
+        Ok(())
     }
 
     fn path(&self) -> Option<PathBuf> {
@@ -540,23 +659,28 @@ impl Access {
         Some(monitor::directory().ok()?.join(format!("{id}.mode")))
     }
 
-    // Only the validated parent hook can report a live mode. A hook payload
-    // alone must never turn on a permission bypass.
+    // Only the validated parent hook can report a live mode. A payload alone
+    // never turns on a bypass that the user has not allowed at launch.
     pub(in crate::team) fn observe(host: &str, value: &str) -> Result<()> {
         let access = Self::current(host);
-        // Codex exposes a compatibility mode, not its approval policy.
-        // Only plan is unambiguous. Other modes restore the original flags.
-        let mode = match claude_mode(value) {
-            Some(mode) if host != "codex" || mode == "plan" => mode,
-            Some(_) => "manual",
-            None if value != "bypassPermissions" => return Ok(()),
-            None if host == "claude" && access.bypass => START,
-            None => "manual",
+        let mode = match host {
+            "pi" if pi_mode(value) => value,
+            "pi" => return Ok(()),
+            // Codex exposes a compatibility mode, not its approval policy.
+            // Only plan is unambiguous. Its other rights arrive with calls.
+            "codex" if value == "plan" => value,
+            "codex" => "manual",
+            _ if value == BYPASS && (access.bypass || access.may_bypass) => value,
+            _ if value == BYPASS => "manual",
+            _ => match claude_mode(value) {
+                Some(mode) => mode,
+                None => return Ok(()),
+            },
         };
         let Some(path) = access.path() else {
             return Ok(());
         };
-        if read_mode(&path).as_deref() == Some(mode) {
+        if read_mode(host, &path).as_deref() == Some(mode) {
             return Ok(());
         }
         let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
@@ -565,22 +689,144 @@ impl Access {
         Ok(())
     }
 
-    pub(in crate::team) fn refresh(&mut self) -> bool {
-        let Some(path) = self.path() else {
-            return false;
+    /// Codex describes the rights of the current turn in every MCP call.
+    pub(in crate::team) fn observe_call(&mut self, meta: &Value) {
+        if self.host != "codex" {
+            return;
+        }
+        let turn = &meta["x-codex-turn-metadata"];
+        let known = match turn["sandbox_mode"].as_str() {
+            Some("read-only") => Some(Level::Read),
+            Some("danger-full-access") => Some(Level::Full),
+            Some("workspace-write") if turn["auto_review_enabled"] == true => Some(Level::Auto),
+            Some("workspace-write") => Some(Level::Edits),
+            // This Codex has never described its rights. Its options decide.
+            _ if turn.is_null() && self.codex.is_none() => return,
+            _ => None,
         };
-        let Some(mode) = read_mode(&path) else {
-            return false;
-        };
-        let old = self.read_only();
-        self.live = (mode != START).then_some(mode);
-        old != self.read_only()
+        self.unclear = known.is_none();
+        // Never keep a bypass that Codex no longer confirms, and never lift
+        // a read-only session because of an unknown name.
+        self.codex = known.or_else(|| Some(self.level().min(Level::Ask)));
+    }
+
+    /// Known already at launch, so the manager learns it from its instructions.
+    pub(in crate::team) fn hooks_off(&self) -> bool {
+        self.no_hooks
+    }
+
+    /// Why agents may not have the current mode of the manager.
+    pub(in crate::team) fn warning(&self) -> Option<&'static str> {
+        if self.unclear {
+            return Some(
+                "Codex did not report a known access mode with this call. New turns of agents use its ordinary mode without any bypass. Tell the user now.",
+            );
+        }
+        // A hook runs before every call from these CLIs and reports the mode.
+        (self.no_hooks
+            || (matches!(self.host.as_str(), "claude" | "pi")
+                && self.marker.is_some()
+                && self.live.is_none()))
+        .then_some(
+            "The hooks of Parley do not work in this session, so agents keep the mode from its start even after the user switches it. Tell the user now. To change the rights of agents, the user must close this window and run parley resume with the new mode.",
+        )
+    }
+
+    /// Read the mode the user has selected since the last call.
+    pub(in crate::team) fn refresh(&mut self) {
+        if let Some(mode) = self.path().and_then(|p| read_mode(&self.host, &p)) {
+            self.live = Some(mode);
+        }
+    }
+
+    pub(in crate::team) fn level(&self) -> Level {
+        // A live mode always replaces the one from the launch options.
+        let mode = self.live.as_deref().or(self.mode.as_deref());
+        match self.host.as_str() {
+            "claude" => match mode {
+                Some("plan") => Level::Read,
+                Some("acceptEdits") => Level::Edits,
+                Some("auto") => Level::Auto,
+                Some(BYPASS) => Level::Full,
+                None if self.bypass => Level::Full,
+                _ => Level::Ask,
+            },
+            "codex" => {
+                if self.live.as_deref() == Some("plan") {
+                    return Level::Read;
+                }
+                let level = self.codex.unwrap_or(match self.mode.as_deref() {
+                    Some("read-only") => Level::Read,
+                    _ if self.bypass => Level::Full,
+                    Some("danger-full-access") => Level::Full,
+                    _ if self.reviews() => Level::Auto,
+                    Some("workspace-write") => Level::Edits,
+                    _ => Level::Ask,
+                });
+                // "untrusted" asks before most commands, also inside the sandbox.
+                if self.approval.as_deref() == Some("untrusted") && !self.bypass {
+                    level.min(Level::Ask)
+                } else {
+                    level
+                }
+            }
+            "pi" => {
+                let level = match mode {
+                    Some("plan") => Level::Read,
+                    Some("build") => Level::Auto,
+                    // Pi itself never asks. Its tools are the only limit.
+                    Some("yolo" | NO_MODES) => Level::Full,
+                    _ => Level::Ask,
+                };
+                // No mode gives back a tool that the user has turned off.
+                level.min(if self.pi_tool("bash") {
+                    Level::Full
+                } else if self.pi_tool("edit") || self.pi_tool("write") {
+                    Level::Edits
+                } else {
+                    Level::Read
+                })
+            }
+            // parley demo has no manager whose rights it could take over.
+            _ => Level::Read,
+        }
+    }
+
+    fn reviews(&self) -> bool {
+        self.approve_for_me
+            || matches!(
+                self.reviewer.as_deref(),
+                Some("auto_review" | "guardian_subagent")
+            )
+    }
+
+    /// Whether the launch options leave a tool on. Every way to turn tools
+    /// off counts, because without modes Pi has no other limit.
+    fn pi_tool(&self, name: &str) -> bool {
+        let args = &self.options.args;
+        let flag = |names: [&str; 2]| args.iter().any(|a| names.contains(&a.as_str()));
+        let mut on = !flag(["--no-tools", "-nt"])
+            && (name == "web_search" || !flag(["--no-builtin-tools", "-nbt"]));
+        if let Some(pair) = args.windows(2).rfind(|pair| pair[0] == "--tools") {
+            let list: Vec<_> = pair[1].split(',').map(str::trim).collect();
+            // Only +name and -name change the default tools.
+            if list.iter().all(|t| t.starts_with(['+', '-'])) {
+                for entry in list {
+                    if covers(&entry[1..], name) {
+                        on = entry.starts_with('+');
+                    }
+                }
+            } else {
+                on = list
+                    .iter()
+                    .any(|t| covers(t.strip_prefix('+').unwrap_or(t), name));
+            }
+        }
+        on && !self.options.deny.iter().any(|rule| covers(rule, name))
     }
 
     pub(in crate::team) fn read_only(&self) -> bool {
-        self.lost
-            || matches!(self.mode.as_deref(), Some("plan" | "read-only"))
-            || self.live.as_deref() == Some("plan")
+        self.level() == Level::Read
     }
 
     // Codex options kept in args are normalized flag/value pairs.
@@ -595,15 +841,21 @@ impl Access {
             .map(|(key, value)| (key.trim(), value.trim()))
     }
 
-    pub(in crate::team) fn codex_sandbox_selected(&self) -> bool {
+    /// Whether Parley still has to select the sandbox of a Codex agent.
+    /// `configured` covers any choice in the user's files, `profile` only
+    /// a permission profile, which may differ from the plain modes.
+    pub(in crate::team) fn codex_sandbox_open(&self, configured: bool, profile: bool) -> bool {
         self.host == "codex"
-            && (self.chooses_mode()
-                || self.codex_overrides().any(|(key, _)| {
-                    matches!(
-                        config_root(key),
-                        "sandbox_mode" | "default_permissions" | "profiles"
-                    )
-                }))
+            && self.level() != Level::Full
+            && !self.chooses_mode()
+            && !self.codex_overrides().any(|(key, _)| {
+                matches!(
+                    config_root(key),
+                    "sandbox_mode" | "default_permissions" | "profiles"
+                )
+            })
+            // Rights reported by Codex are newer than a plain mode in a file.
+            && !(if self.codex.is_some() { profile } else { configured })
     }
 
     pub(in crate::team) fn profile(&self) -> Option<&str> {
@@ -620,11 +872,87 @@ impl Access {
         })
     }
 
+    fn denies(&self, tool: &str) -> bool {
+        self.options.deny.iter().any(|rule| rule == tool)
+    }
+
+    fn denied(&self) -> Denied {
+        // An explicit list of tools also takes away the ones it leaves out.
+        // Each tool can be gone for a different reason, so check one by one.
+        let gone = |tool: &str| {
+            self.denies(tool)
+                || self
+                    .options
+                    .tools
+                    .as_ref()
+                    .is_some_and(|list| !list.iter().any(|t| t == "default" || t == tool))
+        };
+        match self.host.as_str() {
+            "claude" => Denied {
+                read: READ_TOOLS.iter().all(|t| gone(t)),
+                shell: gone("Bash"),
+                edit: gone("Edit"),
+                write: gone("Write"),
+                search: gone("WebSearch"),
+                fetch: gone("WebFetch"),
+            },
+            "codex" => {
+                let web = self.codex_overrides().any(|(key, value)| {
+                    (key == "web_search" && value.contains("disabled"))
+                        || (key == "tools.web_search" && value == "false")
+                });
+                Denied {
+                    shell: self.denies("shell_tool"),
+                    search: web,
+                    fetch: web,
+                    ..Denied::default()
+                }
+            }
+            "pi" => Denied {
+                read: !PI_READ.iter().any(|t| self.pi_tool(t)),
+                shell: !self.pi_tool("bash"),
+                edit: !self.pi_tool("edit"),
+                write: !self.pi_tool("write"),
+                search: !self.pi_tool("web_search"),
+                fetch: !self.pi_tool("web_search"),
+            },
+            _ => Denied::default(),
+        }
+    }
+
+    /// Codex also edits through the shell, so only its read-only agent, without
+    /// MCP, plugins and rules, keeps a denial of edits from another CLI.
+    pub(in crate::team) fn codex_reads(&self) -> bool {
+        let denied = self.denied();
+        self.read_only() || (self.host != "codex" && (denied.edit || denied.write))
+    }
+
+    /// Denials that other CLIs cannot express. They hold only for agents of
+    /// the manager's CLI, so the launcher names them to the user.
+    pub(super) fn own_cli_only(&self) -> Vec<&str> {
+        let denied = self.denied();
+        self.options
+            .deny
+            .iter()
+            .map(String::as_str)
+            .filter(|rule| match *rule {
+                "Bash" | "bash" | "shell_tool" => !denied.shell,
+                "Edit" | "edit" => !denied.edit,
+                "Write" | "write" => !denied.write,
+                "Read" | "Grep" | "Glob" | "read" | "grep" | "find" | "ls" => !denied.read,
+                "WebSearch" | "web_search" => !denied.search,
+                // Codex and Pi have one tool for the web, AGY only this half.
+                "WebFetch" => !(denied.search && denied.fetch),
+                _ => true,
+            })
+            .collect()
+    }
+
     /// Denials that also hold for an agent limited to reading. They never
     /// widen the tools selected for such an agent.
-    pub(in crate::team) fn limit(&self, backend: &str, cmd: &mut Command) {
+    fn limit(&self, backend: &str, write: bool, cmd: &mut Command) {
         if self.host != backend {
-            return;
+            return self.limit_other(backend, write, cmd);
         }
         match backend {
             "claude" => {
@@ -632,7 +960,10 @@ impl Access {
                 if let Some(tools) = &self.options.tools
                     && !tools.iter().any(|t| t == "default")
                 {
-                    let missing = READ_TOOLS.iter().filter(|t| !tools.iter().any(|s| s == *t));
+                    // The tools of a read-only agent replace the user's list.
+                    let web = WEB_TOOLS.iter().filter(|_| !write);
+                    let all = READ_TOOLS.iter().chain(web);
+                    let missing = all.filter(|t| !tools.iter().any(|s| s == *t));
                     deny.extend(missing.map(|t| t.to_string()));
                 }
                 if self.options.args.iter().any(|a| a == "--settings") {
@@ -642,63 +973,146 @@ impl Access {
                     cmd.arg("--disallowedTools").args(deny);
                 }
             }
-            "pi" if !self.options.deny.is_empty() => {
-                let mut deny = self.options.deny.clone();
-                deny.push("mcp__parley_team__*".into());
-                cmd.arg("--exclude-tools").arg(deny.join(","));
+            "pi" => {
+                if !self.options.deny.is_empty() {
+                    let mut deny = self.options.deny.clone();
+                    deny.push("mcp__parley_team__*".into());
+                    cmd.arg("--exclude-tools").arg(deny.join(","));
+                }
+                let tools = PI_READ.map(|t| self.pi_tool(t).then_some(t));
+                if !write && tools.contains(&None) {
+                    let tools: Vec<_> = tools.into_iter().flatten().collect();
+                    if tools.is_empty() {
+                        cmd.arg("--no-tools");
+                    } else {
+                        cmd.args(["--tools", &tools.join(",")]);
+                    }
+                }
             }
             "codex" => {
                 for feature in &self.options.deny {
                     cmd.args(["--disable", feature]);
+                }
+                // A read-only agent gets no other options of the manager.
+                if !write {
+                    for (key, value) in self.codex_overrides() {
+                        if matches!(key, "web_search" | "tools.web_search") {
+                            cmd.args(["-c", &format!("{key}={value}")]);
+                        }
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    pub(in crate::team) fn apply(&self, backend: &str, cmd: &mut Command) {
-        self.limit(backend, cmd);
-        if self.host != backend || self.read_only() {
-            return;
-        }
+    fn limit_other(&self, backend: &str, write: bool, cmd: &mut Command) {
+        let denied = self.denied();
+        let select = |rows: &[(bool, &[&'static str])]| -> Vec<&'static str> {
+            rows.iter()
+                .filter(|(on, _)| *on)
+                .flat_map(|(_, names)| names.iter().copied())
+                .collect()
+        };
         match backend {
             "claude" => {
-                if let Some(mode) = self
-                    .live
-                    .as_deref()
-                    .or(self.mode.as_deref())
-                    .and_then(claude_mode)
-                {
-                    cmd.args(["--permission-mode", mode]);
-                } else if self.bypass {
-                    cmd.arg("--dangerously-skip-permissions");
+                let deny = select(&[
+                    (denied.read, &READ_TOOLS),
+                    (denied.shell, &["Bash"]),
+                    (denied.edit, &["Edit"]),
+                    (denied.write, &["Write"]),
+                    (denied.edit, &["NotebookEdit"]),
+                    (denied.search, &["WebSearch"]),
+                    (denied.fetch, &["WebFetch"]),
+                ]);
+                if !deny.is_empty() {
+                    cmd.arg("--disallowedTools").args(deny);
                 }
             }
             "codex" => {
-                if let Some(profile) = &self.profile {
-                    cmd.arg(format!("--profile={profile}"));
+                if denied.shell {
+                    cmd.args(["--disable", "shell_tool"]);
                 }
-                if self.bypass {
-                    cmd.arg("--dangerously-bypass-approvals-and-sandbox");
-                } else if self.approve_for_me {
-                    cmd.arg("--approve-for-me");
-                } else {
-                    if let Some(mode) = &self.mode {
-                        cmd.arg(format!("--sandbox={mode}"));
-                    }
-                    if let Some(approval) = &self.approval {
-                        // exec accepts but ignores the interactive -a flag.
-                        cmd.arg("-c").arg(format!(
-                            "approval_policy={}",
-                            serde_json::to_string(approval).unwrap()
-                        ));
-                    }
-                    if let Some(reviewer) = &self.reviewer {
-                        cmd.args(["-c", &format!("approvals_reviewer={reviewer}")]);
-                    }
+                if denied.search {
+                    cmd.args(["-c", r#"web_search="disabled""#]);
+                }
+            }
+            "agy" => {
+                let read = !write;
+                let deny = select(&[
+                    (denied.shell || read, &["command(*)"]),
+                    (denied.write || read, &["write_file(*)"]),
+                    (denied.edit || read, &["edit_file(*)"]),
+                    (read, &["mcp(*)", "execute_url(*)", "download_url(*)"]),
+                    (denied.read, &["read_file(*)"]),
+                    (denied.fetch, &["read_url(*)"]),
+                ]);
+                let mut settings = json!({});
+                if !deny.is_empty() {
+                    settings["permissions"]["deny"] = json!(deny);
+                }
+                if read && !denied.fetch {
+                    settings["permissions"]["allow"] = json!(["read_url(*)"]);
+                }
+                // AGY has no flag for its ordinary mode. Without this it
+                // starts in the user's saved mode, by default auto.
+                if write && self.level() == Level::Ask {
+                    settings["agentMode"] = json!("");
+                }
+                // AGY takes one --settings, so build it in a single place.
+                if settings != json!({}) {
+                    cmd.arg("--settings").arg(settings.to_string());
                 }
             }
             "pi" => {
+                let mut deny = select(&[
+                    (denied.read, &PI_READ),
+                    (denied.shell, &["bash"]),
+                    (denied.edit, &["edit"]),
+                    (denied.write, &["write"]),
+                    (denied.search, &["web_search"]),
+                ]);
+                if !deny.is_empty() {
+                    deny.push("mcp__parley_team__*");
+                    cmd.arg("--exclude-tools").arg(deny.join(","));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Permission arguments for one agent. A CLI other than the manager's
+    /// gets the closest mode that never exceeds the manager. A read-only
+    /// agent gets only the user's denials here.
+    pub(in crate::team) fn apply(&self, backend: &str, write: bool, cmd: &mut Command) {
+        let write = write && !self.read_only();
+        self.limit(backend, write, cmd);
+        if !write {
+            return;
+        }
+        if self.host != backend {
+            return self.translate(backend, super::super::config::pi_modes(), cmd);
+        }
+        match backend {
+            "claude" => match self.live.as_deref().or(self.mode.as_deref()) {
+                Some(BYPASS) => {
+                    cmd.arg("--dangerously-skip-permissions");
+                }
+                Some(mode) => {
+                    cmd.args(["--permission-mode", mode]);
+                }
+                None if self.bypass => {
+                    cmd.arg("--dangerously-skip-permissions");
+                }
+                None => {}
+            },
+            "codex" => self.apply_codex(cmd),
+            "pi" => {
+                if let Some(mode) = self.live.as_deref().or(self.mode.as_deref())
+                    && mode != NO_MODES
+                {
+                    cmd.args(["--perm", mode]);
+                }
                 if let Some(trust) = self.trust {
                     cmd.arg(if trust { "--approve" } else { "--no-approve" });
                 }
@@ -719,6 +1133,99 @@ impl Access {
         }
         cmd.args(&self.options.args);
     }
+
+    fn apply_codex(&self, cmd: &mut Command) {
+        if let Some(profile) = &self.profile {
+            cmd.arg(format!("--profile={profile}"));
+        }
+        let level = self.level();
+        if level == Level::Full {
+            cmd.arg("--dangerously-bypass-approvals-and-sandbox");
+            return;
+        }
+        // The user can leave the mode selected at launch. Then only the
+        // rights reported by Codex are current.
+        if self.approve_for_me || self.mode.is_some() || self.bypass {
+            cmd.arg("--sandbox=workspace-write");
+        }
+        if let Some(approval) = &self.approval {
+            // exec accepts but ignores the interactive -a flag.
+            cmd.arg("-c")
+                .arg(format!("approval_policy={}", json!(approval)));
+        }
+        let reviewer = match self.codex {
+            Some(_) if level == Level::Auto => Some("auto_review"),
+            Some(_) => Some("user"),
+            None if self.reviews() => Some("auto_review"),
+            // Unknown rights leave the user's own configuration in charge.
+            None => self.reviewer.as_deref(),
+        };
+        if let Some(reviewer) = reviewer {
+            cmd.args(["-c", &format!("approvals_reviewer={}", json!(reviewer))]);
+        }
+    }
+
+    fn translate(&self, backend: &str, pi_modes: bool, cmd: &mut Command) {
+        let level = self.level();
+        match (backend, level) {
+            (_, Level::Read) => {}
+            ("claude" | "agy", Level::Full) => {
+                cmd.arg("--dangerously-skip-permissions");
+            }
+            ("claude", _) => {
+                let mode = match level {
+                    Level::Auto => "auto",
+                    Level::Edits => "acceptEdits",
+                    _ => "manual",
+                };
+                cmd.args(["--permission-mode", mode]);
+            }
+            ("codex", Level::Full) => {
+                cmd.arg("--dangerously-bypass-approvals-and-sandbox");
+            }
+            // Set every value. The user's Codex configuration can allow more
+            // than this manager may do.
+            ("codex", _) => {
+                let reviewer = if level == Level::Auto {
+                    "auto_review"
+                } else {
+                    "user"
+                };
+                cmd.args([
+                    "--sandbox=workspace-write",
+                    "-c",
+                    r#"approval_policy="on-request""#,
+                    "-c",
+                    &format!("approvals_reviewer={}", json!(reviewer)),
+                ]);
+            }
+            ("agy", Level::Auto) => {
+                cmd.args(["--mode", "auto"]);
+            }
+            ("agy", Level::Edits) => {
+                cmd.args(["--mode", "accept-edits"]);
+            }
+            ("pi", _) if pi_modes => {
+                let mode = match level {
+                    Level::Full => "yolo",
+                    Level::Auto => "build",
+                    // Pi has no mode that accepts edits but asks for commands.
+                    _ => "default",
+                };
+                cmd.args(["--perm", mode]);
+            }
+            // Pi without permission modes never asks. Leave out the tools
+            // that the manager could not use freely.
+            ("pi", Level::Full) => {}
+            ("pi", Level::Auto | Level::Edits) => {
+                cmd.args(["--tools", "read,grep,find,ls,edit,write"]);
+            }
+            ("pi", _) => {
+                cmd.args(["--tools", "read,grep,find,ls"]);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -729,8 +1236,242 @@ mod tests {
         let options: Vec<_> = options.iter().map(|s| s.to_string()).collect();
         let access = Access::parse(host, &options);
         let mut cmd = Command::new(backend);
-        access.apply(backend, &mut cmd);
+        access.apply(backend, true, &mut cmd);
         cmd.get_args().map(|a| a.to_str().unwrap().into()).collect()
+    }
+
+    /// Flags for an agent of another CLI, independent of the installed Pi.
+    fn other(access: &Access, backend: &str, pi_modes: bool) -> String {
+        let mut cmd = Command::new(backend);
+        access.limit(backend, true, &mut cmd);
+        access.translate(backend, pi_modes, &mut cmd);
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        args.join(" ")
+    }
+
+    const CODEX_AUTO: &str = r#"--sandbox=workspace-write -c approval_policy="on-request" -c approvals_reviewer="auto_review""#;
+    const CODEX_USER: &str =
+        r#"--sandbox=workspace-write -c approval_policy="on-request" -c approvals_reviewer="user""#;
+
+    #[test]
+    fn every_level_has_flags_in_every_cli() {
+        let ordinary = r#"--settings {"agentMode":""}"#;
+        for (host, options, level, claude, codex, agy, pi, plain_pi) in [
+            (
+                "claude",
+                &["--permission-mode", "manual"][..],
+                Level::Ask,
+                "--permission-mode manual",
+                CODEX_USER,
+                ordinary,
+                "--perm default",
+                "--tools read,grep,find,ls",
+            ),
+            (
+                "codex",
+                &["-s", "workspace-write"],
+                Level::Edits,
+                "--permission-mode acceptEdits",
+                CODEX_USER,
+                "--mode accept-edits",
+                "--perm default",
+                "--tools read,grep,find,ls,edit,write",
+            ),
+            (
+                "codex",
+                &["--approve-for-me"],
+                Level::Auto,
+                "--permission-mode auto",
+                CODEX_AUTO,
+                "--mode auto",
+                "--perm build",
+                "--tools read,grep,find,ls,edit,write",
+            ),
+            (
+                "claude",
+                &["--dangerously-skip-permissions"],
+                Level::Full,
+                "--dangerously-skip-permissions",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--dangerously-skip-permissions",
+                "--perm yolo",
+                "",
+            ),
+        ] {
+            let access = parse(host, options);
+            assert_eq!(access.level(), level, "{host} {options:?}");
+            assert_eq!(other(&access, "claude", true), claude);
+            assert_eq!(other(&access, "codex", true), codex);
+            assert_eq!(other(&access, "agy", true), agy);
+            assert_eq!(other(&access, "pi", true), pi);
+            assert_eq!(other(&access, "pi", false), plain_pi);
+        }
+    }
+
+    #[test]
+    fn denials_of_whole_tools_reach_other_clis() {
+        let access = parse(
+            "claude",
+            &[
+                "--permission-mode=auto",
+                "--disallowedTools",
+                "Bash,WebSearch,WebFetch,Edit,Write",
+                "Read(.env)",
+            ],
+        );
+        assert!(access.codex_reads());
+        assert_eq!(
+            other(&access, "agy", true),
+            r#"--settings {"permissions":{"deny":["command(*)","write_file(*)","edit_file(*)","read_url(*)"]}} --mode auto"#
+        );
+        assert_eq!(
+            other(&access, "pi", true),
+            "--exclude-tools bash,edit,write,web_search,mcp__parley_team__* --perm build"
+        );
+        assert_eq!(access.own_cli_only(), ["Read(.env)"]);
+        let access = parse("codex", &["--approve-for-me", "--disable", "shell_tool"]);
+        assert_eq!(
+            other(&access, "claude", true),
+            "--disallowedTools Bash --permission-mode auto"
+        );
+        // Tools left out of an explicit list are taken away as well.
+        let access = parse(
+            "claude",
+            &["--permission-mode=auto", "--tools", "Read,Edit"],
+        );
+        assert_eq!(
+            other(&access, "pi", true),
+            "--exclude-tools bash,write,web_search,mcp__parley_team__* --perm build"
+        );
+        assert!(access.own_cli_only().is_empty());
+        assert_eq!(
+            parse("pi", &["-xt", "bash"]).own_cli_only(),
+            Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn each_tool_can_be_taken_away_in_a_different_way() {
+        let auto = "--permission-mode=auto";
+        // One web tool is denied, the other is left out of the list.
+        let access = parse(
+            "claude",
+            &[
+                auto,
+                "--tools",
+                "Read,WebSearch",
+                "--disallowedTools",
+                "WebSearch",
+            ],
+        );
+        assert!(other(&access, "codex", true).contains(r#"web_search="disabled""#));
+        assert!(other(&access, "agy", true).contains("read_url(*)"));
+        assert!(other(&access, "pi", true).contains("web_search"));
+        // The search alone.
+        let access = parse("claude", &[auto, "--disallowedTools", "WebSearch"]);
+        assert!(other(&access, "codex", true).contains(r#"web_search="disabled""#));
+        assert!(!other(&access, "agy", true).contains("read_url"));
+        assert!(access.own_cli_only().is_empty());
+        let access = parse("claude", &[auto, "--disallowedTools", "WebFetch"]);
+        assert!(!other(&access, "codex", true).contains("web_search"));
+        assert_eq!(access.own_cli_only(), ["WebFetch"]);
+    }
+
+    #[test]
+    fn codex_reports_its_rights_with_each_call() {
+        let meta = |sandbox: &str, review: bool| json!({"x-codex-turn-metadata":{"sandbox_mode":sandbox,"auto_review_enabled":review}});
+        let mut access = parse("codex", &["-s", "read-only"]);
+        for (sandbox, review, level) in [
+            ("workspace-write", true, Level::Auto),
+            ("workspace-write", false, Level::Edits),
+            ("read-only", true, Level::Read),
+            ("danger-full-access", false, Level::Full),
+            // An unknown value never keeps the bypass.
+            ("future", false, Level::Ask),
+            ("danger-full-access", false, Level::Full),
+        ] {
+            access.observe_call(&meta(sandbox, review));
+            assert_eq!(access.level(), level, "{sandbox}");
+            assert_eq!(access.warning().is_some(), sandbox == "future");
+        }
+        for missing in [json!({}), json!({"x-codex-turn-metadata":{}})] {
+            access.observe_call(&meta("danger-full-access", false));
+            access.observe_call(&missing);
+            assert_eq!(access.level(), Level::Ask);
+            assert!(access.warning().unwrap().contains("Tell the user"));
+            let mut cmd = Command::new("codex");
+            access.apply("codex", true, &mut cmd);
+            assert!(
+                !cmd.get_args()
+                    .any(|a| a.to_str().unwrap().contains("bypass"))
+            );
+        }
+        access.observe_call(&meta("read-only", false));
+        access.observe_call(&meta("future", false));
+        assert!(access.read_only());
+        // Without any report the launch options decide.
+        let mut yolo = parse("codex", &["--yolo"]);
+        yolo.observe_call(&json!({}));
+        assert!(yolo.level() == Level::Full && yolo.warning().is_none());
+        access.live = Some("plan".into());
+        assert!(access.read_only());
+        let mut access = parse("codex", &["-a", "untrusted"]);
+        access.observe_call(&meta("workspace-write", true));
+        assert_eq!(access.level(), Level::Ask);
+        // Another host cannot raise its rights with the same field.
+        let mut access = parse("claude", &["--permission-mode", "plan"]);
+        access.observe_call(&meta("danger-full-access", false));
+        assert!(access.read_only());
+        assert_eq!(parse("codex", &[]).level(), Level::Ask);
+    }
+
+    #[test]
+    fn pi_modes_and_its_tools_decide_the_level() {
+        let level = |options: &[&str], live: Option<&str>| {
+            let mut access = parse("pi", options);
+            access.live = live.map(str::to_owned);
+            access.level()
+        };
+        assert_eq!(level(&[], None), Level::Ask);
+        assert_eq!(level(&["--perm", "build"], None), Level::Auto);
+        assert_eq!(level(&["--perm", "build"], Some("plan")), Level::Read);
+        assert_eq!(level(&[], Some("yolo")), Level::Full);
+        assert_eq!(level(&[], Some("my-mode")), Level::Ask);
+        assert_eq!(level(&[], Some(NO_MODES)), Level::Full);
+        assert_eq!(
+            level(&["--tools", "read,grep"], Some(NO_MODES)),
+            Level::Read
+        );
+        assert_eq!(level(&["-t", "read,bash"], Some(NO_MODES)), Level::Full);
+        for (options, expected) in [
+            (&["--no-tools"][..], Level::Read),
+            (&["-nt"], Level::Read),
+            (&["--no-builtin-tools"], Level::Read),
+            (&["-nbt"], Level::Read),
+            (&["-nbt", "--tools", "+edit"], Level::Edits),
+            (&["--tools", "read,edit"], Level::Edits),
+            (&["--tools", "read,b*"], Level::Full),
+            (&["--tools", "+codemode"], Level::Full),
+            (&["--tools=-bash"], Level::Edits),
+            (&["--tools", "-bash,-edit,-write"], Level::Read),
+            (&["--tools", "mcp__docs__*"], Level::Read),
+            (&["-xt", "bash"], Level::Edits),
+            (&["-xt", "bash,edit,wr*"], Level::Read),
+            (&["-xt", "*"], Level::Read),
+        ] {
+            assert_eq!(level(options, Some(NO_MODES)), expected, "{options:?}");
+            // The modes of the extension do not give the tools back.
+            assert_eq!(level(options, Some("yolo")), expected, "{options:?}");
+            assert_eq!(level(options, Some("default")), expected.min(Level::Ask));
+        }
+        let mut access = parse("pi", &["--tools", "read,edit"]);
+        access.live = Some(NO_MODES.into());
+        assert!(access.codex_reads());
+        assert_eq!(
+            other(&access, "claude", true),
+            "--disallowedTools Bash Write WebSearch WebFetch --permission-mode acceptEdits"
+        );
+        assert!(!pi_mode("") && !pi_mode("--yolo") && !pi_mode("a b"));
     }
 
     #[test]
@@ -761,8 +1502,11 @@ mod tests {
                 "/three"
             ]
         );
-        for other in ["codex", "pi", "agy"] {
-            assert!(flags("claude", &args, other).is_empty());
+        for backend in ["codex", "agy"] {
+            let flags = flags("claude", &args, backend).join(" ");
+            for own in ["/one", "--agent", "PRIVATE", "dangerously"] {
+                assert!(!flags.contains(own), "{backend} {flags}");
+            }
         }
         let args = [
             "-aon-request",
@@ -787,17 +1531,20 @@ mod tests {
                 "-c",
                 r#"approval_policy="on-request""#,
                 "-c",
-                "approvals_reviewer=user",
+                "approvals_reviewer=\"user\"",
                 "--add-dir",
                 "/one",
                 "--add-dir",
                 "/two"
             ]
         );
-        assert!(flags("codex", &args, "claude").is_empty());
+        assert_eq!(
+            flags("codex", &args, "claude"),
+            ["--permission-mode", "acceptEdits"]
+        );
         assert_eq!(flags("pi", &["-na"], "pi"), ["--no-approve"]);
         assert_eq!(flags("pi", &["-a"], "pi"), ["--approve"]);
-        for backend in ["claude", "codex", "pi", "agy"] {
+        for backend in ["claude", "codex", "pi"] {
             assert!(flags(backend, &[], backend).is_empty());
         }
     }
@@ -861,8 +1608,11 @@ mod tests {
                 "Edit",
             ]
         );
-        for other in ["codex", "pi", "agy"] {
-            assert!(flags("claude", &args, other).is_empty());
+        for backend in ["codex", "agy"] {
+            let flags = flags("claude", &args, backend).join(" ");
+            for own in ["Bash(", "docs", "/plugin", "servers.json"] {
+                assert!(!flags.contains(own), "{backend} {flags}");
+            }
         }
         // A plan keeps the denials, but adds no tools or directories.
         assert_eq!(
@@ -979,8 +1729,8 @@ mod tests {
             ["-c", r#"approval_policy="never""#]
         );
         assert_eq!(
-            flags("pi", &["-t", "read, mcp__parley_team__*,grep", "-ne"], "pi"),
-            ["--tools", "read,grep", "-ne"]
+            flags("pi", &["-t", "read, mcp__parley_team__*,bash", "-ne"], "pi"),
+            ["--tools", "read,bash", "-ne"]
         );
         assert_eq!(
             flags(
@@ -1003,7 +1753,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_options_limit_the_team_and_values_stay_out_of_the_host() {
+    fn missing_options_stop_the_team_and_values_stay_out_of_the_host() {
         let mut access = parse("claude", &["--allowedTools", "Bash(echo $SECRET)"]);
         let mut cmd = Command::new("claude");
         access.attach(&mut cmd).unwrap();
@@ -1016,12 +1766,24 @@ mod tests {
         let sent = access.server_options().unwrap().unwrap();
         assert!(!sent.contains('$'));
         assert!(serde_json::from_str::<Options>(&sent).unwrap() == access.options);
-        access.lost = true;
-        assert!(access.read_only());
-        // A launcher from before the upgrade sends no such field.
-        let old = raw.replace(",\"has_options\":true", "");
-        assert_ne!(old, raw);
-        assert!(!serde_json::from_str::<Access>(&old).unwrap().has_options);
+        assert!(
+            Access::restore("claude", Some(raw), Some(&sent))
+                .check()
+                .is_ok()
+        );
+        // Never replace unknown rights with a silent limit.
+        for (key, options) in [(raw, None), (raw, Some("{")), ("{", Some(sent.as_str()))] {
+            let lost = Access::restore("claude", Some(key), options);
+            let error = lost.check().unwrap_err().to_string();
+            assert!(error.contains("parley resume"), "{error}");
+            assert!(!error.contains("SECRET"));
+        }
+        // Windows of older versions send fewer fields.
+        let old = r#"{"host":"claude","mode":"auto","has_options":true}"#;
+        let access = Access::restore("claude", Some(old), Some(r#"{"args":["--add-dir","/a"]}"#));
+        assert!(access.check().is_ok());
+        assert_eq!(access.level(), Level::Auto);
+        assert!(Access::restore("claude", None, None).check().is_ok());
     }
 
     #[test]
@@ -1038,7 +1800,7 @@ mod tests {
             "codex",
             &["-s", "read-only", "-c", "approval_policy=never"]
         ));
-        assert!(check("pi", &["-na", "-t", "read"]));
+        assert!(check("pi", &["-na", "-t", "read", "--perm", "build"]));
         for host in ["claude", "codex", "pi"] {
             assert!(check(host, &[]));
             for args in [&["prompt"][..], &["--model", "x"], &["--"]] {

@@ -111,6 +111,11 @@ command="true"
         .env("PARLEY_HOOK_TEST", "fixture")
         .env("PARLEY_HOOK_ANOTHER", "fixture")
         .env("CODEX_HOME", &home)
+        // Agents of a read-only manager get no MCP servers.
+        .env(
+            "PARLEY_HOOK_ACCESS",
+            r#"{"host":"codex","mode":"read-only"}"#,
+        )
         .env("PATH", format!("{}:/bin:/usr/bin", p.display()))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -119,7 +124,7 @@ command="true"
     let mut wait = requests(&mut child);
     let spawned = wait(
         "spawn_agent",
-        json!({"backend":"codex","model":"test-gpt","effort":"high","name":"worker","permissions":"read-only","group":"  Próby  ","task":"check"}),
+        json!({"backend":"codex","model":"test-gpt","effort":"high","name":"worker","group":"  Próby  ","task":"check"}),
     );
     let result = wait("wait_agent", json!({"name":"worker"}));
     for (name, events, code, denied) in [
@@ -158,7 +163,7 @@ command="true"
         fs::write(p.join("events"), events).unwrap();
         wait(
             "spawn_agent",
-            json!({"backend":"codex","model":"test-gpt","effort":"high","name":name,"permissions":"read-only","task":"check"}),
+            json!({"backend":"codex","model":"test-gpt","effort":"high","name":name,"task":"check"}),
         );
         let answer = wait("wait_agent", json!({"name":name}));
         assert_eq!(answer["code"], code, "{answer}");
@@ -184,7 +189,7 @@ command="true"
         fs::write(p.join("events"), events).unwrap();
         wait(
             "spawn_agent",
-            json!({"backend":backend,"model":model,"effort":"high","name":backend,"permissions":"read-only","persistent":false,"task":"check"}),
+            json!({"backend":backend,"model":model,"effort":"high","name":backend,"persistent":false,"task":"check"}),
         );
         let answer = wait("wait_agent", json!({"name":backend}));
         assert_eq!(answer["code"], code, "{answer}");
@@ -230,7 +235,7 @@ command="true"
         fs::write(p.join("events"), events).unwrap();
         wait(
             "spawn_agent",
-            json!({"backend":backend,"model":model,"effort":"high","name":name,"permissions":"read-only","persistent":false,"task":"check"}),
+            json!({"backend":backend,"model":model,"effort":"high","name":name,"persistent":false,"task":"check"}),
         );
         let answer = wait("wait_agent", json!({"name":name}));
         assert_eq!(answer["code"], code, "{answer}");
@@ -258,7 +263,7 @@ command="true"
             .lines()
             .any(|line| line.contains("resume a") && line.starts_with("-c mcp_servers="))
     );
-    let many: Vec<_> = (0..4).map(|i| json!({"backend":"codex","model":"test-gpt","effort":"high","name":format!("batch{i}"),"permissions":"read-only","task":"check"})).collect();
+    let many: Vec<_> = (0..4).map(|i| json!({"backend":"codex","model":"test-gpt","effort":"high","name":format!("batch{i}"),"task":"check"})).collect();
 
     wait("spawn", json!({"agents":many}));
     for i in 0..4 {
@@ -295,7 +300,7 @@ command="true"
             && flags.contains("--disable plugins")
             && flags.contains("--disable apps")
             && flags.contains("--ignore-rules")
-            && flags.contains("--sandbox read-only"),
+            && flags.contains(r#"default_permissions="parley_read""#),
         "{flags}"
     );
     assert!(flags.contains(r#"mcp_servers={"fixture.test".enabled=false,"second".enabled=false}"#));
@@ -767,6 +772,19 @@ fn headless_tool_refusals_report_only_an_identifier_and_remediation() {
             "command_execution",
         ),
         (
+            // Codex rejected the approval, so the command never started.
+            "codex",
+            json!({"type":"item.completed","item":{"type":"command_execution","status":"failed","exit_code":null,"command":"curl PRIVATE_VALUE","aggregated_output":""}}),
+            json!({"type":"turn.completed"}),
+            "command_execution",
+        ),
+        (
+            "pi",
+            json!({"type":"tool_execution_end","toolName":"bash","isError":true,"result":{"content":[{"type":"text","text":"The user denied this command: PRIVATE_VALUE"}]}}),
+            json!({"type":"message_end","message":pi_message("stop","ok")}),
+            "bash",
+        ),
+        (
             "pi",
             json!({"type":"tool_execution_end","toolName":"mcp__Ray__ping","isError":true,"result":{"details":{"code":"permission_denied"},"content":[{"type":"text","text":"PRIVATE_VALUE"}]}}),
             json!({"type":"message_end","message":pi_message("stop","ok")}),
@@ -799,7 +817,7 @@ fn headless_tool_refusals_report_only_an_identifier_and_remediation() {
             reply["denial_hint"]
                 .as_str()
                 .unwrap()
-                .contains("CLI permission"),
+                .contains("Tell the user now"),
             "{reply}"
         );
         assert!(!reply.to_string().contains("PRIVATE_VALUE"), "{reply}");

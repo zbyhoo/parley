@@ -3,7 +3,7 @@ use super::{Team, config, events::Events, journal, project::now, session};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -47,7 +47,7 @@ const BACKOFF_MS: u64 = 6 * INTERVAL_MS;
 // Direct readings of Claude limits. Events have their own claude.json.
 const USAGE: &str = "claude-usage";
 const ACTIVE: [&str; 3] = ["agy", "codex", USAGE];
-pub(super) const ACTION: &str = "Keep active turns running. Route new work to another suitable installed CLI with more quota. Spawn if needed. Ask first if user choices, privacy or cost conflict. Otherwise act now and report afterward.";
+pub(super) const ACTION: &str = "Keep active turns running. Route new work to another suitable installed CLI, largest headroom first. Spawn if needed. Ask first if user choices, privacy or cost conflict. Otherwise act now and report afterward.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -205,39 +205,45 @@ impl Record {
     }
 
     fn provider(mut self, backend: &str, source: &str, at: u64) -> Provider {
-        let mut partial = false;
-        if backend == "claude" {
-            let read = self.read_at_ms;
-            let observed = &self.observed;
-            let seen = |w: &Window| observed.get(&w.scope).copied().or(read);
-            // An unnamed limit may never be reported again. Do not let it
-            // mark the regular windows as stale forever.
-            if self.windows.iter().any(|w| w.duration_ms().is_some()) {
-                self.windows.retain(|w| {
-                    w.duration_ms().is_some()
-                        || (!w.renewed(seen(w), at)
-                            && seen(w).is_some_and(|t| {
-                                recent(t, at) || (w.resets_at_ms.is_some() && w.is_low(t))
-                            }))
-                });
-            }
-            // Usage since a reset was never measured, so that window is
-            // unknown, neither low nor full. Its siblings remain valid.
-            let has_current = self
-                .windows
-                .iter()
-                .any(|w| w.remaining_percent.is_some() && !w.renewed(seen(w), at));
-            self.windows.retain_mut(|w| {
-                if !w.renewed(seen(w), at) {
-                    return true;
-                }
-                // Preserve the stale status of a previously measured provider
-                // when all readings expired, without advertising old amounts.
-                w.remaining_percent = None;
-                w.resets_at_ms = None;
-                partial = !has_current;
-                !has_current
+        let claude = backend == "claude";
+        let read = self.read_at_ms;
+        let observed = &self.observed;
+        let seen = |w: &Window| observed.get(&w.scope).copied().or(read);
+        // An unnamed limit may never be reported again. Do not let it
+        // mark the regular windows as stale forever.
+        if claude && self.windows.iter().any(|w| w.duration_ms().is_some()) {
+            self.windows.retain(|w| {
+                w.duration_ms().is_some()
+                    || (!w.renewed(seen(w), at)
+                        && seen(w).is_some_and(|t| {
+                            recent(t, at) || (w.resets_at_ms.is_some() && w.is_low(t))
+                        }))
             });
+        }
+        // Usage since a reset was never measured, so that window is unknown,
+        // neither low nor full. Its siblings remain valid. AGY pools are
+        // independent, so only a window of the same pool is a sibling.
+        let pool = |w: &Window| (backend == "agy").then(|| w.scope.clone());
+        let current: BTreeSet<_> = self
+            .windows
+            .iter()
+            .filter(|w| w.remaining_percent.is_some() && !w.renewed(seen(w), at))
+            .map(pool)
+            .collect();
+        let mut partial = false;
+        self.windows.retain_mut(|w| {
+            if !w.renewed(seen(w), at) {
+                return true;
+            }
+            // Preserve the stale status of a previously measured provider
+            // when all readings expired, without advertising old amounts.
+            w.remaining_percent = None;
+            w.resets_at_ms = None;
+            w.label = w.period().to_owned(); // Without the old balance.
+            partial |= current.is_empty();
+            !current.contains(&pool(w))
+        });
+        if claude {
             // Freshness belongs to the provider in the public API, so date
             // a mixed result by its oldest retained measurement.
             let known = || {
@@ -253,16 +259,7 @@ impl Record {
             _ if backend == "pi" => Status::Local,
             None => Status::Unknown,
             _ if self.windows.is_empty() => Status::Unknown,
-            Some(ts)
-                if partial
-                    || !recent(ts, at)
-                    || self
-                        .windows
-                        .iter()
-                        .any(|w| w.resets_at_ms.is_some_and(|t| t <= at)) =>
-            {
-                Status::Stale
-            }
+            Some(ts) if partial || !recent(ts, at) => Status::Stale,
             _ => Status::Ok,
         };
         Provider {
@@ -333,7 +330,7 @@ fn read_path_never_creates_a_directory_or_follows_a_link() {
 impl Window {
     // All three readers store the period in this normalized cache format.
     // AGY may append a changing balance, which is not part of the window ID.
-    fn period(&self) -> &str {
+    pub(super) fn period(&self) -> &str {
         self.label.split(" · ").next().unwrap()
     }
 
@@ -356,6 +353,16 @@ impl Window {
             (None, Some(t), Some(length)) => at.saturating_sub(t) >= length,
             _ => false,
         }
+    }
+
+    /// Remaining quota minus the remaining time of the window, both in percent.
+    /// Above zero the quota outlasts the window at an even pace. None without
+    /// a measurement, a future reset or a known length.
+    fn headroom(&self, at: u64) -> Option<f64> {
+        let left = self.remaining_percent?;
+        let length = self.duration_ms()?;
+        let time = self.resets_at_ms.filter(|&end| end > at)? - at;
+        Some(left - time.min(length) as f64 * 100. / length as f64)
     }
 
     pub fn is_low(&self, at: u64) -> bool {
@@ -392,35 +399,74 @@ impl Provider {
     }
 
     /// The smallest measured remainder, if this provider can take new work.
+    /// It says nothing about the order of providers, see `alternatives`.
     fn spare(&self, at: u64) -> Option<f64> {
         let estimate = self.estimated(at);
         if self.status != Status::Ok && !estimate {
             return None;
         }
-        let mut least: Option<f64> = None;
-        for w in &self.windows {
-            let was_low = estimate && self.read_at_ms.is_some_and(|t| w.is_low(t));
-            if was_low || self.low_window(w, at) {
-                return None;
-            }
-            match w.remaining_percent {
-                Some(n) => least = Some(least.map_or(n, |m| m.min(n))),
-                None if estimate => {}
-                None => return None,
-            }
+        let was_low = |w: &Window| estimate && self.read_at_ms.is_some_and(|t| w.is_low(t));
+        if self
+            .windows
+            .iter()
+            .any(|w| was_low(w) || self.low_window(w, at))
+        {
+            return None;
         }
-        least
+        self.windows
+            .iter()
+            .filter_map(|w| w.remaining_percent)
+            .min_by(f64::total_cmp)
     }
 
     fn mention(&self, at: u64) -> String {
-        match self.read_at_ms.filter(|_| self.estimated(at)) {
-            Some(t) => format!("{} (szacunek sprzed {})", self.backend, reset_in(at - t)),
+        let mut text = self.label();
+        if let Some(t) = self.read_at_ms.filter(|_| self.estimated(at)) {
+            text.push_str(&format!(" (szacunek sprzed {})", reset_in(at - t)));
+        }
+        if self.headroom(at).is_none() {
+            text.push_str(" (zapas nieznany)");
+        }
+        text
+    }
+
+    /// The scope of an AGY pool. Other providers have one shared limit.
+    pub(super) fn scope(&self) -> Option<&str> {
+        let window = self.windows.first().filter(|_| self.backend == "agy")?;
+        Some(&window.scope)
+    }
+
+    /// The backend ID, for AGY with the name of the pool.
+    pub(super) fn label(&self) -> String {
+        match self.scope() {
+            Some(scope) => format!("{} ({scope})", self.backend),
             None => self.backend.clone(),
         }
     }
 
+    /// Whether an agent of this backend draws on this pool. A pool is named
+    /// after model families and a model ID starts with its family. When the
+    /// family has no pool in the reading, its quota is unknown and the other
+    /// pools do not concern it. Any pool may be the right one only without
+    /// a known family, or when the reading does not name the pools.
+    pub(super) fn serves(&self, model: Option<&str>, pools: &[Self]) -> bool {
+        let words = |text: &str| -> Vec<String> {
+            text.split(|c: char| !c.is_alphanumeric())
+                .map(str::to_lowercase)
+                .collect()
+        };
+        let family = model
+            .and_then(|m| words(m).into_iter().next())
+            .filter(|word| word.contains(char::is_alphabetic));
+        let (Some(scope), Some(family)) = (self.scope(), family) else {
+            return true;
+        };
+        let named = |scope: &str| words(scope).contains(&family);
+        named(scope) || (unnamed(scope) && !pools.iter().filter_map(Self::scope).any(named))
+    }
+
     pub(super) fn pools(self) -> Vec<Self> {
-        if self.backend != "agy" || self.windows.is_empty() {
+        if self.scope().is_none() {
             return vec![self];
         }
         let mut pools = BTreeMap::new();
@@ -450,6 +496,32 @@ impl Provider {
         })
     }
 
+    /// The worst window decides, so one unknown window makes it unknown.
+    /// Split AGY into pools first, because they do not share a limit.
+    /// Rounded to whole percentage points.
+    pub(super) fn headroom(&self, at: u64) -> Option<i64> {
+        let mut worst: Option<f64> = None;
+        for w in &self.windows {
+            let n = w.headroom(at)?;
+            worst = Some(worst.map_or(n, |m| m.min(n)));
+        }
+        worst.map(|n| n.round() as i64)
+    }
+
+    /// Every window with its own headroom, for the manager.
+    pub(super) fn pace(&self, at: u64) -> Vec<Value> {
+        self.windows
+            .iter()
+            .map(|w| {
+                let reset = w.resets_at_ms.and_then(|t| t.checked_sub(at));
+                json!({"window":w.duration_ms().map(|_| w.period()),
+                    "remaining_percent":w.remaining_percent,
+                    "reset_in_s":reset.map(|ms| ms.div_ceil(1000)),
+                    "headroom":w.headroom(at).map(|n| n.round() as i64)})
+            })
+            .collect()
+    }
+
     pub(super) fn summary(&self, at: u64) -> Value {
         let Some(w) = self.tightest(at) else {
             return json!({"status":self.status});
@@ -464,9 +536,13 @@ impl Provider {
         let age = self.read_at_ms.and_then(|t| at.checked_sub(t));
         let reset = w.resets_at_ms.and_then(|t| t.checked_sub(at));
         let mut row = json!({"status":status,"window":w.duration_ms().map(|_| w.period()),"remaining_percent":w.remaining_percent,
-               "reset_in_s":reset.map(|ms| ms.div_ceil(1000)),"age_s":age.map(|ms| ms/1000)});
-        if self.backend == "agy" {
-            row["scope"] = json!(w.scope);
+               "reset_in_s":reset.map(|ms| ms.div_ceil(1000)),"age_s":age.map(|ms| ms/1000),
+               "headroom":self.headroom(at)});
+        if self.windows.len() > 1 {
+            row["pace"] = json!(self.pace(at));
+        }
+        if let Some(scope) = self.scope() {
+            row["scope"] = json!(scope);
         }
         row
     }
@@ -476,54 +552,95 @@ pub fn low(p: &Provider, at: u64) -> Option<&Window> {
     p.tightest(at).filter(|w| p.low_window(w, at))
 }
 
-// Providers with more room than `left`, the largest remainder first.
-fn roomier(
-    providers: &[Provider],
-    left: f64,
+/// Every provider, with each AGY pool as a separate entry.
+pub(super) fn split(providers: &[Provider]) -> Vec<Provider> {
+    providers
+        .iter()
+        .cloned()
+        .flat_map(Provider::pools)
+        .collect()
+}
+
+/// The row of a provider or an AGY pool in the report of `check`.
+pub(super) fn row<'a>(report: &'a Value, p: &Provider) -> &'a Value {
+    let row = &report[&p.backend];
+    p.scope()
+        .and_then(|scope| {
+            row["pools"]
+                .as_array()?
+                .iter()
+                .find(|r| r["scope"] == scope)
+        })
+        .unwrap_or(row)
+}
+
+// Installed providers that can take new work, the largest headroom first.
+// Those without a known headroom come last, after them incomplete readings. A raw percentage never decides,
+// because it ignores the time left to the reset.
+fn alternatives(
+    pools: &[Provider],
     at: u64,
     installed: impl Fn(&str) -> bool,
 ) -> Vec<(&Provider, f64)> {
-    let mut found: Vec<_> = providers
+    let mut found: Vec<_> = pools
         .iter()
+        .filter(|q| installed(&q.backend))
         .filter_map(|q| Some((q, q.spare(at)?)))
-        .filter(|(q, n)| *n > left && installed(&q.backend))
         .collect();
-    found.sort_by(|a, b| b.1.total_cmp(&a.1));
+    found.sort_by_key(|(q, _)| {
+        let partial = q.windows.iter().any(|w| w.remaining_percent.is_none());
+        (partial, std::cmp::Reverse(q.headroom(at)))
+    });
     found
 }
 
 pub(super) fn check(team: &mut Team, providers: &[Provider], at: u64) -> Value {
+    let pools = split(providers);
     let mut report = json!({});
     for j in &team.jobs {
         report[&j.profile.backend] = json!({"status":"unknown"});
     }
     let mut changed = false;
-    for p in providers {
-        let used = report.get(&p.backend).is_some();
-        if !used && !config::installed(&p.backend, &team.registry) {
+    for p in &pools {
+        if report.get(&p.backend).is_none() && !config::installed(&p.backend, &team.registry) {
             continue;
         }
-        let row = &mut report[&p.backend];
-        *row = p.summary(at);
-        let Some(tightest) = low(p, at) else { continue };
-        for w in p.windows.iter().filter(|w| p.low_window(w, at)) {
-            let left = w.remaining_percent.unwrap();
-            let others = roomier(providers, left, at, |b| {
-                config::installed(b, &team.registry)
-            });
-            if used {
+        let mut row = p.summary(at);
+        if low(p, at).is_some() {
+            let others = alternatives(&pools, at, |b| config::installed(b, &team.registry));
+            if team
+                .jobs
+                .iter()
+                .any(|j| j.profile.backend == p.backend && p.serves(j.model(), &pools))
+            {
                 let names: Vec<_> = others.iter().map(|(q, _)| q.mention(at)).collect();
-                changed |= alert(&mut team.events, p, w, at, &names);
-            }
-            if std::ptr::eq(w, tightest) {
-                // Names stay plain backend IDs. Estimates are marked beside them.
-                let names: Vec<_> = others.iter().map(|(q, _)| &q.backend).collect();
-                row["alternatives"] = json!(names);
-                for (q, n) in others.iter().filter(|(q, _)| q.estimated(at)) {
-                    let age = q.read_at_ms.map(|t| at.saturating_sub(t) / 1000);
-                    row["estimates"][&q.backend] = json!({"remaining_percent":n,"age_s":age});
+                for w in p.windows.iter().filter(|w| p.low_window(w, at)) {
+                    changed |= alert(&mut team.events, p, w, at, &names);
                 }
             }
+            // Names carry no notes. Estimates and headroom are given beside them.
+            row["alternatives"] = json!([]);
+            row["alternative_headroom"] = json!({});
+            for (q, n) in others {
+                let name = q.label();
+                row["alternative_headroom"][&name] = json!(q.headroom(at));
+                if q.estimated(at) {
+                    let age = q.read_at_ms.map(|t| at.saturating_sub(t) / 1000);
+                    row["estimates"][&name] = json!({"remaining_percent":n,"age_s":age});
+                }
+                row["alternatives"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(name));
+            }
+        }
+        let entry = &mut report[&p.backend];
+        if p.scope().is_none() {
+            *entry = row;
+        } else if let Some(rows) = entry["pools"].as_array_mut() {
+            rows.push(row);
+        } else {
+            *entry = json!({"pools":[row]});
         }
     }
     if changed {
@@ -566,7 +683,7 @@ fn alert(events: &mut Events, p: &Provider, w: &Window, at: u64, others: &[Strin
         summary.push_str(&format!(", odnowienie za {}", reset_in(ms)));
     }
     if !others.is_empty() {
-        summary.push_str(&format!(". Więcej: {}", others.join(", ")));
+        summary.push_str(&format!(". Do wyboru: {}", others.join(", ")));
     }
     event.summary = summary;
     events.quota_alerts.insert(key, (end, empty));
@@ -1240,6 +1357,15 @@ fn digits(s: &str, width: usize) -> Option<i32> {
     s.parse().ok()
 }
 
+// The scope of an AGY pool that the reading does not name.
+const UNNAMED: &str = "grupa ";
+
+fn unnamed(scope: &str) -> bool {
+    scope
+        .strip_prefix(UNNAMED)
+        .is_some_and(|n| n.parse::<usize>().is_ok())
+}
+
 fn agy(data: &Value) -> Option<Vec<Window>> {
     let data = match optional(data, "command") {
         Some(cmd) if cmd["name"] == "usage" && data["status"] == "SUCCESS" => &cmd["data"],
@@ -1263,7 +1389,7 @@ fn agy(data: &Value) -> Option<Vec<Window>> {
                         .all(|c| c.is_alphanumeric() || " +&/()._-".contains(c))
             })
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("grupa {}", i + 1));
+            .unwrap_or_else(|| format!("{UNNAMED}{}", i + 1));
         for (j, bucket) in group["buckets"].as_array()?.iter().enumerate() {
             if let Some(disabled) = optional(bucket, "disabled")
                 && disabled.as_bool()?
@@ -1752,11 +1878,219 @@ mod tests {
         .provider("codex", "test", AT)
     }
 
-    fn names(providers: &[Provider], left: f64) -> Vec<&str> {
-        roomier(providers, left, AT, |_| true)
+    fn names(providers: &[Provider]) -> Vec<String> {
+        alternatives(&split(providers), AT, |_| true)
             .into_iter()
-            .map(|(p, _)| p.backend.as_str())
+            .map(|(p, _)| p.label())
             .collect()
+    }
+
+    fn windows(rows: &[(&str, &str, f64, Option<u64>)]) -> Vec<Window> {
+        rows.iter()
+            .map(|&(scope, label, left, hours)| Window {
+                scope: scope.into(),
+                label: label.into(),
+                remaining_percent: Some(left),
+                resets_at_ms: hours.map(|n| AT + n * 3_600_000),
+            })
+            .collect()
+    }
+
+    fn reading(backend: &str, read: u64, rows: &[(&str, &str, f64, Option<u64>)]) -> Provider {
+        Record {
+            windows: windows(rows),
+            read_at_ms: Some(read),
+            ..Default::default()
+        }
+        .provider(backend, "test", AT)
+    }
+
+    const WEEK: &str = "7 dni";
+
+    #[test]
+    fn alternatives_follow_headroom_instead_of_the_raw_percentage() {
+        let claude = |left| reading("claude", AT, &[("seven_day", WEEK, left, Some(101))]);
+        let codex = |left, reset| reading("codex", AT, &[("primary", WEEK, left, reset)]);
+        let all = [codex(96., Some(155)), claude(81.)];
+        assert_eq!(names(&all), ["claude", "codex"]);
+        let found = alternatives(&all, AT, |_| true);
+        assert_eq!(found[0].0.headroom(AT), Some(21));
+        assert_eq!(found[1].0.headroom(AT), Some(4));
+        // An unknown headroom comes last and says so, even with a full limit.
+        let all = [codex(100., None), claude(50.)];
+        assert_eq!(all[1].headroom(AT), Some(-10));
+        assert_eq!(names(&all), ["claude", "codex"]);
+        assert_eq!(all[0].mention(AT), "codex (zapas nieznany)");
+        // Low and exhausted providers are rejected first.
+        for left in [0., 9.] {
+            assert_eq!(names(&[claude(left), codex(96., Some(155))]), ["codex"]);
+        }
+    }
+
+    #[test]
+    fn agy_pools_never_share_headroom_status_or_missing_data() {
+        let (one, two) = ("Gemini Models", "Claude and GPT models");
+        let p = reading(
+            "agy",
+            AT,
+            &[
+                (one, "5 h", 5., Some(4)),
+                (one, WEEK, 60., Some(24)),
+                (two, WEEK, 81., Some(101)),
+            ],
+        );
+        let all = split(&[p]);
+        assert_eq!(all[0].summary(AT)["scope"], two);
+        assert_eq!(all[0].summary(AT)["status"], "ok");
+        assert_eq!(all[0].headroom(AT), Some(21));
+        assert_eq!(all[1].summary(AT)["status"], "low");
+        assert_eq!(all[1].headroom(AT), Some(-75));
+        assert_eq!(names(&all), ["agy (Claude and GPT models)"]);
+        for (model, first, second) in [
+            (Some("claude-opus-5-5-high"), true, false),
+            (Some("gpt-oss-120b"), true, false),
+            (Some("gemini-4-neon-high"), false, true),
+            // A known family without a pool, then no known family.
+            (Some("orbit-2"), false, false),
+            (Some("4-2"), true, true),
+            (None, true, true),
+        ] {
+            assert_eq!(all[0].serves(model, &all), first, "{model:?}");
+            assert_eq!(all[1].serves(model, &all), second, "{model:?}");
+        }
+        // A pool without a deadline or a measurement leaves the other intact.
+        for (read, row) in [
+            (AT, (one, "5 h", 100., None)),
+            (AT - 60_000, (one, "5 h", 5., Some(0))),
+        ] {
+            let p = reading("agy", read, &[row, (two, WEEK, 81., Some(101))]);
+            assert!(p.status == Status::Ok);
+            let all = split(&[p]);
+            assert_eq!(all[0].headroom(AT), Some(21));
+            assert_eq!(all[1].headroom(AT), None);
+            assert_eq!(names(&all)[0], "agy (Claude and GPT models)");
+        }
+    }
+
+    #[test]
+    fn a_family_without_a_pool_is_not_judged_by_another_one() {
+        let pools = |scope| split(&[reading("agy", AT, &[(scope, WEEK, 5., Some(101))])]);
+        let other = pools("Claude and GPT models");
+        assert!(!other[0].serves(Some("gemini-4-neon-high"), &other));
+        assert!(other[0].serves(None, &other));
+        // A reading without names cannot tell which pool it is.
+        let plain = pools("grupa 1");
+        assert!(plain[0].serves(Some("gemini-4-neon-high"), &plain));
+    }
+
+    #[test]
+    fn an_incomplete_agy_pool_is_the_last_alternative_without_headroom() {
+        let mut agy = reading(
+            "agy",
+            AT,
+            &[("Pool", WEEK, 100., Some(1)), ("Pool", "5 h", 0., Some(1))],
+        );
+        agy.windows[1].remaining_percent = None;
+        assert_eq!(agy.summary(AT)["status"], "unknown");
+        let codex = reading("codex", AT, &[("primary", WEEK, 50., None)]);
+        let claude = reading("claude", AT, &[("seven_day", WEEK, 50., Some(101))]);
+        assert_eq!(agy.headroom(AT), None);
+        assert_eq!(
+            names(&[agy, codex, claude]),
+            ["claude", "codex", "agy (Pool)"]
+        );
+    }
+
+    #[test]
+    fn a_renewed_window_loses_its_old_balance() {
+        let p = reading(
+            "agy",
+            AT - 60_000,
+            &[("Pool", "5 h · 17 jedn.", 5., Some(0))],
+        );
+        assert_eq!(p.windows[0].label, "5 h");
+        assert_eq!(p.windows[0].remaining_percent, None);
+    }
+
+    #[test]
+    fn a_renewed_window_is_never_shown_with_its_old_usage() {
+        for backend in ["codex", "claude", "agy"] {
+            let rows = [("a", "5 h", 0., Some(0)), ("b", WEEK, 81., Some(101))];
+            let rows = rows.map(|(s, l, n, t)| (if backend == "agy" { "a" } else { s }, l, n, t));
+            let p = reading(backend, AT - 60_000, &rows);
+            assert!(p.status == Status::Ok, "{backend}");
+            assert_eq!(p.windows.len(), 1, "{backend}");
+            assert_eq!(p.windows[0].remaining_percent, Some(81.));
+            assert_eq!(p.headroom(AT), Some(21));
+            // Without a deadline the window ends after its full length.
+            for (read, reset) in [(AT - 60_000, Some(0)), (AT - 6 * 3_600_000, None)] {
+                let p = reading(backend, read, &[("a", "5 h", 0., reset)]);
+                assert!(p.status == Status::Stale);
+                assert_eq!(p.windows[0].remaining_percent, None);
+                assert_eq!(p.summary(AT)["status"], "unknown");
+                assert!(low(&p, AT).is_none() && names(&[p]).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn headroom_compares_the_worst_window_with_the_time_left() {
+        let hours = |n: u64| AT / 1000 + n * 3600;
+        let claude = |five: Value| {
+            Record {
+                windows: claude(&json!({"unifiedWindows":{"five_hour":five,
+                    "seven_day":{"utilization":0.19,"resetsAt":hours(4 * 24 + 5)}}})),
+                read_at_ms: Some(AT),
+                ..Default::default()
+            }
+            .provider("claude", "test", AT)
+        };
+        let codex = |minutes: Value, reset: Value| {
+            Record {
+                windows: codex(&json!({"rateLimits":{"primary":{"usedPercent":4,
+                    "windowDurationMins":minutes,"resetsAt":reset}}}))
+                .unwrap(),
+                read_at_ms: Some(AT),
+                ..Default::default()
+            }
+            .provider("codex", "test", AT)
+        };
+        // The lower percentage has the larger headroom.
+        let week = codex(json!(10080), json!(hours(6 * 24 + 11)));
+        assert_eq!(week.headroom(AT), Some(4));
+        let spare = claude(json!({"utilization":0.1,"resetsAt":hours(1)}));
+        assert_eq!(spare.headroom(AT), Some(21));
+        // The summary names the window with the least quota, yet shows both.
+        let row = spare.summary(AT);
+        assert_eq!(row["window"], "7 dni");
+        assert_eq!(row["headroom"], 21);
+        assert_eq!(row["pace"][0]["window"], "5 h");
+        assert_eq!(row["pace"][0]["headroom"], 70);
+        assert_eq!(row["pace"][1]["window"], "7 dni");
+        assert_eq!(row["pace"][1]["headroom"], 21);
+        assert!(!row.to_string().contains("seven_day"));
+        assert!(week.summary(AT).get("pace").is_none());
+        // A short window can be worse than the weekly one.
+        let busy = claude(json!({"utilization":0.4,"resetsAt":hours(4)}));
+        let row = busy.summary(AT);
+        assert_eq!(
+            (&row["window"], &row["headroom"]),
+            (&json!("5 h"), &json!(-20))
+        );
+        // Nothing is guessed without a deadline, a length or a measurement.
+        for p in [
+            codex(json!(10080), Value::Null),
+            codex(Value::Null, json!(hours(1))),
+            codex(json!(10080), json!(AT / 1000)),
+            claude(json!({"utilization":0.0,"resetsAt":null})),
+            claude(json!({"utilization":null,"resetsAt":hours(1)})),
+        ] {
+            assert_eq!(p.headroom(AT), None);
+            assert!(p.summary(AT)["headroom"].is_null());
+        }
+        let part = claude(json!({"utilization":0.0,"resetsAt":null})).summary(AT);
+        assert!(part["pace"][0]["headroom"].is_null());
+        assert_eq!(part["pace"][1]["headroom"], 21);
     }
 
     #[test]
@@ -1776,10 +2110,8 @@ mod tests {
     #[test]
     fn an_older_claude_reading_is_offered_as_an_estimate() {
         let mut all = vec![fresh_codex(27), older_claude(0.12)];
-        assert_eq!(names(&all, 8.0), ["claude", "codex"]);
-        assert_eq!(names(&all, 80.0), ["claude"]);
-        assert!(names(&all, 88.0).is_empty());
-        let installed = roomier(&all, 8.0, AT, |b| b != "claude");
+        assert_eq!(names(&all), ["claude", "codex"]);
+        let installed = alternatives(&all, AT, |b| b != "claude");
         assert_eq!(installed.len(), 1);
         assert_eq!(all[0].mention(AT), "codex");
         assert_eq!(all[1].mention(AT), "claude (szacunek sprzed 40 min)");
@@ -1789,12 +2121,12 @@ mod tests {
         assert!(alert(&mut events, &low_codex, w, AT, &[all[1].mention(AT)]));
         let summary = &events.pending[0].event.summary;
         assert!(
-            summary.ends_with("Więcej: claude (szacunek sprzed 40 min)"),
+            summary.ends_with("Do wyboru: claude (szacunek sprzed 40 min)"),
             "{summary}"
         );
         // A failed refresh of an actively read provider is not an estimate.
         all[0].status = Status::Stale;
-        assert_eq!(names(&all, 8.0), ["claude"]);
+        assert_eq!(names(&all), ["claude"]);
     }
 
     #[test]
@@ -1814,7 +2146,7 @@ mod tests {
         let row = expired.summary(AT);
         assert_eq!(row["status"], "unknown");
         assert!(row["remaining_percent"].is_null());
-        assert!(names(&[never, expired], 0.0).is_empty());
+        assert!(names(&[never, expired]).is_empty());
     }
 
     #[test]
@@ -1824,7 +2156,7 @@ mod tests {
         assert_eq!(w.scope, "seven_day");
         assert_eq!(p.summary(AT)["status"], "low");
         assert!(alert(&mut Events::default(), &p, w, AT, &[]));
-        assert!(names(&[p], 1.0).is_empty());
+        assert!(names(&[p]).is_empty());
         // An older sibling must not silence a fresh shortage without a deadline.
         let mut record = Record::default();
         let old = json!({"unifiedWindows":{"seven_day":{"utilization":0.12}}});
@@ -2256,7 +2588,7 @@ mod tests {
         assert_eq!(p.summary(AT)["status"], "ok");
         assert_eq!(p.summary(AT)["window"], "7 dni");
         assert_eq!(p.spare(AT), Some(87.0));
-        assert_eq!(names(&[p], 10.0), ["claude"]);
+        assert_eq!(names(&[p]), ["claude"]);
     }
 
     #[test]

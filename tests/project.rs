@@ -528,92 +528,13 @@ fn private_launcher_and_session_scoped_hooks() {
         assert!(private.contains("--role-only"));
         assert!(private.contains("PreToolUse"));
         assert!(private.contains("Stop"));
-        for event in ["PostToolUse", "PermissionRequest"] {
-            assert!(!private.contains(event));
-        }
+        assert!(!private.contains("PostToolUse"));
     }
     cli(tmp.path(), "pi", "cat \"$2\"");
     assert!(run(tmp.path(), &["pi"]).contains("agent_settled"));
     let private = run(tmp.path(), &["pi", "--private"]);
     assert!(private.contains("agent_settled"));
     assert!(!private.contains("last_assistant_message"));
-}
-
-#[test]
-fn schedule_stores_literal_task_and_checks_interval() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = tmp.path();
-    let id = run(
-        p,
-        &[
-            "schedule",
-            "add",
-            "5m",
-            "codex",
-            "sample",
-            "medium",
-            "$(touch BAD)",
-        ],
-    )
-    .split_whitespace()
-    .next()
-    .unwrap()
-    .to_string();
-    let v: Value = serde_json::from_str(&run(p, &["schedule", "list"])).unwrap();
-    assert_eq!(v["every_ms"], 300000);
-    assert_eq!(v["task"]["task"], "$(touch BAD)");
-    assert!(!p.join("BAD").exists());
-    run(p, &["schedule", "remove", &id]);
-    assert!(run(p, &["schedule", "list"]).is_empty());
-    assert!(
-        !cmd(p)
-            .args(["schedule", "add", "0m", "codex", "sample", "x"])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-}
-
-#[test]
-fn background_controller_targets_only_this_project() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = tmp.path();
-    cli(p, "codex", "exit 1");
-    cli(
-        p,
-        "screen",
-        r#"
-case "$1" in
- -ls) echo '123.parley-other-hidden (Detached)'; if test -f "$HOME/active"; then cat "$HOME/active"; fi ;;
- -c) test "$3" = "-dmS" || exit 1
-     echo "234.$4 (Detached)" > "$HOME/active"
-     printf '%s\n' "$@" > "$HOME/args" ;;
- -r|-d) grep -F "$2 " "$HOME/active" ;;
- -S) test "$3" = "-X" && test "$4" = "quit" && grep -F "$2 " "$HOME/active" && rm "$HOME/active" ;;
- *) exit 2 ;;
-esac"#,
-    );
-    let status = run(
-        p,
-        &["codex", "--background", "--private", "--model", "example"],
-    );
-    let id = status.split_whitespace().next().unwrap();
-    let args = fs::read_to_string(p.join("args")).unwrap();
-    assert!(args.contains("codex\n--no-monitor\n--private\n--model\nexample"));
-    assert_eq!(run(p, &["ps"]), format!("{id}  Detached\n"));
-    run(p, &["attach", id]);
-    run(p, &["detach", id]);
-    assert!(
-        !cmd(p)
-            .args(["stop", "hidden"])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    run(p, &["stop", id]);
-    assert!(!run(p, &["ps"]).contains(id));
 }
 
 #[test]
@@ -730,76 +651,6 @@ echo '{"type":"turn.completed"}'"#,
             .unwrap()
             .contains("Related history")
     );
-}
-
-#[test]
-fn scheduled_turn_runs_read_only_and_reschedules() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = tmp.path();
-    cli(
-        p,
-        "codex",
-        r#"printf '%s\n' "$@" > "$HOME/worker-args"; cat > "$HOME/worker-task"
-echo '{"type":"thread.started","thread_id":"job"}'
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"schedule ok"}}'
-echo '{"type":"turn.completed"}'"#,
-    );
-    fs::create_dir_all(p.join(".codex")).unwrap();
-    fs::write(
-        p.join(".codex/models_cache.json"),
-        json!({"models":[{"slug":"model","supported_reasoning_levels":[{"effort":"high"}]}]})
-            .to_string(),
-    )
-    .unwrap();
-    let id = run(
-        p,
-        &[
-            "schedule",
-            "add",
-            "1h",
-            "codex",
-            "model",
-            "high",
-            "check only",
-        ],
-    )
-    .split_whitespace()
-    .next()
-    .unwrap()
-    .to_string();
-    let state = fs::read_dir(p.join(".local/state/parley/projects"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    // Fast-forward this test fixture only, avoiding a one-hour test.
-    let status = Command::new("sqlite3")
-        .arg(state.join("schedule.sqlite"))
-        .arg("UPDATE jobs SET due=0")
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let mut runner = cmd(p).args(["schedule", "run"]).spawn().unwrap();
-    let mut answer = String::new();
-    for _ in 0..50 {
-        answer = run(p, &["schedule", "result", &id]);
-        if answer.contains("schedule ok") {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(30));
-    }
-    let _ = runner.kill();
-    runner.wait().unwrap();
-    assert!(answer.contains("schedule ok"), "{answer}");
-    let result: Value = serde_json::from_str(&answer).unwrap();
-    assert_eq!(result["model"], "model");
-    assert_eq!(result["effort"], "high");
-    let flags = fs::read_to_string(p.join("worker-args")).unwrap();
-    assert!(flags.contains("--sandbox\nread-only"));
-    assert!(flags.contains("--model\nmodel\n--effort\nhigh"));
-    let v: Value = serde_json::from_str(&run(p, &["schedule", "list"])).unwrap();
-    assert!(v["next_ms"].as_u64().unwrap() > 3600000);
 }
 
 #[test]
@@ -1708,59 +1559,6 @@ fn archived_agent_and_coordinator_are_separate_and_read_only() {
 }
 
 #[test]
-fn service_queue_details_are_scoped_to_job_and_agent() {
-    let dir = tempfile::tempdir().unwrap();
-    let d = dir.path().canonicalize().unwrap();
-    let service = d.join(".local/state/parley/service");
-    create_private_dir(&service);
-    let db = service.join("state.sqlite");
-    let schema = format!(
-        r#"PRAGMA user_version=1;
-CREATE TABLE launches(team,token,cwd,native,host);
-CREATE TABLE jobs(team,id,status,updated,project,request,spec,result,launch);
-CREATE TABLE events(seq,id,team,status,ms);
-INSERT INTO jobs VALUES('demo','demo','done',2000,'repo','CANARY','["{}",{{"agents":[{{"name":"One","backend":"codex","task":"first-question"}},{{"name":"Two","backend":"pi","task":"CANARY"}}]}}]','[{{"agent":"Two","answer":"CANARY"}},{{"agent":"One","answer":"first-answer","model":"executed","effort":"medium","usage":{{"input":405,"cached":301,"output":16,"total":421}},"turn_usage":{{"input":405,"cached":301,"output":16,"total":421}}}}]',NULL);
-INSERT INTO jobs VALUES('director','director','coordinator_finished',1000,'repo','CANARY','["{0}",{{"coordinator":{{"prompt":"review-changes","write":true}}}}]','[{{"agent":"codex","answer":"queue-reply"}}]',NULL);
-INSERT INTO events VALUES(1,'demo','demo','running',1000);
-INSERT INTO events VALUES(2,'demo','demo','done',2000);
-INSERT INTO events VALUES(3,'demo','other','CANARY',3000);"#,
-        d.display()
-    );
-    assert!(
-        Command::new("sqlite3")
-            .arg(&db)
-            .arg(schema)
-            .status()
-            .unwrap()
-            .success()
-    );
-    fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
-    let before = fs::metadata(&db).unwrap().modified().unwrap();
-    let mut v = Monitor::open(&d, &[], &["--history"]);
-    let list = v.input(b"", "demo");
-    assert!(!list.contains("One"));
-    let session = v.input(b"\r", "Usługa");
-    assert!(session.contains("One") && !session.contains("first-question"));
-    assert!(session.contains("executed") && session.contains("medium"));
-    let detail = v.input(b"\r", "first-answer");
-    assert!(detail.contains("first-question"));
-    assert!(
-        detail.contains("Łącznie 421") && detail.contains("Tura 421"),
-        "{detail}"
-    );
-    v.input(b"\x1b", "Agenci");
-    v.input(b"jj\r", "Szczegóły");
-    v.input(b"G", "running");
-    let other = v.input(b"/director\r\r", "Koordynator");
-    assert!(!other.contains("review-changes"));
-    let reply = v.input(b"\r", "queue-reply");
-    assert!(reply.contains("review-changes") && !reply.contains("first-answer"));
-    v.quit();
-    assert_eq!(before, fs::metadata(&db).unwrap().modified().unwrap());
-    assert_eq!(fs::read_dir(service).unwrap().count(), 1);
-}
-
-#[test]
 fn live_monitor_handles_large_results_and_filters_mcp_and_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
@@ -1982,66 +1780,4 @@ fn manager_role_survives_session_events_and_private_hooks_are_stateless() {
             }
         }
     }
-}
-
-#[test]
-fn schedule_refuses_missing_choices_and_fails_legacy_jobs_before_launch() {
-    let tmp = tempfile::tempdir().unwrap();
-    let d = tmp.path();
-    cli(d, "codex", "echo ran > started");
-    fs::create_dir_all(d.join(".codex")).unwrap();
-    fs::write(d.join(".codex/models_cache.json"),r#"{"models":[{"slug":"whispering-pines","supported_reasoning_levels":[{"effort":"extra"}]}]}"#).unwrap();
-    for args in [
-        vec!["schedule", "add", "5m", "codex", "task"],
-        vec!["schedule", "add", "5m", "codex", "whispering-pines", "task"],
-    ] {
-        let out = cmd(d).args(args).output().unwrap();
-        assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("whispering-pines (extra)"));
-    }
-    let id = run(
-        d,
-        &[
-            "schedule",
-            "add",
-            "5m",
-            "codex",
-            "whispering-pines",
-            "extra",
-            "task",
-        ],
-    )
-    .split_whitespace()
-    .next()
-    .unwrap()
-    .to_string();
-    let state = fs::read_dir(d.join(".local/state/parley/projects"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    assert!(
-        Command::new("sqlite3")
-            .arg(state.join("schedule.sqlite"))
-            .arg("UPDATE jobs SET due=0,spec=json_remove(spec,'$.effort')")
-            .status()
-            .unwrap()
-            .success()
-    );
-    let mut runner = cmd(d).args(["schedule", "run"]).spawn().unwrap();
-    let mut result = String::new();
-    for _ in 0..50 {
-        result = run(d, &["schedule", "result", &id]);
-        if result.contains("failed") {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(30));
-    }
-    let _ = runner.kill();
-    runner.wait().unwrap();
-    assert!(
-        result.contains("missing effort") && !d.join("started").exists(),
-        "{result}"
-    );
 }

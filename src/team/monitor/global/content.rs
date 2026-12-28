@@ -1,7 +1,7 @@
 //! Second Enter only. No project discovery, CLI histories, linked memory,
 //! policy reads or write-capable database openers.
-use super::super::{Usage, live, open_snapshot, runtime, trace::clean};
-use super::{Agent, Origin, Row, database, path_key, private_dir, state};
+use super::super::{live, open_snapshot, runtime, trace::clean};
+use super::{Agent, Origin, Row, database, private_dir, state};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -49,9 +49,7 @@ struct JobFields {
 impl Row {
     fn fields(&self, agent: &Agent) -> Option<JobFields> {
         let entries = match &agent.origin {
-            Origin::Board(source, _)
-                if self.boards.contains(source) || self.preview.as_ref() == Some(source) =>
-            {
+            Origin::Board(source, _) if self.boards.contains(source) => {
                 self.read_board::<JobFields>(&runtime(&self.key), *source)?
             }
             Origin::Saved(native, signature) => {
@@ -87,18 +85,6 @@ impl Row {
     pub(in crate::team::monitor) fn content(&self, agent: &Agent) -> Content {
         let mut out = Content::default();
         match agent.origin {
-            Origin::Service => {
-                out.limits
-                    .push("Usługa · do 100 zmian stanu, treść w szczegółach wykonawcy");
-                if service(self, agent, &mut out).is_none() {
-                    out.limits.push("Brak zweryfikowanych zdarzeń usługi");
-                }
-            }
-            Origin::Coordinator if self.queue => {
-                if service(self, agent, &mut out).is_none() {
-                    out.limits.push("Brak zweryfikowanych danych zlecenia");
-                }
-            }
             Origin::Coordinator if self.private => {
                 out.limits
                     .push("Sesja prywatna · bez hooków i pamięci projektu");
@@ -130,17 +116,11 @@ impl Row {
                 out.limits
                     .push("Koordynator · tylko dostępne hooki i pamięć tej sesji");
             }
-            Origin::Journal | Origin::Queue => {
+            Origin::Journal => {
                 out.notes.extend(agent.metrics.journal.iter().cloned());
                 if !out.notes.is_empty() {
                     out.limits
                         .push("Dziennik · maks. 48 zdarzeń, bez argumentów i wyników");
-                }
-                if self.queue
-                    && (self.host == "service" || agent.name == "coordinator")
-                    && service(self, agent, &mut out).is_none()
-                {
-                    out.limits.push("Brak zweryfikowanych danych zlecenia");
                 }
             }
             Origin::Board(..) | Origin::Saved(..) => {
@@ -213,17 +193,10 @@ impl Row {
                         _ => (),
                     }
                     if !self.private
-                        && !self.queue
                         && let Some(native) = j.session_id.as_deref().filter(|s| super::valid_id(s))
                         && let Some(dir) = project(self)
                     {
                         memory(self, &dir, &agent.name, Some(native), &mut out);
-                    }
-                    if self.queue
-                        && (self.host == "service" || agent.name == "coordinator")
-                        && service(self, agent, &mut out).is_none()
-                    {
-                        out.limits.push("Brak zweryfikowanych danych zlecenia");
                     }
                 } else {
                     out.limits.push("Źródło zmienione lub niejednoznaczne");
@@ -339,218 +312,6 @@ fn memory(row: &Row, dir: &Path, name: &str, native: Option<&str>, out: &mut Con
                     clean(&answer)
                 ),
             ));
-        }
-    }
-}
-
-type Profile = (
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<Usage>,
-    Option<Usage>,
-);
-
-// A finished job stores a list of answers, a refused one {"error": reason}.
-// Any other value must not fail the query and hide the job's agents and task.
-macro_rules! answers {
-    () => {
-        "CASE WHEN json_valid(result) THEN
-            CASE json_type(result) WHEN 'array' THEN result END END"
-    };
-}
-macro_rules! refusal {
-    () => {
-        "CASE WHEN json_valid(result) THEN
-            CASE json_type(result,'$.error') WHEN 'text' THEN json_extract(result,'$.error') END END"
-    };
-}
-
-// The session level needs only public identity and counters. In particular do not
-// select the request key, task, prompt, answer or even a complete spec.
-const PROFILES: &str = concat!(
-    "SELECT json_array(json_extract(spec,'$[0]'),
-    json_array(json_extract(a.value,'$.name'),json_extract(a.value,'$.backend'),
-    coalesce(json_extract(r.value,'$.model'),json_extract(a.value,'$.model')),
-    coalesce(json_extract(r.value,'$.effort'),json_extract(r.value,'$.effort_label'),json_extract(a.value,'$.effort')),
-    json_extract(r.value,'$.usage'),json_extract(r.value,'$.turn_usage')))
-    FROM jobs j, json_each(j.spec,'$[1].agents') a
-    LEFT JOIN json_each(",
-    answers!(),
-    ") r ON json_extract(r.value,'$.agent')=json_extract(a.value,'$.name')
-    WHERE j.team=?1 AND j.id=?1 AND request IS NOT NULL"
-);
-
-pub(super) fn queue_profiles(row: &Row) -> Option<Vec<Profile>> {
-    profiles(&state().ok()??.join("service"), row)
-}
-
-fn profiles(dir: &Path, row: &Row) -> Option<Vec<Profile>> {
-    let profiles =
-        database::snapshot(dir, "state.sqlite", |db| db.rows(PROFILES, &[&row.id])).ok()?;
-    Some(
-        profiles
-            .into_iter()
-            .filter_map(|s| {
-                let (path, profile): (PathBuf, Profile) = serde_json::from_str(&s).ok()?;
-                (path.is_absolute() && path_key(&path) == row.key).then_some(profile)
-            })
-            .collect(),
-    )
-}
-
-const EVENTS: &str = "SELECT json_array(
-    CASE WHEN j.request IS NOT NULL THEN json_extract(j.spec,'$[0]') ELSE l.cwd END,
-    e.id,e.ms,e.status)
-    FROM events e JOIN jobs j ON e.id=j.id AND e.team=j.team
-    LEFT JOIN launches l ON l.token=j.launch AND l.team=j.team
-    WHERE j.team=? ORDER BY e.seq DESC LIMIT 100";
-const COORDINATOR: &str = concat!(
-    "SELECT json_array(json_extract(spec,'$[0]'),
-    json_extract(spec,'$[1].coordinator.prompt'),
-    (SELECT json_extract(value,'$.answer') FROM json_each(",
-    answers!(),
-    ") WHERE json_extract(value,'$.agent')=?2),",
-    refusal!(),
-    ") FROM jobs WHERE team=?1 AND id=?1 AND request IS NOT NULL"
-);
-const AGENT: &str = concat!(
-    "SELECT json_array(json_extract(spec,'$[0]'),
-    json_extract(a.value,'$.task'),
-    (SELECT json_extract(value,'$.answer') FROM json_each(",
-    answers!(),
-    ") WHERE json_extract(value,'$.agent')=?2),",
-    refusal!(),
-    ") FROM jobs j, json_each(j.spec,'$[1].agents') a
-    WHERE j.team=?1 AND j.id=?1 AND request IS NOT NULL AND json_extract(a.value,'$.name')=?2"
-);
-
-fn service(row: &Row, agent: &Agent, out: &mut Content) -> Option<()> {
-    service_job(&state().ok()??.join("service"), row, agent, out)
-}
-
-fn service_job(dir: &Path, row: &Row, agent: &Agent, out: &mut Content) -> Option<()> {
-    if agent.origin == Origin::Service {
-        let events =
-            database::snapshot(dir, "state.sqlite", |db| db.rows(EVENTS, &[&row.id])).ok()?;
-        for s in events.into_iter().rev() {
-            let (path, id, ms, status): (PathBuf, String, u64, String) =
-                serde_json::from_str(&s).ok()?;
-            if path.is_absolute()
-                && path_key(&path) == row.key
-                && row.jobs.iter().any(|j| j.id == id)
-            {
-                out.notes
-                    .push((ms, format!("{id} · {}", database::status(Some(status)))));
-            }
-        }
-        return Some(());
-    }
-    let (sql, name) = match agent.origin {
-        Origin::Coordinator => (COORDINATOR, "codex"),
-        Origin::Board(source, _) if row.preview == Some(source) => (COORDINATOR, "codex"),
-        _ if row.host == "service" => (AGENT, agent.name.as_str()),
-        _ => return None,
-    };
-    let rows = database::snapshot(dir, "state.sqlite", |db| db.rows(sql, &[&row.id, name])).ok()?;
-    let [fields] = rows.as_slice() else {
-        return None;
-    };
-    let (path, task, answer, error): (PathBuf, String, Option<String>, Option<String>) =
-        serde_json::from_str(fields).ok()?;
-    if !path.is_absolute() || path_key(&path) != row.key {
-        return None;
-    }
-    out.task = task;
-    if let Some(answer) = answer {
-        out.answer = answer;
-    }
-    if let Some(error) = error {
-        out.error = error;
-    }
-    Some(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::team::{db::Db, journal};
-    use serde_json::json;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn every_result_shape_keeps_the_agents_task_and_refusal_reason() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
-        let path = dir.join("state.sqlite");
-        drop(journal::open(&path, true).unwrap());
-        let db = Db::open(&path, 1000).unwrap();
-        for sql in [
-            "CREATE TABLE jobs(id TEXT,team TEXT,request TEXT,spec TEXT,result TEXT)",
-            "PRAGMA user_version=1",
-        ] {
-            db.run(sql, &[]).unwrap();
-        }
-        let agents = json!(["/chosen",{"mcp":"submit","agents":[
-            {"name":"a","backend":"codex","model":"old","task":"check"}]}])
-        .to_string();
-        let edit = json!(["/chosen",{"mcp":"submit",
-            "coordinator":{"write":true,"prompt":"edit"}},[1,2]])
-        .to_string();
-        let refused = json!({"error":"a: missing effort"}).to_string();
-        let done = json!([{"agent":"a","answer":"ready","model":"new",
-            "usage":{"input":100,"cached":70,"output":20,"total":120},
-            "turn_usage":{"input":15,"cached":5,"output":2,"total":17}}])
-        .to_string();
-        // An empty string stands for a job without any result yet.
-        let cases = [
-            ("refused", refused.as_str(), "old", "", "a: missing effort"),
-            ("done", done.as_str(), "new", "ready", ""),
-            ("pending", "", "old", "", ""),
-            ("unknown", "null", "old", "", ""),
-            ("damaged", "{", "old", "", ""),
-        ];
-        let insert = "INSERT INTO jobs VALUES(?1,?1,'key',?2,nullif(?3,''))";
-        for (id, result, ..) in cases {
-            db.run(insert, &[id, &agents, result]).unwrap();
-            db.run(insert, &[&format!("{id}-edit"), &edit, result])
-                .unwrap();
-        }
-        drop(db);
-        let row = |id: String, host| Row {
-            key: path_key(Path::new("/chosen")),
-            id,
-            host,
-            queue: true,
-            ..Default::default()
-        };
-        let agent = |origin| Agent {
-            origin,
-            name: "a".into(),
-            ..Default::default()
-        };
-        for (id, _, model, answer, error) in cases {
-            let r = row(id.into(), "service");
-            let found = profiles(dir, &r).unwrap();
-            assert_eq!(found.len(), 1, "{id}");
-            assert_eq!(found[0].4.map(|u| u.total), (id == "done").then_some(120));
-            assert_eq!(found[0].5.map(|u| u.total), (id == "done").then_some(17));
-            assert_eq!(
-                (found[0].0.as_str(), found[0].2.as_deref()),
-                ("a", Some(model))
-            );
-            let mut out = Content::default();
-            service_job(dir, &r, &agent(Origin::Queue), &mut out).unwrap();
-            assert_eq!(out.task, "check", "{id}");
-            assert_eq!((out.answer.as_str(), out.error.as_str()), (answer, error));
-
-            let r = row(format!("{id}-edit"), "codex");
-            let mut out = Content::default();
-            service_job(dir, &r, &agent(Origin::Coordinator), &mut out).unwrap();
-            assert_eq!((out.task.as_str(), out.error.as_str()), ("edit", error));
         }
     }
 }

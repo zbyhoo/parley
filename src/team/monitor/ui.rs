@@ -691,18 +691,6 @@ fn owner_terminal() -> bool {
     }
 }
 
-/// Jobs of the service always run as private. The global list names them too,
-/// so the plain local list keeps their heading, without agents.
-const SERVICE: &str = "Parley · usługa";
-
-fn listed(s: &Snapshot) -> bool {
-    s.public() || s.root == SERVICE
-}
-
-fn service_heading(id: &str) -> String {
-    format!("{SERVICE}  #{id}   szczegóły tylko w terminalu")
-}
-
 pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()> {
     // wcwidth uses LC_CTYPE for non-ASCII characters, including box drawing.
     unsafe {
@@ -712,25 +700,18 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
     let mut history = super::super::journal::WorkLog::default();
     if once || !owner_terminal() {
         let mut boards = read()?;
-        boards.retain(listed);
+        boards.retain(Snapshot::public);
         scope.filter(&mut boards);
         agy.fill(&mut boards);
         super::fill_history(&mut boards, &mut history);
 
-        // The server of such a job looks like a private session, so it is gone.
-        let mut jobs = super::service_jobs()?;
-        jobs.retain(|id| scope.has(id) && boards.iter().all(|s| &s.id != id));
-        if boards.is_empty() && jobs.is_empty() {
+        if boards.is_empty() {
             match &scope {
                 Scope::Id(id) => println!("Brak aktywnej sesji {id} w tym katalogu."),
                 _ => println!("Brak aktywnych zespołów w tym katalogu."),
             }
         }
         for s in &boards {
-            if !s.public() {
-                println!("{}", service_heading(&s.id));
-                continue;
-            }
             println!("{}", label(&root(s, false), 200));
             if let Some(u) = s.usage {
                 println!(
@@ -758,9 +739,6 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
                     println!("     {}", label(&j.activity.task, 1200));
                 }
             }
-        }
-        for id in &jobs {
-            println!("{}", service_heading(id));
         }
         for line in limits::snapshot(&quota::cached(), super::now_ms()) {
             println!("{line}");
@@ -909,10 +887,8 @@ mod tests {
         let mut s = team(&[("ada", "idle")]).pop().unwrap();
         for (private, expected) in [(Some(false), true), (Some(true), false), (None, false)] {
             s.private = private;
-            assert_eq!(listed(&s), expected);
+            assert_eq!(s.public(), expected);
         }
-        s.root = SERVICE.into();
-        assert!(listed(&s) && !s.public());
     }
 
     #[test]
@@ -1168,7 +1144,7 @@ mod tests {
                     "edytuje Liquid.cs",
                     "gemini-4-neon-high",
                     "high",
-                    "edycja",
+                    "prawa zarządcy",
                     "28",
                     "114k",
                 ] {

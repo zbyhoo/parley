@@ -154,7 +154,7 @@ impl Pages {
     fn project_rows(boards: &[Snapshot], w: usize, t: u64) -> Lines {
         let mut lines = vec![];
         for board in boards {
-            // A schedule, a demo or a standalone server is not shared either.
+            // A demo or a standalone server is not shared either.
             let private = if board.private == Some(true) {
                 "  ·  prywatna"
             } else {
@@ -396,12 +396,12 @@ mod tests {
                 id: "test".into(),
                 usage: None,
                 pid: 1,
-                root: "Harmonogram".into(),
+                root: "Demo · Pi".into(),
                 start: 0,
                 agents: vec![],
             };
             let rows = Pages::project_rows(&[board], 80, 0);
-            assert!(rows[0].1.contains("#test   Harmonogram"));
+            assert!(rows[0].1.contains("#test   Demo · Pi"));
             assert_eq!(rows[0].1.contains("prywatna"), expected, "{private:?}");
         }
     }

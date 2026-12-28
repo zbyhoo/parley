@@ -457,23 +457,23 @@ fn a_new_chat_has_the_permissions_of_the_window() {
             false,
             &[],
             r#"
-def access(s,native): return eventually(s,native)["settings"]["team_permissions"]
+def access(s,native): return eventually(s,native)["settings"]["mode"]
 s=server()
 hook(first,source="startup")
-call(s,first,"update",team_permissions="read-only")
-assert access(s,first)=="read-only"
+assert "ignored" in call(s,first,"update",team_permissions="read-only")["note"]
+assert access(s,first)=="ask"
 servers=[s]
 def enter(native,mode=None):
     if not claude: servers.append(server())
     hook(native,**(dict(permission_mode=mode) if mode else {}))
     return access(servers[-1],native)
-assert enter("second")=="workspace-write"
+assert enter("second")=="ask"
 if claude:
     assert enter("third","plan")=="read-only"
-    assert enter("fourth","default")=="workspace-write"
+    assert enter("fourth","default")=="ask"
 if not claude: servers.append(server())
 hook(first,source="resume")
-assert access(servers[-1],first)=="read-only"
+assert access(servers[-1],first)=="ask"
 finish(*servers)
 "#,
         );
@@ -486,13 +486,12 @@ finish(*servers)
                 &["--sandbox", "read-only"]
             },
             r#"
-if not claude: args.append("--read-only")
 s=server()
 hook(first,source="startup")
 team(s,first)
 hook("second")
 n=s if claude else server()
-assert eventually(n,"second")["settings"]["team_permissions"]=="read-only"
+assert eventually(n,"second")["settings"]["mode"]=="read-only"
 finish(*{s,n})
 "#,
         );
@@ -1134,10 +1133,11 @@ def enter(native):
     return eventually(connect(),native)
 data=enter("known")
 assert data["settings"]["id"]=="known-team" and data["agents"]==[]
-assert data["settings"]["team_permissions"]=="read-only"
+# The rights come from this window, not from the last window of that team.
+assert data["settings"]["mode"]=="ask"
 data=enter("unknown")
 assert data["settings"]["id"] not in (launch,"known-team") and data["agents"]==[]
-assert data["settings"]["team_permissions"]=="workspace-write"
+assert data["settings"]["mode"]=="ask"
 # A private team cannot open here. The chat goes on without tools and memory.
 msg=hook("secret",source="resume")
 assert "parley resume secret-team" in msg and "Parley manager" not in msg,msg
@@ -1182,7 +1182,7 @@ assert two!=launch and team(d,"two")==two
 # Older Codex versions omit the thread ID.
 assert team(d,None)==two
 assert (folder/"two.json").exists() is False
-call(d,None,"update",team_permissions="read-only")
+call(d,None,"update",max_parallel=3)
 assert (folder/"two.json").exists()
 assert isinstance(call(d,"one"),str)
 hook("one",source="resume")
@@ -1349,4 +1349,57 @@ assert(servers.length===2 && servers[1].args.includes("two"));
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn pi_reports_the_mode_selected_in_its_extension() {
+    let Some(node) = find("node") else {
+        return;
+    };
+    for mode in ["--no-monitor", "--private"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        std::os::unix::fs::symlink(&node, d.join("node")).unwrap();
+        script(
+            d.join("pi"),
+            r#"
+            /usr/bin/sed -e 's|const exe = .*;$|const exe = process.cwd()+"/hook";|' "$2" > extension.mjs
+            exec node mock.mjs"#,
+        );
+        script(
+            d.join("hook"),
+            "/bin/cat >> events; echo >> events; echo '{\"id\":\"team\"}'",
+        );
+        fs::write(
+            d.join("mock.mjs"),
+            r#"
+import extension from "./extension.mjs";
+import {readFileSync} from "node:fs";
+import assert from "node:assert/strict";
+const calls={};
+const ctx={sessionManager:{getSessionId:()=>"one"},isIdle:()=>true,hasPendingMessages:()=>false,ui:{notify(){}}};
+extension({on:(e,f)=>(calls[e]??=[]).push(f),sendMessage(){},registerMcpServer(){}});
+const emit=e=>{for(const f of calls[e]) f({systemPrompt:"",prompt:"",toolName:"mcp"},ctx)};
+const seen=()=>JSON.parse(readFileSync("events","utf8").trim().split("\n").at(-1)).permission_mode;
+delete process.env.PI_PERMISSION_MODE;
+emit("session_start");
+emit("before_agent_start");
+assert.equal(seen(),"none");
+process.env.PI_PERMISSION_MODE="build";
+emit("before_agent_start");
+assert.equal(seen(),"build");
+// Switched in the middle of a turn, before the next call to the team.
+process.env.PI_PERMISSION_MODE="plan";
+emit("tool_call");
+assert.equal(seen(),"plan");
+"#,
+        )
+        .unwrap();
+        let out = parley(d).args(["pi", mode]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

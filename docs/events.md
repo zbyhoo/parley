@@ -2,8 +2,6 @@
 
 Serwer MCP `parley_team` przekazuje zarządcy wyniki, pytania i ostrzeżenia.
 Wywołaj `wait()` (narzędzie `wait` z argumentami `{}`) i czytaj oba bloki odpowiedzi.
-Polecenie terminalowe `parley wait --id ID --json` obsługuje osobny
-[strumień usługi](../README.md#odbiór-zdarzeń-i-integracje).
 
 ## 1. Zdarzenie zespołu
 
@@ -39,8 +37,8 @@ Przy `may_have_changed_files: true` sprawdź pliki przed ponowieniem zadania.
 | `question` | `confirmation_required` | Agent czeka na decyzję użytkownika. |
 | `error` | `launch_failed`, `exit_nonzero`, `empty_result`, `stream_error`, `session_mismatch`, `invalid_action`, `permission_denied`, `worker_error` | Tura zakończyła się błędem. |
 | `limit` | `rate_limit`, `usage_limit`, `output_limit`, `budget_limit`, `turn_limit`, `timeout`, `provider_limit` | Osiągnięto limit. |
-| `quota` | `quota_low`, `quota_exhausted` | Mały zapas lub wyczerpanie limitu dostawcy wskazanego przez `backend`. Sam alarm nie kończy tury. |
-| `permission_denied` | `permission_denied` | CLI zgłosiło odmowę. Agent może pracować dalej. |
+| `quota` | `quota_low`, `quota_exhausted` | Mały lub wyczerpany limit dostawcy wskazanego przez `backend`. Sam alarm nie kończy tury. |
+| `permission_denied` | `permission_denied` | CLI zgłosiło odmowę. Agent może pracować dalej. Każde nowe narzędzie w turze daje osobne zdarzenie. Po ośmiu nazwach `more-refused-tools` oznacza kolejne. Od razu podaj użytkownikowi nazwę agenta i narzędzia. |
 | `silence` | `no_progress` | Brak postępu przez 5 minut lub 30 minut przy otwartej operacji. |
 | `loop` | `repeated_tool` | Możliwa pętla po co najmniej czterech takich samych wywołaniach z rzędu w ciągu minuty. |
 | `interrupted` | `session_interrupted` | Przy wznowieniu wykryto przerwaną pracę. |
@@ -149,14 +147,26 @@ w kontekście startu i wznowienia po jednym wierszu na zainstalowane CLI.
 AGY ma osobny wiersz dla każdej puli. Wiersze rozpoczynają instrukcje MCP.
 
 ```text
-Quota agy {"age_s":30,"remaining_percent":16.0,"reset_in_s":14400,"scope":"grupa 1","status":"low","window":"5 h"}
-Quota agy {"age_s":30,"remaining_percent":72.0,"reset_in_s":9000,"scope":"grupa 2","status":"ok","window":"5 h"}
-Quota claude {"age_s":4980,"remaining_percent":76.0,"reset_in_s":7200,"status":"stale","window":"5 h"}
+Quota agy {"age_s":30,"headroom":-64,"remaining_percent":16.0,"reset_in_s":14400,"scope":"grupa 1","status":"low","window":"5 h"}
+Quota agy {"age_s":30,"headroom":22,"remaining_percent":72.0,"reset_in_s":9000,"scope":"grupa 2","status":"ok","window":"5 h"}
+Quota claude {"age_s":4980,"headroom":21,"pace":[{"headroom":36,"remaining_percent":76.0,"reset_in_s":7200,"window":"5 h"},{"headroom":21,"remaining_percent":81.0,"reset_in_s":363600,"window":"7 dni"}],"remaining_percent":76.0,"reset_in_s":7200,"status":"stale","window":"5 h"}
 Quota codex {"status":"unknown"}
 Quota pi {"status":"local"}
 ```
 
+`headroom` to pozostały procent limitu minus procent czasu, który został do
+odnowienia okna, w pełnych punktach. Dodatni oznacza, że limit starczy przy
+równym zużyciu. Przy kilku oknach decyduje najgorsze, a `pace` podaje dane
+każdego z nich. Pule AGY są liczone osobno. Bez pomiaru, terminu
+odnowienia lub długości któregoś okna `headroom` ma wartość `null`.
+`models` podaje `headroom` i `pace` obok surowych `windows`, a dla AGY
+listę `pools` z osobnym wierszem każdej puli. Agenta AGY oceniaj według
+puli, której `scope` zawiera rodzinę jego modelu.
+Okno odnowione po odczycie traci dawne zużycie. Pozostałe okna zostają.
+
 Wybierz skład według zadania, możliwości modeli i aktualnego zapasu.
+Przy podobnie pasujących modelach wybierz dostawcę z większym `headroom`,
+nawet gdy ma mniejszy `remaining_percent`.
 Przy brakującym lub starym pomiarze wywołaj `models` przed `set_team` lub
 `spawn`. Podczas pracy zespołu Parley odświeża limity AGY, Codexa i Claude w tle.
 `models` czeka do 3 sekund na pomiar, jeśli odświeżanie trwa lub jest
@@ -170,7 +180,7 @@ Na macOS odczyt z pęku kluczy w tle wymaga zgody podczas uruchomienia
 [`parley quota`](../README.md#ile-zostało-do-wykorzystania) przez użytkownika.
 
 Hook wiadomości powtarza skrót po zmianie stanu, okna, terminu odnowienia,
-listy dostawców lub przedziału zapasu (co 5 punktów procentowych). Sam
+listy dostawców lub przedziału pozostałego limitu (co 5 punktów procentowych). Sam
 upływ czasu do odnowienia nie powoduje powtórki. Prywatne Pi pobiera
 skrót przed pierwszą turą i sprawdza zmiany przed kolejnymi, bez wysyłania
 treści wiadomości do hooka. W katalogu tymczasowym Parley przechowuje tylko
@@ -184,8 +194,12 @@ Przykładowy fragment odpowiedzi wygląda tak.
 ```json
 {
   "quota": {
-    "agy": {"status":"low","scope":"grupa 1","window":"5 h","remaining_percent":16,"reset_in_s":14400,"age_s":30,"alternatives":["claude"]},
-    "claude": {"status":"ok","window":"7 dni","remaining_percent":81,"reset_in_s":200000,"age_s":12},
+    "agy": {"pools":[
+      {"status":"low","scope":"grupa 1","window":"5 h","remaining_percent":16,"reset_in_s":14400,"age_s":30,"headroom":-64,
+       "alternatives":["agy (grupa 2)","claude"],"alternative_headroom":{"agy (grupa 2)":22,"claude":21}},
+      {"status":"ok","scope":"grupa 2","window":"5 h","remaining_percent":72,"reset_in_s":9000,"age_s":30,"headroom":22}
+    ]},
+    "claude": {"status":"ok","window":"7 dni","remaining_percent":81,"reset_in_s":363600,"age_s":12,"headroom":21},
     "codex": {"status":"unknown"}
   }
 }
@@ -195,21 +209,27 @@ Przykładowy fragment odpowiedzi wygląda tak.
 ostrzeżeniem mają pierwszeństwo. `reset_in_s` i `age_s` podają w sekundach
 czas do odnowienia i wiek pomiaru. Brak wartości lub `null` oznacza brak
 danych. `stale` oznacza stary odczyt, `unknown` brak lub niepełny pomiar,
-`local` pracę lokalną. Przy `low` i `exhausted` w `alternatives` są tylko
-zainstalowane CLI z aktualnym, większym zapasem we wszystkich zmierzonych
-oknach, bez ostrzeżeń o niskim zapasie. Wyjątkiem jest Claude, który może
-się tam znaleźć na podstawie starszego lub niepełnego odczytu. Wtedy
-`estimates.claude` zawsze podaje `remaining_percent` i `age_s`.
-To samo pole zawiera `quota_warning`. Lista zaczyna się od największego
-zapasu. Okno odnowione po odczycie ma nieznany zapas i nie unieważnia
-pozostałych. Jeśli znany jest termin odnowienia,
-`low` i `exhausted` pozostają widoczne z wiekiem pomiaru do odnowienia
+`local` pracę lokalną. AGY ma w `pools` osobny wiersz dla każdej puli.
+
+Przy `low` i `exhausted` w `alternatives` są tylko zainstalowane CLI
+z aktualnym pomiarem, bez małych i wyczerpanych limitów. Pula AGY ma
+nazwę w nawiasie po `agy`. Lista zaczyna się od największego `headroom`,
+którego wartości podaje `alternative_headroom`. Pozycje z `null` mają
+nieznany zapas i są na końcu. Claude może się tam znaleźć na podstawie
+starszego lub niepełnego odczytu. Wtedy `estimates.claude` zawsze podaje
+`remaining_percent` i `age_s`. Te same pola zawiera `quota_warning`.
+Okno odnowione po odczycie nie unieważnia pozostałych. Jeśli znany jest
+termin odnowienia, `low` i `exhausted` pozostają widoczne z wiekiem pomiaru do odnowienia
 lub nowszego odczytu. [Reguła ostrzegania](../README.md#ile-zostało-do-wykorzystania)
 uwzględnia czas do odnowienia.
 
 Gdy agent ma w profilu danego dostawcę, pierwszy niski odczyt i wyczerpanie
 limitu trafiają do kolejki jako osobne alarmy `quota` (`agent: null`, `turn: 0`).
-Alarmy powstają w tle tylko podczas pracy zespołu. Dla AGY podają nazwę puli.
+Alarmy powstają w tle tylko podczas pracy zespołu. Dla AGY podają nazwę
+puli i dotyczą tylko pul, z których korzystają modele agentów. Jeśli
+odczyt nie ma puli dla rodziny modelu, jej limit jest nieznany i nie ma
+alarmu. Gdy nie da się ustalić rodziny lub odczyt nie nazywa pul, Parley
+ostrzega o każdej.
 Każdy poziom pojawia się najwyżej raz na okno, także po `ack`, wahaniach
 pomiaru i wznowieniu. Bez znanego terminu odnowienia Parley nie zakłada,
 że zaczęło się nowe okno. Alarmy mogą przerwać imienne `wait` i obudzić
@@ -220,13 +240,14 @@ agenta nadal działa niezależnie od kolejki.
 ani nie blokuje zlecenia. Przed przydziałem sprawdź aktualne limity.
 
 - Przy `low` lub `exhausted` pozostaw aktywną turę w spokoju. Nową pracę
-  od razu zleć agentowi innego odpowiedniego dostawcy z większym zapasem.
+  od razu zleć agentowi innego odpowiedniego dostawcy, zaczynając od
+  największego `headroom`.
   W razie potrzeby utwórz go przez `spawn`. Przy przeglądzie w miarę
   możliwości wybierz inne CLI niż to, którego używał autor.
 - Jeśli limit dostawcy zakończył turę (`rate_limit`, `usage_limit` lub
   `provider_limit`), najpierw sprawdź wynik, postęp i zmiany w plikach.
   Nowemu agentowi przekaż tylko pozostałą pracę.
-- Zachowaj rolę i uprawnienia. Dobierz model i `effort` do zadania.
+- Zachowaj rolę. Dobierz model i `effort` do zadania.
   Podaj pełny opis zadania i potrzebne ustalenia, bo nowy agent nie zna
   rozmowy. Nie usuwaj starych agentów bez prośby użytkownika.
 - Jeśli zmiana koliduje z wyraźnym wyborem dostawcy lub modelu przez

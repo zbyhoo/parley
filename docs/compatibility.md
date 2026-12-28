@@ -1,4 +1,33 @@
-# Zgodność Parley 1.x
+# Zgodność Parley
+
+## Przejście z 1.x do 2.0.0
+
+Wersja 2.0.0 usuwa `parley service` z `parley_service` i `parley wait`,
+`parley schedule`, opcję `--background` oraz `ps`, `attach`, `detach`
+i `stop`. Umowa 1.x gwarantuje udokumentowane polecenia, dlatego zmiana
+wymaga nowej wersji głównej. Narzędzie MCP `wait()` w czacie, powiadomienia
+i budzenie zarządcy działają nadal.
+
+Przed aktualizacją z 1.x wstrzymaj integracje usługi, zakończ zadania
+i zatrzymaj harmonogramy (`parley schedule stop` lub zakończ `schedule run`
+w jego terminalu). Dawne sesje w tle znajdziesz przez `parley ps`
+w katalogu projektu. Wróć przez `parley attach ID`, zamknij czat po zapisie
+i sprawdź `parley sessions`.
+
+Załadowaną usługę wyłącz na macOS przez
+`launchctl bootout "gui/$(id -u)/org.parley.runtime"`, a na Linuksie przez
+`systemctl --user disable --now parley.service`. Przed podmianą programu
+wykonaj `parley service uninstall` tą samą binarką 1.x, która zainstalowała
+usługę, a na Linuksie także `systemctl --user daemon-reload`. Jeśli stary
+program odmawia usunięcia zmienionej jednostki, przenieś zweryfikowany plik
+autostartu poza katalog logowania i sprawdź, czy wykonawcy zakończyli pracę.
+Dane w `~/.local/state/parley` pozostają na dysku. Zapisane zespoły
+wznowisz przez `parley resume ID`.
+
+Dalsza część opisuje umowę i formaty 1.x. Fragmenty o usłudze, harmonogramie
+i sesjach w tle mają znaczenie historyczne.
+
+## Zgodność 1.x
 
 Parley 1.x na macOS i Linuksie odczytuje zapisy z **0.18.1, 0.19.0
 i wcześniejszych wydań 1.x**. Możesz wznowić zespół w tym samym katalogu
@@ -18,8 +47,8 @@ w kierunku aktualizacji.
 | Budzenia czatu w Claude Code | Nasłuch trwa około godziny od zakończenia tury zarządcy. Później nadal działają powiadomienia systemowe. |
 | Budzenia czatu w Codexie | Po aktualizacji do 1.0 zatwierdź ponownie hooki Parley, gdy Codex o to poprosi. Sprawdź ich stan przez `/hooks`. Bez zatwierdzenia zarządca się nie obudzi, ale nadal działa domyślne powiadomienie systemowe. |
 | Powiadomień | W zwykłej sesji Parley powiadamia po zakończeniu pracy zespołu lub gdy potrzebna jest uwaga użytkownika i zarządcy nie da się obudzić. Bez danych z hooków przypomina o nieodebranym zdarzeniu po 60 sekundach. Turę bez zgłoszonego końca uznaje za zakończoną po 10 minutach bez aktywności. `parley notify on` obejmuje też sesje prywatne, usługę i harmonogram. W sesjach prywatnych i w usłudze pomijane są nazwy projektu i agenta. `parley notify off` wyłącza wszystkie powiadomienia w projekcie. |
-| Prywatności | `--private` wyłącza także zgłoszenia i budzenie bezczynnego czatu. Statystyki MCP pomijają prywatne tury i dawne wpisy bez informacji o udostępnieniu. Wbudowani agenci w `workspace-write` korzystają z konfiguracji CLI, także w sesji prywatnej. Tryb `read-only` wyłącza dostęp do MCP. |
-| Narzędzi agentów | `models` zwraca `configured_mcp_servers`, a `list` dodaje `access`. Nazwy pochodzą z plików i nie potwierdzają połączenia. Claude Code w `workspace-write` wymaga wersji 2.1.259 lub nowszej. Odmowa może zawierać `denied_action` i `denial_hint`. Do obsługi błędów używaj pola `code`, bo surowe komunikaty CLI mogą zawierać sekrety. |
+| Prywatności | `--private` wyłącza także zgłoszenia i budzenie bezczynnego czatu. Statystyki MCP pomijają prywatne tury i dawne wpisy bez informacji o udostępnieniu. Wbudowani agenci korzystają z konfiguracji CLI, także w sesji prywatnej. Zarządca w trybie tylko do odczytu wyłącza im dostęp do MCP. |
+| Narzędzi agentów | `models` zwraca `configured_mcp_servers`, a `list` dodaje `access`. Nazwy pochodzą z plików i nie potwierdzają połączenia. Claude Code poza trybem tylko do odczytu wymaga wersji 2.1.259 lub nowszej. Odmowa może zawierać `denied_action`, `denied_actions` i `denial_hint`. Do obsługi błędów używaj pola `code`, bo surowe komunikaty CLI mogą zawierać sekrety. |
 | Współpracy między sesjami | Zwykła sesja 0.19.0 pozostaje widoczna po aktualizacji. Jeśli starszy serwer pomija pole `private`, nowe sesje nie widzą jego zespołu w `activity` i nie mogą do niego pisać przez `message`. Uruchom wtedy sesję ponownie w nowej wersji Parley. |
 
 ## Kopia i powrót do 0.19.0
@@ -67,11 +96,18 @@ W poleceniach `parley codex`, `parley claude` i `parley pi` samodzielne
 `--` trafia do CLI. Parley rozpoznaje `--sandbox read-only`
 i `-c 'default_permissions=":read-only"'` Codexa oraz
 `--permission-mode plan` Claude Code tylko przed `--`. Dawne `--team-write`
-nie znosi tych ograniczeń. W `workspace-write` agenci tego samego CLI
-dziedziczą dostępne informacje o trybie i opcje `--add-dir` zarządcy.
-Bez hooków zmiany trybu w trakcie sesji mogą być niewidoczne. Pi nie ma takiej
-opcji startu. Przed zleceniem pracy można ograniczyć dostęp agentów przez
-`update({"team_permissions":"read-only"})`.
+nie znosi tych ograniczeń.
+
+Po 1.2.0 agent zawsze ma prawa zarządcy, także w innym CLI. Schematy MCP
+nie zawierają już `permissions` ani `team_permissions`. Dawne wywołania
+z tymi polami działają, ale pola nie mają skutku, a `update` dodaje `note`.
+Wartości zapisane w zespołach i szablonach są pomijane przy wczytaniu.
+`settings.team_permissions` zastąpiło `settings.mode` z wartością
+`read-only`, `ask`, `edits`, `auto` lub `full`. Pole `permissions` agenta
+pokazuje prawa bieżącego procesu. Serwer przyjmuje dawną opcję `--read-only`
+z otwartych okien, ale o prawach decyduje tryb zgłoszony przez CLI.
+Bez hooków zmiany trybu w trakcie sesji w Claude Code i Pi są niewidoczne.
+Codex podaje swoje prawa w każdym wywołaniu MCP.
 
 Po 1.0.1 agenci tego samego CLI dostają też opcje narzędzi zarządcy, a przy
 Codexie i Pi jego pełne środowisko. Start tylko do odczytu zapisuje plik
@@ -206,11 +242,10 @@ zmianą schematu. Odczyt przez monitor nie inicjalizuje ani nie naprawia baz.
 
 - `~/.config/parley/teams/<nazwa>.json` to tablica profili. Zapis przez
   update.save_template nie nadpisuje istniejącego pliku. Zachowuje relacje,
-  uprawnienia, wybór CLI, model, effort, persistent i opcjonalną grupę.
+  wybór CLI, model, effort, persistent i opcjonalną grupę.
   Ładowanie przez spawn.template tworzy bezczynne role, ignoruje zadania
-  i include_diff. Akceptuj dawne `cli` jako backend, `antigravity` jako agy
-  oraz historyczne `permissions:"ask"` według dotychczasowej mapy na
-  workspace-write z ograniczeniem przez zespół, rodzica i bieżącą turę.
+  i include_diff. Akceptuj dawne `cli` jako backend i `antigravity` jako agy.
+  Pomijaj każdą wartość dawnego `permissions`.
 - `~/.config/parley/adapters.json` mapuje nazwę na bezwzględne command,
   opcjonalne args, write_args, models i efforts. Zachowaj podstawienia
   `{model}`, `{effort}`, środowisko PARLEY_MODEL i PARLEY_EFFORT, stdin

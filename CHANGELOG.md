@@ -1,5 +1,39 @@
 # Zmiany w Parley
 
+## Niewydane
+
+- **Zmiana łamiąca zgodność.** Usunięto usługę, jej MCP, `parley wait`,
+  harmonogram i sesje w tle oparte na GNU Screen. Przed wymianą programu
+  [wyłącz autostart](docs/compatibility.md). Zapisane zespoły wznowisz przez
+  `parley resume ID`. Nadal działają powiadomienia, budzenie zarządcy
+  i zespołowe `wait()`.
+- Zarządca porównuje dostawców według zapasu względem czasu do odnowienia
+  limitu (`headroom`), a nie samego pozostałego procentu. Skrót limitów
+  pokazuje wszystkie okna, w Claude także tygodniowe. Według niego jest też
+  ułożona lista `alternatives`.
+- Pule AGY mają osobne limity, statusy i ostrzeżenia. W odpowiedziach MCP
+  `quota.agy` zawiera listę `pools` zamiast jednego wspólnego wiersza,
+  a agent AGY jest oceniany według puli swojego modelu.
+- Po odnowieniu okna Codex i AGY nie pokazują już dawnego zużycia.
+- Agenci mają zawsze prawa zarządcy, także w innym CLI. Zarządca w trybie
+  `auto` daje agentom odpowiednik `auto`, pełny dostęp daje pełny dostęp,
+  a zwykły tryb daje zwykły tryb. Przełączenie trybu działa od następnej
+  tury agenta.
+- Zniknęły pola `permissions` i `team_permissions`. Dawne wywołania działają,
+  ale nie ograniczają agentów. Zespoły i szablony zapisane z `read-only`
+  dostają prawa zarządcy.
+- Zarządca w trybie tylko do odczytu nie odbiera już agentom sieci
+  i wyszukiwania. Zapis pozostaje zablokowany.
+- Każde zablokowane narzędzie agenta daje osobne zdarzenie, a zarządca od
+  razu podaje jego nazwę. Dotyczy to też odrzuconych poleceń Codexa i Pi.
+- Pi zgłasza tryb rozszerzenia `pi-permission-modes`, więc agenci mają go
+  również po zmianie w trakcie rozmowy.
+- Gdy Parley nie odczyta opcji startowych, podaje błąd zamiast po cichu
+  ograniczać agentów do odczytu. Aktualizacja Parley przy otwartym oknie
+  nie powoduje już tego problemu.
+- Agent Antigravity zapisuje pliki także w projekcie otwartym przez dowiązanie
+  symboliczne.
+
 ## 1.2.0 (2026-12-28)
 
 - Parley powiadamia raz po zakończeniu pracy zespołu lub gdy potrzebna

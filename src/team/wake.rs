@@ -1,6 +1,6 @@
 //! Per-launch wake transport. The server owns the queue. Hooks report idle
 //! and can only receive a single fixed signal, never an agent's text.
-use super::{Team, background, launcher, monitor, project, quota, requests, session};
+use super::{Team, launcher, monitor, notify, project, quota, requests, session};
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -498,7 +498,7 @@ fn dispatch(project: &str, (kind, agent): Alert) {
     // The journal and this queue share a single notifier. It can still
     // be busy with the previous popup for up to two seconds.
     let deadline = Instant::now() + Duration::from_secs(3);
-    while !background::attention(project, agent.as_deref(), &kind) {
+    while !notify::attention(project, agent.as_deref(), &kind) {
         if Instant::now() >= deadline {
             eprintln!("Parley · Nie udało się wysłać powiadomienia systemowego.");
             return;
@@ -609,7 +609,7 @@ pub(super) fn take_back(team: &mut Team, chat: &super::route::Chat, mut owed: Ve
 
 /// The same decision for a window whose current chat has no open team.
 pub(super) fn tick_window(team: &mut Team, phase: Phase, last: bool) -> Result<()> {
-    if session::private() && !background::notifications_on() {
+    if session::private() && !notify::notifications_on() {
         return Ok(());
     }
     if last {
@@ -761,7 +761,7 @@ fn decide(team: &mut Team, now: u64, notices: &[Value], phase: Phase) -> Result<
             None => alert,
         };
         if let Some((kind, agent)) = alert.filter(|_| !repeat)
-            && (!session::private() || background::notifications_on())
+            && (!session::private() || notify::notifications_on())
         {
             // A private message can give a random team ID, but no agent.
             let agent = agent.filter(|_| old.is_some() || !session::private());
@@ -970,24 +970,21 @@ pub(super) fn start_requests(args: &[String]) -> Result<()> {
     let id = std::env::var("PARLEY_RUN")?;
     let notices = requests::notices(&id)?;
     // Both previews are paginated. Only the reservation sees all eligible
-    // notices. --reserve means the launcher allows edits, but the saved
-    // team can still be restricted to questions by team_permissions.
+    // notices. --reserve means the launcher allows edits.
     if !notices.is_empty() {
         // Keep the snapshot locked until the reservation commits.
         let resumed = args
             .get(1)
             .map(|native| session::Store::open(native, true))
             .transpose()?;
-        let writable = match &resumed {
-            None => true,
-            Some((_, Some(saved)))
-                if !saved.private && saved.parley_id.as_ref().is_none_or(|team| team == &id) =>
-            {
-                !saved.read_only
-            }
-            _ => bail!("wrong team"),
-        };
-        let wake = !args.is_empty() && requests::reserve_wake_for(&id, &notices, false, writable)?;
+        if let Some((_, saved)) = &resumed {
+            ensure!(
+                saved.as_ref().is_some_and(|saved| !saved.private
+                    && saved.parley_id.as_ref().is_none_or(|team| team == &id)),
+                "wrong team"
+            );
+        }
+        let wake = !args.is_empty() && requests::reserve_wake_for(&id, &notices, false, true)?;
         print!("{}", if wake { "wake" } else { "pending" });
     } else if requests::has_work(&id)? {
         print!("pending");
@@ -1047,7 +1044,7 @@ fn busy_delivery_keeps_question_pending_until_admitted() -> Result<()> {
         dispatch("local", ("request".into(), Some("Source".into())));
         dispatch("local", ("reply".into(), None));
         project::write("notify", &json!(false))?;
-        assert!(background::attention("local", Some("HIDDEN"), "request"));
+        assert!(notify::attention("local", Some("HIDDEN"), "request"));
         return Ok(());
     }
     let tmp = tempfile::tempdir()?;

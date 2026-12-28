@@ -46,19 +46,14 @@ pub(super) fn pi_default() -> Option<String> {
         .then(|| settings["defaultModel"].as_str().map(str::to_owned))?
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+/// The access of one process. It follows the manager and is never chosen
+/// per agent.
+#[derive(Clone, Copy, Default, Serialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub(super) enum Permissions {
     #[default]
     ReadOnly,
-    Inherit,
-    // Older sessions and templates can contain the removed "ask" mode.
-    #[serde(alias = "ask")]
     WorkspaceWrite,
-}
-
-fn inherit() -> Permissions {
-    Permissions::Inherit
 }
 
 pub(super) fn agy_effort(model: &str) -> Option<&str> {
@@ -100,8 +95,13 @@ pub(super) struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_supported: Option<bool>,
     pub parent: Option<String>,
-    #[serde(default = "inherit")]
-    pub permissions: Permissions,
+    /// Teams, templates and calls of 1.x could limit one agent.
+    /// Accept the field and ignore it.
+    #[serde(default, rename = "permissions", skip_serializing)]
+    pub _permissions: serde::de::IgnoredAny,
+    /// Set for each process from the manager's current mode.
+    #[serde(skip)]
+    pub write: bool,
     #[serde(default = "remember")]
     pub persistent: bool,
     #[serde(default)]
@@ -135,9 +135,6 @@ impl Task {
         }
     }
 
-    pub fn writable(&self) -> bool {
-        self.permissions == Permissions::WorkspaceWrite
-    }
     pub fn validate(&mut self, reg: &Registry) -> Result<()> {
         super::validate_name(&self.name)?;
         if let Some(group) = &mut self.group {
@@ -216,7 +213,7 @@ impl Task {
     ) -> Result<Command> {
         let backend = self.backend.as_str();
         let mut input = tempfile::tempfile()?;
-        let write = self.writable();
+        let write = self.write;
         if let Some(adapter) = reg.get(backend) {
             cmd = adapter.command(self)?;
             input.write_all(prompt.as_bytes())?;
@@ -242,9 +239,11 @@ impl Task {
                         "--no-context-files",
                         "--no-prompt-templates",
                         "--no-approve",
-                        "--tools",
-                        "read,grep,find,ls",
                     ]);
+                    // Access::limit adds a shorter list if the user has one.
+                    if !cmd.get_args().any(|a| a == "--tools" || a == "--no-tools") {
+                        cmd.args(["--tools", "read,grep,find,ls"]);
+                    }
                 }
             }
             "codex" => {
@@ -260,13 +259,8 @@ impl Task {
                     }
                     // An allow rule can execute a command outside the sandbox.
                     // Some exec versions also ignore the top-level approval flag.
-                    cmd.args([
-                        "--sandbox",
-                        "read-only",
-                        "--ignore-rules",
-                        "-c",
-                        "approval_policy=\"never\"",
-                    ]);
+                    cmd.args(super::launcher::access::CODEX_READ);
+                    cmd.args(["--ignore-rules", "-c", "approval_policy=\"never\""]);
                 }
             }
             "claude" => {
@@ -296,7 +290,10 @@ impl Task {
                         "--permission-mode",
                         "dontAsk",
                         "--tools",
-                        "Read,Grep,Glob",
+                        "Read,Grep,Glob,WebSearch,WebFetch",
+                        "--allowedTools",
+                        "WebSearch",
+                        "WebFetch",
                     ]);
                 }
             }
@@ -308,19 +305,10 @@ impl Task {
                     "--output-format",
                     "stream-json",
                 ]);
+                // Access::apply adds the rules. Plan mode would have no
+                // effect together with --disable-slash-commands.
                 if !write {
-                    let settings = json!({"permissions":{"deny":[
-                        "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)",
-                        "download_url(*)", "write_file(*)", "edit_file(*)"
-                    ]}});
-                    cmd.args([
-                        "--sandbox",
-                        "--mode",
-                        "plan",
-                        "--disable-slash-commands",
-                        "--settings",
-                    ])
-                    .arg(settings.to_string());
+                    cmd.args(["--sandbox", "--disable-slash-commands"]);
                 }
             }
             _ => bail!("unsupported backend"),
@@ -392,45 +380,38 @@ impl Task {
     ) -> Result<Worker> {
         let mut cmd = Command::new(&self.backend);
         if !reg.contains_key(&self.backend) {
-            let write = self.writable();
-            let mut sandbox_configured = false;
+            let write = self.write;
+            let mut sandbox = (false, false);
             if self.backend == "codex" {
                 let profile = if write { native.profile() } else { None };
                 let settings = super::config::local_codex_settings(profile)?;
-                sandbox_configured = settings.sandbox_configured;
+                sandbox = (settings.sandbox_configured, settings.permission_profile);
                 // Codex applies -c overrides in order. The table must precede
                 // the coordinator's dotted mcp_servers.* overrides.
                 settings.configure_servers(&mut cmd, write)?;
             }
-            if write {
-                native.apply(&self.backend, &mut cmd);
-                if self.backend == "codex"
-                    && !sandbox_configured
-                    && !native.codex_sandbox_selected()
-                {
-                    cmd.args(["--sandbox", "workspace-write"]);
-                }
-            } else {
-                native.limit(&self.backend, &mut cmd);
+            native.apply(&self.backend, write, &mut cmd);
+            if write && self.backend == "codex" && native.codex_sandbox_open(sandbox.0, sandbox.1) {
+                cmd.args(["--sandbox", "workspace-write"]);
             }
         }
         let mut cmd = self.command(cmd, prompt, reg, session)?;
         let out = tempfile::tempfile()?;
         let err = tempfile::tempfile()?;
-        let interrupt_codex = self.backend == "codex" && self.writable();
-        // The scheduler and the service let an orphaned CLI finish. It holds
-        // their inherited lock and the next runner waits for it.
-        let detached = super::background::scheduled() || super::service::holds_slot();
+        let interrupt_codex = self.backend == "codex" && self.write;
         let mut guard = None;
         if background {
             cmd.process_group(0);
-            if !detached {
-                guard = Some(super::guard::attach(&mut cmd, interrupt_codex)?);
-            }
+            guard = Some(super::guard::attach(&mut cmd, interrupt_codex)?);
         }
-        super::service::inherit_slot(&mut cmd);
-        super::background::inherit_runner_lock(&mut cmd);
         super::strip_hook_env(&mut cmd);
+        // AGY takes the project from PWD. Reached through a symbolic link,
+        // it would treat every project file as lying outside the project.
+        if self.backend == "agy"
+            && let Ok(dir) = std::env::current_dir().and_then(|dir| dir.canonicalize())
+        {
+            cmd.current_dir(&dir).env("PWD", dir);
+        }
         let launching = Instant::now();
         let child = cmd
             .env("PARLEY_WORKER", "1")
@@ -493,12 +474,14 @@ fn legacy_and_grouped_profiles_round_trip() {
 #[test]
 fn codex_resume_respects_access_without_changing_user_config() {
     let registry = Registry::new();
-    for sandbox in ["read-only", "workspace-write"] {
-        let task: Task = serde_json::from_value(serde_json::json!({
+    for read in [true, false] {
+        let mut task: Task = serde_json::from_value(serde_json::json!({
             "name":"test","backend":"codex","model":"fixture","effort":"high",
-            "permissions":sandbox,"persistent":true
+            // Older versions saved a limit here. It must not matter.
+            "permissions":"read-only","persistent":true
         }))
         .unwrap();
+        task.write = !read;
         for session in [None, Some("abc")] {
             let cmd = task
                 .command(Command::new("codex"), "check", &registry, session)
@@ -508,20 +491,20 @@ fn codex_resume_respects_access_without_changing_user_config() {
                 .map(|arg| arg.to_str().unwrap())
                 .collect::<Vec<_>>();
             assert!(!args.contains(&"--ignore-user-config"));
-            let read = sandbox == "read-only";
             for feature in ["plugins", "apps", "hooks", "multi_agent", "multi_agent_v2"] {
                 assert_eq!(
                     args.windows(2).any(|pair| pair == ["--disable", feature]),
                     read
                 );
             }
-            assert_eq!(args.contains(&"--sandbox"), read);
             assert_eq!(args.contains(&"--ask-for-approval"), read);
             assert_eq!(args.contains(&"--ignore-rules"), read);
             assert_eq!(args.contains(&"approval_policy=\"never\""), read);
+            // The legacy read-only sandbox would also block the network.
+            assert!(!args.contains(&"--sandbox"));
             assert_eq!(
-                args.windows(2)
-                    .any(|pair| pair == ["--sandbox", "read-only"]),
+                args.windows(6)
+                    .any(|w| w == super::launcher::access::CODEX_READ),
                 read
             );
             assert!(args.windows(2).any(|pair| pair == ["--model", "fixture"]));

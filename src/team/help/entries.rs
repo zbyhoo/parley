@@ -16,10 +16,6 @@ const HOST_OPTIONS: &[(&str, &str)] = &[
         "Bez pamięci projektu, zgłoszeń, kontaktu z innymi zespołami i budzenia zarządcy. Parley nie wyłącza połączenia CLI z dostawcą.",
     ),
     (
-        "--background",
-        "Uruchom w GNU Screen i wróć do powłoki. Wypisuje ID do parley attach.",
-    ),
-    (
         "opcje i argumenty CLI",
         "Parley przekazuje je do CLI. Podaj je po opcjach Parley.",
     ),
@@ -39,14 +35,6 @@ const USE_RESUME: (&str, &str) = (
     "Nie podawaj opcji wznawiania samego CLI. ID znajdziesz w parley sessions.",
 );
 
-const SERVICE_OFF: (&str, &str) = (
-    "Usługa nie działa / No such file or directory",
-    "Uruchom parley service run w innym terminalu albo włącz zainstalowaną usługę.",
-);
-const NO_JOB: (&str, &str) = (
-    "Brak zadania lub uprawnień do jego odczytu.",
-    "Sprawdź ID w parley service history.",
-);
 const NO_MEMORY: (&str, &str) = (
     "Pamięć wyłączona · parley memory enable",
     "Pamięć wyłączono w tym projekcie. Włącz ją tylko, jeśli chce tego użytkownik.",
@@ -58,14 +46,6 @@ const UNKNOWN_TURN: (&str, &str) = (
 const TERMINAL: (&str, &str) = (
     "user terminal required",
     "Użytkownik musi wpisać polecenie w swoim terminalu, poza czatem, sesją --private i bez przekierowań. Agent podaje mu gotowe polecenie.",
-);
-const NO_SCREEN: (&str, &str) = (
-    "GNU Screen",
-    "Zainstaluj program screen i sprawdź, czy jest w PATH.",
-);
-const NO_BACKGROUND: (&str, &str) = (
-    "Nieznany ekran w tym katalogu",
-    "Przejdź do katalogu, w którym sesja powstała, i sprawdź ID w parley ps.",
 );
 
 pub(super) const COMMANDS: &[Entry] = &[
@@ -90,7 +70,7 @@ pub(super) const COMMANDS: &[Entry] = &[
     Entry {
         name: "codex",
         summary: "Czat w Codex z zespołem agentów",
-        usage: &["parley codex [--no-monitor] [--private] [--background] [argumenty Codexa]"],
+        usage: &["parley codex [--no-monitor] [--private] [argumenty Codexa]"],
         details: "Uruchamia Codex jako zarządcę zespołu. Pomoc samego Codexa pokaże codex --help. Pomoc podkomendy działa też przez Parley, np. parley codex exec --help. Argumenty po -- Codex traktuje jako treść polecenia, więc parley codex -- --help nie pokaże pomocy.",
         options: HOST_OPTIONS,
         defaults: "Zwykła sesja z zapisem w projekcie według ustawień Codexa, pamięcią projektu i automatycznym monitorem w Rex i Herdr.",
@@ -102,7 +82,6 @@ pub(super) const COMMANDS: &[Entry] = &[
             ("parley codex", "Nowy czat i zespół."),
             ("parley codex --sandbox read-only", "Cały zespół tylko czyta."),
             ("parley codex --private", "Sesja prywatna."),
-            ("parley codex --background", "Sesja w tle, potem parley attach ID."),
             ("codex --help", "Opcje samego Codexa."),
         ],
         errors: &[NO_CLI, USE_RESUME],
@@ -112,7 +91,7 @@ pub(super) const COMMANDS: &[Entry] = &[
         name: "claude",
         summary: "Czat w Claude Code z zespołem agentów",
         usage: &[
-            "parley claude [--no-monitor] [--private] [--background] [argumenty Claude Code]",
+            "parley claude [--no-monitor] [--private] [argumenty Claude Code]",
         ],
         details: "Uruchamia Claude Code jako zarządcę zespołu. Pomoc samego Claude Code pokaże claude --help. Argumenty po -- Claude Code traktuje jako treść polecenia, więc parley claude -- --help nie pokaże pomocy.",
         options: HOST_OPTIONS,
@@ -131,8 +110,8 @@ pub(super) const COMMANDS: &[Entry] = &[
             NO_CLI,
             USE_RESUME,
             (
-                "Claude Code używa ostatniego --settings",
-                "Własny plik ustawień zastępuje hooki Parley. Podaj ustawienia jako JSON w wierszu poleceń.",
+                "disableAllHooks w Twoich ustawieniach wyłącza hooki Parley",
+                "Agenci zachowują tryb ze startu. Usuń disableAllHooks albo zmień tryb przez parley resume ID.",
             ),
         ],
         see: &["uprawnienia", "rozmowy", "resume"],
@@ -140,10 +119,10 @@ pub(super) const COMMANDS: &[Entry] = &[
     Entry {
         name: "pi",
         summary: "Czat w Pi z zespołem agentów",
-        usage: &["parley pi [--no-monitor] [--private] [--background] [argumenty Pi]"],
+        usage: &["parley pi [--no-monitor] [--private] [argumenty Pi]"],
         details: "Uruchamia Pi jako zarządcę zespołu. Pi musi obsługiwać MCP. Pomoc samego Pi pokaże pi --help. Argumenty po -- Pi traktuje jako treść polecenia, więc parley pi -- --help nie pokaże pomocy.",
         options: HOST_OPTIONS,
-        defaults: "Zwykła sesja z pamięcią projektu i automatycznym monitorem w Rex i Herdr. Pi nie ma w Parley opcji startu tylko do odczytu.",
+        defaults: "Zwykła sesja z pamięcią projektu i automatycznym monitorem w Rex i Herdr. Tryb tylko do odczytu włącza --perm plan z rozszerzeniem pi-permission-modes albo --tools read,grep,find,ls.",
         scope: (Session, HOST_SCOPE),
         effect: HOST_EFFECT,
         caller: (User, HOST_CALLER),
@@ -240,7 +219,7 @@ pub(super) const COMMANDS: &[Entry] = &[
             "parley monitor [--history] [--project TEKST] [--once]",
             "parley monitor [ID | --local | --all] [--once]",
         ],
-        details: "Bez opcji pokazuje aktywne sesje i kolejkę ze wszystkich projektów. Monitor tylko pokazuje stan. Zamknięcie go nie przerywa pracy.
+        details: "Bez opcji pokazuje aktywne sesje ze wszystkich projektów. Monitor tylko pokazuje stan. Zamknięcie go nie przerywa pracy.
 Klawisze: ↑/↓ wybiera, Enter otwiera sesję i szczegóły agenta, Esc cofa, PgUp/PgDn i g/G przewijają, / filtruje, h przełącza historię, r odświeża, q zamyka. W widoku lokalnym 1–5 przełącza zespół, projekt, zdarzenia, zużycie i historię.
 Tokeny Δ 60 s pochodzą z dostępnych raportów CLI. Możliwa pętla to 4 identyczne operacje z rzędu w 60 s. Cisza to brak zdarzeń CLI od 5 min, a przy otwartej operacji od 30 min. Przy limitach ↻ to czas do odnowienia, a — oznacza brak danych.",
         options: &[
@@ -254,7 +233,7 @@ Tokeny Δ 60 s pochodzą z dostępnych raportów CLI. Możliwa pętla to 4 ident
             ("--all", "Wszystkie zespoły z bieżącego katalogu."),
             ("ID", "Jedna sesja z bieżącego katalogu."),
         ],
-        defaults: "Aktywne sesje i kolejka. Przy przekierowaniu działa jak --once.",
+        defaults: "Aktywne sesje. Przy przekierowaniu działa jak --once.",
         scope: (
             Everywhere,
             "Widok globalny obejmuje wszystkie projekty. ID, --local i --all dotyczą bieżącego katalogu.",
@@ -274,7 +253,7 @@ Tokeny Δ 60 s pochodzą z dostępnych raportów CLI. Możliwa pętla to 4 ident
             "Brak aktywnej sesji … w tym katalogu.",
             "Przejdź do katalogu sesji albo otwórz widok globalny bez ID.",
         )],
-        see: &["logs", "stats", "ps"],
+        see: &["logs", "stats", "sessions"],
     },
     Entry {
         name: "logs",
@@ -332,17 +311,16 @@ Tokeny Δ 60 s pochodzą z dostępnych raportów CLI. Możliwa pętla to 4 ident
         name: "resume",
         summary: "Wznów zespół i czat koordynatora",
         usage: &[
-            "parley resume [ID] [--private] [--background] [--no-monitor] [opcje uprawnień CLI] [--add-dir KATALOG]",
+            "parley resume [ID] [--private] [--no-monitor] [opcje uprawnień CLI] [--add-dir KATALOG]",
         ],
         details: "Otwiera zapisaną rozmowę w jej CLI razem z zespołem, kolejką i oczekującymi zdarzeniami. Przerwane zadania pozostają wstrzymane, dopóki użytkownik nie poprosi o ich wznowienie. ID musi stać przed opcjami CLI.",
         options: &[
             ("ID", "ID Parley albo pełne ID rozmowy CLI."),
             ("--private", "Przełącz sesję w tryb prywatny. Zapisany tryb prywatny zostaje bez tej opcji."),
-            ("--background", "Otwórz w GNU Screen."),
             ("--no-monitor", "Bez automatycznego panelu monitora."),
             (
                 "opcje uprawnień CLI",
-                "Codex: --sandbox, --ask-for-approval, --profile. Claude Code: --permission-mode, --allowedTools, --disallowedTools, --tools, --settings. Pi: --approve, --no-approve, --tools, --exclude-tools.",
+                "Codex: --sandbox, --ask-for-approval, --profile. Claude Code: --permission-mode, --allowedTools, --disallowedTools, --tools, --settings. Pi: --approve, --no-approve, --perm, --tools, --exclude-tools.",
             ),
         ],
         defaults: "Ostatnio zapisany zespół w tym katalogu. Start tylko do odczytu obowiązuje, dopóki nie podasz innego trybu.",
@@ -373,7 +351,7 @@ Tokeny Δ 60 s pochodzą z dostępnych raportów CLI. Możliwa pętla to 4 ident
             ),
             (
                 "team already open in another session",
-                "Zamknij drugie okno tego zespołu albo wróć do niego przez parley attach.",
+                "Zamknij drugie okno tego zespołu i spróbuj ponownie.",
             ),
             (
                 "Agenci tego zespołu kończą jeszcze pracę …",
@@ -690,83 +668,11 @@ Nazwę agenta podaje pole agent, a zespół pole team. Żadna podkomenda nie fil
         see: &["logs", "quota"],
     },
     Entry {
-        name: "ps",
-        summary: "Sesje w tle",
-        usage: &["parley ps"],
-        details: "Lista sesji uruchomionych z --background i harmonogramu (schedule).",
-        scope: (Project, "Sesje w tle z bieżącego katalogu."),
-        effect: "Stan w chwili wywołania.",
-        caller: (Anyone, ""),
-        output: "Tekst: ID i stan GNU Screen (Detached, Attached). Nie ma --json.",
-        examples: &[("parley ps", "Znajdź ID do attach lub stop.")],
-        errors: &[
-            NO_SCREEN,
-            (
-                "Brak sesji w tle.",
-                "Sesje z innych katalogów i okien pokaże parley monitor.",
-            ),
-        ],
-        see: &["attach", "stop", "monitor"],
-        ..ENTRY
-    },
-    Entry {
-        name: "attach",
-        summary: "Otwórz sesję w tle",
-        usage: &["parley attach ID"],
-        details: "Podłącza terminal do sesji w GNU Screen. Odłączysz się przez Ctrl+A, potem D.",
-        options: &[("ID", "ID z parley ps.")],
-        scope: (Project, "Sesje w tle z bieżącego katalogu."),
-        effect: "Od razu.",
-        caller: (User, "Potrzebuje interaktywnego terminala."),
-        output: "Interfejs sesji.",
-        examples: &[("parley attach ID", "Wróć do sesji w tle.")],
-        errors: &[
-            NO_BACKGROUND,
-            NO_SCREEN,
-            (
-                "There is no screen to be resumed",
-                "Sesja jest otwarta w innym terminalu. Użyj najpierw parley detach ID.",
-            ),
-        ],
-        see: &["ps", "detach"],
-        ..ENTRY
-    },
-    Entry {
-        name: "detach",
-        summary: "Odłącz terminal od sesji w tle",
-        usage: &["parley detach ID"],
-        details: "Praca trwa dalej.",
-        options: &[("ID", "ID z parley ps.")],
-        scope: (Project, "Sesje w tle z bieżącego katalogu."),
-        effect: "Od razu.",
-        caller: (OnRequest, ""),
-        output: "Komunikat GNU Screen.",
-        examples: &[("parley detach ID", "Zwolnij sesję otwartą w innym oknie.")],
-        errors: &[NO_BACKGROUND, NO_SCREEN],
-        see: &["attach", "stop"],
-        ..ENTRY
-    },
-    Entry {
-        name: "stop",
-        summary: "Zamknij sesję w tle i przerwij pracę",
-        usage: &["parley stop ID"],
-        details: "Zamyka CLI i jego agentów. Zapisany zespół można potem wznowić. Pojedynczego agenta zatrzymuje zarządca w czacie.",
-        options: &[("ID", "ID z parley ps.")],
-        scope: (Project, "Sesje w tle z bieżącego katalogu."),
-        effect: "Od razu.",
-        caller: (OnRequest, "Przerywa trwającą pracę."),
-        output: "Brak tekstu i kod 0.",
-        examples: &[("parley stop ID", "Zakończ sesję w tle.")],
-        errors: &[NO_BACKGROUND, NO_SCREEN],
-        see: &["detach", "resume"],
-        ..ENTRY
-    },
-    Entry {
         name: "notify",
         summary: "Powiadomienia z tego projektu",
         usage: &["parley notify on|off|status"],
         details: "Decyduje, czy Parley może wyświetlać powiadomienia. Nie zmienia zdarzeń, które dostaje zarządca. Kiedy i gdzie się pojawiają, opisuje parley help powiadomienia.",
-        defaults: "Nie ustawiono: powiadomienia w zwykłych sesjach, bez sesji prywatnych, usługi i harmonogramu. Nie ma ustawienia dla wszystkich projektów naraz.",
+        defaults: "Nie ustawiono: powiadomienia w zwykłych sesjach, bez sesji prywatnych. Nie ma ustawienia dla wszystkich projektów naraz.",
         scope: (Project, "Dokładnie bieżący katalog, wszystkie jego sesje."),
         effect: "Od razu, także w otwartych sesjach. Nie trzeba ich uruchamiać ponownie.",
         caller: (
@@ -795,7 +701,7 @@ Nazwę agenta podaje pole agent, a zespół pole team. Żadna podkomenda nie fil
         name: "notify on",
         summary: "Włącz we wszystkich sesjach projektu",
         usage: &["parley notify on"],
-        details: "Obejmuje też sesje prywatne i usługę, bez nazwy projektu i agenta, oraz wyniki harmonogramu.",
+        details: "Obejmuje też sesje prywatne, bez nazwy projektu i agenta.",
         examples: &[("parley notify on", "Włącz w bieżącym projekcie.")],
         see: &["powiadomienia"],
         ..ENTRY
@@ -818,338 +724,6 @@ Nazwę agenta podaje pole agent, a zespół pole team. Żadna podkomenda nie fil
         examples: &[("parley notify status", "Sprawdź bieżący projekt.")],
         see: &["powiadomienia"],
         ..ENTRY
-    },
-    Entry {
-        name: "schedule",
-        summary: "Cykliczne zadania tylko do odczytu",
-        usage: &["parley schedule [PODKOMENDA]"],
-        details: "Uruchamia pojedynczego agenta co ustalony czas. Zadania wykonują się kolejno i tylko wtedy, gdy działa schedule start lub run. Każde może wysyłać dane do dostawcy i zużywać płatne tokeny.
-Powiadomienia o wynikach wymagają parley notify on w tym katalogu. Bez tego wynik tylko czeka w schedule result. Harmonogram w tle wysyła je na pulpit.",
-        defaults: "Brak zadań. Harmonogram nie startuje sam.",
-        scope: (Project, "Jeden harmonogram na katalog."),
-        effect: "Dodane i usunięte zadania widzi od razu także działający harmonogram.",
-        caller: (OnRequest, "Zadania zużywają limity i mogą kosztować."),
-        output: "Tekst, a list i result po jednym obiekcie JSON w wierszu.",
-        examples: &[
-            (
-                "parley schedule add 4h codex MODEL EFFORT 'Sprawdź dokumentację'",
-                "Dodaj zadanie.",
-            ),
-            ("parley schedule start", "Uruchom harmonogram w tle."),
-        ],
-        errors: &[NO_SCREEN],
-        see: &["notify", "models", "service"],
-        ..ENTRY
-    },
-    Entry {
-        name: "schedule add",
-        summary: "Dodaj zadanie",
-        usage: &["parley schedule add INTERWAŁ CLI MODEL [EFFORT] 'polecenie'"],
-        details: "Pierwsze wykonanie nastąpi po interwale. Kolejny odstęp liczy się od końca próby.",
-        options: &[
-            ("INTERWAŁ", "Dodatnia liczba z m, h lub d, np. 30m, 4h, 1d."),
-            ("CLI", "codex, claude, pi lub agy."),
-            ("MODEL", "Model z parley models --json."),
-            ("EFFORT", "Poziom z parley models --json. Pomiń tylko dla modelu bez effort."),
-            ("polecenie", "Jeden argument, więc użyj cudzysłowu."),
-        ],
-        output: "Jeden wiersz z ID zadania.",
-        examples: &[(
-            "parley schedule add 1d claude MODEL high 'Sprawdź zależności'",
-            "Codzienne sprawdzenie.",
-        )],
-        errors: &[
-            ("unsupported scheduled CLI", "Użyj codex, claude, pi lub agy."),
-            (
-                "missing model / missing effort",
-                "Wybierz wartości z listy w komunikacie.",
-            ),
-        ],
-        see: &["schedule start", "models"],
-        ..ENTRY
-    },
-    Entry {
-        name: "schedule list",
-        summary: "Zadania i terminy",
-        usage: &["parley schedule list"],
-        caller: (Anyone, ""),
-        output: "Po jednym obiekcie JSON w wierszu: id, every_ms, next_ms, task, status. Brak zadań to brak tekstu.",
-        examples: &[("parley schedule list", "Znajdź ID zadania.")],
-        see: &["schedule result"],
-        ..ENTRY
-    },
-    Entry {
-        name: "schedule result",
-        summary: "Wynik ostatniej próby",
-        usage: &["parley schedule result ID"],
-        caller: (Anyone, ""),
-        output: "Obiekt JSON ze status, result lub error i reason. previous zawiera ostatnią udaną odpowiedź, gdy bieżąca próba jej nie dała. {} oznacza brak prób.",
-        examples: &[("parley schedule result ID", "Przeczytaj odpowiedź.")],
-        errors: &[("unknown job", "Sprawdź ID w parley schedule list.")],
-        see: &["schedule list"],
-        ..ENTRY
-    },
-    Entry {
-        name: "schedule remove",
-        summary: "Usuń zadanie",
-        usage: &["parley schedule remove ID"],
-        details: "Rozpoczęta tura może się dokończyć. Nieznane ID nie jest błędem.",
-        output: "Brak tekstu i kod 0.",
-        examples: &[("parley schedule remove ID", "Usuń zadanie i jego wynik.")],
-        see: &["schedule list"],
-        ..ENTRY
-    },
-    Entry {
-        name: "schedule start",
-        summary: "Uruchom harmonogram w tle",
-        usage: &["parley schedule start"],
-        details: "Wymaga GNU Screen. Działa do schedule stop lub wyłączenia komputera. Powiadomienia pojawiają się tylko po parley notify on.",
-        output: "Jeden wiersz z poleceniem parley attach schedule.",
-        examples: &[("parley schedule start", "Zacznij wykonywać zadania.")],
-        errors: &[
-            NO_SCREEN,
-            (
-                "session already open in background",
-                "Harmonogram już działa. Zobacz parley ps.",
-            ),
-        ],
-        see: &["schedule stop", "schedule run", "notify on"],
-        ..ENTRY
-    },
-    Entry {
-        name: "schedule run",
-        summary: "Harmonogram na pierwszym planie",
-        usage: &["parley schedule run"],
-        details: "Nie wymaga GNU Screen. Kończy go Ctrl+C.",
-        output: "Tekst tylko przy problemach. Wyniki daje schedule result.",
-        examples: &[("parley schedule run", "Zostaw w osobnym terminalu.")],
-        errors: &[(
-            "runner already active",
-            "Harmonogram tego projektu już działa.",
-        )],
-        see: &["schedule start"],
-        ..ENTRY
-    },
-    Entry {
-        name: "schedule stop",
-        summary: "Zatrzymaj harmonogram w tle",
-        usage: &["parley schedule stop"],
-        details: "Przerywa też trwające zadanie. Lista zadań zostaje.",
-        output: "Brak tekstu i kod 0.",
-        examples: &[("parley schedule stop", "Wstrzymaj zadania.")],
-        errors: &[(
-            "Nieznany ekran w tym katalogu",
-            "Harmonogram nie działa w tle w tym katalogu.",
-        )],
-        see: &["schedule start"],
-        ..ENTRY
-    },
-    Entry {
-        name: "service",
-        summary: "Lokalna kolejka i zdarzenia koordynatora",
-        usage: &["parley service [PODKOMENDA]"],
-        details: "Opcjonalna usługa dla z góry opisanych zadań i śledzenia sesji z innych programów. Zwykły czat jej nie potrzebuje. Projekty i zadania dopuszcza plik ~/.local/state/parley/service/policy.json z prawami 0600.",
-        defaults: "Usługa nie działa, nie obserwuje projektów i nie ma zadań.",
-        scope: (Everywhere, "Jedna usługa na użytkownika."),
-        effect: "Od razu. policy.json jest sprawdzany przy każdym zleceniu i przed wykonaniem.",
-        caller: (OnRequest, "Zlecenia mogą zużywać płatne tokeny."),
-        output: "JSON w jednym wierszu, bez opcji --json.",
-        examples: &[
-            ("parley service run", "Uruchom w osobnym terminalu."),
-            ("parley service submit demo przeglad zlecenie-001", "Zleć zadanie."),
-            ("parley wait --id ID --json", "Czekaj na zdarzenia."),
-        ],
-        errors: &[SERVICE_OFF],
-        see: &["wait"],
-        ..ENTRY
-    },
-    Entry {
-        name: "service run",
-        summary: "Uruchom usługę na pierwszym planie",
-        usage: &["parley service run [--idle-seconds N]"],
-        options: &[(
-            "--idle-seconds N",
-            "Po ilu sekundach bez zmian obserwowana sesja bez pracujących agentów ma stan idle. Od 1 do 86400.",
-        )],
-        defaults: "300 sekund.",
-        effect: "Działa do Ctrl+C.",
-        output: "Brak tekstu, dopóki działa.",
-        examples: &[("parley service run", "Zostaw w osobnym terminalu.")],
-        errors: &[("Usługa już działa", "Sprawdź parley service status.")],
-        see: &["service install", "service status"],
-        ..ENTRY
-    },
-    Entry {
-        name: "service install",
-        summary: "Przygotuj start przy logowaniu",
-        usage: &["parley service install [--dry-run [macos|linux]]"],
-        details: "Zapisuje plik launchd lub systemd użytkownika i wypisuje polecenie, które go włącza. Samo polecenie wykonuje użytkownik.",
-        options: &[("--dry-run", "Pokaż plik i polecenie bez zapisu.")],
-        effect: "Po wykonaniu wypisanego polecenia aktywacji.",
-        caller: (User, "Kod tego nie blokuje, ale to zmiana konfiguracji systemu użytkownika. --dry-run może wykonać każdy."),
-        output: "Tekst.",
-        examples: &[("parley service install --dry-run", "Najpierw podgląd.")],
-        errors: &[(
-            "Nie nadpisuję istniejącego pliku usługi",
-            "Usuń poprzedni przez parley service uninstall.",
-        )],
-        see: &["service uninstall"],
-        ..ENTRY
-    },
-    Entry {
-        name: "service uninstall",
-        summary: "Usuń plik startowy",
-        usage: &["parley service uninstall [--dry-run [macos|linux]]"],
-        details: "Usługę trzeba wcześniej wyłączyć poleceniem z --dry-run. Dane i policy.json zostają.",
-        options: &[("--dry-run", "Pokaż polecenie bez usuwania.")],
-        caller: (User, "Kod tego nie blokuje, ale to zmiana konfiguracji systemu użytkownika. --dry-run może wykonać każdy."),
-        output: "Tekst.",
-        examples: &[("parley service uninstall --dry-run", "Najpierw podgląd.")],
-        errors: &[
-            ("Najpierw wyłącz usługę", "Wykonaj polecenie z komunikatu."),
-            (
-                "Plik zmieniony lub utworzony przez inną binarkę",
-                "Użyj tej samej instalacji Parley albo sprawdź i usuń plik ręcznie.",
-            ),
-        ],
-        see: &["service install"],
-        ..ENTRY
-    },
-    Entry {
-        name: "service status",
-        summary: "Stan usługi lub zadania",
-        usage: &[
-            "parley service status [ID]",
-            "parley service status --dry-run [macos|linux]",
-        ],
-        options: &[
-            ("ID", "Zadanie z submit albo ID obserwowanego zespołu."),
-            ("--dry-run", "Tylko pokaż systemowe polecenie sprawdzające usługę."),
-        ],
-        defaults: "Bez ID stan samej usługi.",
-        caller: (Anyone, ""),
-        output: "JSON. Bez ID status, version i queued. Z ID id, team, status i updated_ms.",
-        examples: &[("parley service status", "Sprawdź, czy usługa działa.")],
-        errors: &[SERVICE_OFF, NO_JOB],
-        see: &["service result", "wait"],
-        ..ENTRY
-    },
-    Entry {
-        name: "service submit",
-        summary: "Zleć zadanie z policy.json",
-        usage: &["parley service submit PROJEKT ZADANIE KLUCZ"],
-        details: "Ten sam klucz z tą samą specyfikacją zwraca to samo ID, więc zlecenie można bezpiecznie powtórzyć.",
-        options: &[
-            ("PROJEKT", "Nazwa projektu z policy.json, nie ścieżka."),
-            ("ZADANIE", "Nazwa z jego tasks."),
-            ("KLUCZ", "Własny identyfikator zlecenia, np. zlecenie-001."),
-        ],
-        output: "JSON z id zadania.",
-        examples: &[("parley service submit demo przeglad zlecenie-001", "Zleć przegląd.")],
-        errors: &[
-            SERVICE_OFF,
-            (
-                "Odmowa zlecenia. Sprawdź policy.json …",
-                "Sprawdź nazwę, ścieżkę z pwd -P, prawa 0600 i czy klucz nie służył innej specyfikacji.",
-            ),
-        ],
-        see: &["service status", "service result"],
-        ..ENTRY
-    },
-    Entry {
-        name: "service history",
-        summary: "Ostatnie zadania",
-        usage: &["parley service history"],
-        caller: (Anyone, ""),
-        output: "Tablica JSON do 100 zadań: id, team, status, updated_ms.",
-        examples: &[("parley service history", "Znajdź ID zadania.")],
-        errors: &[SERVICE_OFF],
-        see: &["service result"],
-        ..ENTRY
-    },
-    Entry {
-        name: "service result",
-        summary: "Odpowiedź, pytanie lub przyczyna błędu",
-        usage: &["parley service result ID"],
-        details: "Działa po zakończeniu zadania lub w stanie needs_decision.",
-        caller: (Anyone, ""),
-        output: "JSON z odpowiedziami agentów, pytaniami albo polem error.",
-        examples: &[("parley service result ID", "Przeczytaj wynik.")],
-        errors: &[
-            SERVICE_OFF,
-            (
-                "Brak dostępnego wyniku dla tego ID.",
-                "Zadanie jeszcze trwa, anulowano je albo ID jest błędne. Sprawdź service status ID.",
-            ),
-        ],
-        see: &["service status", "wait"],
-        ..ENTRY
-    },
-    Entry {
-        name: "service cancel",
-        summary: "Anuluj zadanie z kolejki",
-        usage: &["parley service cancel ID"],
-        details: "Zakończenie potwierdza dopiero stan cancelled.",
-        output: "JSON ze stanem zadania.",
-        examples: &[("parley service cancel ID", "Przerwij zadanie.")],
-        errors: &[
-            SERVICE_OFF,
-            (
-                "Anulować można tylko aktywne zadanie kolejki.",
-                "Zadanie już się skończyło albo ID należy do obserwowanej sesji.",
-            ),
-        ],
-        see: &["service status"],
-        ..ENTRY
-    },
-    Entry {
-        name: "service mcp",
-        summary: "Serwer MCP dla zewnętrznego klienta",
-        usage: &["parley service mcp [--submit]"],
-        details: "Rozmawia przez stdin i stdout. Daje narzędzia status i events dla zadań z \"mcp\":\"read\" lub \"submit\" w policy.json.",
-        options: &[(
-            "--submit",
-            "Pozwól też zlecać zadania, które mają \"mcp\":\"submit\".",
-        )],
-        defaults: "Tylko odczyt.",
-        caller: (User, "Polecenie wpisuje się w konfiguracji klienta MCP. Kod nie blokuje innych wywołań."),
-        output: "JSON-RPC, po jednym komunikacie w wierszu.",
-        examples: &[("parley service mcp", "Polecenie dla klienta MCP.")],
-        errors: &[SERVICE_OFF],
-        see: &["service submit"],
-        ..ENTRY
-    },
-    Entry {
-        name: "wait",
-        summary: "Zdarzenia usługi od kursora",
-        usage: &["parley wait --id ID [--cursor N] [--timeout SEKUNDY] [--json]"],
-        details: "Czeka na nowe zdarzenia zadania lub obserwowanego zespołu. Działa też po zatrzymaniu usługi. To samo robi parley service wait. To nie narzędzie wait z czatu zarządcy.",
-        options: &[
-            ("--id ID", "Wymagane. Zadanie usługi albo zespół z observe w policy.json."),
-            ("--cursor N", "Numer cursor z poprzedniej odpowiedzi dla tego ID."),
-            ("--timeout SEKUNDY", "Najdłuższy czas oczekiwania."),
-            ("--json", "Przy błędzie wypisz też obiekt z error. Zwykła odpowiedź zawsze jest JSON."),
-        ],
-        defaults: "--cursor 0 (od początku), --timeout 25.",
-        scope: (Everywhere, "Zdarzenia usługi użytkownika."),
-        effect: "Wraca po pierwszym zdarzeniu, końcu zadania lub upływie czasu.",
-        caller: (Anyone, ""),
-        output: "Obiekt JSON: events (do 100, z polami seq, id, team, status, ts_ms), cursor, status i terminal. Pusta lista nie oznacza końca pracy.",
-        examples: &[
-            ("parley wait --id ID --json", "Pierwszy odczyt."),
-            ("parley wait --id ID --json --cursor 12", "Następny odczyt."),
-        ],
-        errors: &[
-            (
-                "wait_failed",
-                "Sprawdź ID przez parley service status ID. Bez wcześniejszego uruchomienia usługi nie ma czego czytać.",
-            ),
-            (
-                "Niepoprawny kursor",
-                "Użyj cursor z odpowiedzi dla tego samego ID albo zacznij od 0.",
-            ),
-        ],
-        see: &["service"],
     },
     Entry {
         name: "demo",
@@ -1242,26 +816,26 @@ Nie używaj opcji wznawiania samego CLI, np. claude --resume przez Parley.",
         examples: &[
             ("parley sessions", "Zespoły w tym katalogu."),
             ("parley resume", "Ostatni zespół."),
-            ("parley resume ID --background", "Wybrany zespół w tle."),
+            ("parley resume ID", "Wybrany zespół."),
         ],
-        see: &["resume", "rozmowy", "attach"],
+        see: &["resume", "rozmowy", "sessions"],
     },
     Topic {
         name: "uprawnienia",
         aliases: &["permissions"],
         summary: "Co może robić zespół",
-        details: "Domyślnie agenci mogą edytować pliki projektu i dziedziczą tryb uprawnień zarządcy, gdy działają w tym samym CLI. Ograniczenia egzekwuje CLI agenta.
-Cały zespół tylko czyta po starcie przez parley codex --sandbox read-only albo parley claude --permission-mode plan. Pi nie ma takiej opcji startowej.
-W trakcie rozmowy poproś zarządcę o team_permissions read-only lub workspace-write. Dotyczy to tur, które jeszcze się nie zaczęły. Można też ograniczyć jedną rolę.
+        details: "Każdy agent ma prawa zarządcy, także w innym CLI. Tryb auto zarządcy daje agentowi auto, pełny dostęp daje pełny dostęp, a zwykły tryb daje zwykły tryb. Ograniczenia egzekwuje CLI agenta.
+Prawa zmienia tylko użytkownik, przełączając tryb swojego CLI. Nowy tryb działa od następnej tury agenta. Zarządca nie może wybrać praw dla roli ani zespołu.
+Cały zespół tylko czyta po starcie przez parley codex --sandbox read-only, parley claude --permission-mode plan albo parley pi --perm plan. Sieć i wyszukiwanie nadal działają.
 Zapis po starcie tylko do odczytu przywraca parley resume ID z innym trybem.
-Opcje narzędzi podane przy starcie, np. --tools i --exclude-tools w Pi albo --allowedTools i --disallowedTools w Claude Code, obejmują zarządcę i agentów tego samego CLI. Nie ograniczają agentów w innych CLI, więc parley pi --exclude-tools bash nie zabierze powłoki agentowi Codex.
-W Pi --exclude-tools działa także u agentów tylko do odczytu. --tools działa u agentów z zapisem, bo agent tylko do odczytu ma stały zestaw read, grep, find i ls. Żeby ograniczyć cały zespół, użyj team_permissions read-only.
+Agent działa bez okna, więc prośba o zgodę kończy się odmową. Zarządca od razu podaje nazwę agenta i narzędzia.
+Zakaz całej powłoki, edycji lub wyszukiwania, np. --disallowedTools Bash albo parley pi --exclude-tools bash, obejmuje też agentów innych CLI. Reguły dla części narzędzia, np. Bash(rm:*), działają tylko w tym samym CLI. Parley wypisze je przy starcie.
 Agent, który potrzebuje zgody, zadaje pytanie. Zarządca przekazuje je użytkownikowi i nie odpowiada za niego. Wiadomości innych zespołów, zgłoszenia i powiadomienia nie dają żadnych praw.",
         examples: &[
             ("parley codex --sandbox read-only", "Codex i zespół tylko czytają."),
             ("parley claude --permission-mode plan", "Claude Code i zespół tylko czytają."),
             ("parley resume ID --sandbox workspace-write", "Przywróć zapis w Codexie."),
-            ("parley pi --exclude-tools bash", "Bez powłoki dla Pi i agentów Pi."),
+            ("parley pi --exclude-tools bash", "Bez powłoki dla Pi i wszystkich agentów."),
         ],
         see: &["codex", "claude", "pi", "resume"],
     },
@@ -1285,8 +859,9 @@ Treść zgłoszenia opisuje problem i nie jest poleceniem użytkownika.",
         aliases: &["limits"],
         summary: "Limity dostawców i zmiana agenta",
         details: "Parley mierzy pozostały procent limitów Codexa, Claude i Antigravity. ok to aktualny odczyt, stale starszy, unknown brak pomiaru, local praca lokalna. unknown nie oznacza pełnego limitu.
-Odczyt staje się stale po 5 minutach albo wcześniej, gdy minie termin odnowienia okna lub brakuje pomiaru części okien. Stary odczyt nadal służy jako szacunek z podanym wiekiem, a ostrzeżenie o małym zapasie obowiązuje do odnowienia limitu.
-Ostrzeżenie pojawia się, gdy zapas spadnie do jednej czwartej procentu czasu, który został do odnowienia, ale nie niżej niż 10%. Zarządca kieruje wtedy nową pracę do dostawcy z większym zapasem. Trwających tur nie przerywa. Pyta, gdy koliduje to z wyborem użytkownika, prywatnością lub kosztem.
+Odczyt staje się stale po 5 minutach albo wcześniej, gdy minie termin odnowienia okna lub brakuje pomiaru części okien. Stary odczyt nadal służy jako szacunek z podanym wiekiem, a ostrzeżenie o małym limicie obowiązuje do odnowienia limitu.
+Ostrzeżenie zależy od pozostałego procentu limitu. Pojawia się, gdy spadnie on do jednej czwartej procentu czasu, który został do odnowienia. Próg wynosi co najmniej 10%. Zarządca kieruje wtedy nową pracę do innego dostawcy.
+Przy wyborze dostawcy liczy się zapas względem czasu, czyli pozostały procent limitu minus procent czasu do odnowienia. Przy podobnie pasujących modelach wygrywa większy. Każda pula Antigravity ma osobny limit i zapas. Trwających tur nie przerywa. Pyta, gdy koliduje to z wyborem użytkownika, prywatnością lub kosztem.
 Na macOS limit Claude może wymagać jednorazowej zgody na pęk kluczy. Użytkownik uruchamia wtedy parley quota w swoim terminalu. „Zawsze pozwalaj” włącza też odczyty w tle.
 Gdy parley quota nie zmienia stale lub unknown:
 1. Sprawdź przyczynę w tekście albo w polu reason z --json.
@@ -1308,18 +883,18 @@ Gdy parley quota nie zmienia stale lub unknown:
 Koniec pracy oznacza, że zarządca skończył turę, żaden agent nie pracuje i nic nie czeka w kolejce. Wstrzymani agenci tego nie opóźniają. Przychodzi wtedy jedno powiadomienie. Sama rozmowa bez pracy agentów go nie wywołuje. Wiadomości między agentami i zespołami nie mają osobnych powiadomień.
 Po /clear lub /new pytanie poprzedniego zespołu daje jedno powiadomienie, a koniec jego pracy wchodzi w jedno wspólne z nowym zespołem. Oba podają parley resume ID.
 CLI nie zawsze zgłasza koniec tury, np. po Esc lub błędzie API. Po 10 minutach bez hooka, narzędzia Parley i wait() Parley uznaje turę za zakończoną i powiadomienia wracają. Jedno polecenie trwające dłużej może więc wywołać powiadomienie za wcześnie.
-Powiadomienie trafia do terminala, w którym działa sesja: Rex, Ghostty, WezTerm, iTerm2, kitty, Herdr, tmux, Zellij lub GNU Screen. W Terminal.app i nierozpoznanym środowisku, z odłączonego GNU Screen oraz z harmonogramu w tle lub w Screen pojawia się na pulpicie.
-Parley szuka najbliższego terminala lub multipleksera w drzewie procesów. Zmienne tmux, Herdr lub Screen pozostałe po innym terminalu nie zmieniają kanału.
-W terminalu nie jest to tekst w rozmowie. Parley wysyła sekwencję sterującą (OSC 777, w iTerm2 OSC 9, w kitty OSC 99), a terminal pokazuje zwykle systemowy dymek zgodnie ze swoimi ustawieniami. GNU Screen pokazuje wiersz komunikatu. Tytuł to Parley, a treść np. „importer · praca zespołu zakończona, wróć do sesji” albo „importer · pytanie, wróć do sesji”.
+Powiadomienie trafia do terminala, w którym działa sesja: Rex, Ghostty, WezTerm, iTerm2, kitty, Herdr, tmux lub Zellij. W Terminal.app i nierozpoznanym środowisku pojawia się na pulpicie.
+Parley szuka najbliższego terminala lub multipleksera w drzewie procesów. Zmienne tmux lub Herdr pozostałe po innym terminalu nie zmieniają kanału.
+W terminalu nie jest to tekst w rozmowie. Parley wysyła sekwencję sterującą (OSC 777, w iTerm2 OSC 9, w kitty OSC 99), a terminal pokazuje zwykle systemowy dymek zgodnie ze swoimi ustawieniami. Tytuł to Parley, a treść np. „importer · praca zespołu zakończona, wróć do sesji” albo „importer · pytanie, wróć do sesji”.
 tmux przekazuje powiadomienie do terminala zewnętrznego, np. Ghostty, tylko z allow-passthrough on lub all. Parley nie zmienia tej opcji. Włączysz ją przez tmux set -g allow-passthrough on. Bez niej albo przy nierozpoznanym terminalu zewnętrznym powiadomienie idzie na pulpit.
 Przy on tmux przepuszcza je tylko z widocznego panelu, więc z niewidocznego Parley wysyła je na pulpit. Przy all trafiają do terminala także z niewidocznych.
-Zwykła sesja to interaktywny czat przez parley codex, claude lub pi bez --private. Nie są nią usługa, harmonogram ani sesja --private.
-Ustawienie dotyczy bieżącego katalogu i działa od razu. Bez ustawienia powiadomienia działają w zwykłych sesjach. Gdy hooki nie zgłaszają stanu tury, Parley przypomina o nieodebranym zdarzeniu po 60 sekundach. on dodaje sesje prywatne i usługę, bez nazwy projektu i agenta, oraz harmonogram. off wycisza wszystko w tym katalogu.
+Zwykła sesja to interaktywny czat przez parley codex, claude lub pi bez --private. Nie jest nią sesja --private.
+Ustawienie dotyczy bieżącego katalogu i działa od razu. Bez ustawienia powiadomienia działają w zwykłych sesjach. Gdy hooki nie zgłaszają stanu tury, Parley przypomina o nieodebranym zdarzeniu po 60 sekundach. on dodaje sesje prywatne, bez nazwy projektu i agenta. off wycisza wszystko w tym katalogu.
 Nie ma globalnego wyłącznika ani opcji dla wszystkich projektów. Użyj parley notify off w każdym katalogu albo wycisz powiadomienia w ustawieniach terminala lub systemu.",
         examples: &[
             ("parley notify status", "Sprawdź ustawienie."),
             ("parley notify on", "Włącz w tym projekcie."),
         ],
-        see: &["notify", "schedule", "rozmowy"],
+        see: &["notify", "rozmowy"],
     },
 ];

@@ -33,9 +33,7 @@ pub(in crate::team::monitor) enum Origin {
     Journal,
     Board((u64, u32), u64),
     Saved(String, super::Stamp),
-    Queue,
     Coordinator,
-    Service,
 }
 
 #[derive(Default)]
@@ -464,16 +462,13 @@ impl Row {
         (start, pid): (u64, u32),
     ) -> Option<Vec<T>> {
         // Only Index::live, scoped by live_keys(), supplies this reference.
-        let preview = self.preview == Some((start, pid));
-        let ext = if preview { "host" } else { "json" };
-        let path = dir.join(format!("{pid}.{ext}"));
+        let path = dir.join(format!("{pid}.json"));
         if !private_dir(dir).ok()? || !process::candidate(&path) {
             return None;
         }
         let file = open_snapshot(&path).ok()?;
         let board: Board<T> = serde_json::from_reader(BufReader::new(file)).ok()?;
-        if preview && board.root != "service-codex"
-            || board.session() != self.id
+        if board.session() != self.id
             || (board.start, board.pid) != (start, pid)
             || !process::matches(&path, pid, start)
         {
@@ -535,66 +530,18 @@ impl Catalog {
         if !project_key(&row.key) || !valid_id(&row.id) {
             return r;
         }
-        if row.queue && row.host == "service" {
-            if let Some(profiles) = super::content::queue_profiles(row) {
-                for (name, backend, model, effort, total, turn) in profiles {
-                    if r.agents.iter().any(|a| a.name == name) {
-                        continue;
-                    }
-                    if let Some(mut agent) = (Profile {
-                        name,
-                        backend,
-                        model,
-                        effort,
-                        ..Default::default()
-                    })
-                    .agent(false)
-                    {
-                        agent.origin = Origin::Queue;
-                        agent.metrics.total = total;
-                        agent.metrics.turn = turn;
-                        agent.action = "zlecenie usługi";
-                        r.agents.push(agent);
-                    }
-                }
-            }
-        } else if matches!(row.host, "codex" | "claude" | "pi")
+        if matches!(row.host, "codex" | "claude" | "pi")
             || !row.saved.is_empty()
             || row.source == "interaktywna"
         {
-            if let Some(source) = row.preview
-                && let Some(entries) = row.read_board::<Entry>(&runtime(&row.key), source)
-                && entries.len() == 1
-                && let Some(mut item) = entries.into_iter().next()
-                && item.info.name == "coordinator"
-            {
-                item.board = Some(source);
-                if let Some(mut agent) = item.agent(true, &mut History::default()) {
-                    agent.role = "Koordynator usługi".into();
-                    r.agents.push(agent);
-                }
-            } else {
-                r.agents.push(Agent {
-                    name: "Koordynator".into(),
-                    cli: row.host.into(),
-                    model: "—".into(),
-                    role: "sesja".into(),
-                    state: row.state(),
-                    action: "hooki / zapis",
-                    origin: Origin::Coordinator,
-                    ..Default::default()
-                });
-            }
-        }
-        if !row.jobs.is_empty() {
             r.agents.push(Agent {
-                name: "Usługa".into(),
-                cli: "Parley".into(),
+                name: "Koordynator".into(),
+                cli: row.host.into(),
                 model: "—".into(),
-                role: "zdarzenia".into(),
+                role: "sesja".into(),
                 state: row.state(),
-                action: "historia zadań",
-                origin: Origin::Service,
+                action: "hooki / zapis",
+                origin: Origin::Coordinator,
                 ..Default::default()
             });
         }

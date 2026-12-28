@@ -33,7 +33,7 @@ impl Adapter {
         self.write_args.is_some()
     }
     pub fn command(&self, task: &Task) -> Result<Command> {
-        let args = if task.writable() {
+        let args = if task.write {
             self.write_args
                 .as_ref()
                 .context("adapter does not support edits")?
@@ -119,6 +119,7 @@ struct CodexServer {
 pub(super) struct CodexSettings {
     servers: BTreeMap<String, CodexServer>,
     pub sandbox_configured: bool,
+    pub permission_profile: bool,
 }
 
 fn codex_settings(
@@ -144,6 +145,7 @@ fn codex_settings(
         // An explicit permission profile also selects the sandbox. Never
         // override it with the legacy sandbox_mode flag.
         if !project || trusted {
+            settings.permission_profile |= layer.contains_key("default_permissions");
             settings.sandbox_configured |=
                 layer.contains_key("sandbox_mode") || layer.contains_key("default_permissions");
         }
@@ -337,19 +339,19 @@ fn server_names(backend: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-pub(super) fn agent_tools(backend: &str, write: bool) -> Value {
+pub(super) fn agent_tools(backend: &str, write: bool, mode: &str) -> Value {
     if !BUILTINS.contains(&backend) {
-        return json!({"shell":"adapter-dependent","mcp":"adapter-dependent"});
+        return json!({"mode":mode,"shell":"adapter-dependent","mcp":"adapter-dependent"});
     }
     if !write {
         let shell = if backend == "codex" {
-            "read-only sandbox"
+            "read-only sandbox with network"
         } else {
             "disabled"
         };
-        return json!({"shell":shell,"mcp":"disabled (requires workspace-write)"});
+        return json!({"mode":mode,"shell":shell,"mcp":"disabled for a read-only agent"});
     }
-    json!({"shell":"CLI policy","mcp":"CLI policy and project trust",
+    json!({"mode":mode,"shell":"as this session's mode allows","mcp":"CLI policy and project trust",
         "configured_mcp_servers":server_names(backend).ok()})
 }
 
@@ -396,6 +398,18 @@ fn pi_dir() -> Result<PathBuf> {
         Some(dir) => PathBuf::from(dir),
         None => home()?.join(".pi/agent"),
     })
+}
+
+/// Whether the user installed the pi-permission-modes package, which adds
+/// --perm. Pi rejects an unknown option, so never guess.
+pub(super) fn pi_modes() -> bool {
+    let Ok(dir) = pi_dir() else { return false };
+    cache(dir.join("settings.json"))["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str().or(p["source"].as_str()))
+        .any(|source| source.contains("pi-permission-modes"))
 }
 
 /// Loopback addresses for `localhost` or a literal IP. Never uses DNS.
@@ -784,19 +798,20 @@ pub fn catalog(reg: &Registry) -> Result<Value> {
     if !fixed.is_empty() {
         out["pi"]["without_effort"] = json!(fixed);
     }
-    out["agy"]["file_access"] = json!(
-        "AGY may request files outside the project. Its CLI can automatically deny access even for read-only tasks."
-    );
+    out["agy"]["file_access"] =
+        json!("AGY may request files outside the project. Its CLI can automatically deny access.");
     for backend in BUILTINS {
         out[backend]["installed"] = json!(installed(backend, reg));
         out[backend]["coordinator"] = json!(super::launcher::HOSTS.contains(&backend));
         out[backend]["write"] = json!(true);
-        out[backend]["shell"] = json!("CLI policy (workspace-write)");
-        out[backend]["network"] = json!("CLI-dependent, unverified");
-        out[backend]["web_search"] = json!("CLI-dependent, unverified");
-        out[backend]["mcp"] = json!(
-            "Requires workspace-write. Disabled in read-only. Subject to CLI policy and project trust."
-        );
+        out[backend]["shell"] = json!("as this session's mode allows");
+        out[backend]["network"] = json!("as this session's mode allows");
+        out[backend]["web_search"] = json!(if backend == "pi" {
+            "only with a Pi search extension"
+        } else {
+            "built in, as this session's mode allows"
+        });
+        out[backend]["mcp"] = json!("CLI policy and project trust");
     }
     for (name, a) in reg {
         out[name] = json!({"models":a.models,"efforts":a.efforts,"installed":installed(name,reg),"coordinator":false,"write":a.edits(),"shell":"adapter-dependent","network":"adapter-dependent","web_search":"adapter-dependent","source":"adapters.json"});

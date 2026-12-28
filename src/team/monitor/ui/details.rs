@@ -218,8 +218,7 @@ pub(super) fn agent(
         rows.push(line);
     }
     let access = match j.field("permissions") {
-        "ask" => "edycja za zgodą",
-        "workspace-write" => "edycja",
+        "workspace-write" => "prawa zarządcy",
         _ => "tylko odczyt",
     };
     let memory = if j.info["persistent"] == true {
@@ -268,12 +267,7 @@ pub(super) fn agent(
         );
         rows.push(Line::new(
             WARN,
-            format!(
-                "Następna tura  {} · {} · {}",
-                value("model"),
-                effort,
-                value("permissions")
-            ),
+            format!("Następna tura  {} · {}", value("model"), effort),
         ));
     }
     if !matches!(status, "idle" | "queued") && !j.activity.task.is_empty() && room >= rows.len() + 2

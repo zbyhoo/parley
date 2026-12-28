@@ -7,6 +7,10 @@ use serde_json::Value;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
+/// Names of refused tools kept for one turn.
+const MAX_DENIED: usize = 8;
+const MORE_DENIED: &str = "more-refused-tools";
+
 #[derive(Default)]
 pub(super) struct Stream {
     pub meter: super::usage::Meter,
@@ -22,12 +26,14 @@ pub(super) struct Stream {
     claude_limit_id: Option<String>,
     pi_running: bool,
     pub denied_action: Option<String>,
+    /// Every distinct refused tool of this turn, oldest first.
+    pub denied_actions: Vec<String>,
     mcp_calls: std::collections::HashSet<String>,
     pub completed: bool,
     pub changed_session: bool,
 }
 
-pub(super) fn codex_completion(event: &Value) -> Result<(), &'static str> {
+fn codex_completion(event: &Value) -> Result<(), &'static str> {
     if [
         &event["status"],
         &event["stop_reason"],
@@ -55,7 +61,7 @@ pub(super) fn codex_completion(event: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(super) fn is_limit(code: &str) -> bool {
+fn is_limit(code: &str) -> bool {
     limit_code(code).is_some()
 }
 
@@ -229,6 +235,7 @@ impl Stream {
     }
 
     // A monitor preview must not publish the same observations again.
+    #[cfg(test)]
     pub fn read(&mut self, file: &File, finished: bool, a: &mut Activity) -> Result<()> {
         self.read_from(file, finished, a, None)
     }
@@ -367,6 +374,7 @@ impl Stream {
             self.claude_limit_id = None;
             self.denied = false;
             self.denied_action = None;
+            self.denied_actions.clear();
             self.terminal_denial = false;
             self.limit_code = None;
             self.answer.clear();
@@ -395,49 +403,71 @@ impl Stream {
         let claude_warning = kind == "system" && v["subtype"] == "permission_denied";
         let item = &v["item"];
         let step = &v["step_update"];
+        // Codex rejects an approval before the command starts, so the failed
+        // command has an explicit null instead of an exit code.
+        let unstarted = item["type"] == "command_execution"
+            && item["status"] == "failed"
+            && item.get("exit_code").is_some_and(Value::is_null);
         let item_refused = kind == "item.completed"
-            && (denied(&item["error"]["code"])
+            && (unstarted
+                || denied(&item["error"]["code"])
                 || matches!(
                     item["status"].as_str(),
                     Some("declined" | "denied" | "permission_denied")
                 ));
+        // pi-permission-modes answers for the absent user with fixed text.
         let pi_refused = kind == "tool_execution_end"
-            && (denied(&v["result"]["details"]["code"]) || denied(&v["error"]["code"]));
+            && (denied(&v["result"]["details"]["code"])
+                || denied(&v["error"]["code"])
+                || (v["isError"] == true
+                    && v["result"]["content"][0]["text"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with("The user denied this "))));
         let agy_refused = v["event"] == "step_update"
             && step["step_type"] == "tool"
             && (denied(&step["tool_info"]["error"]["code"])
                 || denied(&step["error"]["code"])
                 || denied(&step["state"]));
         self.denied |= refused || claude_warning || item_refused || pi_refused || agy_refused;
-        let action = if claude_warning {
-            v["tool_name"].as_str()
+        let names: Vec<&str> = if claude_warning {
+            v["tool_name"].as_str().into_iter().collect()
         } else if item_refused {
-            item["tool"].as_str().or(item["type"].as_str())
+            let name = item["tool"].as_str().or(item["type"].as_str());
+            name.into_iter().collect()
         } else if pi_refused {
-            v["toolName"].as_str()
+            v["toolName"].as_str().into_iter().collect()
         } else if agy_refused {
-            step["tool_name"].as_str()
+            step["tool_name"].as_str().into_iter().collect()
         } else {
-            actions.and_then(|items| {
-                items.iter().find_map(|item| {
-                    item["tool_name"]
-                        .as_str()
-                        .or_else(|| {
-                            // AGY can append the target to the operation name.
-                            let action = item["action"].as_str().or(item.as_str())?;
-                            action.split([' ', '(']).next()
-                        })
-                        .filter(|s| identifier(s))
+            actions
+                .into_iter()
+                .flatten()
+                .filter_map(|item| {
+                    item["tool_name"].as_str().or_else(|| {
+                        // AGY can append the target to the operation name.
+                        let action = item["action"].as_str().or(item.as_str())?;
+                        action.split([' ', '(']).next()
+                    })
                 })
-            })
+                .collect()
         };
-        if self.denied_action.is_none() {
-            let server = item["server"]
-                .as_str()
-                .filter(|s| item_refused && identifier(s));
-            self.denied_action = action.filter(|s| identifier(s)).map(|name| {
-                server.map_or_else(|| name.to_owned(), |server| format!("{server}/{name}"))
-            });
+        let server = item["server"]
+            .as_str()
+            .filter(|s| item_refused && identifier(s));
+        for name in names.into_iter().filter(|s| identifier(s)) {
+            let name = server.map_or_else(|| name.to_owned(), |server| format!("{server}/{name}"));
+            if self.denied_actions.contains(&name) {
+                continue;
+            }
+            match self.denied_actions.len() {
+                n if n < MAX_DENIED => {
+                    self.denied_action.get_or_insert_with(|| name.clone());
+                    self.denied_actions.push(name);
+                }
+                // Its own event says that the list is not complete.
+                MAX_DENIED => self.denied_actions.push(MORE_DENIED.into()),
+                _ => {}
+            }
         }
         let pi_end = kind == "message_end" && msg["role"] == "assistant";
         if pi_end {
@@ -921,7 +951,18 @@ fn captured_denials_distinguish_tool_warning_from_terminal_failure() {
     );
     assert!(claude.denied && !claude.terminal_denial);
     assert_eq!(claude.denied_action.as_deref(), Some("Bash"));
-    claude.event(&json!({"type":"result","subtype":"success","is_error":false,"result":"ok","permission_denials":[{"tool_name":"Bash"}]}),&mut activity);
+    claude.event(&json!({"type":"result","subtype":"success","is_error":false,"result":"ok","permission_denials":[{"tool_name":"Bash"},{"tool_name":"WebSearch"},{"tool_name":"/private"}]}),&mut activity);
+    assert_eq!(claude.denied_actions, ["Bash", "WebSearch"]);
+    // Too many names end with an entry that says so.
+    for i in 0..9 {
+        claude.event(
+            &json!({"type":"system","subtype":"permission_denied","tool_name":format!("Tool{i}")}),
+            &mut activity,
+        );
+    }
+    assert_eq!(claude.denied_actions.len(), MAX_DENIED + 1);
+    assert_eq!(claude.denied_actions[MAX_DENIED], MORE_DENIED);
+    assert_eq!(claude.denied_action.as_deref(), Some("Bash"));
     assert!(claude.denied && !claude.terminal_denial);
     assert_eq!(claude.answer, "ok");
 }

@@ -168,7 +168,7 @@ fn team_snapshot(home: &Path, release: &str, version: u8) -> PathBuf {
 }
 
 #[test]
-fn restored_team_preserves_permissions_usage_sessions_question_and_mail() {
+fn restored_team_preserves_usage_sessions_question_and_mail() {
     for release in RELEASES {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
@@ -188,7 +188,8 @@ fn restored_team_preserves_permissions_usage_sessions_question_and_mail() {
             ],
         );
         let list = &replies[0];
-        assert_eq!(list["settings"]["team_permissions"], "read-only");
+        // The saved team was read-only. The manager now decides.
+        assert_eq!(list["settings"]["mode"], "ask");
         assert_eq!(list["settings"]["max_depth"], 4);
         assert_eq!(list["settings"]["max_parallel"], 2);
         assert_eq!(list["usage"]["total"], 122);
@@ -284,12 +285,11 @@ fn ephemeral_role_keeps_turn_but_no_history_or_conversation() {
 }
 
 #[test]
-fn schedule_memory_and_journal_are_readable() {
+fn memory_and_journal_are_readable() {
     for release in RELEASES {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         let dir = project(home, home);
-        database(&dir, release, "schedule");
         database(&dir, release, "memory");
         write(
             &dir.join("memory.json"),
@@ -302,19 +302,6 @@ fn schedule_memory_and_journal_are_readable() {
             &logs.join("compatteam.jsonl"),
             fs::read(sample(release, "journal.jsonl")).unwrap(),
         );
-        // list alone accepts v0 without migration. A no-op write opens the v1 schema.
-        run(command(home).args(["schedule", "remove", "nonexistent"]));
-        version_one(&dir, "schedule");
-        let jobs = run(command(home).args(["schedule", "list"]));
-        assert_eq!(run(command(home).args(["schedule", "list"])), jobs);
-        version_one(&dir, "schedule");
-        let job: Value = serde_json::from_str(&jobs).unwrap();
-        assert_eq!(job["every_ms"], 300000);
-        assert_eq!(job["task"]["task"], "fixture scheduled task");
-        assert_eq!(job["task"]["model"], "fixture-model");
-        if release == "0.19.0" {
-            assert_eq!(job["task"]["effort"], "medium");
-        }
         let turn: Value =
             serde_json::from_str(&run(command(home).args(["memory", "read", "1"]))).unwrap();
         assert_eq!(turn["question"], "fixture input");
@@ -338,39 +325,6 @@ fn schedule_memory_and_journal_are_readable() {
             rows.iter()
                 .any(|row| row["event"] == "turn_finished" && row["usage"]["total"] == 122)
         );
-    }
-}
-
-#[test]
-fn service_events_replay_from_the_saved_cursor_without_a_daemon() {
-    for (release, id) in [("0.18.1", "9bbcbb98086f"), ("0.19.0", "529b8aeda355")] {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path();
-        database(&home.join(".local/state/parley/service"), release, "state");
-        let read = || {
-            run(command(home).args([
-                "wait",
-                "--id",
-                id,
-                "--cursor",
-                "2",
-                "--timeout",
-                "0",
-                "--json",
-            ]))
-        };
-        let first = read();
-        assert_eq!(read(), first);
-        version_one(&home.join(".local/state/parley/service"), "state");
-        let page: Value = serde_json::from_str(&first).unwrap();
-        assert_eq!(page["terminal"], true);
-        assert_eq!(page["cursor"], 4);
-        let events = page["events"].as_array().unwrap();
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0]["seq"], 3);
-        assert_eq!(events[0]["status"], "running");
-        assert_eq!(events[1]["id"], id);
-        assert_eq!(events[1]["status"], "done");
     }
 }
 
