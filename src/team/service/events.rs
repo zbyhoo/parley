@@ -249,7 +249,7 @@ fn stop_reason_overrides_completed_with_partial_answer() {
 }
 
 pub fn hook(host: &str, team: &str, native: &str, turn: &str, input: &Value) -> Result<()> {
-    let token = std::env::var("PARLEY_LAUNCH")?;
+    let token = crate::team::route::token(team)?;
     let cwd = std::env::current_dir()?.canonicalize()?;
     ensure!(
         store::policy()?
@@ -409,7 +409,7 @@ impl Drop for Observer {
 impl Observer {
     fn workers(&self, state: &str, questions: &[Value], bound_host: Option<&str>) -> Result<()> {
         let team = self.team.as_str();
-        let token = std::env::var("PARLEY_LAUNCH")?;
+        let token = crate::team::route::token(team)?;
         let db = store::database()?;
         db.transaction(|| {
             db.run(

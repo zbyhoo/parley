@@ -1,0 +1,1352 @@
+//! Several native chats in one coordinator window: real launcher, hooks and
+//! MCP servers with a stand-in CLI, a private HOME and no model calls.
+mod common;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+fn script(path: PathBuf, body: &str) {
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn find(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|p| p.join(name))
+        .find(|p| p.is_absolute() && p.is_file())
+}
+
+// Shared by all scenarios. CLAUDE and CODEX start their connections and
+// hooks from the very process that plays the native CLI.
+const HOST: &str = r#"
+import fcntl, json, os, pathlib, signal, subprocess, sys, time
+signal.alarm(25)
+host=os.environ["HOST"]
+exe=os.environ["EXE"]
+claude=host=="claude"
+private="PARLEY_PRIVATE" in os.environ
+folder=pathlib.Path(".local/state/parley/teams")
+folder.mkdir(parents=True,exist_ok=True)
+for path in [folder,*folder.parents][:4]: path.chmod(0o700)
+if claude:
+    args=json.loads(sys.argv[2])["mcpServers"]["parley_team"]["args"]
+else:
+    args=["team","serve","--id",os.environ["PARLEY_RUN"]]
+launch=args[args.index("--id")+1]
+first=os.getenv("PARLEY_HOOK_SESSION","first")
+fresh="clear" if claude else "startup"
+def hook(native,event="SessionStart",source=None,code=0,**extra):
+    p=subprocess.run([exe,"team","hook",host]+(["--role-only"] if private else []),text=True,
+        input=json.dumps(dict(session_id=native,hook_event_name=event,source=source or fresh,
+            reason=source or fresh,prompt="after",**extra)),capture_output=True)
+    assert p.returncode==code,(native,event,p)
+    return p.stdout+p.stderr
+def server():
+    return subprocess.Popen([exe]+args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+def call(s,native,op="list",**arguments):
+    params=dict(name=op,arguments=arguments)
+    if native and not claude: params["_meta"]=dict(threadId=native)
+    s.stdin.write(json.dumps(dict(jsonrpc="2.0",method="tools/call",id=7,params=params))+"\n")
+    s.stdin.flush()
+    line=s.stdout.readline()
+    assert line,("server closed",s.poll())
+    reply=json.loads(line)["result"]
+    text=reply["content"][0]["text"]
+    return text if reply["isError"] else json.loads(text)
+def eventually(s,native):
+    for _ in range(40):
+        data=call(s,native)
+        if isinstance(data,dict): return data
+        time.sleep(.1)
+    raise AssertionError(data)
+def team(s,native):
+    data=call(s,native)
+    assert isinstance(data,dict),data
+    return data["settings"]["id"]
+def spawn(s,native,name="old-agent"):
+    job=call(s,native,"spawn",agents=[dict(name=name,backend="codex" if claude else "claude",
+        model="fixture",effort="high",persistent=True,task="fixture")])
+    assert isinstance(job,list),job
+    until(lambda: pathlib.Path("worker").exists())
+def until(check):
+    for _ in range(300):
+        if check(): return
+        time.sleep(.02)
+    raise AssertionError("timeout")
+def saved(native,id,**extra):
+    path=folder/(native+".json")
+    path.write_text(json.dumps(dict(version=1,id=native,parley_id=id,coordinator=host,
+        cwd=os.path.realpath("."),jobs=[],**extra)))
+    path.chmod(0o600)
+def finish(*servers):
+    pathlib.Path("release").touch()
+    for s in servers:
+        s.stdin.close()
+        assert s.wait(10)==0
+"#;
+
+/// Run one scenario as the CLI. A wrapper starts the CLI as its child.
+fn scenario(host: &str, wrapper: bool, flags: &[&str], body: &str) -> tempfile::TempDir {
+    let (tmp, out) = attempt(host, wrapper, flags, body);
+    assert!(
+        out.status.success(),
+        "{host}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    tmp
+}
+
+fn attempt(host: &str, wrapper: bool, flags: &[&str], body: &str) -> (tempfile::TempDir, Output) {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let worker = if host == "codex" { "claude" } else { "codex" };
+    script(
+        d.join(worker),
+        r#"
+        case "$1" in --version|app-server|login|models) exit 1 ;; esac
+        # Slow to stop: only SIGKILL ends it.
+        trap '' INT TERM
+        # Codex stops its own MCP servers when it is interrupted.
+        if test -f tidy; then trap 'echo ok > tidied; exit 1' INT; fi
+        # A quick-task ends separately from the other ones.
+        name=
+        case "$(/bin/cat)" in *quick-task*) name=-quick ;; esac
+        echo $$ > worker$name.tmp; /bin/mv worker$name.tmp worker$name
+        n=0
+        while ! test -f release$name; do
+            n=$((n+1)); test "$n" -lt 1000 || exit 1
+            /bin/sleep 0.02
+        done
+        text=old-result
+        if test -f question; then text='{\"parley\":1,\"confirm\":\"Continue?\"}'; fi
+        case "$0" in
+            *codex)
+                echo '{"type":"thread.started","thread_id":"worker"}'
+                printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"'"$text"'"}}'
+                echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}';;
+            *claude)
+                echo '{"type":"system","subtype":"init","session_id":"worker"}'
+                printf '%s\n' '{"type":"result","is_error":false,"result":"'"$text"'"}';;
+        esac
+        echo ok > finished$name"#,
+    );
+    script(
+        d.join(host),
+        if wrapper {
+            "\"$PYTHON\" host.py \"$@\"\nexit $?"
+        } else {
+            "exec \"$PYTHON\" host.py \"$@\""
+        },
+    );
+    fs::write(d.join("host.py"), format!("{HOST}{body}")).unwrap();
+    let out = parley(d)
+        .env("HOST", host)
+        .env("PYTHON", find("python3").unwrap())
+        .args([host, "--no-monitor"])
+        .args(flags)
+        .output()
+        .unwrap();
+    (tmp, out)
+}
+
+/// The agent of the closed window is gone and its turn is saved.
+fn stopped(d: &Path, native: &str) {
+    let pid: i32 = fs::read_to_string(d.join("worker"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let start = Instant::now();
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(start.elapsed() < Duration::from_secs(3), "orphaned agent");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let file = d.join(format!(".local/state/parley/teams/{native}.json"));
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert_eq!(saved["jobs"][0]["profile"]["name"], "old-agent");
+    assert_eq!(saved["jobs"][0]["current"]["text"], "fixture", "{saved}");
+}
+
+fn parley(d: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_parley"));
+    cmd.current_dir(d)
+        .env_clear()
+        .env("PATH", d)
+        .env("HOME", common::home(d))
+        .env("EXE", env!("CARGO_BIN_EXE_parley"));
+    cmd
+}
+
+#[test]
+fn a_cli_started_by_a_wrapper_keeps_its_team_and_nested_sessions_stay_out() {
+    for host in ["claude", "codex"] {
+        for wrapper in [true, false] {
+            scenario(
+                host,
+                wrapper,
+                &[],
+                r#"
+s=server()
+hook(first,source="startup")
+assert team(s,first)==launch
+# The nested session can be started by a shell or directly by another program.
+for nested in (["/bin/sh","-c",'"$@"; exit $?',"nested"],
+        [sys.executable,"-c","import subprocess,sys;sys.exit(subprocess.run(sys.argv[1:]).returncode)"]):
+    p=subprocess.run([*nested,exe,*args],input="",text=True,capture_output=True)
+    assert p.returncode!=0 and "foreign coordinator" in p.stderr,p
+    p=subprocess.run([*nested,exe,"team","hook",host],text=True,capture_output=True,
+        input=json.dumps(dict(session_id="nested",hook_event_name="SessionStart",source=fresh)))
+    assert "Parley manager" not in p.stdout,p
+assert team(s,first)==launch
+hook("second")
+second=eventually(s if claude else (n:=server()),"second")["settings"]["id"]
+assert second!=launch
+finish(s,*([] if claude else [n]))
+"#,
+            );
+        }
+    }
+}
+
+#[test]
+fn a_signal_saves_old_turns_and_stops_their_agents() {
+    for (close_first, signal) in [
+        (true, "SIGTERM"),
+        (true, "SIGHUP"),
+        (true, "SIGINT"),
+        (false, "SIGTERM"),
+        (false, "SIGHUP"),
+        (false, "SIGINT"),
+    ] {
+        let body = r#"
+s=server()
+hook(first,source="startup")
+spawn(s,first)
+hook("second")
+assert team(s,"second")!=launch
+if CLOSE:
+    s.stdin.close()
+    time.sleep(.4)
+    assert s.poll() is None
+pid=int(pathlib.Path("worker").read_text())
+os.kill(pid,0)
+s.send_signal(signal.SIGNAL)
+s.wait(3)
+def gone():
+    try: os.kill(pid,0)
+    except ProcessLookupError: return True
+until(gone)
+data=json.loads((folder/(first+".json")).read_text())
+assert data["parley_id"]==launch and data["jobs"][0]["profile"]["name"]=="old-agent",data
+"#
+        .replace("CLOSE", if close_first { "True" } else { "False" })
+        .replace("SIGNAL", signal);
+        scenario("claude", false, &[], &body);
+    }
+}
+
+// Closing a terminal gives the server little time: the CLI follows SIGTERM with
+// SIGKILL, and nobody is left to finish the escalation for a stubborn agent.
+const KILLED: &str = r#"
+def groups():
+    rows=subprocess.run(["/bin/ps","-axo","pgid=,command="],capture_output=True,text=True).stdout
+    return [row.split(None,1) for row in rows.splitlines()]
+def alive(group):
+    return [command for pgid,command in groups() if int(pgid)==group and "defunct" not in command]
+def worker(): return int(pathlib.Path("worker").read_text())
+def stops(group):
+    end=time.monotonic()+3
+    while left:=alive(group):
+        if time.monotonic()>end:
+            os.killpg(group,signal.SIGKILL)
+            raise AssertionError(("orphaned agent",left))
+        time.sleep(.05)
+"#;
+
+#[test]
+fn no_agent_outlives_a_server_killed_while_closing() {
+    std::thread::scope(|scope| {
+        for host in ["claude", "codex"] {
+            // The seconds between SIGTERM and SIGKILL, none for SIGKILL alone.
+            for delay in ["None", "0", ".02", ".1", ".4"] {
+                scope.spawn(move || {
+                    let body = r#"
+s=server()
+hook(first,source="startup")
+spawn(s,first)
+group=worker()
+assert group!=os.getpgrp() and alive(group)
+delay=DELAY
+if delay is not None:
+    s.terminate()
+    time.sleep(delay)
+s.kill()
+s.wait()
+stops(group)
+assert not pathlib.Path("finished").exists()
+"#
+                    .replace("DELAY", delay);
+                    scenario(host, false, &[], &format!("{KILLED}{body}"));
+                });
+            }
+        }
+    });
+}
+
+#[test]
+fn codex_can_clean_up_after_its_server_was_killed() {
+    let body = r#"
+pathlib.Path("tidy").touch()
+s=server()
+hook(first,source="startup")
+spawn(s,first)
+group=worker()
+s.kill()
+s.wait()
+stops(group)
+assert pathlib.Path("tidied").exists()
+"#;
+    scenario("claude", false, &[], &format!("{KILLED}{body}"));
+}
+
+#[test]
+fn no_agent_outlives_a_server_killed_while_starting_it() {
+    std::thread::scope(|scope| {
+        for delay in ["0", ".01", ".03", ".06", ".1", ".2"] {
+            scope.spawn(move || {
+                let body = r#"
+s=server()
+hook(first,source="startup")
+team(s,first)
+params=dict(name="spawn",arguments=dict(agents=[dict(name="old-agent",backend="codex",
+    model="fixture",effort="high",persistent=True,task="fixture")]))
+s.stdin.write(json.dumps(dict(jsonrpc="2.0",method="tools/call",id=7,params=params))+"\n")
+s.stdin.flush()
+time.sleep(DELAY)
+s.kill()
+s.wait()
+time.sleep(1)
+if pathlib.Path("worker").exists(): stops(worker())
+"#
+                .replace("DELAY", delay);
+                scenario("claude", false, &[], &format!("{KILLED}{body}"));
+            });
+        }
+    });
+}
+
+#[test]
+fn the_guard_of_agents_respects_clear_and_leaves_nothing_behind() {
+    let body = r#"
+def guards(group): return [c for c in alive(group) if "parley-guard" in c]
+s=server()
+hook(first,source="startup")
+spawn(s,first)
+old=worker()
+# A member of the group keeps its number from being reused by anyone else.
+assert len(guards(old))==1,alive(old)
+pathlib.Path("worker").unlink()
+hook("second")
+assert team(s,"second")!=launch
+spawn(s,"second","new-agent")
+new=worker()
+time.sleep(1)
+assert len(guards(old))==1 and len(guards(new))==1 and old!=new
+KILL
+pathlib.Path("release").touch()
+until(lambda: pathlib.Path("finished").exists())
+stops(old)
+stops(new)
+s.stdin.close()
+assert s.wait(10)==0
+"#;
+    scenario(
+        "claude",
+        false,
+        &[],
+        &format!(
+            "{KILLED}{}",
+            body.replace(
+                "KILL
+", ""
+            )
+        ),
+    );
+    // Both the current and the old team lose their server.
+    scenario(
+        "claude",
+        false,
+        &[],
+        &format!(
+            "{KILLED}{}",
+            body.replace(
+                "KILL
+",
+                "s.kill()
+s.wait()
+stops(old)
+stops(new)
+sys.exit()
+"
+            )
+        ),
+    );
+}
+
+#[test]
+fn old_turns_end_with_the_cli_but_not_with_clear() {
+    let start = Instant::now();
+    let tmp = scenario(
+        "claude",
+        false,
+        &[],
+        r#"
+s=server()
+hook(first,source="startup")
+spawn(s,first)
+hook("second")
+assert team(s,"second")!=launch
+s.stdin.close()
+time.sleep(.5)
+os.kill(int(pathlib.Path("worker").read_text()),0)
+assert s.poll() is None
+pathlib.Path("first").write_text(first)
+"#,
+    );
+    assert!(start.elapsed() < Duration::from_secs(8));
+    let first = fs::read_to_string(tmp.path().join("first")).unwrap();
+    stopped(tmp.path(), &first);
+}
+
+#[test]
+fn pi_leaves_no_agents_after_it_exits_or_the_window_closes() {
+    for end in [
+        "",
+        "os.kill(os.getppid(),signal.SIGHUP)\ntime.sleep(20)",
+        "os.kill(os.getppid(),signal.SIGTERM)\ntime.sleep(20)",
+    ] {
+        let body = format!(
+            r#"
+args=["team","serve","--coordinator","pi","one","--id",launch]
+claude=True
+hook("one",route=True)
+s=server()
+assert team(s,"one")==launch
+spawn(s,"one")
+{end}
+"#
+        );
+        let (tmp, out) = attempt("pi", false, &[], &body);
+        assert_eq!(
+            out.status.success(),
+            end.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stopped(tmp.path(), "one");
+    }
+}
+
+#[test]
+fn a_new_chat_has_the_permissions_of_the_window() {
+    for host in ["claude", "codex"] {
+        scenario(
+            host,
+            false,
+            &[],
+            r#"
+def access(s,native): return eventually(s,native)["settings"]["team_permissions"]
+s=server()
+hook(first,source="startup")
+call(s,first,"update",team_permissions="read-only")
+assert access(s,first)=="read-only"
+servers=[s]
+def enter(native,mode=None):
+    if not claude: servers.append(server())
+    hook(native,**(dict(permission_mode=mode) if mode else {}))
+    return access(servers[-1],native)
+assert enter("second")=="workspace-write"
+if claude:
+    assert enter("third","plan")=="read-only"
+    assert enter("fourth","default")=="workspace-write"
+if not claude: servers.append(server())
+hook(first,source="resume")
+assert access(servers[-1],first)=="read-only"
+finish(*servers)
+"#,
+        );
+        scenario(
+            host,
+            false,
+            if host == "claude" {
+                &["--permission-mode", "plan"]
+            } else {
+                &["--sandbox", "read-only"]
+            },
+            r#"
+if not claude: args.append("--read-only")
+s=server()
+hook(first,source="startup")
+team(s,first)
+hook("second")
+n=s if claude else server()
+assert eventually(n,"second")["settings"]["team_permissions"]=="read-only"
+finish(*{s,n})
+"#,
+        );
+    }
+}
+
+#[test]
+fn codex_calls_without_a_thread_belong_to_the_current_chat() {
+    scenario(
+        "codex",
+        false,
+        &[],
+        r#"
+# As in exec: neither hooks nor thread IDs.
+a=server()
+assert team(a,None)==launch and team(a,None)==launch
+b=server()
+assert eventually(b,None)["settings"]["id"]==launch
+spawn(b,None)
+c=server()
+assert isinstance(call(c,None),str)
+assert call(b,None)["agents"][0]["name"]=="old-agent"
+finish(a,b,c)
+"#,
+    );
+    scenario(
+        "codex",
+        false,
+        &[],
+        r#"
+a=server()
+time.sleep(.2)
+b=server()
+hook("one")
+assert team(b,None)==launch
+assert isinstance(call(b,"other"),str)
+c=server()
+hook("two")
+assert team(c,None)!=launch
+assert team(c,"two")==team(c,None)
+finish(a,b,c)
+"#,
+    );
+}
+
+#[test]
+fn agents_started_before_the_first_hook_stay_in_their_chat() {
+    // The team is attached by the next call, or by /new without any call.
+    for called in [true, false] {
+        let body = r#"
+s=server()
+spawn(s,None)
+hook("one","UserPromptSubmit")
+if CALLED:
+    data=call(s,None)
+    assert isinstance(data,dict),data
+    assert data["settings"]["id"]==launch and data["agents"][0]["name"]=="old-agent",data
+    until(lambda: (folder/"one.json").exists())
+    pathlib.Path("release").touch()
+    assert call(s,None,"wait")["status"]=="events"
+    agent=call(s,None)["agents"][0]
+    assert agent["status"]=="done",agent
+    assert "old-result" in (folder/"one.json").read_text()
+n=server()
+msg=hook("two")
+assert "parley resume "+launch in msg,msg
+assert eventually(n,None)["agents"]==[]
+pathlib.Path("release").touch()
+until(lambda: "old-result" in (folder/"one.json").read_text())
+data=json.loads((folder/"one.json").read_text())
+assert data["parley_id"]==launch and data["coordinator"]=="codex",data
+back=server()
+hook("one",source="resume")
+data=eventually(back,None)
+assert data["settings"]["id"]==launch and data["agents"][0]["name"]=="old-agent",data
+finish(s,n,back)
+"#
+        .replace("CALLED", if called { "True" } else { "False" });
+        let tmp = scenario("codex", false, &[], &body);
+        script(tmp.path().join("codex"), r#"printf '%s\n' "$@""#);
+        let out = parley(tmp.path())
+            .args(["resume", "one", "--no-monitor"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("resume\none\n"));
+    }
+}
+
+#[test]
+fn agents_without_a_chat_id_never_replace_a_saved_team() {
+    scenario(
+        "codex",
+        false,
+        &[],
+        r#"
+s=server()
+spawn(s,None)
+saved("known","known-team")
+msg=hook("known",source="resume")
+n=server()
+data=eventually(n,None)
+assert data["settings"]["id"]=="known-team" and data["agents"]==[],data
+assert "old-agent" not in (folder/"known.json").read_text()
+finish(s,n)
+assert "old-agent" not in (folder/"known.json").read_text()
+# The same without hooks, when only a thread ID names the chat.
+pathlib.Path("release").unlink()
+pathlib.Path("worker").unlink()
+os.environ.pop("PARLEY_HOOK_ROUTE")
+saved("other","other-team")
+before=(folder/"other.json").read_text()
+s=server()
+spawn(s,None)
+text=call(s,"other")
+assert isinstance(text,str) and "cannot attach" in text,text
+assert call(s,None)["agents"][0]["name"]=="old-agent"
+finish(s)
+assert (folder/"other.json").read_text()==before
+"#,
+    );
+}
+
+#[test]
+fn a_closed_connection_leaves_the_current_team_while_old_turns_finish() {
+    scenario(
+        "claude",
+        false,
+        &[],
+        r#"
+s=server()
+hook(first,source="startup")
+spawn(s,first)
+hook("second")
+assert team(s,"second")!=launch
+job=call(s,"second","spawn",agents=[dict(name="new-agent",backend="codex",
+    model="fixture",effort="high",persistent=True,task="quick-task")])
+assert isinstance(job,list),job
+until(lambda: pathlib.Path("worker-quick").exists())
+quick=int(pathlib.Path("worker-quick").read_text())
+s.stdin.close()
+def free():
+    with open(folder/"second.lock") as lock:
+        try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError: return False
+        return True
+until(free)
+def gone():
+    try: os.kill(quick,0)
+    except ProcessLookupError: return True
+until(gone)
+data=json.loads((folder/"second.json").read_text())
+assert data["jobs"][0]["current"]["text"]=="quick-task",data
+# The old team goes on.
+assert s.poll() is None
+os.kill(int(pathlib.Path("worker").read_text()),0)
+pathlib.Path("release").touch()
+assert s.wait(10)==0
+assert "old-result" in (folder/(first+".json")).read_text()
+"#,
+    );
+}
+
+#[test]
+fn a_turn_that_ended_before_the_close_keeps_its_result() {
+    for end in ["s.stdin.close()", "s.send_signal(signal.SIGTERM)"] {
+        let body = r#"
+s=server()
+hook(first,source="startup")
+spawn(s,first)
+hook("second")
+team(s,"second")
+call(s,"second","spawn",agents=[dict(name="new-agent",backend="codex",
+    model="fixture",effort="high",persistent=True,task="quick-task")])
+until(lambda: pathlib.Path("worker-quick").exists())
+# The server cannot notice the result before it is told to end.
+s.send_signal(signal.SIGSTOP)
+pathlib.Path("release-quick").touch()
+until(lambda: pathlib.Path("finished-quick").exists())
+time.sleep(.2)
+END
+s.send_signal(signal.SIGCONT)
+pathlib.Path("release").touch()
+s.wait(10)
+job=json.loads((folder/"second.json").read_text())["jobs"][0]
+assert job["info"]["status"]=="done" and job["result"]=="old-result" and not job["current"],job
+"#
+        .replace("END", end);
+        scenario("claude", false, &[], &body);
+    }
+}
+
+// Another window started by the scenario runs the same file with WINDOW set.
+const WINDOW: &str = r#"
+def window(*command):
+    env={k:v for k,v in os.environ.items() if not k.startswith("PARLEY_")}
+    return subprocess.Popen([exe,*command,"--no-monitor"],env=dict(env,WINDOW="1"),
+        stdin=subprocess.DEVNULL,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+def closed(p):
+    out=p.communicate(timeout=15)
+    assert p.returncode==0,(p.returncode,out)
+def board(s):
+    file=pathlib.Path(os.environ["PARLEY_HOOK_ROUTE"]).parent/(str(s.pid)+".json")
+    return json.loads(file.read_text())["id"] if file.exists() else None
+def ready(s,native):
+    spawn(s,native)
+    pathlib.Path("release").touch()
+    until(lambda: "old-result" in (folder/(native+".json")).read_text())
+"#;
+
+#[test]
+fn a_chat_that_cannot_open_its_team_releases_the_previous_one() {
+    for (host, private) in [
+        ("claude", false),
+        ("claude", true),
+        ("codex", false),
+        ("codex", true),
+    ] {
+        let body = r#"
+if os.getenv("WINDOW"):
+    s=server()
+    hook(first,source="resume")
+    assert call(s,first)["agents"][0]["name"]=="old-agent"
+    finish(s)
+    sys.exit()
+s=server()
+hook(first,source="startup")
+ready(s,first)
+until(lambda: board(s)==launch)
+saved("other","other-team",private=PRIVATE)
+lock=open(folder/"other.lock","w")
+os.chmod(folder/"other.lock",0o600)
+if not PRIVATE: fcntl.flock(lock,fcntl.LOCK_EX)
+msg=hook("other",source="resume")
+assert "został zapisany" in msg and "parley resume "+launch in msg,msg
+n=s if claude else server()
+text=call(n,"other")
+assert isinstance(text,str) and "old-agent" not in text,text
+assert ("Retry" in text)!=PRIVATE,text
+assert launch not in (board(s),board(n))
+closed(window("resume",launch))
+if not PRIVATE:
+    lock.close()
+    assert eventually(n,"other")["settings"]["id"]=="other-team"
+    until(lambda: board(n)=="other-team")
+back=n if claude else server()
+hook(first,source="resume")
+data=eventually(back,first)
+assert data["settings"]["id"]==launch and data["agents"][0]["name"]=="old-agent",data
+until(lambda: board(back)==launch)
+finish(*{s,n,back})
+"#
+        .replace("PRIVATE", if private { "True" } else { "False" });
+        scenario(host, false, &[], &format!("{WINDOW}{body}"));
+    }
+}
+
+#[test]
+fn two_windows_can_swap_their_chats() {
+    for host in ["claude", "codex"] {
+        let body = r#"
+if os.getenv("WINDOW"):
+    s=server()
+    hook("other",source="resume")
+    assert team(s,"other")=="other-team"
+    pathlib.Path("opened").touch()
+    until(lambda: pathlib.Path("swap").exists())
+    other=pathlib.Path("swap").read_text()
+    n=s if claude else server()
+    hook(other,source="resume")
+    assert eventually(n,other)["agents"][0]["name"]=="old-agent"
+    pathlib.Path("swapped").touch()
+    finish(*{s,n})
+    sys.exit()
+s=server()
+hook(first,source="startup")
+ready(s,first)
+saved("other","other-team")
+p=window("resume","other-team")
+until(lambda: pathlib.Path("opened").exists() or p.poll() is not None)
+n=s if claude else server()
+assert "innym oknie" in hook("other",source="resume")
+assert isinstance(call(n,"other"),str)
+pathlib.Path("swap.tmp").write_text(first)
+os.rename("swap.tmp","swap")
+until(lambda: pathlib.Path("swapped").exists() or p.poll() is not None)
+assert eventually(n,"other")["settings"]["id"]=="other-team"
+closed(p)
+finish(*{s,n})
+"#;
+        scenario(host, false, &[], &format!("{WINDOW}{body}"));
+    }
+}
+
+#[test]
+fn pi_waits_for_the_first_team_opened_in_another_window() {
+    let body = r#"
+claude=True
+def enter(native):
+    global args
+    args=["team","serve","--coordinator","pi",native,"--id",launch]
+    hook(native,route=True)
+    return server()
+s=enter("one")
+ready(s,"one")
+s.stdin.close()
+assert s.wait(10)==0
+n=enter("two")
+assert team(n,"two")!=launch
+n.stdin.close()
+assert n.wait(10)==0
+lock=open(folder/"one.lock")
+fcntl.flock(lock,fcntl.LOCK_EX)
+back=enter("one")
+for _ in range(2):
+    text=call(back,"one")
+    assert isinstance(text,str) and "Retry" in text,text
+assert board(back)!=launch
+lock.close()
+data=eventually(back,"one")
+assert data["settings"]["id"]==launch and data["agents"][0]["name"]=="old-agent",data
+until(lambda: board(back)==launch)
+finish(back)
+"#;
+    scenario("pi", false, &[], &format!("{WINDOW}{body}"));
+}
+
+// Delivery itself is silenced in this HOME, but its bookkeeping is not.
+#[test]
+fn a_team_left_behind_calls_for_a_question_and_ends_with_the_window() {
+    for host in ["claude", "codex"] {
+        for question in [true, false] {
+            let body = r#"
+def marks():
+    route=json.loads(pathlib.Path(os.environ["PARLEY_HOOK_ROUTE"]).read_text())
+    return [c["left"] for c in route["previous"]]
+s=server()
+hook(first,source="startup")
+if QUESTION: pathlib.Path("question").touch()
+spawn(s,first)
+hook("second")
+n=s if claude else server()
+assert eventually(n,"second")["agents"]==[]
+assert marks()==[True]
+# The new coordinator works, which does not matter for a question.
+hook("second","UserPromptSubmit")
+pathlib.Path("release").touch()
+def events():
+    file=folder/(first+".json")
+    return json.loads(file.read_text()).get("events",{}).get("pending",[]) if file.exists() else []
+until(events)
+if QUESTION:
+    until(lambda: [(p["event"]["kind"],p.get("notified")) for p in events()]==[("question",True)])
+time.sleep(.5)
+assert marks()==[True]
+hook("second","Stop",source="stop")
+if QUESTION:
+    time.sleep(1.6)
+    assert marks()==[True]
+else:
+    until(lambda: marks()==[False])
+finish(*{s,n})
+"#
+            .replace("QUESTION", if question { "True" } else { "False" });
+            scenario(host, false, &[], &body);
+        }
+    }
+}
+
+// Counts what the user would see. The marker in the temporary HOME keeps every
+// notification silent and only logs it.
+const CALLS: &str = r#"
+log=pathlib.Path(".parley-test-no-notifications/log")
+log.touch()
+def calls(): return log.read_text().splitlines()
+def called(count,text):
+    end=time.monotonic()+6
+    while len(calls())<count and time.monotonic()<end: time.sleep(.02)
+    time.sleep(2.6)
+    assert len(calls())==count and text in calls()[-1],calls()
+def turn(native):
+    hook(native,"UserPromptSubmit")
+    hook(native,"Stop",source="stop")
+OLD="wróć do niego przez parley resume "+launch
+"#;
+
+#[test]
+fn a_question_read_but_not_passed_on_survives_clear() {
+    std::thread::scope(|scope| {
+        for host in ["claude", "codex"] {
+            scope.spawn(move || {
+                let body = r#"
+s=server()
+hook(first,source="startup")
+hook(first,"UserPromptSubmit")
+pathlib.Path("question").touch()
+spawn(s,first)
+pathlib.Path("release").touch()
+def read():
+    out=call(s,first,"wait",name="old-agent")
+    return isinstance(out,dict) and out.get("question") is True
+until(read)
+assert calls()==[]
+# Esc, then /clear: the user has never seen the question.
+hook("second")
+n=s if claude else server()
+assert eventually(n,"second")["agents"]==[]
+called(1,"pytanie w poprzednim zespole, "+OLD)
+turn("second")
+hook(first,source="resume")
+back=s if claude else server()
+assert eventually(back,first)["agents"][0]["name"]=="old-agent"
+turn(first)
+called(1,"pytanie")
+finish(*{s,n,back})
+"#;
+                scenario(host, false, &[], &format!("{CALLS}{body}"));
+            });
+        }
+    });
+}
+
+#[test]
+fn a_window_calls_once_for_all_its_teams() {
+    std::thread::scope(|scope| {
+        for host in ["claude", "codex"] {
+            scope.spawn(move || {
+                let body = r#"
+s=server()
+hook(first,source="startup")
+pathlib.Path("question").touch()
+spawn(s,first)
+hook("second")
+n=s if claude else server()
+assert eventually(n,"second")["agents"]==[]
+hook("second","UserPromptSubmit")
+job=call(n,"second","spawn",agents=[dict(name="new-agent",backend="codex" if claude else "claude",
+    model="fixture",effort="high",persistent=True,task="quick-task")])
+assert isinstance(job,list),job
+until(lambda: pathlib.Path("worker-quick").exists())
+hook("second","Stop",source="stop")
+time.sleep(1.2)
+assert calls()==[]
+# The old team asks and the new one ends right after it.
+pathlib.Path("release").touch()
+until(lambda: pathlib.Path("finished").exists())
+pathlib.Path("question").unlink()
+pathlib.Path("release-quick").touch()
+called(1,"praca zespołu zakończona, w poprzednim czeka pytanie, "+OLD)
+turn("second")
+called(1,OLD)
+finish(*{s,n})
+"#;
+                scenario(host, false, &[], &format!("{CALLS}{body}"));
+            });
+        }
+    });
+}
+
+#[test]
+fn an_announced_end_does_not_call_again_after_resume() {
+    std::thread::scope(|scope| {
+        for host in ["claude", "codex"] {
+            scope.spawn(move || {
+                let body = r#"
+s=server()
+hook(first,source="startup")
+spawn(s,first)
+hook("second")
+n=s if claude else server()
+assert eventually(n,"second")["agents"]==[]
+pathlib.Path("release").touch()
+until(lambda: pathlib.Path("finished").exists())
+turn("second")
+called(1,"praca poprzedniego zespołu zakończona, "+OLD)
+hook(first,source="resume")
+back=s if claude else server()
+data=eventually(back,first)
+assert data["agents"][0]["status"]=="done",data
+turn(first)
+called(1,OLD)
+finish(*{s,n,back})
+"#;
+                scenario(host, false, &[], &format!("{CALLS}{body}"));
+            });
+        }
+    });
+}
+
+#[test]
+fn pi_calls_for_the_team_it_waited_for() {
+    std::thread::scope(|scope| {
+        for question in ["True", "False"] {
+            // The old server can announce the end before Pi closes it.
+            for stopped in ["True", "False"] {
+                scope.spawn(move || {
+                    let body = r#"
+claude=True
+def connect(native):
+    global args
+    args=["team","serve","--coordinator","pi",native,"--id",launch]
+    hook(native,source="resume" if native=="one" else "new",route=True)
+    s=server()
+    eventually(s,native)
+    return s
+def leave(s,native):
+    busy=lambda: json.loads(hook(native,"BeforeSwitch",route=True))["busy"]
+    waited=busy()
+    pathlib.Path("release").touch()
+    until(lambda: not busy())
+    s.stdin.close()
+    assert s.wait(10)==0
+    return waited
+s=connect("one")
+hook("one","UserPromptSubmit")
+if QUESTION: pathlib.Path("question").touch()
+spawn(s,"one")
+if STOPPED:
+    hook("one","Stop",source="stop")
+    time.sleep(1.2)
+assert calls()==[]
+assert leave(s,"one")
+n=connect("two")
+if QUESTION: called(1,"pytanie")
+turn("two")
+called(1,"pytanie" if QUESTION else "zakończona")
+if not STOPPED: assert OLD in calls()[0],calls()
+# Back in the old chat nothing is new.
+leave(n,"two")
+s=connect("one")
+turn("one")
+called(1,"")
+finish(s)
+"#
+                    .replace("QUESTION", question)
+                    .replace("STOPPED", stopped);
+                    scenario("pi", false, &[], &format!("{CALLS}{body}"));
+                });
+            }
+        }
+    });
+}
+
+#[test]
+fn a_team_that_still_works_says_so_when_opened_again() {
+    for host in ["claude", "codex"] {
+        scenario(
+            host,
+            false,
+            &[],
+            r#"
+s=server()
+hook(first,source="startup")
+spawn(s,first)
+hook("second")
+n=s if claude else server()
+assert eventually(n,"second")["agents"]==[]
+clean={k:v for k,v in os.environ.items() if not k.startswith("PARLEY_")}
+p=subprocess.run([exe,"resume",launch,"--no-monitor"],env=clean,text=True,capture_output=True)
+assert p.returncode!=0 and "kończą jeszcze pracę" in p.stderr,p
+if claude:
+    finish(s)
+    sys.exit()
+# Codex connects the resumed chat again, while the old connection has its team.
+hook(first,source="resume")
+back=server()
+time.sleep(.3)
+text=call(back,first)
+assert isinstance(text,str) and "kończą jeszcze pracę" in text,text
+pathlib.Path("release").touch()
+data=eventually(back,first)
+assert data["settings"]["id"]==launch and data["agents"][0]["name"]=="old-agent",data
+finish(s,n,back)
+"#,
+        );
+    }
+}
+
+#[test]
+fn a_failed_switch_is_a_tool_error_and_recovers() {
+    for host in ["claude", "codex"] {
+        let tmp = scenario(
+            host,
+            false,
+            &[],
+            r#"
+s=server()
+hook(first,source="startup")
+spawn(s,first)
+# Another window holds the team of the selected chat.
+saved("other","other-team")
+lock=open(folder/"other.lock","w")
+os.chmod(folder/"other.lock",0o600)
+fcntl.flock(lock,fcntl.LOCK_EX)
+msg=hook("other",source="resume")
+assert "innym oknie" in msg and launch in msg,msg
+hook("other","UserPromptSubmit")
+n=s if claude else server()
+for _ in range(3):
+    text=call(n,"other")
+    assert isinstance(text,str) and "old-agent" not in text,text
+pathlib.Path("release").touch()
+until(lambda: "old-result" in (folder/(first+".json")).read_text())
+lock.close()
+assert eventually(n,"other")["settings"]["id"]=="other-team"
+# The system can clean /tmp while the window is open.
+pathlib.Path(os.environ["PARLEY_HOOK_ROUTE"]).unlink()
+assert team(n,"other")=="other-team"
+hook(first,source="resume")
+assert eventually(s,first)["agents"][0]["name"]=="old-agent"
+finish(*{s,n})
+"#,
+        );
+        drop(tmp);
+    }
+}
+
+#[test]
+fn a_chat_from_outside_the_window_gets_its_own_team() {
+    for host in ["claude", "codex"] {
+        scenario(
+            host,
+            false,
+            &[],
+            r#"
+s=server()
+hook(first,source="startup")
+spawn(s,first)
+saved("known","known-team")
+(folder/"known-team.read-only").touch()
+saved("secret","secret-team",private=True)
+servers=[s]
+def connect():
+    if not claude: servers.append(server())
+    return servers[-1]
+def enter(native):
+    msg=hook(native,source="resume")
+    assert "Parley manager" in msg and "Zamknij" not in msg,msg
+    hook(native,"UserPromptSubmit")
+    return eventually(connect(),native)
+data=enter("known")
+assert data["settings"]["id"]=="known-team" and data["agents"]==[]
+assert data["settings"]["team_permissions"]=="read-only"
+data=enter("unknown")
+assert data["settings"]["id"] not in (launch,"known-team") and data["agents"]==[]
+assert data["settings"]["team_permissions"]=="workspace-write"
+# A private team cannot open here. The chat goes on without tools and memory.
+msg=hook("secret",source="resume")
+assert "parley resume secret-team" in msg and "Parley manager" not in msg,msg
+assert hook("secret","UserPromptSubmit")==""
+hook("secret","PreToolUse",tool_name="Read")
+text=call(connect(),"secret")
+assert "prywatny" in text and "old-agent" not in text,text
+if not claude:
+    # A cleared Codex thread has a new ID, so it is a new chat.
+    msg=hook("cleared",source="clear")
+    assert "ten sam zespół" not in msg,msg
+    assert eventually(connect(),"cleared")["agents"]==[]
+hook(first,source="resume")
+assert eventually(s,first)["agents"][0]["name"]=="old-agent"
+finish(*servers)
+"#,
+        );
+    }
+}
+
+#[test]
+fn the_codex_connection_with_the_current_thread_wins() {
+    scenario(
+        "codex",
+        false,
+        &[],
+        r#"
+# /new before the first message: the first connection stays open and idle.
+a=server()
+time.sleep(.2)
+b=server()
+hook("one")
+assert team(b,"one")==launch
+# Two more, only the last one is used.
+c=server()
+d=server()
+time.sleep(.2)
+hook("two")
+time.sleep(.5)
+two=team(d,"two")
+assert two!=launch and team(d,"two")==two
+# Older Codex versions omit the thread ID.
+assert team(d,None)==two
+assert (folder/"two.json").exists() is False
+call(d,None,"update",team_permissions="read-only")
+assert (folder/"two.json").exists()
+assert isinstance(call(d,"one"),str)
+hook("one",source="resume")
+assert team(b,"one")==launch
+finish(a,b,c,d)
+"#,
+    );
+}
+
+#[test]
+fn codex_threads_have_teams_even_before_hooks_are_approved() {
+    scenario(
+        "codex",
+        false,
+        &[],
+        r#"
+a=server()
+spawn(a,"one")
+b=server()
+two=team(b,"two")
+assert two!=launch and call(b,"two")["agents"]==[]
+finish(a,b)
+assert "old-result" in (folder/"one.json").read_text()
+"#,
+    );
+}
+
+#[test]
+fn an_empty_team_never_replaces_the_last_one_to_resume() {
+    let tmp = scenario(
+        "claude",
+        false,
+        &[],
+        r#"
+s=server()
+hook(first,source="startup")
+spawn(s,first)
+pathlib.Path("release").touch()
+until(lambda: "old-result" in (folder/(first+".json")).read_text())
+for native in ("second","third"):
+    hook(native)
+    assert team(s,native)!=launch
+finish(s)
+assert [p.stem for p in folder.glob("*.json")]==[first],list(folder.iterdir())
+pathlib.Path("first").write_text(first)
+"#,
+    );
+    let d = tmp.path();
+    script(d.join("claude"), r#"printf '%s\n' "$@""#);
+    let out = parley(d).args(["resume", "--no-monitor"]).output().unwrap();
+    let first = fs::read_to_string(d.join("first")).unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).ends_with(&format!("--resume\n{first}\n")));
+}
+
+#[test]
+fn a_pi_server_only_serves_the_chat_of_the_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    script(
+        d.join("pi"),
+        r#"
+        start() { printf '{"route":true,"hook_event_name":"SessionStart","session_id":"%s"}' "$1" | "$EXE" team hook pi; }
+        serve() { "$EXE" team serve --coordinator pi "$1" --id "$PARLEY_RUN" </dev/null; }
+        start one > start
+        serve one || exit 1
+        serve two 2> error && exit 2
+        start two >> start
+        printf '{"route":true,"hook_event_name":"BeforeSwitch","session_id":"foreign"}' | "$EXE" team hook pi > other || exit 5
+        printf '{"route":true,"hook_event_name":"SessionStart"}' | "$EXE" team hook pi >> other || exit 6
+        serve two || exit 3
+        serve one 2>> error && exit 4
+        exit 0
+    "#,
+    );
+    let out = parley(d).args(["pi", "--no-monitor"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let error = fs::read_to_string(d.join("error")).unwrap();
+    assert_eq!(error.matches("changed conversation").count(), 2, "{error}");
+    let start = fs::read_to_string(d.join("start")).unwrap();
+    let ids: Vec<_> = serde_json::Deserializer::from_str(&start)
+        .into_iter::<serde_json::Value>()
+        .map(|v| v.unwrap()["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(ids.len() == 2 && ids[0] != ids[1]);
+    // An extension without a team still gets an answer it can parse.
+    let other = fs::read_to_string(d.join("other")).unwrap();
+    assert_eq!(other.lines().count(), 2);
+    for line in other.lines() {
+        let answer: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert!(answer["id"].is_null() && answer["busy"] == false);
+    }
+}
+
+#[test]
+fn pi_limits_the_wait_and_never_connects_another_chat() {
+    let Some(node) = find("node") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    std::os::unix::fs::symlink(node, d.join("node")).unwrap();
+    script(
+        d.join("pi"),
+        r#"
+        /usr/bin/sed -e 's/+60000/+700/' -e 's|const exe = .*;$|const exe = process.cwd()+"/hook";|' "$2" > extension.mjs
+        exec node mock.mjs"#,
+    );
+    // Answers instead of Parley, so that the test controls the team state.
+    script(
+        d.join("hook"),
+        "/bin/cat >> events; echo >> events; test -f answer && /bin/cat answer",
+    );
+    fs::write(
+        d.join("mock.mjs"),
+        r#"
+import extension from "./extension.mjs";
+import {writeFileSync,readFileSync,rmSync} from "node:fs";
+import assert from "node:assert/strict";
+setTimeout(()=>process.exit(1),12000).unref();
+let native="one";
+const calls={}, servers=[], notes=[];
+const ctx={sessionManager:{getSessionId:()=>native},isIdle:()=>true,hasPendingMessages:()=>false,
+  ui:{notify:text=>notes.push(text)}};
+extension({on:(e,f)=>(calls[e]??=[]).push(f),sendMessage(){},registerMcpServer:(_,c)=>servers.push(c)});
+const emit=async e=>{const out=[];for(const f of calls[e])out.push(await f({systemPrompt:"",prompt:""},ctx));return out};
+const answer=v=>writeFileSync("answer",JSON.stringify(v));
+answer({id:"team",busy:true});
+await emit("session_start");
+assert.equal(servers.length,1);
+for(const event of ["session_before_switch","session_before_fork"]){
+  const start=Date.now();
+  assert.deepEqual(await emit(event),[{cancel:true}]);
+  assert(Date.now()-start<5000);
+}
+assert(notes.at(-1).includes("nadal pracują"));
+assert(readFileSync("events","utf8").trim().split("\n").at(-1).includes("SwitchCancelled"));
+answer({id:"team",busy:false});
+assert.deepEqual(await emit("session_before_switch"),[undefined]);
+// No team for this chat, or no answer at all.
+native="two";
+answer({id:null,notice:"REASON",busy:false});
+await emit("session_start");
+assert(notes.at(-1)==="REASON" && servers.length===1);
+rmSync("answer");
+await emit("session_start");
+assert(notes.at(-1).includes("/new") && servers.length===1);
+assert((await emit("before_agent_start"))[0].systemPrompt.includes("not available"));
+// /new from that chat works, whatever the hook prints.
+for(const text of ["","null","{"]){
+  writeFileSync("answer",text);
+  assert.deepEqual(await emit("session_before_switch"),[undefined]);
+  await emit("session_start");
+}
+assert.equal(servers.length,1);
+answer({id:"next",busy:false});
+await emit("session_start");
+assert(servers.length===2 && servers[1].args.includes("two"));
+"#,
+    )
+    .unwrap();
+    let out = parley(d).args(["pi", "--no-monitor"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

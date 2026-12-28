@@ -7,11 +7,11 @@ mod live;
 pub(super) use global::{existing_project_dir, public_project_paths, public_session_active};
 pub(super) use live::Preview;
 mod pages;
-mod process;
+pub(super) mod process;
 pub(super) mod trace;
 mod ui;
 use super::{Job, Usage, diagnostics, session};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -380,6 +380,7 @@ impl Entry {
 
 #[derive(Deserialize)]
 struct Snapshot {
+    launch: Option<String>,
     #[serde(default)]
     shared: bool,
     /// None from a server too old to tell.
@@ -494,7 +495,7 @@ impl Publisher {
         serde_json::to_writer(
             &mut file,
             &serde_json::json!({
-                "project":self.project,"id":id,"private":session::private(),"shared":session::shared(id),
+                "project":self.project,"id":id,"launch":super::route::current().ok().flatten().map(|r|r.launch),"private":session::private(),"shared":session::shared(id),
                 "usage":usage,"pid":std::process::id(),"root":self.root,"start":self.start,"agents":agents
             }),
         )?;
@@ -577,7 +578,7 @@ impl Scope {
     }
 
     fn filter(&self, boards: &mut Vec<Snapshot>) {
-        boards.retain(|s| self.has(&s.id));
+        boards.retain(|s| self.has(&s.id) || s.launch.as_deref().is_some_and(|id| self.has(id)));
     }
 }
 
@@ -657,10 +658,17 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
 pub(super) fn presence() -> Result<Vec<Value>> {
     use serde_json::json;
     let mut list = vec![];
+    let route = super::route::current()?;
     for s in read()?
         .into_iter()
         .filter(|s| s.shared && s.public() && session::valid_id(&s.id))
     {
+        if route
+            .as_ref()
+            .is_some_and(|r| r.current.id != s.id && r.belongs(&s.id))
+        {
+            continue;
+        }
         let live = super::project::dir()?.join(format!("live-{}.json", s.id));
         let current: Value = fs::read(live)
             .ok()
@@ -673,4 +681,15 @@ pub(super) fn presence() -> Result<Vec<Value>> {
         list.push(json!({"team":s.id,"coordinator":s.root,"status":current["status"],"tool":current["tool"],"file":current["file"],"at":current["at"],"agents":agents}));
     }
     Ok(list)
+}
+
+pub(super) fn retarget(pid: u32, id: &str, route: &std::path::Path) -> Result<()> {
+    let dir = route.parent().context("missing runtime directory")?;
+    let path = dir.join(format!("{pid}.host"));
+    let mut data: Value = serde_json::from_reader(super::journal::open(&path, false)?)?;
+    data["id"] = serde_json::json!(id);
+    let file = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&file, &data)?;
+    file.persist(path)?;
+    Ok(())
 }

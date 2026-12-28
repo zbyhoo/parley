@@ -35,6 +35,9 @@ pub(super) struct Pending {
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Events {
+    // Lives with this team across wait acknowledgements and chat switches.
+    #[serde(skip)]
+    pub attention: super::wake::Progress,
     #[serde(skip_serializing_if = "is_one")]
     pub next_id: u64,
     #[serde(skip_serializing_if = "is_one")]
@@ -53,6 +56,7 @@ fn is_one(n: &u64) -> bool {
 impl Default for Events {
     fn default() -> Self {
         Self {
+            attention: Default::default(),
             next_id: 1,
             next_turn: 1,
             pending: VecDeque::new(),
@@ -97,6 +101,7 @@ impl Events {
         code: &str,
         notified: bool,
     ) -> Option<&mut Event> {
+        self.attention.worked |= job.is_some();
         let id = self.next_id;
         self.next_id = id.checked_add(1)?;
         let name = job.map(|j| j.profile.name.as_str());

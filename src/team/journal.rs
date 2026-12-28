@@ -119,6 +119,7 @@ fn read_times(reader: impl BufRead, offset: &mut u64, times: &mut HashMap<String
 #[derive(Default)]
 pub(super) struct Journal {
     started: bool,
+    managed: bool,
     /// Notifications name neither the agent nor the project.
     private: bool,
     file: Option<File>,
@@ -160,6 +161,9 @@ impl Journal {
         self.started = true;
         // Other sessions may only see events explicitly marked as shared.
         let shared = session::shared(id);
+        // Interactive owners decide once for the whole turn, after Stop.
+        // This includes parked teams, which must not interrupt another chat.
+        self.managed = shared || std::env::var_os(super::route::KEY).is_some();
         // A schedule announces its own outcome, `background::notify` skips it.
         self.private = session::private() && coordinator != "schedule";
         if std::env::var("PARLEY_LOG").as_deref() == Ok("0") {
@@ -185,11 +189,19 @@ impl Journal {
         );
     }
 
+    /// The coordinator session became known after the start.
+    pub fn attach(&mut self, thread: &str) {
+        if self.base.is_object() {
+            self.base["coordinator_session_id"] = json!(thread);
+        }
+    }
+
     /// Returns whether a notification is on its way to the user, not a dropped
     /// one. The log does not count.
     pub fn event(&mut self, kind: &str, job: Option<&Job>, extra: Value) -> bool {
         let name = job.map(|j| j.profile.name.as_str()).unwrap_or("");
         let notified = self.started
+            && !self.managed
             && matches!(kind, "turn_finished" | "agent_question" | "launch_failed")
             && !(kind == "turn_finished"
                 && extra["status"] == "done"
@@ -460,7 +472,7 @@ fn consent_covers_every_session_but_a_private_one_names_nobody() {
         for (result, expected) in [
             // Its own event follows.
             (r#"{"parley":1,"confirm":"a?"}"#, false),
-            ("ok", true),
+            ("ok", mode != "shared"),
             // Dropped, because the previous one is still on the screen.
             ("ok", false),
         ] {
@@ -499,6 +511,10 @@ fn consent_covers_every_session_but_a_private_one_names_nobody() {
         };
         let out = child.output().unwrap();
         assert!(out.status.success(), "{mode}: {out:?}");
+        if mode == "shared" {
+            assert!(!dir.path().join("notices").exists());
+            continue;
+        }
         let text = fs::read_to_string(dir.path().join("notices")).unwrap();
         assert_eq!(text.lines().count(), 1, "{mode}: {text}");
         assert!(text.contains("wynik gotowy"), "{mode}: {text}");

@@ -886,30 +886,29 @@ fn reserve_batch(
         }
         let ids = json!(ids).to_string();
         if notify {
-            // One label per committed batch. Empty source denotes replies.
-            // Other source projects remain eligible on the next tick.
-            let source = db
-                .rows(
-                    "SELECT CASE WHEN n.direction='incoming' THEN r.src ELSE '' END
-                     FROM notices n JOIN visible r ON r.id=n.req
-                     WHERE n.id IN (SELECT value FROM json_each(?)) ORDER BY n.id LIMIT 1",
-                    &[&ids],
-                )?
-                .pop()
-                .context("missing notice")?;
-            *alert = if source.is_empty() {
+            // Reserve every eligible source atomically. Naming just one
+            // source would misrepresent a batch of unrelated requests.
+            let sources = db.rows(
+                "SELECT DISTINCT CASE WHEN n.direction='incoming' THEN r.src ELSE '' END
+                 FROM notices n JOIN visible r ON r.id=n.req
+                 WHERE n.id IN (SELECT value FROM json_each(?)) LIMIT 2",
+                &[&ids],
+            )?;
+            let source = sources.first().context("missing notice")?;
+            *alert = if sources.len() > 1 {
+                Some(("requests".into(), None))
+            } else if source.is_empty() {
                 Some(("reply".into(), None))
             } else {
                 let name = projects(db, me)?
                     .into_iter()
-                    .find(|p| p["key"] == source)
+                    .find(|p| p["key"] == *source)
                     .and_then(|p| p["name"].as_str().map(str::to_owned));
                 Some(("request".into(), name))
             };
             db.run(
-                "UPDATE notices SET notified=1 WHERE id IN (SELECT value FROM json_each(?1))
-                 AND CASE WHEN direction='incoming' THEN (SELECT src FROM visible WHERE id=notices.req) ELSE '' END=?2",
-                &[&ids, &source],
+                "UPDATE notices SET notified=1 WHERE id IN (SELECT value FROM json_each(?1))",
+                &[&ids],
             )?;
         } else {
             db.run(
@@ -956,15 +955,11 @@ mod tests {
         assert!(reserve_batch(
             &db, "b", "team", false, true, 61000, &mut label
         )?);
-        assert_eq!(label, Some(("request".into(), Some("Source".into()))));
+        assert_eq!(label, Some(("requests".into(), None)));
         assert_eq!(
             db.rows("SELECT req FROM notices WHERE notified=1 ORDER BY id", &[])?,
-            ["1", "4"]
+            ["1", "2", "4"]
         );
-        assert!(reserve_batch(
-            &db, "b", "team", false, true, 61000, &mut label
-        )?);
-        assert_eq!(label, Some(("reply".into(), None)));
         assert!(!reserve_batch(
             &db, "b", "team", false, true, 61000, &mut label
         )?);

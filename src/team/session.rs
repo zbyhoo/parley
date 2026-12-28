@@ -26,7 +26,7 @@ pub(super) fn private() -> bool {
 /// Only the public manager of this launch may share data with other sessions.
 pub(super) fn shared(id: &str) -> bool {
     valid_id(id)
-        && std::env::var("PARLEY_RUN").as_deref() == Ok(id)
+        && super::route::public(id)
         && !private()
         && std::env::var_os("PARLEY_WORKER").is_none()
 }
@@ -58,6 +58,8 @@ struct Header<E = serde::de::IgnoredAny> {
     cwd: PathBuf,
     id: String,
     parley_id: Option<String>,
+    #[serde(default = "default_coordinator")]
+    coordinator: String,
     #[serde(default)]
     private: bool,
     events: Option<E>,
@@ -133,6 +135,45 @@ pub(super) fn pending_events(team: &str, native: &str) -> Result<Events> {
     Ok(preview.events.unwrap_or_default())
 }
 
+pub(super) struct Found {
+    /// Missing in snapshots older than Parley IDs.
+    pub id: Option<String>,
+    /// Another window holds this team.
+    pub open: bool,
+}
+
+/// The team saved for a chat selected inside a running CLI. An error is a
+/// message for the user: this window cannot open that team.
+pub(super) fn find(native: &str, host: &str, cwd: &Path) -> Result<Option<Found>> {
+    let dir = directory()?;
+    let path = dir.join(format!("{native}.json"));
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let saved: Header = open_snapshot(&path)
+        .and_then(|file| Ok(serde_json::from_reader(std::io::BufReader::new(file))?))
+        .ok()
+        .filter(|h: &Header| h.id == native && h.coordinator == host && h.version > 0)
+        .context("Nie można odczytać zespołu zapisanego dla tej rozmowy.")?;
+    let id = saved.parley_id.filter(|id| valid_id(id));
+    let name = id.as_deref().unwrap_or(native);
+    ensure!(
+        saved.version == 1,
+        "Zespół tej rozmowy zapisała nowsza wersja Parley. Zaktualizuj Parley."
+    );
+    ensure!(
+        saved.cwd == cwd,
+        "Zespół tej rozmowy należy do innego katalogu. Uruchom w nim `parley resume {name}`."
+    );
+    ensure!(
+        !saved.private || private(),
+        "Ta rozmowa ma prywatny zespół. Otwórz ją w nowym oknie przez `parley resume {name}`."
+    );
+    let open = File::open(dir.join(format!("{native}.lock")))
+        .is_ok_and(|lock| matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    Ok(Some(Found { id, open }))
+}
+
 pub struct Store {
     pub id: String,
     cwd: PathBuf,
@@ -170,7 +211,15 @@ impl Store {
                             .min(deadline.saturating_duration_since(Instant::now())),
                     );
                 }
-                result => break result.context("team already open in another session")?,
+                result => {
+                    break result.with_context(|| {
+                        if super::route::finishing(id) {
+                            "Agenci tego zespołu kończą jeszcze pracę rozpoczętą przed zmianą rozmowy. Poczekaj, aż skończą, i spróbuj ponownie."
+                        } else {
+                            "team already open in another session"
+                        }
+                    })?;
+                }
             }
         }
         let cwd = std::env::current_dir()?.canonicalize()?;

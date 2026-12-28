@@ -200,10 +200,9 @@ Przy `parley claude -p`, `parley codex exec`, `parley pi -p` lub przekierowaniu
 wejścia albo wyjścia Parley kończy pracę zaraz po odpowiedzi, bez nasłuchiwania.
 
 W Claude Code nasłuch przez hook `Stop` trwa około godziny od zakończenia
-tury zarządcy.
-Później nadal działa domyślne przypomnienie systemowe. Jeśli zarządca
-nie potwierdzi zdarzenia, Parley przypomni o nim po 60 sekundach od
-jego wystąpienia.
+tury zarządcy. Po wygaśnięciu nasłuchu Parley nadal powiadamia o sprawach
+wymagających uwagi. Po wysłaniu sygnału budzenia czeka do 60 sekund,
+aż zarządca podejmie pracę.
 
 Codex używa kolejki bieżącego wątku, a Pi tymczasowego rozszerzenia.
 W Codexie sygnał Parley może wyglądać jak wiadomość użytkownika.
@@ -217,21 +216,68 @@ Parley podejmuje najwyżej jedną próbę budzenia na zdarzenie. Budzenie
 zależy od wersji i trybu CLI oraz działania hooków. Po zamknięciu czatu
 wróć przez `parley resume`.
 
-### Powiadomienia systemowe
+### Powiadomienia
 
 Ustawienie dotyczy bieżącego projektu. `parley notify status` pokazuje
 jeden z trzech stanów i niczego nie tworzy.
 
+Podczas tury zarządcy, także w trakcie `wait()`, Parley nie wysyła
+powiadomień. Jeśli może obudzić zarządcę, najpierw daje mu obsłużyć
+zdarzenie. Gdy zarządca skończy turę, wszyscy agenci zakończą pracę
+i kolejka będzie pusta, dostaniesz jedno powiadomienie. Sama rozmowa
+bez pracy agentów nie wywołuje powiadomienia.
+
+Jeśli zarządcy nie można obudzić, Parley sygnalizuje pytanie wymagające
+Twojej decyzji lub problem wymagający uwagi, nawet gdy inny agent nadal
+pracuje. Kilka powodów naraz daje jeden komunikat. Wiadomości między
+agentami i zespołami pozostają w skrzynkach bez osobnych powiadomień.
+To samo pytanie nie powtarza się, ale nie ukrywa późniejszych problemów
+ani wyników. Wstrzymani agenci nie opóźniają informacji o końcu pracy.
+
+CLI nie zawsze zgłasza koniec tury, na przykład po `Esc` lub błędzie API.
+Gdy przez 10 minut zarządca nie użyje narzędzia, nie wywoła `wait()`
+i nie zgłosi się żaden hook, Parley uznaje turę za zakończoną.
+Pojedyncze polecenie trwające dłużej może więc wywołać powiadomienie za wcześnie.
+
+Po `/clear` lub `/new` agenci poprzedniego zespołu mogą jeszcze pracować.
+Ich pytanie daje jedno powiadomienie po około 2 sekundach, bo nowa rozmowa
+na nie nie odpowie. Dotyczy to też pytania, które zarządca odebrał,
+ale nie zdążył Ci przedstawić. Koniec ich pracy wchodzi w jedno wspólne
+powiadomienie, gdy skończą oba zespoły, a zarządca nie pracuje.
+Gdy w tym samym czasie jeden zespół pyta, a drugi kończy, też dostaniesz
+jeden komunikat. Każdy z nich podaje polecenie `parley resume ID`.
+Po powrocie do zespołu Parley nie powtarza tego, co już zgłosił.
+
 | Stan | Co zobaczysz |
 |---|---|
-| nie ustawiono | Po 60 sekundach Parley przypomina o nieodebranym zdarzeniu. Dotyczy to tylko zwykłych sesji. |
-| `on` | We wszystkich sesjach dostajesz od razu powiadomienia o wynikach, pytaniach i błędach agentów. W sesjach prywatnych i w usłudze komunikat nie zawiera nazwy projektu ani agenta. Dochodzą też wiadomości od innych zespołów i wyniki harmonogramu. |
-| `off` | Bez powiadomień systemowych. Zdarzenia MCP i budzenie czatu działają nadal. |
+| nie ustawiono | Powiadomienia w zwykłych sesjach. Gdy hooki nie zgłaszają stanu tury, Parley przypomina o nieodebranym zdarzeniu po 60 sekundach. |
+| `on` | Także sesje prywatne, usługa i wyniki harmonogramu. W sesjach prywatnych i w usłudze komunikat nie zawiera nazwy projektu ani agenta. |
+| `off` | Bez powiadomień. Zdarzenia MCP i budzenie czatu działają nadal. |
 
 Włącz je przez `parley notify on`, wyłącz przez `parley notify off`.
-W Rex, Ghostty, WezTerm, iTerm2 i kitty Parley wysyła powiadomienia sesji przez jej terminal. W multiplekserach, przy braku terminala i dla wiadomości do innej sesji używa `osascript` na macOS lub `notify-send` na Linuksie.
-Dostarczenie zależy od ustawień systemu. Gdy jedno powiadomienie trwa,
-kolejne może zostać pominięte.
+Przy zagnieżdżeniu Parley szuka najbliższego terminala lub multipleksera
+w drzewie procesów. Gdy drzewo tego nie rozstrzyga, sprawdza zmienne
+środowiska. Jeśli zmienne tmux lub Herdr są niepełne albo multiplekser
+nie potwierdzi, że panel należy do sesji, Parley używa terminala
+z `TERM_PROGRAM`. Gdy `TERM` nadal wskazuje na Screen lub tmux, wybiera pulpit.
+To środowisko decyduje, czy kliknięcie przeniesie Cię do właściwej karty.
+
+| Środowisko sesji | Gdzie trafia powiadomienie |
+|---|---|
+| Rex, Ghostty, WezTerm, iTerm2, kitty | Do terminala sesji przez odpowiednio OSC 777, 9 (iTerm2) lub 99 (kitty). |
+| Herdr | Po sprawdzeniu właściciela panelu Parley wywołuje `herdr notification show`. Sposób wyświetlenia zależy od `[ui.toast]`. Herdr nie udostępnia wyboru docelowego panelu dla tego polecenia. |
+| tmux | Do rozpoznanego terminala zewnętrznego, jeśli panel należy do sesji i `allow-passthrough` ma wartość `on` lub `all`. Przy `on` tmux przekazuje sekwencje tylko z widocznych paneli, więc z niewidocznego powiadomienie trafia na pulpit. Parley nie zmienia tej opcji. |
+| Zellij | Od wersji 0.45 przez OSC 777 zgodnie z ustawieniami Zellij. W wersjach 0.44.1–0.44.3 przez OSC 99, który musi obsługiwać również terminal zewnętrzny. |
+| GNU Screen | Do wiersza komunikatów Screen przez ANSI Privacy Message, gdy ktoś jest podłączony do sesji. Po odłączeniu na pulpit. |
+| Terminal.app, nierozpoznane lub nieobsługiwane środowisko, harmonogram w tle lub w Screen | Na pulpit przez `osascript` na macOS lub `notify-send` na Linuksie. Nie ma gwarancji powrotu do karty. |
+
+Przy pełnym buforze terminala Parley czeka na miejsce w tle. Chwilowe błędy
+zapisu ponawia do 20 razy. Polecenia multipleksera mają do trzech prób.
+Po błędzie obsługiwanego kanału Parley nie wysyła kopii na pulpit.
+
+Przy ręcznych próbach z tymczasowym `HOME` utwórz w nim przed startem
+pusty katalog `.parley-test-no-notifications`. Tak jak w testach integracyjnych
+wyciszy to terminal i pulpit bez zmiany ustawienia `parley notify`.
 
 ## Modele i limity
 
@@ -407,11 +453,28 @@ nadal pracować. Zadania przerwane w trakcie pracy pozostają wstrzymane.
 Najpierw sprawdź stan plików. Potem poproś o wznowienie wybranego zadania
 albo odrzucenie kolejki. Ponowna próba może powtórzyć wcześniejsze zmiany.
 
-Po `/clear` lub `/new` zwróć uwagę na komunikat o poprzednim zespole.
-CLI może zachować ten sam wątek albo utworzyć inny. Żeby zacząć z nowym
-zespołem, zamknij czat i ponownie uruchom Parley. Do starego zespołu
-wracaj przez `parley resume ID`. Samo otwarcie tego samego katalogu
-nie wznawia zapisanej rozmowy.
+Po `/clear` w Claude Code lub `/new` w Codexie i Pi pisz dalej w tym
+samym oknie. Gdy CLI nada rozmowie nowe ID, Parley otworzy pusty zespół.
+Jeśli poprzedni zespół miał agentów, zobaczysz jego ID. Wrócisz do niego
+przez `parley resume ID`. Skrócenie kontekstu przez `/compact` zachowuje zespół.
+
+`/resume` do innej rozmowy otwiera jej zapisany zespół, a gdy go nie ma,
+nowy i pusty. Jeśli zespołu nie da się tu otworzyć, na przykład jest
+prywatny lub pracuje w innym oknie, zobaczysz powód. Możesz pisać dalej
+bez narzędzi Parley albo zacząć nową rozmowę przez `/clear` lub `/new`.
+
+W Claude Code i Codexie trwające tury kończą się w poprzednim zespole.
+Zostaw okno otwarte do końca ich pracy, bo zamknięcie CLI zapisuje stan
+i przerywa te tury, także po nagłym zamknięciu terminala. Dopóki pracują, `parley resume ID` w innym oknie
+poprosi o zaczekanie. Nowy zespół ma uprawnienia z uruchomienia okna, a nie
+ustawione wcześniej przez `team_permissions`. Pi zamyka połączenie z agentami
+przy zmianie rozmowy, więc Parley najpierw wyświetla informację i czeka
+na koniec pracy, najwyżej minutę. Potem anuluje zmianę i możesz ją
+ponowić później. Nadal obowiązują zasady zapisu agentów tymczasowych
+(`persistent: false`) i ustawienia pamięci projektu.
+
+W Claude Code i Codexie przełączanie wymaga aktywnych hooków Parley.
+Jeśli Codex poprosi o ponowne zatwierdzenie, sprawdź je przez `/hooks`.
 
 ### Sesja w tle
 
@@ -515,9 +578,9 @@ parley codex --private
 
 `--private` pomija pamięć projektu, udostępnianie aktywności, pocztę
 między zespołami, zgłoszenia między projektami i obserwację czatu
-przez usługę. Nie działa też automatyczne budzenie bezczynnego czatu
-ani przypomnienie po 60 sekundach. Jeśli włączysz `parley notify on`,
-nadal dostaniesz natychmiastowe powiadomienia bez nazwy projektu i agenta.
+przez usługę. Nie działa też automatyczne budzenie bezczynnego czatu.
+Jeśli włączysz `parley notify on`,
+dostaniesz powiadomienia po zakończeniu tury bez nazwy projektu i agenta.
 Zarządca dostaje zdarzenia własnego zespołu przez MCP. Wznowienie
 zachowuje tryb prywatny.
 

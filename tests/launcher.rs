@@ -1,4 +1,5 @@
 //! No credentials, native session data or network access required.
+mod common;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -12,7 +13,7 @@ fn parley(root: &Path) -> Command {
     cmd.current_dir(root)
         .env_clear()
         .env("PATH", root)
-        .env("HOME", root);
+        .env("HOME", common::home(root));
     cmd
 }
 
@@ -488,7 +489,8 @@ fn fresh_native_session_cannot_reuse_the_launch_team() {
                 hook "$old" SessionStart startup > first
                 hook "$old" SessionStart compact > compact
                 hook "$old" SessionStart clear > same
-                hook second SessionStart "$SOURCE" > next
+                # A nested CLI inherits the marker, but is not the launcher.
+                ( hook second SessionStart "$SOURCE" > next; : )
                 hook second UserPromptSubmit '' > blocked 2> reason
                 echo "$?" > status
                 if test -z "$MODE"; then
@@ -850,7 +852,8 @@ fn manager_role_reaches_mcp_and_resumed_coordinators_in_both_modes() {
                         !private
                     );
                     assert_eq!(launch.contains("UserPromptSubmit"), !private);
-                    assert_eq!(launch.contains("agent_settled"), !private);
+                    assert!(launch.contains("agent_settled"));
+                    assert_eq!(launch.contains("last_assistant_message"), !private);
                 } else {
                     assert!(launch.contains("SessionStart") && launch.contains("UserPromptSubmit"));
                     assert_eq!(launch.contains("--role-only"), private);
@@ -2246,4 +2249,196 @@ fn check_modes(start: &[&str], steps: &[(&str, &str)]) {
     }
     drop(server.stdin.take());
     assert!(server.wait().unwrap().success());
+}
+
+#[test]
+fn claude_clear_allows_the_next_prompt_in_the_same_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    cli(
+        d,
+        "claude",
+        r#"
+        "$EXE" team hook claude --role-only <<EOF
+{"session_id":"$PARLEY_HOOK_SESSION","hook_event_name":"SessionStart","source":"startup"}
+EOF
+        "$EXE" team hook claude --role-only <<EOF
+{"session_id":"second","hook_event_name":"SessionStart","source":"clear"}
+EOF
+        "$EXE" team hook claude --role-only <<EOF
+{"session_id":"second","hook_event_name":"UserPromptSubmit","prompt":"after"}
+EOF
+        exit $?
+    "#,
+    );
+    let output = parley(d)
+        .env("EXE", env!("CARGO_BIN_EXE_parley"))
+        .args(["claude", "--private", "--no-monitor"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("UserPromptSubmit"));
+    assert!(!text.contains("poprzedniej rozmowy"));
+}
+
+#[test]
+fn a_new_chat_has_its_own_mcp_state_while_the_old_turn_finishes() {
+    for (host, private) in [("claude", false), ("claude", true), ("codex", false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let worker = if host == "claude" { "codex" } else { "claude" };
+        cli(
+            d,
+            worker,
+            r#"
+            case "$1" in --version|app-server|login|models) exit 1 ;; esac
+            /bin/cat >/dev/null
+            n=0
+            while ! test -f release; do
+                n=$((n+1)); test "$n" -lt 250 || exit 1
+                /bin/sleep 0.02
+            done
+            case "$0" in
+                *codex)
+                    echo '{"type":"thread.started","thread_id":"worker"}'
+                    echo '{"type":"item.completed","item":{"type":"agent_message","text":"old-result"}}'
+                    echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}';;
+                *claude)
+                    echo '{"type":"system","subtype":"init","session_id":"worker"}'
+                    echo '{"type":"result","is_error":false,"result":"old-result"}';;
+            esac
+        "#,
+        );
+        cli(d, host, r#"exec "$PYTHON" host.py "$@""#);
+        fs::write(
+            d.join("host.py"),
+            r#"
+import json, os, pathlib, signal, subprocess, sys, time
+signal.alarm(15)
+host=os.environ["HOST"]
+exe=os.environ["EXE"]
+claude=host=="claude"
+private="PARLEY_PRIVATE" in os.environ
+first=os.getenv("PARLEY_HOOK_SESSION","first")
+if claude:
+    args=json.loads(sys.argv[2])["mcpServers"]["parley_team"]["args"]
+else:
+    args=["team","serve","--id",os.environ["PARLEY_RUN"],"--read-only"]
+original=args[args.index("--id")+1]
+pathlib.Path("original").write_text(original)
+nested=subprocess.run(["/bin/sh","-c",'"$@"; exit $?',"nested",exe,*args],input="",text=True,capture_output=True)
+assert nested.returncode!=0 and "foreign coordinator" in nested.stderr,nested
+def hook(native,event="SessionStart",source="",delay=False):
+    p=subprocess.Popen([exe,"team","hook",host]+(["--role-only"] if private else []),
+        stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+    p.stdin.write(json.dumps(dict(session_id=native,hook_event_name=event,source=source,
+        reason=source,prompt="after",permission_mode="plan" if claude else "read-only")))
+    p.stdin.close()
+    if delay: return p
+    output=p.stdout.read()
+    assert p.wait()==0,(native,event,output)
+    return output
+def server():
+    return subprocess.Popen([exe]+args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+def request(s,native,op="list",arguments=None,err=False):
+    params=dict(name=op,arguments=arguments or {})
+    if not claude: params["_meta"]=dict(threadId=native)
+    s.stdin.write(json.dumps(dict(jsonrpc="2.0",method="tools/call",id=7,params=params))+"\n")
+    s.stdin.flush()
+    reply=json.loads(s.stdout.readline())["result"]
+    assert reply["isError"]==err,reply
+    if err:
+        assert "old-agent" not in str(reply)
+        return
+    return json.loads(reply["content"][0]["text"])
+def fresh(s,native):
+    data=request(s,native)
+    assert data["agents"]==[] and "old-agent" not in str(data),data
+    info=data["settings"]
+    assert info["thread_id"]==native and info["team_permissions"]=="read-only",info
+    assert (folder/(info["id"]+".read-only")).exists()
+    return info["id"]
+folder=pathlib.Path(".local/state/parley/teams")
+hook(first,source="startup")
+s=server()
+assert request(s,first)["settings"]["id"]==original
+request(s,first,"spawn",dict(agents=[dict(name="old-agent",backend="codex" if claude else "claude",
+        model="gpt-5.4" if claude else "sonnet",effort="high",persistent=True,task="fixture")]))
+hook(first,source="compact")
+assert request(s,first)["agents"][0]["name"]=="old-agent"
+next_server=s if claude else server()
+if claude: hook(first,"SessionEnd","clear")
+request(next_server,"second",err=True)
+early=hook("second","UserPromptSubmit",delay=True)
+time.sleep(.03)
+source="clear" if claude else "startup"
+msg=hook("second",source=source)
+assert original in msg and "nadal pracują" in msg and "old-agent" not in msg,msg
+assert early.wait()==0 and "old-agent" not in early.stdout.read()
+second=fresh(next_server,"second")
+assert original!=second
+assert "old-agent" not in hook("second","UserPromptSubmit")
+# Codex starts one more MCP process for each new or resumed chat.
+third_server=s if claude else server()
+assert "systemMessage" not in json.loads(hook("third",source=source))
+third=fresh(third_server,"third")
+assert third not in (original,second)
+pathlib.Path("release").touch()
+saved=folder/(first+".json")
+for _ in range(250):
+    if "old-result" in saved.read_text():break
+    time.sleep(.02)
+assert "old-result" in saved.read_text()
+assert fresh(third_server,"third")==third
+back=s if claude else server()
+hook(first,source="resume")
+assert request(back,first)["agents"][0]["name"]=="old-agent"
+for child in {s,next_server,third_server,back}:
+    child.stdin.close()
+    assert child.wait()==0
+"#,
+        )
+        .unwrap();
+        let python = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|p| p.join("python3"))
+            .find(|p| p.is_absolute() && p.is_file())
+            .unwrap();
+        let mut cmd = parley(d);
+        cmd.env("HOST", host)
+            .env("EXE", env!("CARGO_BIN_EXE_parley"))
+            .env("PYTHON", python)
+            .args([host, "--no-monitor"]);
+        if private {
+            cmd.arg("--private");
+        }
+        if host == "claude" {
+            cmd.args(["--permission-mode", "plan"]);
+        } else {
+            cmd.args(["--sandbox", "read-only"]);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{host} {private}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let id = fs::read_to_string(d.join("original")).unwrap();
+        cli(d, host, r#"printf '%s\n' "$@""#);
+        let resumed = run(d, &["resume", &id, "--no-monitor"]);
+        assert!(resumed.contains(if host == "claude" {
+            "--resume\n"
+        } else {
+            "resume\n"
+        }));
+        assert!(resumed.contains(if host == "claude" {
+            "--permission-mode\nplan"
+        } else {
+            "--sandbox\nread-only"
+        }));
+    }
 }

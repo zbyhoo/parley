@@ -1,4 +1,5 @@
 //! Exercise the real MCP process with an isolated, scripted CLIs.
+mod common;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -101,7 +102,7 @@ command="true"
         .args(["team", "serve"])
         .current_dir(p)
         .env_clear()
-        .env("HOME", p)
+        .env("HOME", common::home(p))
         .env("REX_BLOCK", "block:manager")
         .env("PARLEY_WAKE", "fixture")
         .env("PARLEY_COORDINATOR", "fixture")
@@ -339,7 +340,7 @@ exit {exit}
         .args(["team", "serve"])
         .current_dir(p)
         .env_clear()
-        .env("HOME", p)
+        .env("HOME", common::home(p))
         .env("PATH", p)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

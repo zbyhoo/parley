@@ -1,4 +1,5 @@
 //! Exercise the runner with a local CLI and isolated project state.
+mod common;
 use serde_json::Value;
 use std::fs;
 use std::io::Read;
@@ -11,7 +12,7 @@ fn parley(root: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_parley"));
     cmd.current_dir(root)
         .env_clear()
-        .env("HOME", root)
+        .env("HOME", common::home(root))
         .env("PATH", format!("{}:/bin:/usr/bin", root.display()));
     cmd
 }
@@ -359,7 +360,9 @@ fn notify_status_distinguishes_default_without_creating_state() {
     };
     let default = notify("status");
     assert!(
-        default.contains("nie ustawiono") && default.contains("pilne"),
+        default.contains("nie ustawiono")
+            && default.contains("pilne")
+            && default.contains("koniec pracy"),
         "{default}"
     );
     assert!(!p.join(".local").exists());

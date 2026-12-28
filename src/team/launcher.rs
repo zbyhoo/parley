@@ -330,6 +330,25 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
                 }
                 _ => bail!("invalid team server arguments"),
             };
+            let route = super::route::enter(host)?;
+            if let Some(r) = &route {
+                ensure!(
+                    run_id.as_deref() == Some(&r.launch),
+                    "foreign coordinator process"
+                );
+                // Pi starts one server per chat. The others keep the first ID.
+                ensure!(
+                    host != "pi" || id == Some(&r.current.native),
+                    "coordinator changed conversation"
+                );
+            }
+            let routed_codex = host == "codex" && route.is_some();
+            let foreground = if routed_codex {
+                super::route::foreground()?
+            } else {
+                None
+            };
+            let standby = routed_codex && foreground.is_none();
             let mut team = Team::new(match host {
                 "claude" => "Claude Code · MCP",
                 "pi" => "Pi · MCP",
@@ -344,6 +363,17 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
             if let Some(id) = run_id {
                 team.id = id;
             }
+            let moved = route.as_ref().is_some_and(|r| r.launch != r.current.id);
+            // The MCP loop opens the team of another chat and reports errors to
+            // the caller, instead of leaving the whole chat without a server.
+            let id = if standby || moved {
+                team.id.clear();
+                None
+            } else if let Some(r) = &route {
+                (!r.current.native.is_empty()).then_some(&r.current.native)
+            } else {
+                id
+            };
             if let Some(id) = id {
                 let deadline = std::time::Instant::now() + super::wake::RECONNECT;
                 loop {
@@ -355,6 +385,12 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
                             ) && std::time::Instant::now() < deadline =>
                         {
                             std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                        // Another window holds the team. The MCP loop opens it
+                        // when that window ends.
+                        Err(e) if route.is_some() && e.is::<std::fs::TryLockError>() => {
+                            team.id.clear();
+                            break;
                         }
                         result => {
                             result?;
@@ -372,9 +408,7 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
             } else {
                 None
             };
-            let result = mcp::serve(team, consultations);
-            // The replacement can take over while our last popup drains.
-            drop(wake);
+            let result = mcp::serve(team, consultations, wake, foreground);
             super::wake::drain();
             result
         }
@@ -420,6 +454,7 @@ fn host_command(host: &str, private: bool) -> Command {
     // The host's own hooks and MCP server must see the coordinator role.
     // Never strip a worker marker inherited from a real subagent.
     cmd.env("PARLEY_COORDINATOR", "1")
+        .env_remove(super::route::KEY)
         .env_remove("PARLEY_HOOK_SESSION")
         .env_remove("PARLEY_HOOK_BINDING")
         .env_remove("PARLEY_HOOK_ACCESS")
@@ -441,7 +476,8 @@ fn host_command(host: &str, private: bool) -> Command {
 }
 
 // Codex gives an MCP server only basic variables and the ones listed by name.
-const CODEX_ENV: [&str; 23] = [
+const CODEX_ENV: [&str; 24] = [
+    super::route::KEY,
     "PARLEY_LAUNCH",
     "PARLEY_HOOK_ACCESS",
     "PARLEY_WORKER",
@@ -744,7 +780,14 @@ fn limit_file(run_id: &str) -> Result<std::path::PathBuf> {
     Ok(session::private_dir("teams")?.join(format!("{run_id}.read-only")))
 }
 
-fn save_limit(run_id: &str) -> Result<()> {
+/// Unknown counts as limited.
+pub(super) fn limited(run_id: &str) -> bool {
+    limit_file(run_id)
+        .and_then(|path| Ok(path.try_exists()?))
+        .unwrap_or(true)
+}
+
+pub(super) fn save_limit(run_id: &str) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .write(true)
@@ -936,6 +979,7 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 args.push("--read-only");
             }
             codex_team(&mut cmd, &exe, &args, options.as_deref())?;
+            super::route::install(&mut cmd, host, &run_id, resume, read_only)?;
             super::hooks::bind(&mut cmd, resume)?;
             super::hooks::attach(&mut cmd, host, &run_id, private, claude_version)?;
             if let Some(id) = resume {
@@ -987,6 +1031,7 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
             if resume.is_none() {
                 cmd.arg("--session-id").arg(&id);
             }
+            super::route::install(&mut cmd, host, &run_id, Some(&id), read_only)?;
             super::hooks::bind(&mut cmd, Some(&id))?;
             super::hooks::attach(&mut cmd, host, &run_id, private, claude_version)?;
             if let Some((i, start)) = access::settings_value(&cli) {
@@ -1010,6 +1055,7 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 "Pi wymaga MCP i zapisu sesji"
             );
             return super::quota::guarded(|| {
+                super::route::install(&mut cmd, host, &run_id, resume, read_only)?;
                 let mut extension = tempfile::Builder::new()
                     .prefix("parley-")
                     .suffix(".mjs")

@@ -1,4 +1,5 @@
 //! Exercise delivery over stdio with a local, deterministic worker.
+mod common;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -69,7 +70,7 @@ echo '{"type":"turn.completed"}'
     }
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_parley"));
     cmd.env_clear()
-        .env("HOME", dir)
+        .env("HOME", common::home(dir))
         .env("PATH", format!("{}:/bin:/usr/bin", dir.display()))
         .current_dir(dir)
         .args(["team", "serve", "--id", id]);
@@ -372,7 +373,7 @@ fn managers_route_new_work_automatically_within_user_constraints() {
             let dir = tempfile::tempdir().unwrap();
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_parley"));
             cmd.env_clear()
-                .env("HOME", dir.path())
+                .env("HOME", common::home(dir.path()))
                 .env("PATH", dir.path())
                 .current_dir(dir.path())
                 .args(["team", "serve"]);
@@ -792,7 +793,7 @@ fn linked_projects() -> (tempfile::TempDir, Client, Client) {
     // The CLI initializes the schema. MCP request_list without ack is read-only.
     let init = Command::new(env!("CARGO_BIN_EXE_parley"))
         .env_clear()
-        .env("HOME", home.path())
+        .env("HOME", common::home(home.path()))
         .current_dir(home.path())
         .args(["requests", "list"])
         .output()
@@ -956,7 +957,7 @@ fn wait_and_inbox_return_only_the_first_page_of_untrusted_mail() {
     let mut peer = Client::new(
         Command::new(env!("CARGO_BIN_EXE_parley"))
             .env_clear()
-            .env("HOME", dir.path())
+            .env("HOME", common::home(dir.path()))
             .env("PATH", format!("{}:/bin:/usr/bin", dir.path().display()))
             .current_dir(dir.path())
             .env("PARLEY_RUN", "peer")
@@ -1235,7 +1236,7 @@ fn interactive_launch(home: &Path, host: &str, script: &str, env: &[(&str, &str)
     let slave = unsafe { fs::File::from_raw_fd(slave) };
     let out = Command::new(env!("CARGO_BIN_EXE_parley"))
         .env_clear()
-        .env("HOME", home)
+        .env("HOME", common::home(home))
         .env("PATH", home)
         .envs(env.iter().copied())
         .current_dir(home)
@@ -1335,7 +1336,7 @@ fn linked_request_rules_survive_compaction_and_wake_on_each_cli() {
             for event in ["SessionStart", "UserPromptSubmit"] {
                 let mut cmd = Command::new(env!("CARGO_BIN_EXE_parley"));
                 cmd.env_clear()
-                    .env("HOME", dir.path())
+                    .env("HOME", common::home(dir.path()))
                     .current_dir(dir.path())
                     .args(["team", "hook", host]);
                 if private {
@@ -1821,7 +1822,7 @@ fn flushed_page_marks_only_delivered_events_woken_and_preserves_notifications() 
     // Exercise the 60 s reservation without displaying a desktop notification.
     let off = Command::new(env!("CARGO_BIN_EXE_parley"))
         .env_clear()
-        .env("HOME", d)
+        .env("HOME", common::home(d))
         .current_dir(d)
         .args(["notify", "off"])
         .output()
@@ -1889,4 +1890,65 @@ fn flushed_page_marks_only_delivered_events_woken_and_preserves_notifications() 
     let items = saved_pending(d);
     assert_eq!(items[0]["notified"], true);
     assert!(items[1..].iter().all(|p| p["notified"] != true));
+}
+
+#[test]
+fn integration_binary_suppresses_alerts_even_with_notify_on() {
+    use std::os::unix::process::CommandExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = common::home(dir.path());
+    let setting = |op| {
+        let out = Command::new(env!("CARGO_BIN_EXE_parley"))
+            .env_clear()
+            .env("HOME", common::home(d))
+            .current_dir(d)
+            .args(["notify", op])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .trim()
+                .ends_with("on")
+        );
+    };
+    setting("on");
+    let (mut master, mut slave) = (-1, -1);
+    let mut cmd = server(d);
+    cmd.env("TERM_PROGRAM", "rex").env("REX_BLOCK", "test");
+    let output = unsafe {
+        assert_eq!(
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            0
+        );
+        cmd.stderr(fs::File::from_raw_fd(slave)).pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(2, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+        fs::File::from_raw_fd(master)
+    };
+    let mut c = Client::new(&mut cmd);
+    c.bind();
+    c.spawn("A", "PASS_TEST");
+    let (result, _) = c.call("wait", json!({"name":"A"}));
+    assert_eq!(result["status"], "done");
+    let mut poll = libc::pollfd {
+        fd: master,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut poll, 1, 100) };
+    drop(output);
+    assert_eq!(ready, 0, "unexpected output on the test terminal");
+    setting("status");
 }

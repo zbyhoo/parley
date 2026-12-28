@@ -1,4 +1,5 @@
 //! Monitor input and the statistics shared with agents. No network or model access.
+mod common;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -21,7 +22,7 @@ fn parley(dir: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_parley"));
     c.current_dir(dir)
         .env_clear()
-        .env("HOME", dir)
+        .env("HOME", common::home(dir))
         .env("PATH", format!("{}:/bin:/usr/bin", dir.display()));
     c
 }

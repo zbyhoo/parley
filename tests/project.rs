@@ -1,4 +1,5 @@
 //! No private CLI state, network, OS notifications or model access.
+mod common;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -17,7 +18,7 @@ fn cmd(path: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_parley"));
     c.current_dir(path)
         .env_clear()
-        .env("HOME", path)
+        .env("HOME", common::home(path))
         .env("PATH", format!("{}:/bin:/usr/bin", path.display()));
     c
 }
@@ -249,7 +250,7 @@ fn two_project_indexers_migrate_one_legacy_vocabulary() {
     for project in &projects {
         fs::create_dir(project).unwrap();
         let init = cmd(project)
-            .env("HOME", home)
+            .env("HOME", common::home(home))
             .args(["memory", "recent"])
             .output()
             .unwrap();
@@ -288,7 +289,7 @@ fn two_project_indexers_migrate_one_legacy_vocabulary() {
     let mut indexers = Vec::new();
     for project in &projects {
         let process = cmd(project)
-            .env("HOME", home)
+            .env("HOME", common::home(home))
             .args(["memory", "index"])
             .stderr(Stdio::piped())
             .spawn()
@@ -526,13 +527,16 @@ fn private_launcher_and_session_scoped_hooks() {
         assert!(private.contains("SessionStart") && private.contains("UserPromptSubmit"));
         assert!(private.contains("--role-only"));
         assert!(private.contains("PreToolUse"));
-        for event in ["PostToolUse", "Stop", "PermissionRequest"] {
+        assert!(private.contains("Stop"));
+        for event in ["PostToolUse", "PermissionRequest"] {
             assert!(!private.contains(event));
         }
     }
     cli(tmp.path(), "pi", "cat \"$2\"");
     assert!(run(tmp.path(), &["pi"]).contains("agent_settled"));
-    assert!(!run(tmp.path(), &["pi", "--private"]).contains("agent_settled"));
+    let private = run(tmp.path(), &["pi", "--private"]);
+    assert!(private.contains("agent_settled"));
+    assert!(!private.contains("last_assistant_message"));
 }
 
 #[test]
@@ -805,7 +809,11 @@ fn cross_project_recall_needs_a_link_and_consent_on_both_ends() {
     let src = dest.join("other");
     fs::create_dir(&src).unwrap();
     let source = |args: &[&str]| {
-        let r = cmd(&src).env("HOME", dest).args(args).output().unwrap();
+        let r = cmd(&src)
+            .env("HOME", common::home(dest))
+            .args(args)
+            .output()
+            .unwrap();
         assert!(r.status.success(), "{:?}", r.stderr);
     };
     source(&["memory", "enable", "--local-only"]);
@@ -816,7 +824,7 @@ fn cross_project_recall_needs_a_link_and_consent_on_both_ends() {
         json!({"hook_event_name":"Stop","session_id":"cli","last_assistant_message":"another answer"}),
     ] {
         let mut c = cmd(&src)
-            .env("HOME", dest)
+            .env("HOME", common::home(dest))
             .env("PARLEY_PROJECT", &src)
             .env("PARLEY_RUN", "other")
             .args(["team", "hook", "claude"])
@@ -1058,7 +1066,7 @@ fn global_monitor_across_worktrees_never_exports_local_tasks() {
     assert!(!home.join(".local").exists());
     let start = |dir: &Path, id: &str| {
         let mut child = cmd(dir)
-            .env("HOME", home)
+            .env("HOME", common::home(home))
             .args([
                 "team",
                 "serve",

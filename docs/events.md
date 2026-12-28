@@ -340,9 +340,13 @@ Gdy w kolejce są tylko wyniki, Parley czeka z budzeniem, aż zespół skończy
 pracę. Alarm może obudzić czat wcześniej. Na każde zdarzenie zespołu
 przypada najwyżej jedna próba budzenia. Jeśli Parley pokazał już zdarzenie
 w bloku MCP, nie obudzi z jego powodu czatu. Nadal trzeba je obsłużyć.
-Jeśli zarządca nie potwierdzi zdarzenia, Parley domyślnie wysyła
-powiadomienie systemowe po 60 sekundach od zdarzenia. To przypomnienie
-działa także po zakończeniu nasłuchu.
+
+Podczas tury zarządcy, również w `wait()`, Parley nie powiadamia użytkownika.
+Po wysłaniu sygnału budzenia czeka do 60 sekund na reakcję zarządcy.
+Po zakończeniu tury i pracy całego zespołu powiadamia raz, nawet jeśli
+zarządca odebrał już wszystkie wyniki. Gdy budzenie jest niedostępne,
+pytanie lub problem może wymagać uwagi wcześniej. Bez danych z hooków
+Parley przypomina o nieodebranym zdarzeniu po 60 sekundach.
 
 Nowe zgłoszenie z innego projektu może obudzić czat odbiorcy. Jeśli
 zespół ma tylko prawo odczytu, budzą go wyłącznie pytania (`kind: "question"`).
@@ -351,8 +355,8 @@ odrzucenie (`rejected`). Przyjęcie (`accepted`) i rozpoczęcie pracy
 (`in_progress`) nie budzą nadawcy.
 
 W sesji `--private` działają zdarzenia zespołu przez MCP. Nie ma budzenia,
-przypomnień po czasie, skrzynki ani zgłoszeń między projektami.
-[`parley notify on`](../README.md#powiadomienia-systemowe) włącza natychmiastowe
+skrzynki ani zgłoszeń między projektami. `parley notify on` włącza
 powiadomienia także w sesji prywatnej, bez nazw agenta i projektu.
-`parley notify off` wyłącza powiadomienia systemowe.
-W Rex, iTerm2, Ghostty, WezTerm i kitty Parley wysyła powiadomienie do terminala sesji, jeśli ma dostęp do jego TTY poza Screenem i tmuksem.
+Komunikat o zespole poprzedniej rozmowy zawiera tylko jego ID.
+`parley notify off` wyłącza wszystkie powiadomienia. Kanał dostarczenia
+zależy od [terminala lub multipleksera sesji](../README.md#powiadomienia).

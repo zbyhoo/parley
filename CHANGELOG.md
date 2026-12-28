@@ -1,5 +1,45 @@
 # Zmiany w Parley
 
+## Niewydane
+
+- Parley powiadamia raz po zakończeniu pracy zespołu lub gdy potrzebna
+  jest uwaga użytkownika i nie można obudzić zarządcy. W trakcie tury
+  zarządcy, także w `wait()`, wyniki i problemy agentów pozostają w czacie.
+  Wiadomości między agentami i zespołami nie wywołują osobnych powiadomień.
+
+- Parley dopasowuje powiadomienia do terminala lub multipleksera sesji,
+  także w Herdr, tmux, Zellij i GNU Screen. Po chwilowym błędzie ponawia próbę
+  w tle bez przekierowania na pulpit. Testy wyciszają powiadomienia
+  w swoich profilach tymczasowych.
+- Powiadomienia z odłączonego GNU Screen, harmonogramu w Screen
+  i niewidocznego panelu tmux trafiają na pulpit. Pozostałe po innym
+  terminalu zmienne `STY`, `TMUX` i Herdr nie zmieniają już kanału.
+- Powiadomienia wracają po 10 minutach bez aktywności zarządcy, gdy CLI
+  nie zgłosi końca tury. Otwarte pytanie i wstrzymani agenci nie ukrywają
+  innych powiadomień.
+- Po `/clear` i `/new` pytanie poprzedniego zespołu daje powiadomienie,
+  a koniec jego pracy wchodzi we wspólne powiadomienie z `parley resume ID`.
+  Działa to też w Pi i dla pytań odebranych, ale nieprzedstawionych przez
+  zarządcę. Powrót do zespołu nie powtarza powiadomienia.
+
+- Po `/clear` w Claude Code i `/new` w Codexie lub Pi nowa rozmowa
+  dostaje pusty zespół w tym samym oknie. Parley pokazuje ID poprzedniego
+  zespołu z agentami. Rozpoczęte tury kończą się w starym zespole.
+  Pi czeka na ich zakończenie do minuty, potem anuluje zmianę rozmowy.
+  `/resume` do innej rozmowy otwiera jej własny zespół. Gdy to niemożliwe,
+  Parley podaje powód i nie blokuje wiadomości.
+  Nowy zespół ma uprawnienia z uruchomienia okna.
+- Zamknięcie okna w trakcie kończenia starych tur zapisuje ich stan
+  i zatrzymuje agentów. Dotyczy to też wyjścia z Pi.
+- Agent, który wolno reaguje na zatrzymanie, nie zostaje już w tle, gdy CLI
+  od razu zabije serwer Parley, np. po zamknięciu terminala w trakcie tury.
+- Agenci uruchomieni w Codexie przed zatwierdzeniem hooków zostają w swojej
+  rozmowie. Tura zakończona tuż przed zamknięciem zachowuje wynik.
+- Zmiana rozmowy zawsze zwalnia zakończony zespół, więc możesz otworzyć go
+  w innym oknie, a dwa okna mogą zamienić się rozmowami. Pi podłącza zespół
+  sam, gdy zwolni go inne okno.
+- `parley resume ID` mówi wprost, że agenci zespołu kończą jeszcze pracę.
+
 ## 1.1.0 (2026-12-28)
 
 - Agenci w `workspace-write` korzystają z powłoki, MCP, rozszerzeń i reguł

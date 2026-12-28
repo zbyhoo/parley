@@ -90,6 +90,87 @@ fn path() -> Option<PathBuf> {
     .then_some(path)
 }
 
+// The route is shared with hooks even without a wake socket (including
+// --private). No prompt, response, path or tool arguments go into this flag.
+#[derive(Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) enum Phase {
+    #[default]
+    Unknown,
+    Working(Option<u64>),
+    Stopped(u64),
+    Detached,
+}
+
+impl Phase {
+    pub fn observe(&mut self, event: &str, input: &Value) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let turn = input["turn_id"]
+            .as_str()
+            .or(input["prompt_id"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let mut h = DefaultHasher::new();
+                s.hash(&mut h);
+                h.finish()
+            });
+        match event {
+            "SessionStart" if input["source"] != "compact" => *self = Self::Unknown,
+            "UserPromptSubmit" | "Quota" => *self = Self::Working(turn),
+            "PreToolUse" if !matches!(self, Self::Working(_)) => *self = Self::Working(turn),
+            "Stop" | "StopFailure" => {
+                if matches!(*self, Self::Working(Some(id)) if turn.is_some_and(|t| t != id)) {
+                    return;
+                }
+                *self = if input["pending"] == true {
+                    Self::Working(turn)
+                } else {
+                    Self::Stopped(project::now())
+                };
+            }
+            "SessionEnd" => *self = Self::Detached,
+            _ => {}
+        }
+    }
+}
+
+// Esc, a hook timeout or an API error can end a turn without Stop. A turn
+// without any sign of life for this long no longer hides anything.
+const QUIET_MS: u64 = 10 * 60_000;
+
+/// The last hook, tool call or wait() of the coordinator.
+static ACTIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn active(at: u64) {
+    ACTIVE.fetch_max(at, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn quiet_since() -> u64 {
+    ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn live_phase(phase: Phase, now: u64) -> Phase {
+    if matches!(phase, Phase::Working(_)) {
+        if quiet_since() == 0 {
+            active(now);
+        }
+        let last = quiet_since();
+        if now.saturating_sub(last) >= QUIET_MS {
+            return Phase::Stopped(last);
+        }
+    }
+    phase
+}
+
+#[derive(Default)]
+pub(super) struct Progress {
+    pub worked: bool,
+    /// Turns that ended with an open question the user knows about.
+    questions: Vec<u64>,
+    /// The same, but the window still has to tell the user.
+    pub owed: Vec<u64>,
+    warned: bool,
+}
+
 struct Idle {
     native: String,
     stream: Option<UnixStream>, // Codex has a separate queue command.
@@ -106,24 +187,31 @@ impl Idle {
 }
 
 struct State {
+    phase: Phase,
+    waking: Option<(String, Instant)>,
     idle: Option<Idle>,
     turn: String,
     detached: bool,
     generation: u64,
     save_retry: Option<Instant>,
     request_check: Option<Instant>,
+    /// When several teams of the window started to call the user.
+    settling: Option<Instant>,
     queue: Option<std::thread::JoinHandle<()>>,
 }
 
 // One stdio server per process. Only the receiver thread waits on a socket.
 // tick uses try_lock, and never holds the mutex across a checkpoint or CLI.
 static STATE: Mutex<State> = Mutex::new(State {
+    phase: Phase::Unknown,
+    waking: None,
     idle: None,
     turn: String::new(),
     detached: false,
     generation: 0,
     save_retry: None,
     request_check: None,
+    settling: None,
     queue: None,
 });
 
@@ -145,6 +233,8 @@ impl Drop for Server {
         let queue = {
             let mut state = STATE.lock().unwrap();
             state.idle = None;
+            state.waking = None;
+            state.phase = Phase::Unknown;
             state.generation = state.generation.wrapping_add(1);
             state.queue.take()
         };
@@ -234,16 +324,21 @@ fn receive(socket: UnixStream, host: &str, team: &str) -> Result<()> {
     let (sender, id, native, event, turn): (String, String, String, String, String) =
         serde_json::from_str(&line)?;
     ensure!(
-        sender == host && id == team && session::valid_id(&native),
+        sender == host
+            && session::valid_id(&native)
+            && super::route::current()?.map_or(id == team, |r| r.current.id == id
+                && r.current.native == native),
         "wrong wake session"
     );
     socket.set_nonblocking(true)?;
+    active(project::now());
     let mut state = STATE.lock().unwrap();
     match event.as_str() {
         "Stop"
             if !state.detached
                 && (state.turn.is_empty() || turn.is_empty() || state.turn == turn) =>
         {
+            state.phase = Phase::Stopped(project::now());
             state.idle = Some(Idle {
                 native,
                 stream: (host != "codex").then_some(socket),
@@ -251,6 +346,11 @@ fn receive(socket: UnixStream, host: &str, team: &str) -> Result<()> {
         }
         "SessionStart" | "UserPromptSubmit" | "PreToolUse" | "Detach" => {
             state.idle = None;
+            state.phase = match event.as_str() {
+                "SessionStart" => Phase::Unknown,
+                "Detach" => Phase::Detached,
+                _ => Phase::Working(None),
+            };
             if event != "PreToolUse" {
                 state.detached = event == "Detach";
                 state.turn = turn;
@@ -258,6 +358,7 @@ fn receive(socket: UnixStream, host: &str, team: &str) -> Result<()> {
         }
         _ => return Ok(()),
     }
+    state.waking = None;
     state.generation = state.generation.wrapping_add(1);
     Ok(())
 }
@@ -408,10 +509,14 @@ fn dispatch(project: &str, (kind, agent): Alert) {
 
 impl Delivery {
     fn start() -> Result<Self> {
-        let project = std::env::current_dir()?
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let project = if session::private() {
+            "Parley".into()
+        } else {
+            std::env::current_dir()?
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
         let (queue, slots) = std::sync::mpsc::sync_channel::<std::sync::mpsc::Receiver<Alert>>(1);
         let worker = std::thread::Builder::new().spawn(move || {
             for slot in slots {
@@ -450,103 +555,330 @@ pub(super) fn drain() {
     }
 }
 
-fn notify(team: &mut Team, now: u64, notices: &[Value]) -> Result<()> {
-    let ids = team.due_events(now, true);
-    if ids.is_empty() && notices.is_empty() {
+fn open_questions(team: &Team) -> Vec<u64> {
+    let asked = team.jobs.iter().filter(|j| j.asked());
+    asked.map(|j| j.turn).collect()
+}
+
+/// The coordinator has left this team, so the window calls the user instead of
+/// it. The saved team must not repeat that when it is opened again. Returns
+/// true to try again.
+pub(super) fn hand_over(team: &mut Team) -> bool {
+    team.events.attention.worked |= team.has_active_work();
+    let open = open_questions(team);
+    let progress = &mut team.events.attention;
+    progress.owed.retain(|turn| open.contains(turn));
+    for turn in open {
+        if progress.questions.contains(&turn) || progress.owed.contains(&turn) {
+            continue;
+        }
+        // The coordinator can have read the question without passing it on.
+        // One restored from an earlier session has been answered for there.
+        let event = team
+            .events
+            .pending
+            .iter()
+            .find(|p| p.event.kind == "question" && p.event.turn == turn);
+        match event.map(|p| p.notified) {
+            Some(true) => progress.questions.push(turn),
+            Some(false) => progress.owed.push(turn),
+            None if progress.worked => progress.owed.push(turn),
+            None => {}
+        }
+    }
+    team.publish();
+    let new = team.events.pending.iter().filter(|p| !p.notified);
+    let ids: Vec<_> = new.map(|p| p.event.id).collect();
+    !ids.is_empty() && !reserve(team, &ids, true) && team.save_failed().is_none()
+}
+
+/// The coordinator is back. The team calls the user itself about anything the
+/// window has not announced yet. Opening a team replaces its published state,
+/// so the caller reads the questions first.
+pub(super) fn take_back(team: &mut Team, chat: &super::route::Chat, mut owed: Vec<u64>) {
+    owed.retain(|turn| !chat.told.contains(turn));
+    let busy = team.has_active_work();
+    let progress = &mut team.events.attention;
+    progress.owed.clear();
+    progress.questions.extend(&chat.told);
+    progress.worked = busy || chat.left || !owed.is_empty();
+    if chat.left {
+        let _ = super::route::returned(&team.id);
+    }
+}
+
+/// The same decision for a window whose current chat has no open team.
+pub(super) fn tick_window(team: &mut Team, phase: Phase, last: bool) -> Result<()> {
+    if session::private() && !background::notifications_on() {
         return Ok(());
+    }
+    if last {
+        STATE.lock().unwrap().settling = Instant::now().checked_sub(SETTLE);
+    }
+    let now = project::now();
+    decide(team, now, &[], live_phase(phase, now))
+}
+
+// Teams of one window can finish or ask at almost the same time.
+const SETTLE: Duration = Duration::from_secs(2);
+
+/// The only place that decides whether the window calls the user: about its
+/// current team, the teams of chats it has left and requests, all at once.
+///
+/// A stopped turn can have no pending events at all: wait(name) may already
+/// have consumed every result. Keep the work flag until delivery.
+fn decide(team: &mut Team, now: u64, notices: &[Value], phase: Phase) -> Result<()> {
+    let (working, stopped) = match phase {
+        Phase::Detached => return Ok(()),
+        // Stop is recorded before Claude or Pi attaches its wake listener.
+        Phase::Stopped(at) if now.saturating_sub(at) < 1000 => (true, false),
+        // The coordinator handles its own team. It cannot answer another one.
+        Phase::Working(_) => (true, false),
+        Phase::Stopped(_) => (false, true),
+        Phase::Unknown => (false, false),
+    };
+    let notices = if working { &[] } else { notices };
+    // Without hooks a silent coordinator can still be working.
+    let quiet = stopped || (!working && now.saturating_sub(quiet_since()) >= 60_000);
+    // Agents of the chats left in this window belong to the same work.
+    let window = super::route::window();
+    // Only running and queued agents move on without the user. Suspended work,
+    // work behind an open question and parents waiting for them do not.
+    let busy = team.has_active_work();
+    let questions = open_questions(team);
+    let progress = &team.events.attention;
+    let new_question =
+        stopped && progress.worked && questions.iter().any(|q| !progress.questions.contains(q));
+    let idle = !busy && !window.busy && questions.is_empty();
+    let finished = stopped && progress.worked && idle;
+    let ended = quiet && idle && !window.ended.is_empty();
+    let eligible = |p: &&super::events::Pending| {
+        !working && !p.notified && (stopped || now.saturating_sub(p.event.ts_ms) >= 60_000)
+    };
+    let pending = team.events.pending.iter().filter(eligible);
+    // The user has already been called to this very question.
+    let known = |p: &&super::events::Pending| {
+        p.event.kind == "question"
+            && team
+                .jobs
+                .iter()
+                .any(|j| p.matches(j) && progress.questions.contains(&j.turn))
+    };
+    let fresh = pending.clone().filter(|p| !known(p));
+    let question = new_question || fresh.clone().any(|p| p.event.kind == "question");
+    let alarm = fresh.clone().find(|p| p.event.kind != "result");
+    let results = !busy && !window.busy && fresh.clone().next().is_some();
+    let own = question || alarm.is_some() || finished || results;
+    let action = own || ended || !window.questions.is_empty();
+    if !action {
+        STATE.lock().unwrap().settling = None;
+        if notices.is_empty() {
+            return Ok(());
+        }
+    }
+    // Allow a burst of results and alarms to settle. Measure from the
+    // first actionable event, so a busy stream cannot starve the user.
+    if let Some(first) = alarm
+        && now.saturating_sub(first.event.ts_ms) < 2000
+    {
+        return Ok(());
+    }
+    if action && (window.busy || !window.questions.is_empty()) {
+        let mut state = STATE.lock().unwrap();
+        if state.settling.get_or_insert_with(Instant::now).elapsed() < SETTLE {
+            return Ok(());
+        }
     }
     let Some(slot) = Delivery::admit()? else {
         return Ok(());
     };
-    if reserve(team, &ids, true)
-        && let Some(p) = team
-            .events
-            .pending
-            .iter()
-            .filter(|p| ids.binary_search(&p.event.id).is_ok())
-            .min_by_key(|p| p.event.kind == "result")
-    {
-        let kind = if p.event.kind == "result" {
-            "done"
+    let alert = if question {
+        Some(("question".into(), None))
+    } else if let Some(p) = alarm {
+        Some((p.event.kind.clone(), p.event.agent.clone()))
+    } else if finished {
+        Some(("finished".into(), None))
+    } else {
+        results.then(|| ("done".into(), None))
+    };
+    let calling = question || alarm.is_some();
+    let ids: Vec<_> = pending.map(|p| p.event.id).collect();
+    if own && !ids.is_empty() && !reserve(team, &ids, true) {
+        // A broken snapshot cannot persist its own save_error reservation.
+        if team.save_failed().is_none() {
+            return Ok(());
+        }
+        for p in &mut team.events.pending {
+            if ids.binary_search(&p.event.id).is_ok() || p.event.kind == "save_error" {
+                p.notified = true;
+            }
+        }
+    }
+    // Failure in the separate requests database cannot swallow a local
+    // question whose delivery has already been reserved.
+    let request = if !notices.is_empty() {
+        requests::reserve_attention(&team.id, team.writable())
+    } else {
+        Ok(None)
+    };
+    if action {
+        // Another connection of this window can be the first one here.
+        let left = if ended || !window.questions.is_empty() {
+            super::route::claim(ended).unwrap_or_default()
         } else {
-            &p.event.kind
+            Default::default()
         };
-        slot.send((kind.into(), p.event.agent.clone()))?;
-        return Ok(());
+        let asked = !left.questions.is_empty();
+        let mut ids = left.questions;
+        ids.extend(left.ended);
+        ids.truncate(3);
+        let progress = &mut team.events.attention;
+        let old = match () {
+            () if ids.is_empty() => None,
+            () if asked && calling => Some("all_question"),
+            () if asked && own => Some("all_waiting"),
+            () if asked => Some("old_question"),
+            () if calling => Some("all_attention"),
+            () if own => Some("all_finished"),
+            () => Some("old_finished"),
+        };
+        // Until the next turn of the coordinator one alarm is enough. The
+        // same question never repeats, but does not hide anything else.
+        let repeat = old.is_none() && !question && busy && progress.warned;
+        if own {
+            progress.questions = questions;
+            progress.warned = busy && (progress.warned || !question);
+            if !busy {
+                progress.worked = false;
+            }
+        }
+        STATE.lock().unwrap().settling = None;
+        let alert = match old {
+            Some(kind) => Some((kind.into(), Some(ids.join(", ")))),
+            None if !question && alert.is_some() && matches!(request, Ok(Some(_))) => {
+                Some(("attention".into(), None))
+            }
+            None => alert,
+        };
+        if let Some((kind, agent)) = alert.filter(|_| !repeat)
+            && (!session::private() || background::notifications_on())
+        {
+            // A private message can give a random team ID, but no agent.
+            let agent = agent.filter(|_| old.is_some() || !session::private());
+            slot.send((kind, agent))?;
+            return request.map(|_| ());
+        }
     }
-    // A broken snapshot cannot persist its own save_error reservation.
-    if let Some(p) = team.events.pending.iter_mut().find(|p| {
-        !p.notified && p.event.kind == "save_error" && now.saturating_sub(p.event.ts_ms) >= 60_000
-    }) {
-        slot.send(("save_error".into(), None))?;
-        p.notified = true;
-        return Ok(());
-    }
-    if !notices.is_empty()
-        && let Some(alert) = requests::reserve_attention(&team.id, team.writable())?
-    {
+    if let Some(alert) = request? {
         slot.send(alert)?;
     }
     Ok(())
 }
 
-pub(super) fn tick(team: &mut Team, notices: &[Value], waiting: bool) -> Result<()> {
-    if !enabled(team) {
+pub(super) fn tick(
+    team: &mut Team,
+    notices: &[Value],
+    waiting: bool,
+    phase: Option<Phase>,
+) -> Result<()> {
+    let private = session::private();
+    if !private && !enabled(team) {
         return Ok(());
     }
+    team.events.attention.worked |= team.has_active_work();
     let now = project::now();
-    let (generation, ready, check) = {
+    if waiting {
+        active(now);
+        return decide(team, now, &[], Phase::Working(None));
+    }
+    let (generation, ready, check, phase) = {
         let Ok(mut state) = STATE.try_lock() else {
             return Ok(());
         };
+        let phase = live_phase(phase.unwrap_or(state.phase), now);
+        if matches!(phase, Phase::Working(_) | Phase::Detached) {
+            state.waking = None;
+            team.events.attention.warned = false;
+            drop(state);
+            return decide(team, now, &[], phase);
+        }
+        if state
+            .waking
+            .as_ref()
+            .is_some_and(|(id, at)| *id == team.id && at.elapsed() < Duration::from_secs(60))
+            || state.queue.as_ref().is_some_and(|t| !t.is_finished())
+        {
+            drop(state);
+            return decide(team, now, &[], Phase::Working(None));
+        }
         let check = state
             .request_check
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
         if check {
             state.request_check = Some(Instant::now());
         }
-        let ready = !waiting
-            && state.queue.as_ref().is_none_or(|t| t.is_finished())
+        let ready = !private
             && state.idle.as_mut().is_some_and(|idle| {
                 team.store.as_ref().is_some_and(|s| idle.native == s.id)
                     && idle.connected()
                     && (team.coordinator != "codex" || uuid(&idle.native))
             });
-        (state.generation, ready, check)
+        (state.generation, ready, check, phase)
     };
-    let notification = notify(team, now, if check { notices } else { &[] });
-    if !ready || path().is_none() || STATE.lock().unwrap().generation != generation {
-        return notification;
-    }
-    let ids = team.due_events(now, false);
-    let local = reserve(team, &ids, false);
-    let request = if notices.is_empty() || (!check && ids.is_empty()) {
-        Ok(false)
-    } else {
-        requests::reserve_wake_for(&team.id, notices, false, team.writable())
-    };
-    if local || matches!(request, Ok(true)) {
-        let mut state = STATE.lock().unwrap();
-        if state.generation == generation
-            && let Some(mut idle) = state.idle.take()
-        {
-            if let Some(socket) = &mut idle.stream {
-                socket.write_all(b"!")?;
-            } else {
-                state.queue = Some(std::thread::Builder::new().spawn(move || {
-                    if queue(&idle.native, generation).is_err() {
-                        eprintln!("Parley · Nie udało się obudzić Codexa. Sprawdź wait().");
-                    }
-                })?);
+    if ready && path().is_some() {
+        let ids = team.due_events(now, false);
+        let local = reserve(team, &ids, false);
+        let request = if notices.is_empty() || (!check && ids.is_empty()) {
+            Ok(false)
+        } else {
+            requests::reserve_wake_for(&team.id, notices, false, team.writable())
+        };
+        if local || matches!(request, Ok(true)) {
+            let mut state = STATE.lock().unwrap();
+            if state.generation == generation
+                && let Some(mut idle) = state.idle.take()
+            {
+                if let Some(socket) = &mut idle.stream {
+                    socket.write_all(b"!")?;
+                } else {
+                    state.queue = Some(std::thread::Builder::new().spawn(move || {
+                        if queue(&idle.native, generation).is_err() {
+                            let mut state = STATE.lock().unwrap();
+                            if state.generation == generation {
+                                state.waking = None;
+                            }
+                            eprintln!("Parley · Nie udało się obudzić Codexa. Sprawdź wait().");
+                        }
+                    })?);
+                }
+                state.waking = Some((team.id.clone(), Instant::now()));
             }
+            return request.map(|_| ());
+        }
+        // A result waiting for other workers must not hide an already
+        // acknowledged question that still needs a decision.
+        if team.events.pending.iter().any(|p| {
+            !p.woken
+                && p.event.kind != "save_error"
+                && (p.event.kind != "result" || !team.has_active_work())
+                && team.save_failed().is_none()
+        }) {
+            decide(team, now, &[], Phase::Working(None))?;
+            return request.map(|_| ());
+        }
+        if let Err(e) = request {
+            decide(team, now, &[], phase)?;
+            return Err(e);
         }
     }
-    request?;
-    notification
+    if STATE.lock().unwrap().generation != generation || (!notices.is_empty() && !check) {
+        return Ok(());
+    }
+    decide(team, now, notices, phase)
 }
 
 pub(super) fn context(team: &str, native: &str) -> String {
-    if excluded() || std::env::var("PARLEY_RUN").as_deref() != Ok(team) {
+    if excluded() || !super::route::public(team) {
         return String::new();
     }
     let mut text = String::new();
@@ -685,7 +1017,7 @@ fn busy_delivery_keeps_question_pending_until_admitted() -> Result<()> {
         };
         team.events.push(None, "result", "test");
         team.events.pending[0].event.ts_ms = 1;
-        tick(&mut team, &[], false)?;
+        tick(&mut team, &[], false, None)?;
         assert!(!team.events.pending[0].notified);
         drop((held, queued));
         while !team.events.pending[0].notified {
@@ -693,13 +1025,13 @@ fn busy_delivery_keeps_question_pending_until_admitted() -> Result<()> {
                 start.elapsed() < Duration::from_secs(5),
                 "delivery slot not released"
             );
-            tick(&mut team, &[], false)?;
+            tick(&mut team, &[], false, None)?;
             std::thread::sleep(Duration::from_millis(5));
         }
         let mut submit = |kind: &str| {
             team.events.push(None, kind, "test");
             team.events.pending.back_mut().unwrap().event.ts_ms = 1;
-            tick(&mut team, &[], false).unwrap();
+            tick(&mut team, &[], false, None).unwrap();
         };
         while !std::path::Path::new("notices").exists() {
             ensure!(
@@ -790,11 +1122,11 @@ fn notifications_after_sixty_seconds_without_a_thread_or_a_writable_snapshot() -
         team.coordinator = "codex".into();
         team.events.push(None, "question", "question");
         team.events.pending[0].event.ts_ms = 100;
-        notify(&mut team, 60099, &[])?;
+        decide(&mut team, 60099, &[], Phase::Unknown)?;
         assert!(!team.events.pending[0].notified);
-        notify(&mut team, 60100, &[])?;
+        decide(&mut team, 60100, &[], Phase::Unknown)?;
         assert!(team.events.pending[0].notified);
-        tick(&mut team, &[], true)?;
+        tick(&mut team, &[], true, None)?;
         assert!(!team.events.pending[0].woken);
         drain();
         let mut saved = Team::default();
@@ -808,10 +1140,10 @@ fn notifications_after_sixty_seconds_without_a_thread_or_a_writable_snapshot() -
         assert!(!saved.checkpoint());
         assert_eq!(saved.events.pending[0].event.kind, "save_error");
         saved.events.pending[0].event.ts_ms = 100;
-        notify(&mut saved, 60099, &[])?;
+        decide(&mut saved, 60099, &[], Phase::Unknown)?;
         assert!(!saved.events.pending[0].notified);
-        notify(&mut saved, 60100, &[])?;
-        notify(&mut saved, 60101, &[])?;
+        decide(&mut saved, 60100, &[], Phase::Unknown)?;
+        decide(&mut saved, 60101, &[], Phase::Unknown)?;
         assert!(saved.events.pending[0].notified);
         drain();
         fs::remove_dir(file)?;
@@ -850,5 +1182,565 @@ fn notifications_after_sixty_seconds_without_a_thread_or_a_writable_snapshot() -
         alerts.contains("pytanie") && alerts.contains("błąd"),
         "{alerts}"
     );
+    Ok(())
+}
+
+#[test]
+fn phase_follows_the_current_turn_only() {
+    let mut phase = Phase::Unknown;
+    phase.observe(
+        "UserPromptSubmit",
+        &json!({"turn_id":"new","prompt":"CANARY"}),
+    );
+    phase.observe("PreToolUse", &json!({}));
+    phase.observe("Stop", &json!({"turn_id":"old"}));
+    assert!(matches!(phase, Phase::Working(_)));
+    phase.observe("Stop", &json!({"turn_id":"new","pending":true}));
+    assert!(matches!(phase, Phase::Working(_)));
+    phase.observe(
+        "Stop",
+        &json!({"turn_id":"new","last_assistant_message":"CANARY"}),
+    );
+    assert!(matches!(phase, Phase::Stopped(_)));
+    assert!(!json!(phase).to_string().contains("CANARY"));
+    phase.observe("Quota", &json!({}));
+    assert!(matches!(phase, Phase::Working(_)));
+    phase.observe("Stop", &json!({}));
+    assert!(matches!(phase, Phase::Stopped(_)));
+}
+
+#[test]
+fn coordinator_turn_controls_attention() -> Result<()> {
+    use crate::team::{Job, Task};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    if let Ok(case) = std::env::var("TEST_PARLEY_TURN_ALERT") {
+        project::write("notify", &json!(case != "off"))?;
+        let mut team = Team::default();
+        team.id = "host".into();
+        team.coordinator = "claude".into();
+        team.bind("thread", false)?;
+        let stopped = Some(Phase::Stopped(1));
+        let working = Some(Phase::Working(None));
+        let quiet = || {
+            drain();
+            assert!(!std::path::Path::new("notices").exists());
+        };
+        tick(&mut team, &[], false, working)?;
+        tick(&mut team, &[], false, stopped)?;
+        quiet();
+        let mut worker = Job::new(Task {
+            name: "CANARY".into(),
+            ..Default::default()
+        });
+        worker.turn = 1;
+        worker.info["status"] = json!("running");
+        team.jobs.push(worker);
+        tick(&mut team, &[], false, working)?;
+        let push = |team: &mut Team, kind: &str| {
+            team.events.push(Some(&team.jobs[0]), kind, "test");
+            team.events.pending.back_mut().unwrap().event.ts_ms = 1;
+        };
+        for _ in 0..4 {
+            push(&mut team, "result");
+            tick(&mut team, &[], false, working)?;
+            tick(&mut team, &[], true, stopped)?;
+            tick(&mut team, &[], false, stopped)?;
+        }
+        team.jobs[0].info["status"] = json!("queued");
+        tick(&mut team, &[], false, stopped)?;
+        quiet();
+        team.jobs[0].info["status"] = json!("done");
+        match case.as_str() {
+            "wake" | "expired" | "read" => {
+                let (server, mut client) = UnixStream::pair()?;
+                server.set_nonblocking(true)?;
+                client.set_read_timeout(Some(Duration::from_secs(2)))?;
+                STATE.lock().unwrap().idle = Some(Idle {
+                    native: "thread".into(),
+                    stream: Some(server),
+                });
+                if case == "wake" {
+                    tick(&mut team, &[], false, stopped)?;
+                    let mut byte = [0];
+                    client.read_exact(&mut byte)?;
+                    assert_eq!(byte, [b'!']);
+                    tick(&mut team, &[], false, stopped)?;
+                    quiet();
+                    tick(&mut team, &[], false, working)?;
+                    team.ack_events(&[1, 2, 3, 4])?;
+                    tick(&mut team, &[], false, working)?;
+                    quiet();
+                } else if case == "read" {
+                    team.jobs[0].info["question"] = json!(true);
+                    push(&mut team, "question");
+                    team.read_question(0)?;
+                    team.ack_events(&[5])?;
+                    let mut other = Job::new(Task {
+                        name: "other".into(),
+                        ..Default::default()
+                    });
+                    other.info["status"] = json!("running");
+                    team.jobs.push(other);
+                    for _ in 0..5 {
+                        tick(&mut team, &[], false, stopped)?;
+                    }
+                    drain();
+                    // The parent checks the mock after the atexit waiter.
+                    return Ok(());
+                } else {
+                    drop(client);
+                    for kind in ["limit", "silence", "error", "question"] {
+                        push(&mut team, kind);
+                    }
+                }
+            }
+            "question" | "private" => {
+                team.jobs[0].info["question"] = json!(true);
+                team.jobs[0].info["queued"] = json!(1);
+                push(&mut team, "question");
+                team.read_question(0)?;
+                team.ack_events(&[1, 2, 3, 4, 5])?;
+            }
+            "alarm" => {
+                team.jobs[0].info["status"] = json!("running");
+                for kind in ["limit", "silence", "error"] {
+                    push(&mut team, kind);
+                    tick(&mut team, &[], false, working)?;
+                }
+            }
+            "finished" | "off" => team.ack_events(&[1, 2, 3, 4])?,
+            _ => unreachable!(),
+        }
+        tick(&mut team, &[], true, stopped)?;
+        quiet();
+        for _ in 0..5 {
+            tick(&mut team, &[], false, stopped)?;
+        }
+        drain();
+        // Another conversational turn must not re-announce the same work.
+        tick(&mut team, &[], false, working)?;
+        tick(&mut team, &[], false, stopped)?;
+        drain();
+        return Ok(());
+    }
+
+    for (case, expected) in [
+        ("finished", "praca zespołu zakończona"),
+        ("wake", "praca zespołu zakończona"),
+        ("expired", "pytanie"),
+        ("read", "pytanie"),
+        ("question", "pytanie"),
+        ("private", "pytanie"),
+        ("alarm", "limit"),
+        ("off", ""),
+    ] {
+        let d = tempfile::tempdir()?;
+        let mock = d.path().join(if cfg!(target_os = "macos") {
+            "osascript"
+        } else {
+            "notify-send"
+        });
+        fs::write(&mock, "#!/bin/sh\necho \"$*\" >> notices\n")?;
+        fs::set_permissions(&mock, fs::Permissions::from_mode(0o700))?;
+        let mut child = Command::new(std::env::current_exe()?);
+        child
+            .args(["--exact", "team::wake::coordinator_turn_controls_attention"])
+            .current_dir(d.path())
+            .env_clear()
+            .env("HOME", d.path())
+            .env("PATH", d.path())
+            .env("PARLEY_RUN", "host")
+            .env("TEST_PARLEY_NOTIFIER", "on")
+            .env("TEST_PARLEY_TURN_ALERT", case);
+        if matches!(case, "wake" | "expired" | "read") {
+            child.env(
+                "PARLEY_WAKE",
+                format!(
+                    "/tmp/parley-team-{}-{}/wake-{}-fixture",
+                    unsafe { libc::geteuid() },
+                    monitor::key_for(d.path())?,
+                    std::process::id()
+                ),
+            );
+        }
+        if case == "private" {
+            child.env("PARLEY_PRIVATE", "1");
+        }
+        let out = child.output()?;
+        assert!(out.status.success(), "{case}: {out:?}");
+        let notices = fs::read_to_string(d.path().join("notices")).unwrap_or_default();
+        assert_eq!(
+            notices.lines().count(),
+            usize::from(case != "off"),
+            "{case}: {notices}"
+        );
+        assert!(notices.contains(expected), "{case}: {notices}");
+        if case == "private" {
+            assert!(!notices.contains("CANARY"));
+            assert!(!notices.contains(d.path().file_name().unwrap().to_str().unwrap()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn attention_never_loses_or_repeats_a_call() -> Result<()> {
+    use crate::team::{Job, Task, route};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let stopped = Some(Phase::Stopped(1));
+    let working = Some(Phase::Working(None));
+    if let Ok(case) = std::env::var("TEST_PARLEY_ATTENTION") {
+        // Wait for each alert, so that their order and number are known.
+        let alerts = || {
+            drain();
+            fs::read_to_string("notices").unwrap_or_default()
+        };
+        let expect = |n: usize, text: &str| {
+            let start = Instant::now();
+            while alerts().lines().count() < n && start.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // One popup at a time: let the last process end, or a repeated
+            // one appear.
+            std::thread::sleep(Duration::from_millis(100));
+            let all = alerts();
+            let lines: Vec<_> = all.lines().collect();
+            assert_eq!(lines.len(), n, "{all}");
+            assert!(n == 0 || lines[n - 1].contains(text), "{text}: {all}");
+        };
+        let mut team = Team::default();
+        team.id = "host".into();
+        team.coordinator = "claude".into();
+        team.bind("thread", false)?;
+        let agent = |name: &str, status: &str| {
+            let mut job = Job::new(Task {
+                name: name.into(),
+                backend: "claude".into(),
+                model: Some("test".into()),
+                effort: Some("high".into()),
+                persistent: true,
+                ..Default::default()
+            });
+            job.turn = 1;
+            job.info["status"] = json!(status);
+            job
+        };
+        let push = |team: &mut Team, i: usize, kind: &str| {
+            team.events.push(Some(&team.jobs[i]), kind, "test");
+            team.events.pending.back_mut().unwrap().event.ts_ms = 1;
+        };
+        let ticks = |team: &mut Team, phase: Option<Phase>| {
+            for _ in 0..3 {
+                tick(team, &[], false, phase).unwrap();
+            }
+        };
+        // Do not wait for other teams to join in.
+        let settled = |team: &mut Team, phase: Option<Phase>| {
+            tick(team, &[], false, phase).unwrap();
+            if let Some(at) = &mut STATE.lock().unwrap().settling {
+                *at -= SETTLE;
+            }
+            ticks(team, phase);
+        };
+        match case.as_str() {
+            // The turn never reports its end, e.g. after Esc.
+            "quiet" => {
+                team.jobs.push(agent("a", "done"));
+                team.jobs[0].info["question"] = json!(true);
+                push(&mut team, 0, "question");
+                let now = project::now();
+                active(now - QUIET_MS + 60_000);
+                ticks(&mut team, working);
+                expect(0, "");
+                // A long wait() or tool call is a sign of life.
+                ACTIVE.store(now - 2 * QUIET_MS, std::sync::atomic::Ordering::Relaxed);
+                tick(&mut team, &[], true, working)?;
+                ticks(&mut team, working);
+                expect(0, "");
+                ACTIVE.store(now - QUIET_MS, std::sync::atomic::Ordering::Relaxed);
+                ticks(&mut team, working);
+                expect(1, "pytanie");
+            }
+            "question" => {
+                for name in ["a", "b", "c"] {
+                    team.jobs.push(agent(name, "running"));
+                }
+                team.jobs[0].info["question"] = json!(true);
+                team.jobs[0].info["status"] = json!("done");
+                push(&mut team, 0, "question");
+                ticks(&mut team, stopped);
+                expect(1, "pytanie");
+                // The same question, also reported again after a restart.
+                ticks(&mut team, working);
+                push(&mut team, 0, "question");
+                ticks(&mut team, stopped);
+                expect(1, "pytanie");
+                push(&mut team, 1, "error");
+                ticks(&mut team, stopped);
+                expect(2, "błąd");
+                // One alarm per series.
+                push(&mut team, 1, "limit");
+                ticks(&mut team, stopped);
+                expect(2, "błąd");
+                ticks(&mut team, working);
+                push(&mut team, 1, "limit");
+                ticks(&mut team, stopped);
+                expect(3, "limit");
+                team.jobs[1].info["status"] = json!("done");
+                team.jobs[2].info["status"] = json!("done");
+                push(&mut team, 2, "result");
+                ticks(&mut team, stopped);
+                expect(4, "wynik gotowy");
+            }
+            "paused" => {
+                team.jobs.push(agent("a", "running"));
+                ticks(&mut team, working);
+                team.jobs[0].info["status"] = json!("done");
+                team.jobs.push(agent("b", "paused"));
+                team.jobs[1].info["queued"] = json!(1);
+                team.jobs.push(agent("parent", "waiting"));
+                ticks(&mut team, stopped);
+                expect(1, "praca zespołu zakończona");
+                // Suspended work restored from disk is not finished work.
+                assert!(team.checkpoint());
+                let mut restored = Team::default();
+                restored.id = "host".into();
+                restored.coordinator = "claude".into();
+                drop(team);
+                restored.bind("thread", false)?;
+                assert_eq!(restored.jobs.len(), 3);
+                restored.events.pending.clear();
+                ticks(&mut restored, stopped);
+                expect(1, "praca zespołu zakończona");
+            }
+            "old" | "private" => {
+                let state = |id: &str, busy, asked| {
+                    route::publish(
+                        id,
+                        &route::Activity {
+                            pid: std::process::id(),
+                            jobs: true,
+                            busy,
+                            worked: true,
+                            asked,
+                            questions: vec![],
+                        },
+                    )
+                    .unwrap()
+                };
+                route::fixture("host", &["old1", "old2"])?;
+                state("old1", true, false);
+                state("old2", false, true);
+                team.jobs.push(agent("a", "running"));
+                ticks(&mut team, working);
+                team.jobs[0].info["status"] = json!("done");
+                push(&mut team, 0, "result");
+                ticks(&mut team, stopped);
+                expect(0, "");
+                state("old1", false, false);
+                ticks(&mut team, working);
+                expect(0, "");
+                ticks(&mut team, stopped);
+                expect(
+                    1,
+                    "poprzedniego też, wróć do niego przez parley resume old1",
+                );
+                // Only the old team, before the first prompt of the new chat.
+                route::fixture("host", &["old1"])?;
+                active(project::now());
+                ticks(&mut team, Some(Phase::Unknown));
+                expect(1, "");
+                ACTIVE.store(1, std::sync::atomic::Ordering::Relaxed);
+                ticks(&mut team, Some(Phase::Unknown));
+                expect(
+                    2,
+                    "praca poprzedniego zespołu zakończona, wróć do niego przez parley resume old1",
+                );
+                // The same through a chat without an open team.
+                route::fixture("host", &["old1"])?;
+                let mut empty = Team::default();
+                tick_window(&mut empty, Phase::Stopped(1), false)?;
+                tick_window(&mut empty, Phase::Stopped(1), false)?;
+                expect(3, "parley resume old1");
+            }
+            // The question of an old team, whether its event is still pending
+            // or the coordinator has read it without passing it on.
+            "parked" | "seen" => {
+                route::fixture("new", &["host"])?;
+                let mut new = Team::default();
+                new.id = "new".into();
+                team.jobs.push(agent("a", "running"));
+                assert!(!hand_over(&mut team));
+                push(&mut team, 0, "error");
+                assert!(!hand_over(&mut team));
+                settled(&mut new, working);
+                expect(0, "");
+                team.jobs[0].info["question"] = json!(true);
+                team.jobs[0].info["status"] = json!("done");
+                if case == "parked" {
+                    push(&mut team, 0, "question");
+                }
+                for _ in 0..3 {
+                    assert!(!hand_over(&mut team));
+                }
+                assert!(team.events.pending.iter().all(|p| p.notified));
+                // Even while the new coordinator works, and only once.
+                settled(&mut new, working);
+                let text = "pytanie w poprzednim zespole, wróć do niego przez parley resume host";
+                expect(1, text);
+                settled(&mut new, stopped);
+                expect(1, text);
+                // Back in the old chat it is not a new call either.
+                assert!(team.checkpoint());
+                drop(team);
+                let chat = route::current()?.unwrap().chat("host").unwrap().clone();
+                assert_eq!(chat.told, [1]);
+                let mut back = Team::default();
+                back.id = "host".into();
+                back.coordinator = "claude".into();
+                route::fixture("host", &[])?;
+                back.bind("thread", false)?;
+                take_back(&mut back, &chat, vec![1]);
+                assert!(back.jobs[0].asked());
+                ticks(&mut back, working);
+                ticks(&mut back, stopped);
+                expect(1, text);
+            }
+            // The old team asks when the current one ends.
+            "together" => {
+                route::fixture("host", &["old"])?;
+                let mut old = Team::default();
+                old.id = "old".into();
+                old.jobs.push(agent("b", "running"));
+                hand_over(&mut old);
+                team.jobs.push(agent("a", "running"));
+                ticks(&mut team, stopped);
+                old.jobs[0].info["question"] = json!(true);
+                old.jobs[0].info["status"] = json!("done");
+                hand_over(&mut old);
+                ticks(&mut team, stopped);
+                team.jobs[0].info["status"] = json!("done");
+                push(&mut team, 0, "result");
+                ticks(&mut team, stopped);
+                expect(0, "");
+                settled(&mut team, stopped);
+                let text = "praca zespołu zakończona, w poprzednim czeka pytanie, wróć do niego przez parley resume old";
+                expect(1, text);
+                settled(&mut team, stopped);
+                expect(1, text);
+            }
+            // The announced results must not call again after /resume.
+            "resumed" | "unannounced" => {
+                route::fixture("new", &["host"])?;
+                team.jobs.push(agent("a", "running"));
+                assert!(!hand_over(&mut team));
+                team.jobs[0].info["status"] = json!("done");
+                push(&mut team, 0, "result");
+                assert!(!hand_over(&mut team));
+                assert!(team.checkpoint());
+                drop(team);
+                let mut calls = 0;
+                if case == "resumed" {
+                    let mut new = Team::default();
+                    new.id = "new".into();
+                    settled(&mut new, stopped);
+                    calls = 1;
+                    expect(1, "praca poprzedniego zespołu zakończona");
+                }
+                let chat = route::current()?.unwrap().chat("host").unwrap().clone();
+                let mut back = Team::default();
+                back.id = "host".into();
+                back.coordinator = "claude".into();
+                route::fixture("host", &[])?;
+                back.bind("thread", false)?;
+                let kinds: Vec<_> = back
+                    .events
+                    .pending
+                    .iter()
+                    .map(|p| (&p.event.kind, &p.event.code, p.notified))
+                    .collect();
+                assert_eq!(kinds.len(), 1, "{kinds:?}");
+                take_back(&mut back, &chat, vec![]);
+                ACTIVE.store(1, std::sync::atomic::Ordering::Relaxed);
+                ticks(&mut back, Some(Phase::Unknown));
+                ticks(&mut back, working);
+                ticks(&mut back, stopped);
+                // Without an earlier call the team announces its end itself.
+                expect(
+                    1,
+                    if calls == 1 {
+                        "poprzedniego"
+                    } else {
+                        "praca zespołu zakończona"
+                    },
+                );
+            }
+            _ => unreachable!(),
+        }
+        return Ok(());
+    }
+    for case in [
+        "quiet",
+        "question",
+        "paused",
+        "old",
+        "private",
+        "parked",
+        "seen",
+        "together",
+        "resumed",
+        "unannounced",
+    ] {
+        let d = tempfile::tempdir()?;
+        let mock = d.path().join(if cfg!(target_os = "macos") {
+            "osascript"
+        } else {
+            "notify-send"
+        });
+        fs::write(&mock, "#!/bin/sh\necho \"$*\" >> notices\n")?;
+        fs::set_permissions(&mock, fs::Permissions::from_mode(0o700))?;
+        // Otherwise a reopened team reports a missing CLI.
+        fs::write(d.path().join("claude"), "#!/bin/sh\nexit 1\n")?;
+        fs::set_permissions(d.path().join("claude"), fs::Permissions::from_mode(0o700))?;
+        let mut child = Command::new(std::env::current_exe()?);
+        child
+            .args([
+                "--exact",
+                "team::wake::attention_never_loses_or_repeats_a_call",
+            ])
+            .current_dir(d.path())
+            .env_clear()
+            .env("HOME", d.path())
+            .env("PATH", d.path())
+            .env("PARLEY_RUN", "host")
+            .env("TEST_PARLEY_NOTIFIER", "on")
+            .env("TEST_PARLEY_ATTENTION", case);
+        if !matches!(case, "quiet" | "question" | "paused") {
+            child.env("PARLEY_HOOK_ROUTE", d.path().join("window.route"));
+        }
+        if case == "private" {
+            let dir = d.path().join(".local/state/parley/projects");
+            fs::create_dir_all(&dir)?;
+            for path in dir.ancestors().take(4) {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            }
+            let dir = dir.join(monitor::key_for(d.path())?);
+            fs::create_dir(&dir)?;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+            fs::write(dir.join("notify"), "true")?;
+            fs::set_permissions(dir.join("notify"), fs::Permissions::from_mode(0o600))?;
+            child.env("PARLEY_PRIVATE", "1");
+        }
+        let out = child.output()?;
+        assert!(
+            out.status.success(),
+            "{case}: {}",
+            String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr)
+        );
+        if case == "private" {
+            let all = fs::read_to_string(d.path().join("notices"))?;
+            assert!(!all.contains(d.path().file_name().unwrap().to_str().unwrap()));
+        }
+    }
     Ok(())
 }

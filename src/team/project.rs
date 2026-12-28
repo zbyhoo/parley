@@ -65,7 +65,8 @@ pub fn send(id: &str, dst: &str, body: &str) -> Result<Value> {
             &json!({"team":id,"ts_ms":ts,"agent":"coordinator","kind":"message","to":dst,"question":body,"answer":""}),
         );
     }
-    super::background::notify("message", dst, "");
+    // Mail is for the receiving coordinator. Only a team event that
+    // needs the user can trigger an alert.
     Ok(json!({"queued":true,"to":dst}))
 }
 

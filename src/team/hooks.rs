@@ -96,8 +96,9 @@ fn same_session(host: &str, native: &str, event: &str) -> Result<bool> {
 
 fn changed_session(host: &str, event: &str, private: bool) {
     let mode = if private { " --private" } else { "" };
+    let fresh = if host == "claude" { "/clear" } else { "/new" };
     let message = format!(
-        "Parley · Zespół jest przypisany do poprzedniej rozmowy. Zamknij ten czat. Nowy zespół uruchom przez `parley {host}{mode}`. Poprzedni możesz wznowić przez `parley resume ID` po sprawdzeniu ID w `parley sessions`."
+        "Parley · Zespół jest przypisany do poprzedniej rozmowy. Wpisz {fresh}, żeby zacząć tu z nowym zespołem, albo otwórz nowe okno przez `parley {host}{mode}`. Poprzedni zespół wznowisz przez `parley resume ID` po sprawdzeniu ID w `parley sessions`."
     );
     match event {
         "SessionStart" => emit(
@@ -132,7 +133,7 @@ pub fn attach(
         .to_string_lossy()
         .replace('\'', "'\"'\"'");
     let mode = if private { " --role-only" } else { "" };
-    let command = format!("'{path}' team hook {host}{mode}");
+    let command = format!("exec '{path}' team hook {host}{mode}");
     let mut hooks = json!({});
     let rewake = host == "claude"
         && cmd
@@ -141,6 +142,13 @@ pub fn attach(
     // PreToolUse reports a mode changed in the middle of a turn, also to
     // private teams. A private hook exits before it touches project data.
     let mut events = vec!["SessionStart", "UserPromptSubmit", "PreToolUse"];
+    // The private Stop hook updates only the launch-local turn flag.
+    if private {
+        events.push("Stop");
+    }
+    if private && host == "claude" {
+        events.push("SessionEnd");
+    }
     if !private {
         events.extend(["PostToolUse", "Stop"]);
         if host == "claude" {
@@ -168,7 +176,7 @@ pub fn attach(
             ));
         } else if event == "Stop" && rewake {
             hooks[event] = json!([{"hooks":[{
-                "type":"command","command":format!("exec {command}"),
+                "type":"command","command":command,
                 "asyncRewake":true,"timeout":wake::CLAUDE_STOP_TIMEOUT_SECS
             }]}]);
         } else {
@@ -210,16 +218,18 @@ pub(super) fn merge(cmd: &Command, own: &str) -> Option<String> {
 // Private launches omit the event bridge and never pass a prompt to a hook.
 pub fn pi_extension(exe: &std::path::Path, id: &str, private: bool, wake_enabled: bool) -> String {
     let env = if private {
-        r#"{...inherited("PARLEY_HOOK_ACCESS","PARLEY_HOOK_OPTIONS"),PARLEY_PRIVATE:"1"}"#
+        r#"{...inherited("PARLEY_HOOK_ACCESS","PARLEY_HOOK_OPTIONS","PARLEY_HOOK_ROUTE"),PARLEY_PRIVATE:"1"}"#
     } else if wake_enabled {
-        r#"{...inherited("PARLEY_HOOK_ACCESS","PARLEY_HOOK_OPTIONS","PARLEY_LAUNCH","PARLEY_WAKE"),PARLEY_RUN:"__PARLEY_ID__"}"#
+        r#"{...inherited("PARLEY_HOOK_ACCESS","PARLEY_HOOK_OPTIONS","PARLEY_HOOK_ROUTE","PARLEY_LAUNCH","PARLEY_WAKE"),PARLEY_RUN:"__PARLEY_ID__"}"#
     } else {
-        r#"{...inherited("PARLEY_HOOK_ACCESS","PARLEY_HOOK_OPTIONS","PARLEY_LAUNCH"),PARLEY_RUN:"__PARLEY_ID__"}"#
+        r#"{...inherited("PARLEY_HOOK_ACCESS","PARLEY_HOOK_OPTIONS","PARLEY_HOOK_ROUTE","PARLEY_LAUNCH"),PARLEY_RUN:"__PARLEY_ID__"}"#
     };
     let bridge = if private { PI_PRIVATE } else { PI_EVENTS };
     PI.replace("__PARLEY_EVENTS__", bridge)
         .replace("__PARLEY_WAKE__", if wake_enabled { PI_WAKE } else { "" })
         .replace("__PREVIOUS__", &json!(wake::PREVIOUS).to_string())
+        .replace("__UNAVAILABLE__", &json!(UNAVAILABLE).to_string())
+        .replace("__PARLEY_WAIT__", "60000")
         .replace("__SIGNAL__", &json!(wake::SIGNAL).to_string())
         .replace(
             "__PARLEY_GUIDE__",
@@ -230,6 +240,9 @@ pub fn pi_extension(exe: &std::path::Path, id: &str, private: bool, wake_enabled
         .replace("__PARLEY_EXE__", &json!(exe).to_string())
 }
 
+const UNAVAILABLE: &str =
+    "The Parley team is not available in this chat. Work without it. Do not call parley_team.";
+
 const PI: &str = r#"
 import {randomUUID} from "node:crypto";
 import {execFileSync} from "node:child_process";
@@ -238,19 +251,54 @@ export default function(pi) {
   const exe = __PARLEY_EXE__;
   // Agents need the environment of this terminal. Select our own variables by name.
   const inherited = (...own) => Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.startsWith("PARLEY_") || own.includes(k)));
-  let native;
+  let native,team;
   const same = ctx => ctx.sessionManager.getSessionId() === native;
-  pi.on("session_start",(_,ctx)=>{
-    native ??= ctx.sessionManager.getSessionId();
+  const route = data => {
+    try {return JSON.parse(execFileSync(exe,["team","hook","pi"],{input:JSON.stringify({...data,route:true}),encoding:"utf8",timeout:1500,stdio:["pipe","pipe","ignore"]})) ?? {}}
+    catch {return {}}
+  };
+  // Pi closes the old MCP connection before the next session_start.
+  const settle = async (_,ctx)=>{
     if (!same(ctx)) return;
+    const deadline=Date.now()+__PARLEY_WAIT__;
+    let notified=false;
+    while(route({hook_event_name:"BeforeSwitch",session_id:native}).busy){
+      if(Date.now()>=deadline){
+        ctx.ui.notify("Parley · Agenci nadal pracują, więc zostajesz w tej rozmowie. Spróbuj ponownie, gdy skończą, albo poproś o ich zatrzymanie.","warning");
+        route({hook_event_name:"SwitchCancelled",session_id:native});
+        return {cancel:true};
+      }
+      if(!notified) ctx.ui.notify("Parley · Agenci jeszcze pracują. Zaczekam do minuty na zapis wyników w zespole "+team+".","info");
+      notified=true;
+      await new Promise(done=>setTimeout(done,300));
+    }
+  };
+  pi.on("session_before_switch",settle);
+  pi.on("session_before_fork",settle);
+  pi.on("session_start",(ev,ctx)=>{
+    const session_id=ctx.sessionManager.getSessionId();
+    const result=route({hook_event_name:"SessionStart",session_id,source:ev.reason==="resume"?"resume":"new"});
+    if(result.notice) ctx.ui.notify(result.notice,"info");
+    native=team=undefined;
+    // Without a team for this very chat, never connect it to another one.
+    if(!result.id){
+      if(!result.notice) ctx.ui.notify("Parley · Nie udało się podłączyć zespołu do tej rozmowy. Wpisz /new, żeby spróbować ponownie.","warning");
+      return;
+    }
+    native=session_id;
+    team=result.id;
     pi.registerMcpServer("parley_team",{command:exe,env:__PARLEY_ENV__,args:["team","serve","--coordinator","pi",native,"--id","__PARLEY_ID__"],exposure:"direct"});
   });
-  pi.on("before_agent_start",(ev,ctx)=>({systemPrompt:ev.systemPrompt+"\n"+(same(ctx) ? __PARLEY_GUIDE__ : __PREVIOUS__)}));
+  pi.on("before_agent_start",(ev,ctx)=>({systemPrompt:ev.systemPrompt+"\n"+(same(ctx) ? __PARLEY_GUIDE__ : native ? __PREVIOUS__ : __UNAVAILABLE__)}));
   __PARLEY_EVENTS__
 }
 "#;
 
 const PI_PRIVATE: &str = r#"
+  pi.on("agent_settled",(_,ctx)=>{
+    if(same(ctx) && ctx.isIdle() && !ctx.hasPendingMessages())
+      route({hook_event_name:"Stop",session_id:native});
+  });
   let first=true;
   pi.on("before_agent_start",(_,ctx)=>{
     if(!same(ctx)) return;
@@ -294,7 +342,7 @@ const PI_EVENTS: &str = r#"
   });
   pi.on("agent_settled",(_,ctx)=>{
     cancel();
-    run(ctx,"Stop",{last_assistant_message:answer,stop_reason:reason}); answer="";
+    run(ctx,"Stop",{last_assistant_message:answer,stop_reason:reason,pending:!ctx.isIdle() || ctx.hasPendingMessages()}); answer="";
     __PARLEY_WAKE__
   });
 "#;
@@ -305,7 +353,7 @@ const PI_WAKE: &str = r#"
     const socket=listener=createConnection(process.env.PARLEY_WAKE);
     socket.unref();
     socket.on("error",()=>socket.destroy());
-    socket.once("connect",()=>socket.write(JSON.stringify(["pi","__PARLEY_ID__",native,"Stop",turn])+"\n"));
+    socket.once("connect",()=>socket.write(JSON.stringify(["pi",team,native,"Stop",turn])+"\n"));
     socket.once("data",data=>{
       socket.destroy();
       if(socket!==listener || data.toString()!=="!" || !idle()) return;
@@ -368,6 +416,13 @@ fn emit(event: &str, context: &str, notice: Option<&str>) {
     println!("{output}");
 }
 
+fn enter_project(private: bool) -> Result<()> {
+    if !private {
+        std::env::set_current_dir(std::env::var_os("PARLEY_PROJECT").context("missing project")?)?;
+    }
+    Ok(())
+}
+
 pub fn run(host: &str, role_only: bool) -> Result<()> {
     if std::env::var_os("PARLEY_WORKER").is_some() {
         return Ok(());
@@ -380,12 +435,51 @@ pub fn run(host: &str, role_only: bool) -> Result<()> {
         .or(input["prompt_id"].as_str())
         .unwrap_or("");
     let native = input["session_id"].as_str().unwrap_or("");
+    let private = role_only || std::env::var("PARLEY_PRIVATE").as_deref() == Ok("1");
+    let routed = std::env::var_os(super::route::KEY).is_some();
+    // The Pi extension always gets an answer, also for a chat without a team.
+    if host == "pi" && input["route"] == true {
+        let seen = if routed && session::valid_id(native) {
+            enter_project(private)
+                .and_then(|()| super::route::hook(host, native, event, &input))
+                .unwrap_or_else(|e| {
+                    eprintln!("parley: {e:#}");
+                    None
+                })
+        } else {
+            None
+        };
+        let busy = seen
+            .as_ref()
+            .and_then(|s| super::route::status(&s.id))
+            .is_some_and(|(_, busy)| busy);
+        let (id, notice) = seen.map_or((None, None), |s| {
+            ((!s.unavailable).then_some(s.id), s.notice)
+        });
+        println!("{}", json!({"id":id,"notice":notice,"busy":busy}));
+        return Ok(());
+    }
     if !session::valid_id(native) || !input["agent_id"].is_null() || !input["subagent_id"].is_null()
     {
         return Ok(());
     }
-    let private = role_only || std::env::var("PARLEY_PRIVATE").as_deref() == Ok("1");
-    if !same_session(host, native, event)? {
+    let mut notice = None;
+    let mut switched = false;
+    let mut unavailable = false;
+    let run = if routed {
+        enter_project(private)?;
+        let Some(seen) = super::route::hook(host, native, event, &input)? else {
+            changed_session(host, event, private);
+            return Ok(());
+        };
+        notice = seen.notice;
+        switched = seen.switched;
+        unavailable = seen.unavailable;
+        Some(seen.id)
+    } else {
+        None
+    };
+    if !routed && !same_session(host, native, event)? {
         if !private
             && let (Ok(id), Some(dir)) = (
                 std::env::var("PARLEY_RUN"),
@@ -404,11 +498,23 @@ pub fn run(host: &str, role_only: bool) -> Result<()> {
     {
         let _ = super::launcher::access::Access::observe(host, mode);
     }
+    // The chat goes on without a team, memory or events.
+    if unavailable {
+        if event == "SessionStart" || notice.is_some() {
+            emit(event, UNAVAILABLE, notice.as_deref());
+        }
+        return Ok(());
+    }
     // Some hosts can clear context without allocating a new session ID.
-    let notice = (event == "SessionStart" && input["source"] == "clear").then(|| {
-        let mode = if private { " --private" } else { "" };
-        format!("Parley · Po wyczyszczeniu kontekstu nadal działa ten sam zespół. Nowy uruchom przez `parley {host}{mode}`.")
-    });
+    let same_clear = event == "SessionStart" && input["source"] == "clear" && !switched;
+    if same_clear {
+        notice = Some({
+            let mode = if private { " --private" } else { "" };
+            format!(
+                "Parley · Po wyczyszczeniu kontekstu nadal działa ten sam zespół. Nowy uruchom przez `parley {host}{mode}`."
+            )
+        });
+    }
     let mut context = match event {
         "SessionStart" => mcp::team_guide(private),
         "UserPromptSubmit" => mcp::reminder(private),
@@ -418,7 +524,7 @@ pub fn run(host: &str, role_only: bool) -> Result<()> {
         let first = event == "SessionStart" || input["first"] == true;
         context.push_str(&quota_context(host, native, first));
     }
-    if notice.is_some() {
+    if same_clear {
         context.push('\n');
         context.push_str(wake::PREVIOUS);
     }
@@ -429,11 +535,14 @@ pub fn run(host: &str, role_only: bool) -> Result<()> {
         }
         return Ok(());
     }
-    let id = std::env::var("PARLEY_RUN")?;
+    let id = match run {
+        Some(id) => id,
+        None => std::env::var("PARLEY_RUN")?,
+    };
     ensure!(session::valid_id(&id), "invalid ID");
     std::env::set_current_dir(std::env::var_os("PARLEY_PROJECT").context("missing project")?)?;
     if event != "Stop" {
-        let phase = if event == "SessionEnd" || notice.is_some() {
+        let phase = if event == "SessionEnd" || same_clear {
             "Detach"
         } else {
             event

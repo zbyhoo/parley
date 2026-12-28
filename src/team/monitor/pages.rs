@@ -390,6 +390,7 @@ mod tests {
     fn only_a_private_session_is_labelled_as_private() {
         for (private, expected) in [(Some(true), true), (Some(false), false), (None, false)] {
             let board = Snapshot {
+                launch: None,
                 shared: false,
                 private,
                 id: "test".into(),

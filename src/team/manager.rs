@@ -589,6 +589,8 @@ pub(super) struct Team {
     pub store: Option<session::Store>,
     archived_usage: Option<Usage>,
     publisher: Option<monitor::Publisher>,
+    last_activity: Option<super::route::Activity>,
+    closed: bool,
     journal: Journal,
     parallel: Option<usize>,
     depth: Option<usize>,
@@ -596,6 +598,18 @@ pub(super) struct Team {
 
 impl Team {
     pub fn new(root: &'static str) -> Result<Self> {
+        let mut team = Self::empty()?;
+        team.monitor(root);
+        Ok(team)
+    }
+
+    pub fn monitor(&mut self, root: &'static str) {
+        self.publisher = monitor::Publisher::new(root)
+            .map_err(|e| eprintln!("parley monitor: {e}"))
+            .ok();
+    }
+
+    fn empty() -> Result<Self> {
         Ok(Self {
             coordinator: "codex".into(),
             native: Access::default(),
@@ -610,12 +624,49 @@ impl Team {
             store: None,
             archived_usage: None,
             journal: Journal::default(),
-            publisher: monitor::Publisher::new(root)
-                .map_err(|e| eprintln!("parley monitor: {e}"))
-                .ok(),
+            publisher: None,
+            last_activity: None,
+            closed: false,
             parallel: None,
             depth: None,
         })
+    }
+
+    /// An empty team for another chat of the same window.
+    /// A team for another chat in this window. It keeps the live mode of the
+    /// CLI, but not team_permissions set for the previous chat.
+    pub fn replacement(&self, id: &str, write: bool) -> Result<Self> {
+        let mut next = Self::empty()?;
+        next.coordinator = self.coordinator.clone();
+        next.native = Access::current(&self.coordinator);
+        next.native.refresh();
+        next.write = write;
+        next.id = id.into();
+        Ok(next)
+    }
+
+    /// Its results exist only in memory until the chat has an ID.
+    pub fn unsaved(&self) -> bool {
+        self.store.is_none() && !self.jobs.is_empty()
+    }
+
+    pub fn hide(&mut self) {
+        self.publisher = None;
+    }
+
+    /// Publish to the monitor again after hide().
+    pub fn show(&mut self) {
+        if self.publisher.is_none() {
+            self.monitor(match self.coordinator.as_str() {
+                "claude" => "Claude Code · MCP",
+                "pi" => "Pi · MCP",
+                _ => "Codex · MCP",
+            });
+        }
+    }
+
+    pub fn transfer_monitor(&mut self, next: &mut Self) {
+        next.publisher = self.publisher.take();
     }
 
     pub fn usage(&self) -> Option<Usage> {
@@ -638,6 +689,19 @@ impl Team {
         session::shared(&self.id)
     }
     pub fn publish(&mut self) {
+        let activity = super::route::Activity {
+            pid: std::process::id(),
+            jobs: !self.jobs.is_empty(),
+            busy: self.has_active_work(),
+            worked: self.events.attention.worked,
+            asked: self.jobs.iter().any(Job::asked),
+            questions: self.events.attention.owed.clone(),
+        };
+        if self.last_activity.as_ref() != Some(&activity)
+            && super::route::publish(&self.id, &activity).is_ok()
+        {
+            self.last_activity = Some(activity);
+        }
         let usage = self.usage();
         if let Some(p) = &mut self.publisher
             && let Err(e) = p.update(&mut self.jobs, usage, &self.id)
@@ -654,11 +718,10 @@ impl Team {
             .with_context(|| format!("unknown agent {name}"))
     }
 
-    /// Report completed CLI turns even if the scheduler immediately starts more.
-    pub fn poll(&mut self) -> Result<bool> {
+    /// Read the state of running turns: whether anything changed or ended.
+    fn collect(&mut self) -> (bool, bool) {
         let mut changed = false;
         let mut finished = false;
-        let event_id = self.events.next_id;
         for j in &mut self.jobs {
             let Some(worker) = &j.running else { continue };
             let started = worker.started;
@@ -692,6 +755,13 @@ impl Team {
                 || session_usage != j.session_usage
                 || j.running.is_none();
         }
+        (changed, finished)
+    }
+
+    /// Report completed CLI turns even if the scheduler immediately starts more.
+    pub fn poll(&mut self) -> Result<bool> {
+        let event_id = self.events.next_id;
+        let (changed, finished) = self.collect();
         self.schedule();
         if changed {
             self.refresh_access();
@@ -775,20 +845,24 @@ impl Team {
         }
     }
 
+    /// Deliver the results of ended turns without starting anything.
+    fn complete_ended(&mut self) {
+        while let Some(i) = self
+            .jobs
+            .iter()
+            .position(|j| j.running.is_none() && j.current.is_some() && j.waiting.is_empty())
+        {
+            self.complete(i);
+        }
+    }
+
     fn schedule(&mut self) {
         if self.jobs.iter().any(|j| !j.inbox.is_empty()) {
             self.refresh_mode();
         }
         // A parent waiting for children holds no process slot.
         loop {
-            if let Some(i) = self
-                .jobs
-                .iter()
-                .position(|j| j.running.is_none() && j.current.is_some() && j.waiting.is_empty())
-            {
-                self.complete(i);
-                continue;
-            }
+            self.complete_ended();
             if self
                 .parallel
                 .is_some_and(|max| self.jobs.iter().filter(|j| j.running.is_some()).count() >= max)
@@ -830,6 +904,7 @@ impl Team {
             };
             job.turn = self.events.next_turn;
             self.events.next_turn = next;
+            self.events.attention.worked = true;
             job.start(
                 &self.registry,
                 self.background,
@@ -1748,8 +1823,16 @@ impl Team {
             );
             return Ok(());
         }
-        ensure!(self.jobs.is_empty(), "cannot attach an unrelated team");
         let (store, state) = session::Store::open(thread, existing)?;
+        if !self.jobs.is_empty() {
+            // Agents can start before Codex names the chat. Give them its new
+            // store, but never replace a team saved earlier.
+            ensure!(state.is_none(), "cannot attach an unrelated team");
+            self.store = Some(store);
+            self.journal.attach(thread);
+            self.checkpoint();
+            return Ok(());
+        }
         let resumed = state.is_some();
         if let Some(mut state) = state {
             // Codex can select another thread before its first MCP call.
@@ -1757,7 +1840,11 @@ impl Team {
             if let Some(id) = state.parley_id.as_deref() {
                 ensure!(session::valid_id(id), "invalid saved Parley ID");
                 ensure!(
-                    std::env::var_os("PARLEY_RUN").is_none_or(|run| run == id),
+                    if let Some(route) = super::route::current()? {
+                        route.current.id == id && self.id == id
+                    } else {
+                        std::env::var_os("PARLEY_RUN").is_none_or(|run| run == id)
+                    },
                     "Ten wątek należy do zespołu {id}. Zamknij czat i uruchom: parley resume {id}"
                 );
             }
@@ -1949,6 +2036,8 @@ impl Team {
             self.depth = state.depth;
             self.read_only = state.read_only;
             self.events = state.events;
+            // Restored events are not work done in this session.
+            self.events.attention = Default::default();
             self.jobs = state.jobs;
         }
         for i in 0..self.jobs.len() {
@@ -2043,8 +2132,28 @@ impl Team {
     }
 }
 
-impl Drop for Team {
-    fn drop(&mut self) {
+impl Team {
+    /// Save every team before stopping the agents of all of them together.
+    /// The host can follow a signal with SIGKILL. Turns that have already
+    /// ended keep their results.
+    pub fn close<'a>(teams: impl IntoIterator<Item = &'a mut Self>) {
+        let mut teams: Vec<_> = teams.into_iter().collect();
+        for team in &mut teams {
+            let (changed, _) = team.collect();
+            team.complete_ended();
+            team.save_interrupted(changed);
+        }
+        Worker::stop_all(
+            teams
+                .into_iter()
+                .flat_map(|t| t.jobs.iter_mut().filter_map(|j| j.running.as_mut())),
+        );
+    }
+
+    fn save_interrupted(&mut self, changed: bool) {
+        if std::mem::replace(&mut self.closed, true) {
+            return;
+        }
         let mut interrupted = false;
         for j in &mut self.jobs {
             if let Some(w) = &j.running {
@@ -2053,9 +2162,15 @@ impl Drop for Team {
                 self.journal.ended(j, "interrupted", elapsed);
             }
         }
-        if interrupted || self.save_failed().is_some() {
+        if changed || interrupted || self.save_failed().is_some() {
             let _ = self.checkpoint();
         }
+    }
+}
+
+impl Drop for Team {
+    fn drop(&mut self) {
+        self.save_interrupted(false);
         if self.shared()
             && let Ok(dir) = super::project::dir()
         {
@@ -2167,15 +2282,15 @@ fn journal_and_attention_notify_once_per_outcome() -> Result<()> {
         assert_eq!(team.events.pending.len(), 1);
         let p = &team.events.pending[0];
         assert_eq!(p.event.kind, kind, "{}", json!(p.event));
-        assert_eq!(p.notified, mode == "on", "{kind} {mode}");
+        assert!(!p.notified, "{kind} {mode}");
         let now = p.event.ts_ms + 60_000;
         assert!(team.due_events(now - 1, true).is_empty());
-        assert_eq!(team.due_events(now, true).is_empty(), mode == "on");
+        assert_eq!(team.due_events(now, true), [p.event.id]);
         // Advance the event age without sleeping for a minute.
         team.events.pending[0].event.ts_ms = super::project::now() - 60_000;
-        super::wake::tick(&mut team, &[], false)?;
-        super::wake::tick(&mut team, &[], false)?;
-        if mode == "unset" {
+        super::wake::tick(&mut team, &[], false, None)?;
+        super::wake::tick(&mut team, &[], false, None)?;
+        if mode != "off" {
             let start = Instant::now();
             while !std::path::Path::new("notices").exists() {
                 ensure!(
@@ -2237,7 +2352,7 @@ fn journal_and_attention_notify_once_per_outcome() -> Result<()> {
                 usize::from(mode != "off"),
                 "{kind} {mode}: {notices}"
             );
-            assert_eq!(notices.contains("wróć do sesji"), mode == "unset");
+            assert_eq!(notices.contains("wróć do sesji"), mode != "off");
         }
     }
     Ok(())

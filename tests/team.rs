@@ -1,4 +1,5 @@
 //! Exercise the real stdio endpoint without a login or model calls.
+mod common;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -14,6 +15,16 @@ fn install_cli(path: impl AsRef<Path>, script: &str) -> std::io::Result<()> {
         .set_permissions(fs::Permissions::from_mode(0o700))?;
     file.into_temp_path().persist(path)?;
     Ok(())
+}
+
+fn parley_command() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_parley"));
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"PARLEY_") {
+            cmd.env_remove(name);
+        }
+    }
+    cmd
 }
 
 fn command(dir: &Path) -> Command {
@@ -79,10 +90,10 @@ esac
         r#"{"defaultProvider":"lmstudio","defaultModel":"sample/local"}"#,
     )
     .unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_parley"));
+    let mut cmd = parley_command();
     cmd.arg("team")
         .current_dir(dir)
-        .env("HOME", dir)
+        .env("HOME", common::home(dir))
         .env("PI_CODING_AGENT_DIR", dir)
         .env_remove("PARLEY_WORKER")
         .env_remove("CODEX_HOME")
@@ -354,9 +365,9 @@ fn claude_uses_the_requested_settings_and_demo_runs_without_codex() {
 }
 
 fn snapshot(dir: &Path) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_parley"))
+    let output = parley_command()
         .args(["monitor", "--local", "--once"])
-        .env("HOME", dir)
+        .env("HOME", common::home(dir))
         .current_dir(dir)
         .output()
         .unwrap();
@@ -765,8 +776,9 @@ fn validates_batch_before_launch_and_rejects_stale_presets() {
         vec!["team", "codex", "--review"],
     ] {
         assert!(
-            !Command::new(env!("CARGO_BIN_EXE_parley"))
+            !parley_command()
                 .current_dir(d)
+                .env("HOME", common::home(d))
                 .args(args)
                 .output()
                 .unwrap()
@@ -1563,9 +1575,9 @@ fn team_resume_launches_the_exact_saved_coordinator_only_in_its_project() {
     );
     assert!(args.ends_with("resume\nsaved-thread\n"), "{args}");
     assert!(!args.contains("--last"));
-    let from_short = Command::new(env!("CARGO_BIN_EXE_parley"))
+    let from_short = parley_command()
         .current_dir(d)
-        .env("HOME", d)
+        .env("HOME", common::home(d))
         .env("PATH", d)
         .args(["resume", short])
         .output()
@@ -1673,10 +1685,10 @@ fn codex_usage_counts_deltas_across_resume_and_resets() {
         view.contains("187 tok.") && view.contains("tura 22"),
         "{view}"
     );
-    let stats = Command::new(env!("CARGO_BIN_EXE_parley"))
+    let stats = parley_command()
         .args(["stats", "--json"])
         .current_dir(d)
-        .env("HOME", d)
+        .env("HOME", common::home(d))
         .output()
         .unwrap();
     let stats: Value = serde_json::from_slice(&stats.stdout).unwrap();
@@ -1839,9 +1851,9 @@ fn same_directory_and_role_have_distinct_monitors_that_survive_resume() {
         .to_owned();
     assert_ne!(a, b);
     let one = |id: &str| {
-        let out = Command::new(env!("CARGO_BIN_EXE_parley"))
+        let out = parley_command()
             .current_dir(d)
-            .env("HOME", d)
+            .env("HOME", common::home(d))
             .args(["monitor", id, "--once"])
             .output()
             .unwrap();
@@ -1867,9 +1879,9 @@ fn same_directory_and_role_have_distinct_monitors_that_survive_resume() {
 }
 
 fn logs(d: &Path, args: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_parley"))
+    let output = parley_command()
         .current_dir(d)
-        .env("HOME", d)
+        .env("HOME", common::home(d))
         .arg("logs")
         .args(args)
         .output()
@@ -2008,9 +2020,9 @@ fn journal_is_scoped_append_only_and_contains_metadata_without_task_contents() {
     let other = tempfile::tempdir().unwrap();
     for (cwd, key) in [(other.path(), id.as_str()), (d, "../invalid")] {
         assert!(
-            !Command::new(env!("CARGO_BIN_EXE_parley"))
+            !parley_command()
                 .current_dir(cwd)
-                .env("HOME", d)
+                .env("HOME", common::home(d))
                 .args(["logs", key])
                 .output()
                 .unwrap()

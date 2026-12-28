@@ -1,4 +1,5 @@
 //! Real processes, private HOME, no provider binaries in PATH.
+mod common;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -66,7 +67,7 @@ impl Fixture {
         let mut c = Command::new(env!("CARGO_BIN_EXE_parley"));
         c.current_dir(self.dir())
             .env_clear()
-            .env("HOME", self.dir())
+            .env("HOME", common::home(self.dir()))
             .env("PATH", self.dir())
             .env("PARLEY_LOG", "0")
             .env("EXE", env!("CARGO_BIN_EXE_parley"));

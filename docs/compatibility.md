@@ -17,7 +17,7 @@ w kierunku aktualizacji.
 | Zespołów i szablonów | Opcjonalne `group` pozostaje w profilach i odpowiedziach 1.x dla zgodności. Monitor pomija tę wartość. Starsze profile działają bez zmian. Brak adaptera wyłącza tylko role, które go używały. Po błędzie zapisu praca trwa, ale zamknięcie sesji przed udanym zapisem grozi utratą najnowszych zmian i zdarzeń. |
 | Budzenia czatu w Claude Code | Nasłuch trwa około godziny od zakończenia tury zarządcy. Później nadal działają powiadomienia systemowe. |
 | Budzenia czatu w Codexie | Po aktualizacji do 1.0 zatwierdź ponownie hooki Parley, gdy Codex o to poprosi. Sprawdź ich stan przez `/hooks`. Bez zatwierdzenia zarządca się nie obudzi, ale nadal działa domyślne powiadomienie systemowe. |
-| Powiadomień | Domyślnie tylko zwykłe sesje przypominają o nieodebranym zdarzeniu po 60 sekundach od jego wystąpienia. `parley notify on` włącza natychmiastowe powiadomienia we wszystkich sesjach. W sesjach prywatnych i w usłudze pomijane są nazwy projektu i agenta. `parley notify off` wyłącza wszystkie powiadomienia systemowe w projekcie. |
+| Powiadomień | W zwykłej sesji Parley powiadamia po zakończeniu pracy zespołu lub gdy potrzebna jest uwaga użytkownika i zarządcy nie da się obudzić. Bez danych z hooków przypomina o nieodebranym zdarzeniu po 60 sekundach. Turę bez zgłoszonego końca uznaje za zakończoną po 10 minutach bez aktywności. `parley notify on` obejmuje też sesje prywatne, usługę i harmonogram. W sesjach prywatnych i w usłudze pomijane są nazwy projektu i agenta. `parley notify off` wyłącza wszystkie powiadomienia w projekcie. |
 | Prywatności | `--private` wyłącza także zgłoszenia i budzenie bezczynnego czatu. Statystyki MCP pomijają prywatne tury i dawne wpisy bez informacji o udostępnieniu. Wbudowani agenci w `workspace-write` korzystają z konfiguracji CLI, także w sesji prywatnej. Tryb `read-only` wyłącza dostęp do MCP. |
 | Narzędzi agentów | `models` zwraca `configured_mcp_servers`, a `list` dodaje `access`. Nazwy pochodzą z plików i nie potwierdzają połączenia. Claude Code w `workspace-write` wymaga wersji 2.1.259 lub nowszej. Odmowa może zawierać `denied_action` i `denial_hint`. Do obsługi błędów używaj pola `code`, bo surowe komunikaty CLI mogą zawierać sekrety. |
 | Współpracy między sesjami | Zwykła sesja 0.19.0 pozostaje widoczna po aktualizacji. Jeśli starszy serwer pomija pole `private`, nowe sesje nie widzą jego zespołu w `activity` i nie mogą do niego pisać przez `message`. Uruchom wtedy sesję ponownie w nowej wersji Parley. |
@@ -78,6 +78,19 @@ Codexie i Pi jego pełne środowisko. Start tylko do odczytu zapisuje plik
 `teams/<parley-id>.read-only` i obowiązuje przy `resume`, dopóki nie podasz
 innego trybu. Zespoły zapisane wcześniej nie mają takiego pliku. W sesjach
 prywatnych dochodzi hook `PreToolUse`. Codex może poprosić o jego zatwierdzenie.
+
+Po 1.1.0 nowa rozmowa w tym samym oknie dostaje osobny zespół.
+Rozpoznaje ją każdy `SessionStart` z innym ID, także po `/resume`,
+a w Codexie również `threadId` wywołania MCP, dopóki nie działają hooki.
+Hook i MCP muszą pochodzić z procesu zarządcy. Może go uruchomić program
+pośredni, na przykład Node. Zagnieżdżone sesje są odrzucane.
+Codex może poprosić o ponowne zatwierdzenie hooków.
+Pi używa rozszerzenia i przed zamknięciem starego MCP czeka na zakończenie
+pracy do 60 sekund, a potem anuluje zmianę rozmowy. W Claude Code i Codexie poprzednie tury kończą się
+w swoim zespole, dopóki CLI utrzymuje jego proces. Nowa rozmowa nie
+przejmuje kolejki zdarzeń ani pytań. `/compact` oraz operacje bez zmiany
+ID pozostawiają bieżący zespół. Do wznowienia starszych zapisów służy
+`parley resume ID`. Format zapisu zespołu pozostaje bez zmian.
 
 Stabilne są udokumentowane odpowiedzi JSON i JSONL. Kolejność pól obiektu,
 układ tabel, klawisze i wygląd monitora, treść wskazówek, wybór dostępnych

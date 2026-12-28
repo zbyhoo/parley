@@ -1,4 +1,5 @@
 //! Read releases through the real CLI and stdio MCP. Only temporary copies are writable.
+mod common;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
@@ -22,7 +23,7 @@ fn command(home: &Path) -> Command {
 fn program(home: &Path, binary: &Path) -> Command {
     let mut cmd = Command::new(binary);
     cmd.env_clear()
-        .env("HOME", home)
+        .env("HOME", common::home(home))
         .env("PATH", home)
         .current_dir(home);
     cmd

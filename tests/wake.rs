@@ -1,5 +1,6 @@
 //! Exercise the real launcher, hooks, stdio server and wake socket, with
 //! a private HOME and stand-in providers. Never send a desktop notification.
+mod common;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -18,7 +19,10 @@ const SIGNAL: &str = "Parley · Sygnał budzenia. Sprawdź wait() i request_list
 
 fn parley(d: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_parley"));
-    c.current_dir(d).env_clear().env("HOME", d).env("PATH", d);
+    c.current_dir(d)
+        .env_clear()
+        .env("HOME", common::home(d))
+        .env("PATH", d);
     c
 }
 fn cli(d: &Path, name: &str, body: &str) {
@@ -256,7 +260,7 @@ fn private_launch_omits_all_wake_transports() {
     assert!(!private.contains("asyncRewake") && !private.contains("PARLEY_WAKE"));
     cli(d, "pi", r#"/bin/cat "$2" > capture"#);
     let private = capture(&["pi", "--private", "--no-monitor"]);
-    assert!(!private.contains("agent_settled") && !private.contains("triggerTurn"));
+    assert!(private.contains("agent_settled") && !private.contains("triggerTurn"));
     let public = capture(&["pi", "--no-monitor"]);
     assert!(
         public.contains("triggerTurn:true")
@@ -395,7 +399,8 @@ fn restored_permissions_gate_notifications_and_wakes_until_granted() {
     let out = finish(stop);
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), SIGNAL);
-    assert_eq!(sql(d, "SELECT notified,lease>0 FROM notices"), "1|1");
+    // The wake won the race, so there must be no desktop alert.
+    assert_eq!(sql(d, "SELECT notified,lease>0 FROM notices"), "0|1");
     assert!(finish(server).status.success());
 }
 
@@ -735,10 +740,20 @@ fn pi_extension_rechecks_idle_session_and_queued_messages() {
     };
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
-    cli(d, "pi", r#"/bin/cat "$2" > extension.mjs"#);
-    interactive_launch(d, &["pi", "--no-monitor"]);
+    // Keep the extension in the real Pi launch, including its PID and channel.
+    std::os::unix::fs::symlink(node, d.join("node")).unwrap();
+    cli(
+        d,
+        "pi",
+        r#"
+        /bin/cat "$2" > extension.mjs
+        export PARLEY_WAKE=test.sock
+        exec node mock.mjs > result
+    "#,
+    );
     let script = r#"
 import extension from "./extension.mjs";
+setTimeout(()=>process.exit(1),8000).unref();
 import {createServer} from "node:net";
 import {once} from "node:events";
 import assert from "node:assert/strict";
@@ -771,10 +786,13 @@ for(const scenario of ["pending","busy","idle","switched"]){
   await closed;
   pending=false;idle=true;
 }
-emit("session_shutdown");
-emit("session_start");
 assert.equal(servers.length,1);
 assert(emit("before_agent_start")[0].systemPrompt.includes("Poprzedni zespół jest nadal podłączony"));
+emit("session_shutdown");
+emit("session_start");
+assert.equal(servers.length,2);
+assert(servers[1].args.includes("second"));
+assert(emit("before_agent_start")[0].systemPrompt.includes("Parley manager"));
 assert.equal(sent.length,1);
 assert.equal(sent[0][0].customType,"parley");
 assert.equal(sent[0][1].deliverAs,"followUp");
@@ -782,32 +800,8 @@ console.log(sent[0][0].content);
 server.close();
 "#;
     fs::write(d.join("mock.mjs"), script).unwrap();
-    let mut child = Command::new(node)
-        .current_dir(d)
-        .env_clear()
-        .env("PATH", d)
-        .env("HOME", d)
-        .env("PARLEY_WAKE", "test.sock")
-        .arg("mock.mjs")
-        .stderr(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let start = Instant::now();
-    while child.try_wait().unwrap().is_none() {
-        if start.elapsed() > Duration::from_secs(8) {
-            let _ = child.kill();
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), SIGNAL);
+    interactive_launch(d, &["pi", "--no-monitor"]);
+    assert_eq!(fs::read_to_string(d.join("result")).unwrap().trim(), SIGNAL);
 }
 
 #[test]

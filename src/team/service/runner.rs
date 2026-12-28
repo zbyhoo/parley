@@ -6,6 +6,10 @@ use std::process::{Child, Command, Stdio};
 // Only the dedicated runner sets this. Keep its file description open across
 // worker exec so that an orphaned CLI still holds the single execution slot.
 static SLOT: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+pub fn holds_slot() -> bool {
+    SLOT.get().is_some()
+}
+
 pub fn inherit_slot(cmd: &mut Command) {
     if let Some(lock) = SLOT.get() {
         inherit_lock(cmd, lock);

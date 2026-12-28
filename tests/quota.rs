@@ -1,4 +1,5 @@
 //! Exercise the real CLI and shared cache with isolated HOME and fake providers.
+mod common;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -12,7 +13,7 @@ const CACHE: &str = ".local/state/parley/quota";
 fn parley(root: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_parley"));
     cmd.env_clear()
-        .env("HOME", root)
+        .env("HOME", common::home(root))
         .env("PATH", root)
         .current_dir(root);
     cmd

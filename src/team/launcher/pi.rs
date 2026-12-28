@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use std::io;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // Both parties change foreground ownership while in the background. Block
 // SIGTTOU only on the calling thread, and never leak the mask into Pi.
@@ -86,14 +86,22 @@ impl Drop for Terminal {
     }
 }
 
-fn shutdown(child: &ChildGroup) {
+fn shutdown(cmd: &Command, child: &ChildGroup, grace: Duration) {
     // A stopped MCP server cannot handle TERM before CONT. Give the
     // whole group time to save even if Pi itself exits immediately.
     child.signal(libc::SIGTERM);
     child.signal(libc::SIGCONT);
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(grace);
+    // Agents have their own process groups. Only their server can stop them,
+    // so never kill it halfway.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while crate::team::route::serving(cmd) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     // ChildGroup kills survivors before reaping the leader.
 }
+
+const GRACE: Duration = Duration::from_millis(300);
 
 pub(super) fn run(cmd: &mut Command) -> Result<()> {
     let mut terminal = unsafe {
@@ -124,9 +132,10 @@ pub(super) fn run(cmd: &mut Command) -> Result<()> {
         return Ok(());
     }
     let child = ChildGroup::spawn(cmd).context("starting Pi")?;
+    crate::team::route::pi_child(cmd, child.group() as u32)?;
     loop {
         if interrupted() {
-            shutdown(&child);
+            shutdown(cmd, &child, GRACE);
             return Ok(());
         }
         if let Some(info) = child.terminal_status()? {
@@ -136,11 +145,12 @@ pub(super) fn run(cmd: &mut Command) -> Result<()> {
                     .context("pi stopped without a terminal")
                     .and_then(|tty| Ok(tty.suspend(&child)?));
                 if result.is_err() {
-                    shutdown(&child);
+                    shutdown(cmd, &child, GRACE);
                 }
                 result?;
                 continue;
             }
+            shutdown(cmd, &child, Duration::ZERO);
             let status = unsafe { info.si_status() };
             ensure!(
                 info.si_code == libc::CLD_EXITED && status == 0,

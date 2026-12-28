@@ -417,8 +417,16 @@ impl Task {
         let mut cmd = self.command(cmd, prompt, reg, session)?;
         let out = tempfile::tempfile()?;
         let err = tempfile::tempfile()?;
+        let interrupt_codex = self.backend == "codex" && self.writable();
+        // The scheduler and the service let an orphaned CLI finish. It holds
+        // their inherited lock and the next runner waits for it.
+        let detached = super::background::scheduled() || super::service::holds_slot();
+        let mut guard = None;
         if background {
             cmd.process_group(0);
+            if !detached {
+                guard = Some(super::guard::attach(&mut cmd, interrupt_codex)?);
+            }
         }
         super::service::inherit_slot(&mut cmd);
         super::background::inherit_runner_lock(&mut cmd);
@@ -446,7 +454,8 @@ impl Task {
             stream: stream::Stream::default(),
             child,
             background,
-            interrupt_codex: self.backend == "codex" && self.writable(),
+            interrupt_codex,
+            _guard: guard.map(super::guard::Ready::spawned),
             out,
             err,
             started: Instant::now(),

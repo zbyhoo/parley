@@ -1043,6 +1043,7 @@ mod tests {
         View {
             selected: 7,
             boards: vec![Snapshot {
+                launch: None,
                 shared: false,
                 private: Some(false),
                 id: "abcdef012345".into(),

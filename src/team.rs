@@ -6,6 +6,7 @@ mod config;
 mod db;
 mod diagnostics;
 mod events;
+mod guard;
 mod hooks;
 mod journal;
 mod launcher;
@@ -17,6 +18,7 @@ mod pane;
 mod project;
 pub(crate) mod quota;
 mod requests;
+mod route;
 mod service;
 mod session;
 mod stats;
@@ -65,6 +67,8 @@ struct Worker {
     child: Child,
     background: bool,
     interrupt_codex: bool,
+    // Ends the group if this process dies before it can stop the agent.
+    _guard: Option<guard::Guard>,
     out: File,
     err: File,
     started: Instant,
@@ -498,6 +502,7 @@ mod tests {
             child,
             background: false,
             interrupt_codex: false,
+            _guard: None,
             out,
             err: tempfile::tempfile().unwrap(),
             started: Instant::now() - Duration::from_secs(3 * 86400),

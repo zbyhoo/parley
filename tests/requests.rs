@@ -1,4 +1,5 @@
 //! Exercise project boundaries through separate CLI and MCP processes with a shared temporary HOME.
+mod common;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -42,7 +43,7 @@ impl Fixture {
         let mut c = Command::new(env!("CARGO_BIN_EXE_parley"));
         c.current_dir(dir)
             .env_clear()
-            .env("HOME", self.0.path())
+            .env("HOME", common::home(self.0.path()))
             .env("PATH", format!("{}:/usr/bin:/bin", self.0.path().display()));
         c
     }

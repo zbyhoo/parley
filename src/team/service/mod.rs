@@ -4,7 +4,7 @@ pub(super) mod coordinator;
 pub(super) mod events;
 mod ipc;
 mod runner;
-pub(super) use runner::{inherit_lock, inherit_slot};
+pub(super) use runner::{holds_slot, inherit_lock, inherit_slot};
 mod store;
 mod units;
 use super::{Task, Team, config, db::Db, journal, launcher, project, session};
