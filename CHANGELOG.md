@@ -1,6 +1,6 @@
 # Zmiany w Parley
 
-## Niewydane
+## 1.2.0 (2026-12-28)
 
 - Parley powiadamia raz po zakończeniu pracy zespołu lub gdy potrzebna
   jest uwaga użytkownika i nie można obudzić zarządcy. W trakcie tury
