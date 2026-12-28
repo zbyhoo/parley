@@ -1,6 +1,6 @@
 # Zmiany w Parley
 
-## Niewydane
+## 2.1.0 (2026-12-28)
 
 - `parley sessions` pokazuje czas ostatniej aktywności, temat rozmowy z CLI
   zarządcy, CLI, ID i agentów. Ostatnio używane sesje są na górze, a otwarte
