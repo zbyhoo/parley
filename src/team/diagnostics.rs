@@ -161,6 +161,48 @@ fn tail(file: &std::fs::File) -> Option<String> {
     })
 }
 
+/// Read only bounded line prefixes from the CLI's own diagnostics. Command
+/// output is not evidence of an approval decision. Keep the shared offset intact.
+pub(super) fn codex_denials(file: &std::fs::File) -> (usize, usize) {
+    use std::os::unix::fs::FileExt;
+    let (mut patches, mut commands) = (0, 0);
+    let mut offset = 0;
+    let mut buf = [0; 8192];
+    let mut prefix = Vec::new();
+    let end = file.metadata().map_or(0, |m| m.len());
+    while offset < end {
+        let Ok(n) = file.read_at(&mut buf, offset) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        offset += n as u64;
+        for part in buf[..n].split_inclusive(|&c| c == b'\n') {
+            prefix
+                .extend_from_slice(&part[..part.len().min(512usize.saturating_sub(prefix.len()))]);
+            if !part.ends_with(b"\n") && offset < end {
+                continue;
+            }
+            let line = String::from_utf8_lossy(&prefix);
+            let error = line
+                .split_once("codex_core::tools::router: error=")
+                .map_or(line.trim(), |(_, msg)| msg.trim());
+            if error.starts_with("patch rejected:")
+                && error.contains("rejected by user approval settings")
+            {
+                patches += 1;
+            } else if error.starts_with("exec_command failed: CreateProcess")
+                && error.contains("approval request failed")
+            {
+                commands += 1;
+            }
+            prefix.clear();
+        }
+    }
+    (patches, commands)
+}
+
 pub(super) fn stderr(file: &std::fs::File) -> Option<String> {
     let text = tail(file)?;
     cli_error(&text).or_else(|| last_lines(&text, true))

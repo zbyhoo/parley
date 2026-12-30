@@ -1,5 +1,64 @@
 # Zmiany w Parley
 
+## Niewydane
+
+- Agent Codex przy automatycznej ocenie zgód dostaje instrukcję, by od razu
+  prosić o wyjście z piaskownicy m.in. dla kompilacji, testów, sieci,
+  symulatorów i zapisu w `.git`. Uwzględnia bieżącą politykę zgód zarządcy.
+- W planie Claude Code agent Claude Code pracuje w natywnym trybie `plan`
+  z regułami projektu. Pod zarządcą Codex tylko do odczytu oraz Pi w trybie
+  `plan` agent Claude Code działa bez powłoki, MCP i hooków projektu
+  (`disableAllHooks: true`, z zachowaniem reguł `deny` projektu), a pod
+  Codexem read-only agent Codex ma powłokę bez sieci.
+- Pod zarządcą Claude Code lub Pi w zwykłym trybie z pytaniami (`ask`) agent
+  Codex działa w piaskownicy `read-only` (bez `--add-dir`), z komunikatem
+  w `list`, dzięki czemu nie edytuje projektu ani dodatkowych katalogów bez
+  zgody.
+- Dziennik zespołu zapisuje odmowy z nazwą agenta, CLI, trybem i narzędziem
+  bez argumentów. Parley rozpoznaje odrzucone zmiany plików Codexa bez
+  mylenia zwykłych błędów zapisu (`file_change` bez odmowy w stderr) z odmową
+  uprawnień.
+- Opcja `--agent` i nieznane opcje startowe zarządcy wypisują przy starcie
+  jedno ostrzeżenie, że dotyczą tylko zarządcy.
+- Pod Codexem z wyłączonym zapisem w `/tmp` lub `$TMPDIR`
+  (`sandbox_workspace_write.exclude_slash_tmp` / `exclude_tmpdir_env_var`)
+  Parley nie dodaje odpowiednich reguł `write_file(...)` dla agenta AGY.
+
+- Agent AGY w trybie `auto` (wszyscy zarządcy) oraz w trybie edycji pod
+  Codexem (`workspace-write`) i Pi dostaje sesyjne `--settings` z regułami
+  `write_file(...)` wyłącznie dla rozpoznanych systemowych katalogów
+  tymczasowych (`/tmp`, `/var/tmp` oraz macOS `/var/folders/.../T` po
+  kanonikalizacji), z zachowaniem zakazów zarządcy oraz reguł użytkownika
+  z `~/.gemini/antigravity-cli/settings.json` (bez modyfikowania plików
+  ustawień i bez dodawania `/tmp` jako zaufanego workspace). Jeśli plik
+  ustawień AGY użytkownika istnieje, ale nie da się go odczytać, przekracza
+  256 KiB lub zawiera błędny JSON, Parley odmawia uruchomienia agenta
+  z czytelnym błędem zamiast gubić zakazy użytkownika. Pod Codexem
+  `workspace-write` dostaje też `--sandbox` i `toolPermission: proceed-in-sandbox`
+  (Pi w trybie edycji nie ma powłoki, więc bez zmian). Tryby `plan` /
+  `read-only`, `ask` oraz `acceptEdits` pod Claude nie dostają dodatkowego
+  zapisu w katalogach tymczasowych.
+- W trybie `ask` (`manual`/`default`/`untrusted`) agent AGY dostaje
+  `permissions.ask: ["write_file(*)"]`, dzięki czemu zapis plików w projekcie
+  nie przechodzi już bez zgody. Zakaz samego `Edit` u zarządcy blokuje teraz
+  `write_file(*)` w AGY (i ostrzega w `own_cli_only`), a zakaz `WebSearch`
+  wypisuje ostrzeżenie, że `agy` nie umie wyegzekwować blokady `search_web`.
+- Automatyczne wznowienie tej samej sesji `agy` (`--conversation`) po
+  przerwaniu tury przez nieobsłużoną prośbę `Ask` lub odmowę recenzenta
+  (do 2 razy na zadanie, 1 w `ask`; każda zmiana trybu lub uprawnień zarządcy
+  anuluje wznowienie; z pełnym rozliczeniem tokenów i czasu logicznej tury
+  oraz z zachowaniem odmowy w dzienniku i wyniku bez podwójnych zdarzeń
+  i bez obchodzenia odmowy).
+- Katalogi `--add-dir` zarządcy (Claude Code, Codex) są przekazywane także
+  agentom pozostałych obsługiwanych CLI (`agy`, `claude`, `codex`) poza
+  trybem tylko do odczytu.
+- Instrukcja AGY w trybie `auto` obejmuje teraz również zapisy `git` (`add`,
+  `commit`, `checkout`, `worktree`), symulatory, urządzenia i przeglądarkę,
+  zalecenie nieczytania `.env` bez potrzeby oraz obejście nadpisywania
+  istniejących plików spoza git, projektu, `--add-dir` i katalogów
+  tymczasowych przez `run_command` z `BypassSandbox: true` (pod oceną trybu
+  `auto`).
+
 ## 2.3.0 (2026-12-30)
 
 - Hooki (Claude Code, Codex, rozszerzenie Pi), uruchamianie serwera MCP,

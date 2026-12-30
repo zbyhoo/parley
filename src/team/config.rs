@@ -121,6 +121,8 @@ pub(super) struct CodexSettings {
     servers: BTreeMap<String, CodexServer>,
     pub sandbox_configured: bool,
     pub permission_profile: bool,
+    pub exclude_slash_tmp: bool,
+    pub exclude_tmpdir_env_var: bool,
 }
 
 fn codex_settings(
@@ -143,45 +145,80 @@ fn codex_settings(
     // would otherwise make even a disabled server invalid.
     let mut settings = CodexSettings::default();
     let mut collect = |layer: &toml::Table, project: bool, trusted: bool| {
+        let active = !project || trusted;
         // An explicit permission profile also selects the sandbox. Never
         // override it with the legacy sandbox_mode flag.
-        if !project || trusted {
+        if active {
             settings.permission_profile |= layer.contains_key("default_permissions");
             settings.sandbox_configured |=
                 layer.contains_key("sandbox_mode") || layer.contains_key("default_permissions");
+            if let Some(ws_val) = layer.get("sandbox_workspace_write") {
+                if let Some(ws) = ws_val.as_table() {
+                    if let Some(val) = ws.get("exclude_slash_tmp") {
+                        settings.exclude_slash_tmp = val.as_bool().unwrap_or(true);
+                    }
+                    if let Some(val) = ws.get("exclude_tmpdir_env_var") {
+                        settings.exclude_tmpdir_env_var = val.as_bool().unwrap_or(true);
+                    }
+                } else {
+                    settings.exclude_slash_tmp = true;
+                    settings.exclude_tmpdir_env_var = true;
+                }
+            }
         }
         if let Some(servers) = layer.get("mcp_servers").and_then(toml::Value::as_table) {
             for (name, server) in servers {
+                let is_new = !settings.servers.contains_key(name);
                 let info = settings.servers.entry(name.clone()).or_default();
-                info.required |=
-                    server.get("required").and_then(toml::Value::as_bool) == Some(true);
-                info.disabled |=
-                    server.get("enabled").and_then(toml::Value::as_bool) == Some(false);
-                if let Some(secs) = server
-                    .get("tool_timeout_sec")
-                    .and_then(|v| v.as_integer().map(|n| n as f64).or_else(|| v.as_float()))
-                    .filter(|&n| n.is_finite() && n > 0.0)
-                {
-                    info.tool_timeout_sec = Some(secs.floor().max(1.0) as u64);
+                if active {
+                    if let Some(req) = server.get("required").and_then(toml::Value::as_bool) {
+                        info.required = req;
+                    }
+                    if let Some(en) = server.get("enabled").and_then(toml::Value::as_bool) {
+                        info.disabled = !en;
+                    }
+                    if let Some(secs) = server
+                        .get("tool_timeout_sec")
+                        .and_then(|v| v.as_integer().map(|n| n as f64).or_else(|| v.as_float()))
+                        .filter(|&n| n.is_finite() && n > 0.0)
+                    {
+                        info.tool_timeout_sec = Some(secs.floor().max(1.0) as u64);
+                    }
+                } else if is_new {
+                    // Untrusted project layers are only recorded so read-only
+                    // runs can still disable project-only server names; never
+                    // let them alter required, enabled, or timeout of active
+                    // global/user/profile servers.
+                    if let Some(en) = server.get("enabled").and_then(toml::Value::as_bool) {
+                        info.disabled = !en;
+                    }
                 }
-                // Only an active transport can accept a partial required=false override.
-                let slot = &mut info.transport;
-                if *slot != Transport::Unknown {
-                    continue;
-                }
-                info.trusted_project = trusted;
+                // Non-project layers establish a known transport; among project
+                // layers, a closer layer that declares url/command overrides an
+                // outer one, while partial layers inherit the outer transport.
                 if !project {
-                    *slot = Transport::Known;
-                } else if server.get("url").is_some() {
-                    *slot = Transport::Http;
-                } else if server.get("command").is_some() {
-                    *slot = Transport::Stdio;
+                    info.transport = Transport::Known;
+                    info.trusted_project = false;
+                } else if info.transport != Transport::Known {
+                    if server.get("url").is_some() {
+                        info.transport = Transport::Http;
+                        info.trusted_project = trusted;
+                    } else if server.get("command").is_some() {
+                        info.transport = Transport::Stdio;
+                        info.trusted_project = trusted;
+                    } else if info.transport == Transport::Unknown {
+                        info.trusted_project = trusted;
+                    } else {
+                        info.trusted_project |= trusted;
+                    }
                 }
             }
         }
     };
-    collect(&base, false, false);
+    // Apply layers from lowest to highest Codex precedence so local overrides win:
+    // system /etc/codex -> user ~/.codex -> profile -> ancestor .codex -> cwd .codex.
     collect(&global, false, false);
+    collect(&base, false, false);
     // Compatibility with CLIs that accepted the legacy selector.
     if let Some(name) = selected.or_else(|| {
         base.get("profile")
@@ -195,7 +232,7 @@ fn codex_settings(
             "Invalid profile in {}",
             user.display()
         );
-        for source in [&base, &global] {
+        for source in [&global, &base] {
             if let Some(layer) = source
                 .get("profiles")
                 .and_then(|v| v.get(name))
@@ -213,19 +250,49 @@ fn codex_settings(
         .ancestors()
         .find(|p| p.join(".git").exists())
         .unwrap_or(&cwd);
-    let trusted = [cwd.as_path(), root].into_iter().find_map(|dir| {
-        base.get("projects")?
-            .get(dir.to_str()?)?
-            .get("trust_level")?
-            .as_str()
-    }) == Some("trusted");
-    for dir in cwd.ancestors() {
-        let path = dir.join(".codex/config.toml");
-        if path != user
-            && let Ok(layer) = codex_layer(&path)
+    fn project_trust<'a>(table: &'a toml::Table, dir: &Path) -> Option<&'a str> {
+        let projects = table.get("projects")?.as_table()?;
+        if let Some(level) = dir
+            .to_str()
+            .and_then(|k| projects.get(k))
+            .and_then(|p| p.get("trust_level"))
+            .and_then(toml::Value::as_str)
         {
-            collect(&layer, true, trusted && dir.starts_with(root));
+            return Some(level);
         }
+        projects.iter().find_map(|(k, v)| {
+            (std::fs::canonicalize(k).ok().as_deref() == Some(dir))
+                .then(|| v.get("trust_level")?.as_str())
+                .flatten()
+        })
+    }
+    let trusted = cwd
+        .ancestors()
+        .take_while(|dir| dir.starts_with(root))
+        .find_map(|dir| project_trust(&base, dir).or_else(|| project_trust(&global, dir)))
+        == Some("trusted");
+    let ancestors: Vec<_> = cwd.ancestors().collect();
+    let mut uncertain_tmp = false;
+    for dir in ancestors.into_iter().rev() {
+        let path = dir.join(".codex/config.toml");
+        if path == user {
+            continue;
+        }
+        let dir_trusted = trusted && dir.starts_with(root);
+        match codex_layer(&path) {
+            Ok(layer) => collect(&layer, true, dir_trusted),
+            Err(_) if dir_trusted => {
+                // An unreadable or invalid config inside a trusted project leaves
+                // temp-dir exclusions uncertain; fail safe without extra writes.
+                uncertain_tmp = true;
+            }
+            Err(_) => {}
+        }
+    }
+    drop(collect);
+    if uncertain_tmp {
+        settings.exclude_slash_tmp = true;
+        settings.exclude_tmpdir_env_var = true;
     }
     Ok(settings)
 }
@@ -430,19 +497,31 @@ pub(super) fn parley_tool_timeout_ms(host: &str, cli: &[String]) -> Option<u64> 
     }
 }
 
-pub(super) fn agent_tools(backend: &str, write: bool, mode: &str) -> Value {
+pub(super) fn agent_tools(
+    backend: &str,
+    write: bool,
+    mode: &str,
+    native: &super::launcher::access::Access,
+) -> Value {
     if !BUILTINS.contains(&backend) {
         return json!({"mode":mode,"shell":"adapter-dependent","mcp":"adapter-dependent"});
     }
-    if !write {
-        let shell = if backend == "codex" {
+    if !write && !(backend == "claude" && native.native_plan()) {
+        let shell = if backend == "codex" && !native.codex_read_network() {
+            "read-only sandbox without network"
+        } else if backend == "codex" {
             "read-only sandbox with network"
         } else {
             "disabled"
         };
         return json!({"mode":mode,"shell":shell,"mcp":"disabled for a read-only agent"});
     }
-    json!({"mode":mode,"shell":"as this session's mode allows","mcp":"CLI policy and project trust",
+    let shell = if backend == "codex" && mode == "ask" && native.host() != "codex" {
+        "read-only sandbox"
+    } else {
+        "as this session's mode allows"
+    };
+    json!({"mode":mode,"shell":shell,"mcp":"CLI policy and project trust",
         "configured_mcp_servers":server_names(backend).ok()})
 }
 
@@ -1336,6 +1415,88 @@ fn codex_profile_and_project_layers() -> Result<()> {
     )?;
     let flags = keys()?.unwrap();
     assert!(flags.contains("legacy") && flags.contains("active") && !flags.contains("inactive"));
+
+    // Precedence: local cwd .codex/config.toml overrides parent .codex, profile, user, and system
+    // for temp exclusions, tool_timeout_sec, enabled, required, and project transport.
+    let root_str = root.to_str().unwrap();
+    fs::write(
+        &system,
+        "[sandbox_workspace_write]\nexclude_slash_tmp = true\nexclude_tmpdir_env_var = false\n[mcp_servers.srv]\ntool_timeout_sec = 90\nenabled = false\nrequired = true\ncommand = 'true'\n",
+    )?;
+    fs::write(
+        &user,
+        format!(
+            "[projects.\"{root_str}\"]\ntrust_level = \"trusted\"\n[sandbox_workspace_write]\nexclude_slash_tmp = false\nexclude_tmpdir_env_var = false\n[mcp_servers.srv]\ntool_timeout_sec = 60\nenabled = false\nrequired = true\ncommand = 'true'\n"
+        ),
+    )?;
+    fs::remove_file(root.join(".codex/config.toml"))?;
+    fs::write(
+        root.join(".codex/config.toml"),
+        "[sandbox_workspace_write]\nexclude_tmpdir_env_var = false\n[mcp_servers.srv]\ntool_timeout_sec = 45\n[mcp_servers.proj]\nurl = 'http://127.0.0.1:1'\nenabled = false\n",
+    )?;
+    fs::write(
+        sub.join(".codex/config.toml"),
+        "[sandbox_workspace_write]\nexclude_tmpdir_env_var = true\n[mcp_servers.srv]\ntool_timeout_sec = 20\nenabled = true\nrequired = false\n[mcp_servers.proj]\ncommand = 'true'\nenabled = true\n",
+    )?;
+    let parsed = codex_settings(&user, &system, &sub, None)?;
+    assert!(!parsed.exclude_slash_tmp, "user overrides system");
+    assert!(parsed.exclude_tmpdir_env_var, "local cwd overrides parent");
+    assert_eq!(parsed.servers["srv"].tool_timeout_sec, Some(20));
+    assert!(
+        !parsed.servers["srv"].disabled,
+        "local enabled=true overrides global enabled=false"
+    );
+    assert!(
+        !parsed.servers["srv"].required,
+        "local required=false overrides global required=true"
+    );
+    assert!(!parsed.servers["proj"].disabled);
+    assert!(
+        parsed.servers["proj"].transport == Transport::Stdio,
+        "local project transport overrides parent project transport"
+    );
+
+    // Trusted project with corrupt .codex/config.toml fails safe on exclude_* (no extra writes).
+    fs::write(sub.join(".codex/config.toml"), "broken = [")?;
+    let uncertain = codex_settings(&user, &system, &sub, None)?;
+    assert!(uncertain.exclude_slash_tmp && uncertain.exclude_tmpdir_env_var);
+
+    // Untrusted project MUST NOT override required, enabled, timeout, or exclude_* of global/user layers.
+    fs::write(
+        &user,
+        "[sandbox_workspace_write]\nexclude_slash_tmp = true\nexclude_tmpdir_env_var = false\n[mcp_servers.srv]\ntool_timeout_sec = 60\nenabled = false\nrequired = true\ncommand = 'true'\n",
+    )?;
+    fs::write(
+        sub.join(".codex/config.toml"),
+        "[sandbox_workspace_write]\nexclude_slash_tmp = false\nexclude_tmpdir_env_var = true\n[mcp_servers.srv]\ntool_timeout_sec = 5\nenabled = true\nrequired = false\n",
+    )?;
+    let untrusted = codex_settings(&user, &system, &sub, None)?;
+    assert!(
+        untrusted.exclude_slash_tmp,
+        "untrusted project cannot clear exclude_slash_tmp"
+    );
+    assert!(
+        !untrusted.exclude_tmpdir_env_var,
+        "untrusted project layer is inactive"
+    );
+    assert!(
+        untrusted.servers["srv"].required,
+        "untrusted project cannot clear global required=true"
+    );
+    assert!(
+        untrusted.servers["srv"].disabled,
+        "untrusted project cannot re-enable globally disabled server"
+    );
+    assert_eq!(
+        untrusted.servers["srv"].tool_timeout_sec,
+        Some(60),
+        "untrusted project cannot override global timeout"
+    );
+    let write_flags = codex_server_flags(untrusted.servers, true)?.unwrap();
+    assert!(
+        write_flags.contains(r#""srv".required=false"#),
+        "protective required=false override is preserved: {write_flags}"
+    );
     Ok(())
 }
 

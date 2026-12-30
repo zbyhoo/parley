@@ -6,7 +6,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const KEY: &str = "PARLEY_HOOK_ACCESS";
@@ -106,12 +106,27 @@ fn options<'a>(host: &str, opts: &'a [String]) -> Vec<Opt<'a>> {
             });
             continue;
         }
-        let (key, inline) = if host == "codex"
-            && !arg.starts_with("--")
-            && arg.len() > 2
-            && matches!(arg.as_bytes().get(1), Some(b's' | b'a' | b'p' | b'c'))
-        {
-            (&arg[..2], Some(arg[2..].trim_start_matches('=')))
+        let (key, inline) = if !arg.starts_with("--") && arg.len() > 2 {
+            let split = match host {
+                "codex" => matches!(
+                    arg.as_bytes().get(1),
+                    Some(b's' | b'a' | b'p' | b'c' | b'i' | b'm' | b'C')
+                ),
+                "claude" => matches!(arg.as_bytes().get(1), Some(b'n' | b'd' | b'w' | b'r')),
+                "pi" => {
+                    !matches!(
+                        arg,
+                        "-nt" | "-nbt" | "-ne" | "-ns" | "-np" | "-nc" | "-na" | "-xt"
+                    ) && matches!(arg.as_bytes().get(1), Some(b'n' | b't' | b'e'))
+                }
+                _ => false,
+            };
+            if split {
+                (&arg[..2], Some(arg[2..].trim_start_matches('=')))
+            } else {
+                arg.split_once('=')
+                    .map_or((arg, None), |(k, v)| (k, Some(v)))
+            }
         } else {
             arg.split_once('=')
                 .map_or((arg, None), |(k, v)| (k, Some(v)))
@@ -374,6 +389,378 @@ fn read_mode(host: &str, path: &std::path::Path) -> Option<String> {
     claude_mode(&raw).map(str::to_owned)
 }
 
+struct AgyEnv {
+    home: Option<PathBuf>,
+    tmpdir: Option<std::ffi::OsString>,
+    user_settings: Option<PathBuf>,
+    allow_slash_tmp: bool,
+    allow_tmpdir: bool,
+}
+
+impl AgyEnv {
+    fn system_for(access: &Access) -> Self {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
+        let user_settings = home
+            .as_ref()
+            .map(|h| h.join(".gemini/antigravity-cli/settings.json"));
+        let (no_slash_tmp, no_tmpdir) = if access.host == "codex" {
+            match super::super::config::local_codex_settings(access.profile()) {
+                Ok(s) => {
+                    access.codex_temp_exclusions((s.exclude_slash_tmp, s.exclude_tmpdir_env_var))
+                }
+                Err(_) => (true, true),
+            }
+        } else {
+            (false, false)
+        };
+        Self {
+            home,
+            tmpdir: std::env::var_os("TMPDIR"),
+            user_settings,
+            allow_slash_tmp: !no_slash_tmp,
+            allow_tmpdir: !no_tmpdir,
+        }
+    }
+}
+
+fn push_unique(list: &mut Vec<String>, item: String) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
+}
+
+/// True only for recognized OS temporary directory hierarchies:
+/// `/tmp`, `/var/tmp` (and macOS `/private/tmp`, `/private/var/tmp`),
+/// and macOS per-user `/var/folders/<x>/<y>/T` (and `/private/...`).
+fn is_system_temp_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let mut comps = Vec::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::RootDir => {}
+            std::path::Component::Normal(s) => {
+                let Some(s) = s.to_str() else {
+                    return false;
+                };
+                comps.push(s);
+            }
+            _ => return false,
+        }
+    }
+    let body = match comps.first().copied() {
+        Some("private") => &comps[1..],
+        _ => &comps[..],
+    };
+    match body {
+        ["tmp", ..] => true,
+        ["var", "tmp", ..] => true,
+        ["var", "folders", a, b, "T", ..] if !a.is_empty() && !b.is_empty() => true,
+        _ => false,
+    }
+}
+
+/// System temp directories safe to allow for `write_file` (which also covers
+/// `edit_file` in AGY) without adding `/tmp` as a trusted workspace root.
+fn agy_temp_write_rules(env: &AgyEnv) -> Vec<String> {
+    let home = env
+        .home
+        .as_ref()
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_dir = |raw: PathBuf| {
+        if !raw.is_absolute() || !raw.is_dir() {
+            return;
+        }
+        let Ok(canon) = std::fs::canonicalize(&raw) else {
+            return;
+        };
+        if !is_system_temp_path(&canon) {
+            return;
+        }
+        if home
+            .as_ref()
+            .is_some_and(|h| h == &canon || h.starts_with(&canon) || canon.starts_with(h))
+        {
+            return;
+        }
+        let mut candidates = Vec::with_capacity(2);
+        if is_system_temp_path(&raw) {
+            candidates.push(raw);
+        }
+        candidates.push(canon);
+        for path in candidates {
+            let clean = path.to_string_lossy();
+            let clean = clean.trim_end_matches('/');
+            if !clean.is_empty()
+                && !clean
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '(' | ')' | '*'))
+            {
+                let p = PathBuf::from(clean);
+                if !dirs.contains(&p) {
+                    dirs.push(p);
+                }
+            }
+        }
+    };
+    if env.allow_slash_tmp {
+        push_dir(PathBuf::from("/tmp"));
+    }
+    if env.allow_tmpdir
+        && let Some(tmpdir) = &env.tmpdir
+    {
+        push_dir(PathBuf::from(tmpdir));
+    }
+    dirs.into_iter()
+        .map(|p| format!("write_file({})", p.display()))
+        .collect()
+}
+
+/// Read-only load of the user's `~/.gemini/antigravity-cli/settings.json`
+/// permissions so passing `--settings {"permissions":...}` never drops the
+/// user's saved deny/ask/allow rules. A missing file is empty; any read, size,
+/// type, or parse error fails closed so user deny rules are never silently lost.
+fn agy_user_permissions(
+    path: Option<&Path>,
+) -> anyhow::Result<(Vec<String>, Vec<String>, Vec<String>)> {
+    const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
+    let Some(path) = path else {
+        return Ok(Default::default());
+    };
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(path).is_ok() {
+                anyhow::bail!(
+                    "Cannot read AGY settings {}: broken symbolic link. Refusing to launch AGY without preserving user permission rules.",
+                    path.display()
+                );
+            }
+            return Ok(Default::default());
+        }
+        Err(e) => {
+            anyhow::bail!(
+                "Cannot read AGY settings {}: {e}. Refusing to launch AGY without preserving user permission rules.",
+                path.display()
+            );
+        }
+    };
+    if !meta.is_file() {
+        anyhow::bail!(
+            "AGY settings {} is not a regular file. Refusing to launch AGY without preserving user permission rules.",
+            path.display()
+        );
+    }
+    if meta.len() > MAX_SETTINGS_BYTES {
+        anyhow::bail!(
+            "AGY settings {} exceeds 256 KiB limit. Refusing to launch AGY without preserving user permission rules.",
+            path.display()
+        );
+    }
+    let file = std::fs::File::open(path).map_err(|e| {
+        anyhow::anyhow!(
+            "Cannot read AGY settings {}: {e}. Refusing to launch AGY without preserving user permission rules.",
+            path.display()
+        )
+    })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SETTINGS_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Cannot read AGY settings {}: {e}. Refusing to launch AGY without preserving user permission rules.",
+                path.display()
+            )
+        })?;
+    if bytes.len() as u64 > MAX_SETTINGS_BYTES {
+        anyhow::bail!(
+            "AGY settings {} exceeds 256 KiB limit. Refusing to launch AGY without preserving user permission rules.",
+            path.display()
+        );
+    }
+    let raw = String::from_utf8(bytes).map_err(|e| {
+        anyhow::anyhow!(
+            "Cannot read AGY settings {} as UTF-8: {e}. Refusing to launch AGY without preserving user permission rules.",
+            path.display()
+        )
+    })?;
+    let parsed: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|e| {
+        anyhow::anyhow!(
+            "Cannot parse AGY settings {}: {e}. Refusing to launch AGY without preserving user permission rules.",
+            path.display()
+        )
+    })?;
+    let Some(root) = parsed.as_object() else {
+        anyhow::bail!(
+            "Invalid AGY settings {}: expected a JSON object. Refusing to launch AGY without preserving user permission rules.",
+            path.display()
+        );
+    };
+    let perms = match root.get("permissions") {
+        None | Some(Value::Null) => return Ok(Default::default()),
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            anyhow::bail!(
+                "Invalid AGY settings {}: `permissions` must be a JSON object. Refusing to launch AGY without preserving user permission rules.",
+                path.display()
+            );
+        }
+    };
+    let list = |key: &str| -> anyhow::Result<Vec<String>> {
+        match perms.get(key) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|v| {
+                    v.as_str().map(str::to_owned).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Invalid AGY settings {}: `permissions.{key}` must contain strings. Refusing to launch AGY without preserving user permission rules.",
+                            path.display()
+                        )
+                    })
+                })
+                .collect(),
+            Some(_) => anyhow::bail!(
+                "Invalid AGY settings {}: `permissions.{key}` must be a JSON array. Refusing to launch AGY without preserving user permission rules.",
+                path.display()
+            ),
+        }
+    };
+    Ok((list("allow")?, list("ask")?, list("deny")?))
+}
+
+/// Whether the manager's mode allows writing temp directories without asking,
+/// so AGY should allow `write_file`/`edit_file` in system temp directories too.
+fn agy_allows_temp_writes(host: &str, level: Level, write: bool, denied: &Denied) -> bool {
+    write
+        && !denied.read
+        && !denied.write
+        && !denied.edit
+        && (level == Level::Auto || (level == Level::Edits && host != "claude"))
+}
+
+/// Known coordinator-only conversation, model, and UI options that do not
+/// restrict permissions and therefore do not need an unsupported-option warning.
+fn is_known_manager_only_option(host: &str, key: &str) -> bool {
+    if matches!(
+        key,
+        "" | "--model"
+            | "-m"
+            | "--effort"
+            | "--name"
+            | "-n"
+            | "--verbose"
+            | "--debug"
+            | "-d"
+            | "--help"
+            | "-h"
+            | "--version"
+            | "-V"
+            | "-v"
+            | "--append-system-prompt"
+            | "--system-prompt"
+            | "--system-prompt-snapshot"
+            | "--output-format"
+            | "--input-format"
+            | "--include-partial-messages"
+            | "--json-schema"
+            | "--no-session-persistence"
+    ) {
+        return true;
+    }
+    match host {
+        "claude" => matches!(
+            key,
+            "-p" | "--print"
+                | "-c"
+                | "--continue"
+                | "-r"
+                | "--resume"
+                | "--allow-account-switch"
+                | "--autocompact"
+                | "--ax-screen-reader"
+                | "--bg"
+                | "--background"
+                | "--betas"
+                | "--brief"
+                | "--chrome"
+                | "--cloud"
+                | "--debug-file"
+                | "--desktop"
+                | "--environment"
+                | "--exclude-dynamic-system-prompt-sections"
+                | "--fallback-model"
+                | "--file"
+                | "--fork-session"
+                | "--forward-subagent-text"
+                | "--from-pr"
+                | "--ide"
+                | "--include-hook-events"
+                | "--no-chrome"
+                | "--permission-prompts"
+                | "--prompt-suggestions"
+                | "--remote-control"
+                | "--remote-control-session-name-prefix"
+                | "--replay-user-messages"
+                | "--session-id"
+                | "--teleport"
+                | "--tmux"
+                | "-w"
+                | "--worktree"
+        ),
+        "codex" => matches!(
+            key,
+            "-C" | "--cd"
+                | "-i"
+                | "--image"
+                | "--local-provider"
+                | "--oss"
+                | "--remote"
+                | "--remote-auth-token-env"
+                | "--strict-config"
+                | "--cloud"
+                | "--env"
+                | "--worktree"
+                | "--no-alt-screen"
+                | "--color"
+                | "--skip-git-repo-check"
+                | "--json"
+                | "--ephemeral"
+                | "--no-daemon"
+        ),
+        "pi" => matches!(
+            key,
+            "-p" | "--print"
+                | "-c"
+                | "--continue"
+                | "-r"
+                | "--resume"
+                | "--provider"
+                | "--api-key"
+                | "--session-dir"
+                | "--agent-dir"
+                | "--session"
+                | "--session-id"
+                | "--fork"
+                | "--no-session"
+                | "--models"
+                | "--list-models"
+                | "--thinking"
+                | "--theme"
+                | "--use-theme"
+                | "--no-themes"
+                | "--tui-mode"
+                | "--mode"
+                | "--export"
+        ),
+        _ => false,
+    }
+}
+
 impl Access {
     pub(super) fn parse(host: &str, opts: &[String]) -> Self {
         let mut out = Self {
@@ -504,7 +891,20 @@ impl Access {
                 ("pi", "--extension" | "-e" | "--skill" | "--prompt-template") => {
                     pass(&[key, value])
                 }
-                _ => {}
+                _ => {
+                    if key.starts_with('-') && !is_known_manager_only_option(host, key) {
+                        // Never leak an attached short-option value (e.g. -xPRIVATE or -x/tmp/PRIVATE).
+                        let label = if !key.starts_with("--") && key.len() > 2 {
+                            key.chars().take(2).collect::<String>()
+                        } else {
+                            key.to_owned()
+                        };
+                        let clean = super::super::diagnostics::clean(&label, 64);
+                        if !clean.is_empty() {
+                            out.unsupported.push(clean);
+                        }
+                    }
+                }
             }
         }
         if let Some(value) = own_settings {
@@ -763,8 +1163,34 @@ impl Access {
         }
     }
 
-    fn effective_approval(&self) -> Option<&str> {
+    pub(in crate::team) fn effective_approval(&self) -> Option<&str> {
         self.codex_approval.as_deref().or(self.approval.as_deref())
+    }
+
+    pub(in crate::team) fn codex_auto_sandbox(&self, write: bool) -> bool {
+        write
+            && self.level() == Level::Auto
+            && !self.denied().shell
+            && (self.host != "codex"
+                || matches!(self.effective_approval(), None | Some("on-request")))
+    }
+
+    /// Only called for a read-only turn. Claude's native `plan` keeps a
+    /// writable shell, so only a Claude Code manager grants it to Claude agents.
+    pub(in crate::team) fn native_plan(&self) -> bool {
+        self.host == "claude"
+    }
+
+    pub(in crate::team) fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub(in crate::team) fn codex_read_network(&self) -> bool {
+        self.host != "codex"
+    }
+
+    pub(in crate::team) fn codex_ask_read_only(&self) -> bool {
+        self.host != "codex" && self.level() == Level::Ask
     }
 
     /// Whether an AGY worker runs in Auto mode with shell commands enabled.
@@ -803,7 +1229,7 @@ impl Access {
                     _ => Level::Ask,
                 });
                 // "untrusted" asks before most commands, also inside the sandbox.
-                if self.approval.as_deref() == Some("untrusted") && !self.bypass {
+                if self.effective_approval() == Some("untrusted") && !self.bypass {
                     level.min(Level::Ask)
                 } else {
                     level
@@ -878,6 +1304,44 @@ impl Access {
             .filter(|[flag, _]| flag == "-c")
             .filter_map(|[_, arg]| arg.split_once('='))
             .map(|(key, value)| (key.trim(), value.trim()))
+    }
+
+    fn codex_temp_exclusions(&self, configured: (bool, bool)) -> (bool, bool) {
+        if self.host != "codex" {
+            return (false, false);
+        }
+        let (mut no_slash_tmp, mut no_tmpdir) = configured;
+        for (key, value) in self.codex_overrides() {
+            let plain = value.trim_matches(['\'', '"']);
+            match key {
+                "sandbox_workspace_write.exclude_slash_tmp" => {
+                    if let Ok(v) = plain.parse::<bool>() {
+                        no_slash_tmp = v;
+                    }
+                }
+                "sandbox_workspace_write.exclude_tmpdir_env_var" => {
+                    if let Ok(v) = plain.parse::<bool>() {
+                        no_tmpdir = v;
+                    }
+                }
+                "sandbox_workspace_write" => {
+                    if let Ok(toml::Value::Table(tbl)) = value.parse::<toml::Value>() {
+                        if let Some(v) = tbl.get("exclude_slash_tmp").and_then(toml::Value::as_bool)
+                        {
+                            no_slash_tmp = v;
+                        }
+                        if let Some(v) = tbl
+                            .get("exclude_tmpdir_env_var")
+                            .and_then(toml::Value::as_bool)
+                        {
+                            no_tmpdir = v;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (no_slash_tmp, no_tmpdir)
     }
 
     /// Whether Parley still has to select the sandbox of a Codex agent.
@@ -967,7 +1431,8 @@ impl Access {
     }
 
     /// Denials that other CLIs cannot express. They hold only for agents of
-    /// the manager's CLI, so the launcher names them to the user.
+    /// the manager's CLI (or cannot be enforced in all other CLIs), so the
+    /// launcher names them to the user.
     pub(super) fn own_cli_only(&self) -> Vec<&str> {
         let denied = self.denied();
         self.options
@@ -976,9 +1441,11 @@ impl Access {
             .map(String::as_str)
             .filter(|rule| match *rule {
                 "Bash" | "bash" | "shell_tool" => !denied.shell,
-                "Edit" | "edit" => !denied.edit,
+                // AGY and Codex cannot deny Edit separately from Write.
+                "Edit" | "edit" => !(denied.edit && denied.write),
                 "Write" | "write" => !denied.write,
                 "Read" | "Grep" | "Glob" | "read" | "grep" | "find" | "ls" => !denied.read,
+                // Codex and Pi enforce WebSearch denials; AGY has a separate warning.
                 "WebSearch" | "web_search" => !denied.search,
                 // Codex and Pi have one tool for the web, AGY only this half.
                 "WebFetch" => !(denied.search && denied.fetch),
@@ -987,9 +1454,14 @@ impl Access {
             .collect()
     }
 
+    /// AGY has no permission rule that disables its built-in `search_web` tool.
+    pub(super) fn agy_unenforced_web_search(&self) -> bool {
+        self.denied().search
+    }
+
     /// Denials that also hold for an agent limited to reading. They never
     /// widen the tools selected for such an agent.
-    fn limit(&self, backend: &str, write: bool, cmd: &mut Command) {
+    fn limit(&self, backend: &str, write: bool, cmd: &mut Command) -> anyhow::Result<()> {
         if self.host != backend {
             return self.limit_other(backend, write, cmd);
         }
@@ -999,7 +1471,7 @@ impl Access {
                 if let Some(tools) = &self.options.tools
                     && !tools.iter().any(|t| t == "default")
                 {
-                    // The tools of a read-only agent replace the user's list.
+                    // Keep omitted read tools denied even in plan mode.
                     let web = WEB_TOOLS.iter().filter(|_| !write);
                     let all = READ_TOOLS.iter().chain(web);
                     let missing = all.filter(|t| !tools.iter().any(|s| s == *t));
@@ -1043,9 +1515,20 @@ impl Access {
             }
             _ => {}
         }
+        Ok(())
     }
 
-    fn limit_other(&self, backend: &str, write: bool, cmd: &mut Command) {
+    fn limit_other(&self, backend: &str, write: bool, cmd: &mut Command) -> anyhow::Result<()> {
+        self.limit_other_with(backend, write, &AgyEnv::system_for(self), cmd)
+    }
+
+    fn limit_other_with(
+        &self,
+        backend: &str,
+        write: bool,
+        agy_env: &AgyEnv,
+        cmd: &mut Command,
+    ) -> anyhow::Result<()> {
         let denied = self.denied();
         let select = |rows: &[(bool, &[&'static str])]| -> Vec<&'static str> {
             rows.iter()
@@ -1078,25 +1561,89 @@ impl Access {
             }
             "agy" => {
                 let read = !write;
-                let deny = select(&[
+                let level = self.level();
+                // In AGY, both `write_file` and `edit_file` check `write_file(*)`;
+                // `edit_file(*)` alone is ignored by AGY 1.6.6.
+                let deny: Vec<String> = select(&[
                     (denied.shell || read, &["command(*)"]),
-                    (denied.write || read, &["write_file(*)"]),
+                    (denied.write || denied.edit || read, &["write_file(*)"]),
                     (denied.edit || read, &["edit_file(*)"]),
                     (read, &["mcp(*)", "execute_url(*)", "download_url(*)"]),
                     (denied.read, &["read_file(*)"]),
                     (denied.fetch, &["read_url(*)"]),
-                ]);
+                ])
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+                // AGY's default mode (`agentMode: ""`) auto-approves workspace
+                // writes unless `write_file(*)` is put in `ask`.
+                let ask: Vec<String> =
+                    if write && level == Level::Ask && !denied.write && !denied.edit {
+                        vec!["write_file(*)".to_owned()]
+                    } else {
+                        Vec::new()
+                    };
+                let temp_allow = if agy_allows_temp_writes(&self.host, level, write, &denied) {
+                    let (no_slash, no_tmp) = self
+                        .codex_temp_exclusions((!agy_env.allow_slash_tmp, !agy_env.allow_tmpdir));
+                    let effective_env = AgyEnv {
+                        home: agy_env.home.clone(),
+                        tmpdir: agy_env.tmpdir.clone(),
+                        user_settings: agy_env.user_settings.clone(),
+                        allow_slash_tmp: !no_slash,
+                        allow_tmpdir: !no_tmp,
+                    };
+                    agy_temp_write_rules(&effective_env)
+                } else {
+                    Vec::new()
+                };
+                let codex_edits_sandbox =
+                    write && level == Level::Edits && self.host == "codex" && !denied.shell;
+                let (user_allow, user_ask, user_deny) =
+                    agy_user_permissions(agy_env.user_settings.as_deref())?;
                 let mut settings = json!({});
-                if !deny.is_empty() {
-                    settings["permissions"]["deny"] = json!(deny);
-                }
-                if read && !denied.fetch {
-                    settings["permissions"]["allow"] = json!(["read_url(*)"]);
+                if !deny.is_empty()
+                    || !ask.is_empty()
+                    || (read && !denied.fetch)
+                    || !temp_allow.is_empty()
+                {
+                    let mut all_deny = deny;
+                    for rule in user_deny {
+                        push_unique(&mut all_deny, rule);
+                    }
+                    let mut all_ask = ask;
+                    for rule in user_ask {
+                        push_unique(&mut all_ask, rule);
+                    }
+                    let mut all_allow = Vec::new();
+                    if read {
+                        if !denied.fetch {
+                            all_allow.push("read_url(*)".to_owned());
+                        }
+                    } else {
+                        for rule in user_allow.into_iter().chain(temp_allow) {
+                            push_unique(&mut all_allow, rule);
+                        }
+                    }
+                    if !all_allow.is_empty() {
+                        settings["permissions"]["allow"] = json!(all_allow);
+                    }
+                    if !all_ask.is_empty() {
+                        settings["permissions"]["ask"] = json!(all_ask);
+                    }
+                    if !all_deny.is_empty() {
+                        settings["permissions"]["deny"] = json!(all_deny);
+                    }
                 }
                 // AGY has no flag for its ordinary mode. Without this it
                 // starts in the user's saved mode, by default auto.
-                if write && self.level() == Level::Ask {
+                if write && level == Level::Ask {
                     settings["agentMode"] = json!("");
+                }
+                // Codex `workspace-write` runs shell commands inside its sandbox.
+                // AGY `--mode accept-edits` disables the sandbox unless enabled.
+                if codex_edits_sandbox {
+                    settings["toolPermission"] = json!("proceed-in-sandbox");
                 }
                 // AGY takes one --settings, so build it in a single place.
                 if settings != json!({}) {
@@ -1118,21 +1665,31 @@ impl Access {
             }
             _ => {}
         }
+        Ok(())
     }
 
     /// Permission arguments for one agent. A CLI other than the manager's
-    /// gets the closest mode that never exceeds the manager. A read-only
-    /// agent gets only the user's denials here.
-    pub(in crate::team) fn apply(&self, backend: &str, write: bool, cmd: &mut Command) {
+    /// gets the closest mode that never exceeds the manager. Only native
+    /// Claude plan can keep all the manager's options while reading.
+    pub(in crate::team) fn apply(
+        &self,
+        backend: &str,
+        write: bool,
+        cmd: &mut Command,
+    ) -> anyhow::Result<()> {
         let write = write && !self.read_only();
-        self.limit(backend, write, cmd);
-        if !write {
-            return;
+        self.limit(backend, write, cmd)?;
+        // A native Claude plan still needs the user's tool list, settings,
+        // MCP restrictions and plugin selection. Task::command sets plan.
+        if !write && !(backend == "claude" && self.host == "claude") {
+            return Ok(());
         }
         if self.host != backend {
-            return self.translate(backend, super::super::config::pi_modes(), cmd);
+            self.translate(backend, super::super::config::pi_modes(), cmd);
+            return Ok(());
         }
         match backend {
+            "claude" if !write => {}
             "claude" => match self.live.as_deref().or(self.mode.as_deref()) {
                 Some(BYPASS) => {
                     cmd.arg("--dangerously-skip-permissions");
@@ -1156,7 +1713,7 @@ impl Access {
                     cmd.arg(if trust { "--approve" } else { "--no-approve" });
                 }
             }
-            _ => return,
+            _ => return Ok(()),
         }
         for dir in &self.dirs {
             if let Ok(path) = std::path::absolute(dir) {
@@ -1171,6 +1728,7 @@ impl Access {
             cmd.args(tools);
         }
         cmd.args(&self.options.args);
+        Ok(())
     }
 
     fn apply_codex(&self, cmd: &mut Command) {
@@ -1187,7 +1745,7 @@ impl Access {
         if self.approve_for_me || self.mode.is_some() || self.bypass {
             cmd.arg("--sandbox=workspace-write");
         }
-        if let Some(approval) = &self.approval {
+        if let Some(approval) = self.effective_approval() {
             // exec accepts but ignores the interactive -a flag.
             cmd.arg("-c")
                 .arg(format!("approval_policy={}", json!(approval)));
@@ -1222,6 +1780,18 @@ impl Access {
             ("codex", Level::Full) => {
                 cmd.arg("--dangerously-bypass-approvals-and-sandbox");
             }
+            // Codex in workspace-write edits the project without asking, which
+            // exceeds Ask mode of Claude/Pi. Use read-only sandbox while keeping
+            // approval_policy=on-request and the remaining Codex tools.
+            ("codex", Level::Ask) => {
+                cmd.args([
+                    "--sandbox=read-only",
+                    "-c",
+                    r#"approval_policy="on-request""#,
+                    "-c",
+                    r#"approvals_reviewer="user""#,
+                ]);
+            }
             // Set every value. The user's Codex configuration can allow more
             // than this manager may do.
             ("codex", _) => {
@@ -1243,6 +1813,9 @@ impl Access {
             }
             ("agy", Level::Edits) => {
                 cmd.args(["--mode", "accept-edits"]);
+                if self.host == "codex" && !self.denied().shell {
+                    cmd.arg("--sandbox");
+                }
             }
             ("pi", _) if pi_modes => {
                 let mode = match level {
@@ -1264,6 +1837,16 @@ impl Access {
             }
             _ => {}
         }
+        if matches!(backend, "claude" | "codex" | "agy")
+            && level != Level::Read
+            && !(backend == "codex" && level == Level::Ask)
+        {
+            for dir in &self.dirs {
+                if let Ok(path) = std::path::absolute(dir) {
+                    cmd.arg("--add-dir").arg(path);
+                }
+            }
+        }
     }
 }
 
@@ -1275,40 +1858,92 @@ mod tests {
         let options: Vec<_> = options.iter().map(|s| s.to_string()).collect();
         let access = Access::parse(host, &options);
         let mut cmd = Command::new(backend);
-        access.apply(backend, true, &mut cmd);
+        access.apply(backend, true, &mut cmd).unwrap();
         cmd.get_args().map(|a| a.to_str().unwrap().into()).collect()
     }
 
-    /// Flags for an agent of another CLI, independent of the installed Pi.
+    fn clean_agy_env() -> AgyEnv {
+        AgyEnv {
+            home: None,
+            tmpdir: None,
+            user_settings: None,
+            allow_slash_tmp: true,
+            allow_tmpdir: true,
+        }
+    }
+
+    /// Expected AGY `--settings` for temp-dir writes with no custom TMPDIR or user settings.
+    fn agy_temp_settings(mode_flag: &str) -> String {
+        let allow = agy_temp_write_rules(&clean_agy_env());
+        format!(
+            "--settings {} {mode_flag}",
+            json!({"permissions":{"allow":allow}})
+        )
+    }
+
+    /// Flags for an agent of another CLI, independent of the installed Pi,
+    /// user `~/.gemini/antigravity-cli/settings.json`, or ambient `TMPDIR`.
     fn other(access: &Access, backend: &str, pi_modes: bool) -> String {
+        other_with(access, backend, pi_modes, true, &clean_agy_env())
+    }
+
+    fn other_with(
+        access: &Access,
+        backend: &str,
+        pi_modes: bool,
+        write: bool,
+        agy_env: &AgyEnv,
+    ) -> String {
         let mut cmd = Command::new(backend);
-        access.limit(backend, true, &mut cmd);
-        access.translate(backend, pi_modes, &mut cmd);
+        let write = write && !access.read_only();
+        if access.host == backend {
+            access.limit(backend, write, &mut cmd).unwrap();
+        } else {
+            access
+                .limit_other_with(backend, write, agy_env, &mut cmd)
+                .unwrap();
+        }
+        if write {
+            access.translate(backend, pi_modes, &mut cmd);
+        }
         let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
         args.join(" ")
+    }
+
+    /// Expected AGY `--settings` for Codex `Edits` (temp-dir writes + sandboxed commands).
+    fn agy_codex_edits_settings() -> String {
+        let allow = agy_temp_write_rules(&clean_agy_env());
+        format!(
+            "--settings {} --mode accept-edits --sandbox",
+            json!({"permissions":{"allow":allow},"toolPermission":"proceed-in-sandbox"})
+        )
     }
 
     const CODEX_AUTO: &str = r#"--sandbox=workspace-write -c approval_policy="on-request" -c approvals_reviewer="auto_review""#;
     const CODEX_USER: &str =
         r#"--sandbox=workspace-write -c approval_policy="on-request" -c approvals_reviewer="user""#;
+    const CODEX_ASK: &str =
+        r#"--sandbox=read-only -c approval_policy="on-request" -c approvals_reviewer="user""#;
 
     #[test]
     fn every_level_has_flags_in_every_cli() {
-        let ordinary = r#"--settings {"agentMode":""}"#;
+        let ordinary = r#"--settings {"agentMode":"","permissions":{"ask":["write_file(*)"]}}"#;
+        let agy_edits_tmp = agy_codex_edits_settings();
+        let agy_auto_tmp = agy_temp_settings("--mode auto");
         for (host, options, level, claude, codex, agy, pi, plain_pi) in [
             (
                 "claude",
                 &["--permission-mode", "manual"][..],
                 Level::Ask,
                 "--permission-mode manual",
-                CODEX_USER,
+                CODEX_ASK,
                 ordinary,
                 "--perm default",
                 "--tools read,grep,find,ls",
             ),
             (
-                "codex",
-                &["-s", "workspace-write"],
+                "claude",
+                &["--permission-mode", "acceptEdits"],
                 Level::Edits,
                 "--permission-mode acceptEdits",
                 CODEX_USER,
@@ -1318,11 +1953,21 @@ mod tests {
             ),
             (
                 "codex",
+                &["-s", "workspace-write"],
+                Level::Edits,
+                "--permission-mode acceptEdits",
+                CODEX_USER,
+                agy_edits_tmp.as_str(),
+                "--perm default",
+                "--tools read,grep,find,ls,edit,write",
+            ),
+            (
+                "codex",
                 &["--approve-for-me"],
                 Level::Auto,
                 "--permission-mode auto",
                 CODEX_AUTO,
-                "--mode auto",
+                agy_auto_tmp.as_str(),
                 "--perm build",
                 "--tools read,grep,find,ls,edit,write",
             ),
@@ -1368,11 +2013,24 @@ mod tests {
             "--exclude-tools bash,edit,write,web_search,mcp__parley_team__* --perm build"
         );
         assert_eq!(access.own_cli_only(), ["Read(.env)"]);
+        assert!(access.agy_unenforced_web_search());
         let access = parse("codex", &["--approve-for-me", "--disable", "shell_tool"]);
         assert_eq!(
             other(&access, "claude", true),
             "--disallowedTools Bash --permission-mode auto"
         );
+        // Denying Edit alone blocks write_file(*) on AGY and warns in own_cli_only.
+        let edit_only = parse(
+            "claude",
+            &["--permission-mode=auto", "--disallowedTools", "Edit"],
+        );
+        let agy_edit_only = other(&edit_only, "agy", true);
+        assert!(
+            agy_edit_only.contains(r#""write_file(*)""#)
+                && agy_edit_only.contains(r#""edit_file(*)""#),
+            "{agy_edit_only}"
+        );
+        assert_eq!(edit_only.own_cli_only(), ["Edit"]);
         // Tools left out of an explicit list are taken away as well.
         let access = parse(
             "claude",
@@ -1383,6 +2041,7 @@ mod tests {
             "--exclude-tools bash,write,web_search,mcp__parley_team__* --perm build"
         );
         assert!(access.own_cli_only().is_empty());
+        assert!(access.agy_unenforced_web_search());
         assert_eq!(
             parse("pi", &["-xt", "bash"]).own_cli_only(),
             Vec::<&str>::new()
@@ -1406,14 +2065,18 @@ mod tests {
         assert!(other(&access, "codex", true).contains(r#"web_search="disabled""#));
         assert!(other(&access, "agy", true).contains("read_url(*)"));
         assert!(other(&access, "pi", true).contains("web_search"));
-        // The search alone.
+        // The search alone: Codex and Pi enforce it; only AGY cannot, so agy_unenforced_web_search warns, not own_cli_only.
         let access = parse("claude", &[auto, "--disallowedTools", "WebSearch"]);
         assert!(other(&access, "codex", true).contains(r#"web_search="disabled""#));
         assert!(!other(&access, "agy", true).contains("read_url"));
         assert!(access.own_cli_only().is_empty());
+        assert!(access.agy_unenforced_web_search());
+        assert!(parse("codex", &["-c", r#"web_search="disabled""#]).agy_unenforced_web_search());
+        assert!(parse("pi", &["-xt", "web_search"]).agy_unenforced_web_search());
         let access = parse("claude", &[auto, "--disallowedTools", "WebFetch"]);
         assert!(!other(&access, "codex", true).contains("web_search"));
         assert_eq!(access.own_cli_only(), ["WebFetch"]);
+        assert!(!access.agy_unenforced_web_search());
     }
 
     #[test]
@@ -1439,7 +2102,7 @@ mod tests {
             assert_eq!(access.level(), Level::Ask);
             assert!(access.warning().unwrap().contains("Tell the user"));
             let mut cmd = Command::new("codex");
-            access.apply("codex", true, &mut cmd);
+            access.apply("codex", true, &mut cmd).unwrap();
             assert!(
                 !cmd.get_args()
                     .any(|a| a.to_str().unwrap().contains("bypass"))
@@ -1543,7 +2206,14 @@ mod tests {
         );
         for backend in ["codex", "agy"] {
             let flags = flags("claude", &args, backend).join(" ");
-            for own in ["/one", "--agent", "PRIVATE", "dangerously"] {
+            for dir in [
+                "--add-dir /one",
+                "--add-dir /two with spaces",
+                "--add-dir /three",
+            ] {
+                assert!(flags.contains(dir), "{backend} missing {dir}: {flags}");
+            }
+            for own in ["--agent", "PRIVATE", "dangerously"] {
                 assert!(!flags.contains(own), "{backend} {flags}");
             }
         }
@@ -1579,7 +2249,14 @@ mod tests {
         );
         assert_eq!(
             flags("codex", &args, "claude"),
-            ["--permission-mode", "acceptEdits"]
+            [
+                "--permission-mode",
+                "acceptEdits",
+                "--add-dir",
+                "/one",
+                "--add-dir",
+                "/two"
+            ]
         );
         assert_eq!(flags("pi", &["-na"], "pi"), ["--no-approve"]);
         assert_eq!(flags("pi", &["-a"], "pi"), ["--approve"]);
@@ -1653,7 +2330,7 @@ mod tests {
                 assert!(!flags.contains(own), "{backend} {flags}");
             }
         }
-        // A plan keeps the denials, but adds no tools or directories.
+        // A native plan keeps the manager's own tool rules and directories.
         assert_eq!(
             flags(
                 "claude",
@@ -1665,7 +2342,14 @@ mod tests {
                 ],
                 "claude"
             ),
-            ["--disallowedTools", "Read(.env)"]
+            [
+                "--disallowedTools",
+                "Read(.env)",
+                "--add-dir",
+                "/one",
+                "--allowedTools",
+                "Bash"
+            ]
         );
         assert_eq!(
             flags("claude", &["--tools", "default"], "claude"),
@@ -1866,7 +2550,12 @@ mod tests {
                 "--dangerously-bypass-approvals-and-sandbox",
             ),
         ] {
-            assert!(flags(host, &[flag, mode, "--add-dir", "/one", bypass], host).is_empty());
+            let plan = flags(host, &[flag, mode, "--add-dir", "/one", bypass], host);
+            if host == "claude" {
+                assert_eq!(plan, ["--add-dir", "/one"]);
+            } else {
+                assert!(plan.is_empty());
+            }
             assert!(flags(host, &["--model", bypass], host).is_empty());
             assert!(flags(host, &["--", bypass], host).is_empty());
             assert_eq!(flags(host, &[bypass], host), [bypass]);
@@ -1978,7 +2667,11 @@ mod tests {
         ] {
             let access = parse("codex", opts);
             assert_eq!(access.level(), Level::Auto, "{opts:?}");
-            assert_eq!(other(&access, "agy", true), "--mode auto", "{opts:?}");
+            assert_eq!(
+                other(&access, "agy", true),
+                agy_temp_settings("--mode auto"),
+                "{opts:?}"
+            );
             assert!(!access.agy_auto_sandbox(true), "{opts:?}");
         }
         // Later launch option overrides an earlier -a never.
@@ -2031,5 +2724,479 @@ mod tests {
         assert!(!full_never.agy_auto_sandbox(true));
         assert!(parse("pi", &["--perm", "build"]).agy_auto_sandbox(true));
         assert!(!parse("pi", &["--perm", "yolo"]).agy_auto_sandbox(true));
+    }
+
+    #[test]
+    fn agy_temp_writes_add_dir_and_user_rules_match_manager_rights() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_home = tmp.path().join("home");
+        let custom_tmp = tmp.path().join("custom-tmp");
+        let bad_tmp = tmp.path().join("bad(tmp)");
+        let user_cfg = fake_home.join(".gemini/antigravity-cli/settings.json");
+        std::fs::create_dir_all(user_cfg.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&custom_tmp).unwrap();
+        std::fs::create_dir_all(&bad_tmp).unwrap();
+        let original_cfg = json!({
+            "permissions": {
+                "allow": ["mcp(docs/*)"],
+                "ask": ["command(git push)"],
+                "deny": ["write_file(/tmp/secret)", "command(rm -rf)"]
+            }
+        })
+        .to_string();
+        std::fs::write(&user_cfg, &original_cfg).unwrap();
+
+        let env = AgyEnv {
+            home: Some(fake_home.clone()),
+            tmpdir: Some(custom_tmp.clone().into_os_string()),
+            user_settings: Some(user_cfg.clone()),
+            allow_slash_tmp: true,
+            allow_tmpdir: true,
+        };
+
+        // Auto mode (Claude, Codex, Pi): temp dirs allowed (including /tmp, canonical /private/tmp,
+        // and validated TMPDIR), user deny/ask/allow preserved, no --dangerously-skip-permissions.
+        for (host, opts) in [
+            ("claude", &["--permission-mode", "auto"][..]),
+            ("codex", &["--approve-for-me"][..]),
+            ("pi", &["--perm", "build"][..]),
+        ] {
+            let access = parse(host, opts);
+            let out = other_with(&access, "agy", true, true, &env);
+            assert!(out.contains("--mode auto"), "{host}: {out}");
+            assert!(
+                !out.contains("--dangerously-skip-permissions"),
+                "{host}: {out}"
+            );
+            assert!(out.contains("write_file(/tmp)"), "{host}: {out}");
+            assert!(
+                out.contains(&format!("write_file({})", custom_tmp.display())),
+                "{host}: {out}"
+            );
+            assert!(out.contains("write_file(/tmp/secret)"), "{host}: {out}");
+            assert!(out.contains("command(git push)"), "{host}: {out}");
+            assert!(out.contains("mcp(docs/*)"), "{host}: {out}");
+        }
+
+        // Edits mode: Codex gets temp writes + proceed-in-sandbox + --sandbox (unless shell denied);
+        // Pi Edits has bash disabled so gets command(*) deny and NO proceed-in-sandbox;
+        // Claude acceptEdits gets neither temp writes nor proceed-in-sandbox.
+        let codex_edits = other_with(
+            &parse("codex", &["-s", "workspace-write"]),
+            "agy",
+            true,
+            true,
+            &env,
+        );
+        assert!(codex_edits.contains("write_file(/tmp)"), "{codex_edits}");
+        assert!(
+            codex_edits.contains("--mode accept-edits --sandbox"),
+            "{codex_edits}"
+        );
+        assert!(
+            codex_edits.contains(r#""toolPermission":"proceed-in-sandbox""#),
+            "{codex_edits}"
+        );
+
+        let codex_edits_no_shell = other_with(
+            &parse(
+                "codex",
+                &["-s", "workspace-write", "--disable", "shell_tool"],
+            ),
+            "agy",
+            true,
+            true,
+            &env,
+        );
+        assert!(
+            !codex_edits_no_shell.contains("proceed-in-sandbox"),
+            "{codex_edits_no_shell}"
+        );
+        assert!(
+            !codex_edits_no_shell.contains("--sandbox"),
+            "{codex_edits_no_shell}"
+        );
+        assert!(
+            codex_edits_no_shell.contains("command(*)"),
+            "{codex_edits_no_shell}"
+        );
+
+        let mut pi_edits_access = parse("pi", &["--tools", "read,edit,write"]);
+        pi_edits_access.live = Some(NO_MODES.into());
+        let pi_edits = other_with(&pi_edits_access, "agy", true, true, &env);
+        assert!(pi_edits.contains("write_file(/tmp)"), "{pi_edits}");
+        assert!(pi_edits.contains("--mode accept-edits"), "{pi_edits}");
+        assert!(!pi_edits.contains("proceed-in-sandbox"), "{pi_edits}");
+        assert!(!pi_edits.contains("--sandbox"), "{pi_edits}");
+        assert!(pi_edits.contains("command(*)"), "{pi_edits}");
+
+        // Level::Ask blocks workspace writes via permissions.ask: ["write_file(*)"].
+        let claude_ask = other_with(
+            &parse("claude", &["--permission-mode", "manual"]),
+            "agy",
+            true,
+            true,
+            &env,
+        );
+        assert!(claude_ask.contains(r#""agentMode":"""#), "{claude_ask}");
+        assert!(claude_ask.contains(r#""write_file(*)""#), "{claude_ask}");
+        assert!(claude_ask.contains("command(git push)"), "{claude_ask}");
+        assert!(!claude_ask.contains("write_file(/tmp)"), "{claude_ask}");
+
+        // Pi with only `edit` (write denied) must NOT get temp write_file allow.
+        let mut pi_edit_only = parse("pi", &["--tools", "read,edit"]);
+        pi_edit_only.live = Some(NO_MODES.into());
+        let pi_edit_only_out = other_with(&pi_edit_only, "agy", true, true, &env);
+        assert!(
+            !pi_edit_only_out.contains("write_file(/tmp)"),
+            "{pi_edit_only_out}"
+        );
+        assert!(
+            pi_edit_only_out.contains("write_file(*)"),
+            "{pi_edit_only_out}"
+        );
+
+        let claude_edits = other_with(
+            &parse("claude", &["--permission-mode", "acceptEdits"]),
+            "agy",
+            true,
+            true,
+            &env,
+        );
+        assert_eq!(claude_edits, "--mode accept-edits");
+
+        // Read-only (plan / read-only) gains NOTHING: no temp write rules, no --add-dir,
+        // no user allow rules; user deny and ask rules remain intact.
+        for (host, opts) in [
+            (
+                "claude",
+                &["--permission-mode", "plan", "--add-dir", "/extra"][..],
+            ),
+            (
+                "codex",
+                &["--sandbox", "read-only", "--add-dir", "/extra"][..],
+            ),
+            ("pi", &["--perm", "plan"][..]),
+        ] {
+            let access = parse(host, opts);
+            let out = other_with(&access, "agy", true, true, &env);
+            assert!(!out.contains("write_file(/tmp)"), "{host}: {out}");
+            assert!(!out.contains("--add-dir"), "{host}: {out}");
+            assert!(!out.contains("mcp(docs/*)"), "{host}: {out}");
+            assert!(out.contains("write_file(*)"), "{host}: {out}");
+            assert!(out.contains("write_file(/tmp/secret)"), "{host}: {out}");
+            assert!(out.contains("command(git push)"), "{host}: {out}");
+        }
+
+        // Denying Write, Edit, or Read suppresses temp write rules even in Auto.
+        for denied_tool in ["Write", "Edit", "Read,Grep,Glob"] {
+            let access = parse(
+                "claude",
+                &["--permission-mode=auto", "--disallowedTools", denied_tool],
+            );
+            let out = other_with(&access, "agy", true, true, &env);
+            assert!(
+                !out.contains("write_file(/tmp)"),
+                "denied={denied_tool}: {out}"
+            );
+        }
+
+        // Hostile or overly broad TMPDIR values (/, $HOME, $HOME/.ssh, $HOME/Documents,
+        // symlinks to $HOME/.ssh, /etc, parens) are rejected.
+        let home_ssh = fake_home.join(".ssh");
+        let home_docs = fake_home.join("Documents");
+        std::fs::create_dir_all(&home_ssh).unwrap();
+        std::fs::create_dir_all(&home_docs).unwrap();
+        let symlink_to_ssh = tmp.path().join("tmp-link-to-ssh");
+        std::os::unix::fs::symlink(&home_ssh, &symlink_to_ssh).unwrap();
+        assert!(is_system_temp_path(Path::new("/tmp")));
+        assert!(is_system_temp_path(Path::new("/private/tmp/sub")));
+        assert!(is_system_temp_path(Path::new("/var/tmp/sub")));
+        assert!(is_system_temp_path(Path::new("/var/folders/ab/cdef/T")));
+        assert!(is_system_temp_path(Path::new(
+            "/private/var/folders/ab/cdef/T/sub"
+        )));
+        assert!(!is_system_temp_path(Path::new(
+            "/private/var/folders/ab/cdef/C"
+        )));
+        assert!(!is_system_temp_path(Path::new("/var/folders")));
+        assert!(!is_system_temp_path(Path::new("/etc")));
+        assert!(!is_system_temp_path(Path::new("/Users/alice/.ssh")));
+
+        let base_rules = agy_temp_write_rules(&clean_agy_env());
+        for hostile in [
+            PathBuf::from("/"),
+            PathBuf::from("/etc"),
+            fake_home.clone(),
+            fake_home.parent().unwrap().to_path_buf(),
+            home_ssh,
+            home_docs,
+            symlink_to_ssh,
+            bad_tmp,
+        ] {
+            let hostile_env = AgyEnv {
+                home: Some(fake_home.clone()),
+                tmpdir: Some(hostile.clone().into_os_string()),
+                user_settings: None,
+                allow_slash_tmp: true,
+                allow_tmpdir: true,
+            };
+            assert_eq!(
+                agy_temp_write_rules(&hostile_env),
+                base_rules,
+                "hostile={}",
+                hostile.display()
+            );
+        }
+
+        // User's global settings.json on disk is never modified.
+        assert_eq!(std::fs::read_to_string(&user_cfg).unwrap(), original_cfg);
+    }
+
+    #[test]
+    fn agy_user_settings_errors_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("does-not-exist.json");
+        assert_eq!(
+            agy_user_permissions(Some(&missing)).unwrap(),
+            (vec![], vec![], vec![])
+        );
+
+        let oversized = tmp.path().join("huge.json");
+        std::fs::write(
+            &oversized,
+            format!("{{\"x\":\"{}\"}}", "a".repeat(256 * 1024)),
+        )
+        .unwrap();
+        let err = agy_user_permissions(Some(&oversized)).unwrap_err();
+        assert!(err.to_string().contains("256 KiB"), "{err:#}");
+
+        let invalid_json = tmp.path().join("bad.json");
+        std::fs::write(&invalid_json, "{not valid json").unwrap();
+        let err = agy_user_permissions(Some(&invalid_json)).unwrap_err();
+        assert!(
+            err.to_string().contains("Cannot parse AGY settings"),
+            "{err:#}"
+        );
+
+        let bad_schema = tmp.path().join("bad-schema.json");
+        std::fs::write(&bad_schema, r#"{"permissions":{"deny":"write_file(*)"}}"#).unwrap();
+        let err = agy_user_permissions(Some(&bad_schema)).unwrap_err();
+        assert!(err.to_string().contains("permissions.deny"), "{err:#}");
+
+        let dir_path = tmp.path().join("dir-not-file");
+        std::fs::create_dir(&dir_path).unwrap();
+        let err = agy_user_permissions(Some(&dir_path)).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err:#}");
+
+        let broken_link = tmp.path().join("broken.json");
+        std::os::unix::fs::symlink(tmp.path().join("missing-target"), &broken_link).unwrap();
+        let err = agy_user_permissions(Some(&broken_link)).unwrap_err();
+        assert!(err.to_string().contains("broken symbolic link"), "{err:#}");
+
+        // limit_other_with propagates the error in every mode (including acceptEdits and Full)
+        // instead of launching with corrupt/unreadable user settings.
+        for access in [
+            parse("claude", &["--permission-mode", "auto"]),
+            parse("claude", &["--permission-mode", "acceptEdits"]),
+            parse("claude", &["--dangerously-skip-permissions"]),
+        ] {
+            // Missing file succeeds in every mode.
+            let missing_env = AgyEnv {
+                home: None,
+                tmpdir: None,
+                user_settings: Some(missing.clone()),
+                allow_slash_tmp: true,
+                allow_tmpdir: true,
+            };
+            let mut cmd = Command::new("agy");
+            access
+                .limit_other_with("agy", true, &missing_env, &mut cmd)
+                .unwrap();
+
+            for bad in [
+                &oversized,
+                &invalid_json,
+                &bad_schema,
+                &dir_path,
+                &broken_link,
+            ] {
+                let env = AgyEnv {
+                    home: None,
+                    tmpdir: None,
+                    user_settings: Some(bad.clone()),
+                    allow_slash_tmp: true,
+                    allow_tmpdir: true,
+                };
+                let mut cmd = Command::new("agy");
+                let err = access
+                    .limit_other_with("agy", true, &env, &mut cmd)
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("Refusing to launch AGY"),
+                    "{}: {err:#}",
+                    bad.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_plan_codex_ask_codex_tmp_exclusions_and_unknown_options() {
+        // A: native_plan is strictly Claude-only (Pi plan forbids shell writes).
+        assert!(parse("claude", &["--permission-mode", "plan"]).native_plan());
+        assert!(!parse("pi", &["--perm", "plan"]).native_plan());
+        assert!(!parse("codex", &["--sandbox", "read-only"]).native_plan());
+
+        // B: Codex under Claude Ask uses read-only sandbox and does NOT receive --add-dir.
+        let tmp = tempfile::tempdir().unwrap();
+        let extra = tmp.path().join("extra");
+        std::fs::create_dir(&extra).unwrap();
+        let claude_ask = parse(
+            "claude",
+            &[
+                "--permission-mode",
+                "manual",
+                "--add-dir",
+                extra.to_str().unwrap(),
+            ],
+        );
+        let codex_ask = other(&claude_ask, "codex", true);
+        assert!(codex_ask.contains("--sandbox=read-only"), "{codex_ask}");
+        assert!(!codex_ask.contains("--add-dir"), "{codex_ask}");
+        let claude_edits = parse(
+            "claude",
+            &[
+                "--permission-mode",
+                "acceptEdits",
+                "--add-dir",
+                extra.to_str().unwrap(),
+            ],
+        );
+        let codex_edits = other(&claude_edits, "codex", true);
+        assert!(
+            codex_edits.contains("--sandbox=workspace-write") && codex_edits.contains("--add-dir"),
+            "{codex_edits}"
+        );
+
+        // H3: Codex excluding /tmp or $TMPDIR suppresses the matching AGY temp write_file rules.
+        let custom_tmp = tmp.path().join("sub-tmp");
+        std::fs::create_dir(&custom_tmp).unwrap();
+        let env = AgyEnv {
+            home: None,
+            tmpdir: Some(custom_tmp.clone().into_os_string()),
+            user_settings: None,
+            allow_slash_tmp: true,
+            allow_tmpdir: true,
+        };
+        let no_slash = parse(
+            "codex",
+            &[
+                "-s",
+                "workspace-write",
+                "-c",
+                "sandbox_workspace_write.exclude_slash_tmp=true",
+            ],
+        );
+        let out = other_with(&no_slash, "agy", true, true, &env);
+        assert!(!out.contains("write_file(/tmp)"), "{out}");
+        assert!(
+            out.contains(&format!("write_file({})", custom_tmp.display())),
+            "{out}"
+        );
+        let no_both = parse(
+            "codex",
+            &[
+                "-s",
+                "workspace-write",
+                "-c",
+                "sandbox_workspace_write={exclude_slash_tmp=true,exclude_tmpdir_env_var=true}",
+            ],
+        );
+        let out = other_with(&no_both, "agy", true, true, &env);
+        assert!(!out.contains("write_file("), "{out}");
+        assert!(out.contains("proceed-in-sandbox"), "{out}");
+
+        // I: --agent and unknown manager options are reported in unsupported (flag name only);
+        // known conversation/model/UI flags stay silent and short option values never leak.
+        assert_eq!(
+            parse("claude", &["--agent", "reviewer", "--mystery-opt=SECRET"]).unsupported,
+            ["--agent", "--mystery-opt"]
+        );
+        assert_eq!(
+            parse(
+                "codex",
+                &[
+                    "--unknown-codex-flag",
+                    "val",
+                    "-x/tmp/PRIVATE.png",
+                    "-qPRIVATE"
+                ]
+            )
+            .unsupported,
+            ["--unknown-codex-flag", "-q", "-x"]
+        );
+        assert_eq!(
+            parse("pi", &["--perm", "bad mode!", "--mystery-pi"]).unsupported,
+            ["--mystery-pi", "--perm"]
+        );
+        assert!(
+            parse(
+                "claude",
+                &[
+                    "--model",
+                    "sonnet",
+                    "--effort",
+                    "high",
+                    "--verbose",
+                    "--brief",
+                    "-nPRIVATE_NAME",
+                ]
+            )
+            .unsupported
+            .is_empty()
+        );
+        assert!(
+            parse(
+                "codex",
+                &[
+                    "-m",
+                    "x",
+                    "-C",
+                    "/tmp",
+                    "--oss",
+                    "--worktree",
+                    "-i/tmp/PRIVATE.png",
+                ]
+            )
+            .unsupported
+            .is_empty()
+        );
+        assert!(
+            parse(
+                "pi",
+                &[
+                    "--provider",
+                    "lmstudio",
+                    "--thinking",
+                    "high",
+                    "--no-themes",
+                    "-nPRIVATE",
+                ]
+            )
+            .unsupported
+            .is_empty()
+        );
+
+        // Security invariant: HOME under /tmp still excludes /tmp from AGY temp write rules.
+        let tmp_home = tempfile::tempdir_in("/tmp").unwrap();
+        let home_in_tmp = AgyEnv {
+            home: Some(tmp_home.path().to_path_buf()),
+            tmpdir: None,
+            user_settings: None,
+            allow_slash_tmp: true,
+            allow_tmpdir: true,
+        };
+        assert!(agy_temp_write_rules(&home_in_tmp).is_empty());
     }
 }

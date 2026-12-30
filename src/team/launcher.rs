@@ -844,6 +844,11 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
             own.join(", ")
         );
     }
+    if native.agy_unenforced_web_search() {
+        eprintln!(
+            "Parley · Zakaz wyszukiwania w sieci nie zadziała u agentów Antigravity (agy), bo CLI agy nie umie wyłączyć search_web."
+        );
+    }
     let claude_version = if host == "claude" && !worker {
         claude::version(!private)?
     } else {

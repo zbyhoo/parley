@@ -38,7 +38,8 @@ nagłówków SQLite.
 pliki projektu. Pamięć projektu jest domyślnie włączona. Zadania, fragmenty
 historii i kod mogą trafić do różnych dostawców i zużyć płatne tokeny.
 Na pierwszą próbę bez zapisu plików wybierz `parley codex --sandbox read-only`
-albo `parley claude --permission-mode plan`. Pi opisuje sekcja
+albo `parley pi --perm plan` (w trybie `plan` Claude Code powłoka zarządcy
+i agenta Claude Code nadal może zapisywać pliki). Pi opisuje sekcja
 [Uprawnienia i pytania](#uprawnienia-i-pytania).
 Opcja [`--private`](#prywatność) osobno ogranicza udostępnianie danych.
 
@@ -128,15 +129,17 @@ tura zachowuje dotychczasowe prawa.
 
 | Tryb zarządcy | Claude Code | Codex | Antigravity | Pi z `pi-permission-modes` |
 |---|---|---|---|---|
-| Tylko odczyt: `plan` w Claude Code, Codexie i Pi, `read-only` w Codexie | czytanie i sieć | piaskownica bez zapisu, z siecią | czytanie i sieć | tylko czytanie |
-| Zwykły z pytaniami | `manual` | `workspace-write`, zgody użytkownika | zwykły | `default` |
-| Edycja bez pytania: `acceptEdits` w Claude Code, `workspace-write` w Codexie | `acceptEdits` | `workspace-write`, zgody użytkownika | `accept-edits` | `default` |
+| Tylko odczyt: `plan` w Claude Code, Codexie i Pi, `read-only` w Codexie | `plan` (z powłoką tylko pod Claude Code; pod Codexem i Pi bez powłoki, MCP i hooków) | piaskownica bez zapisu, pod Codexem bez sieci w powłoce | czytanie i sieć | tylko czytanie |
+| Zwykły z pytaniami | `manual` | pod Codexem `workspace-write`; pod Claude/Pi piaskownica `read-only` (bez `--add-dir`), zgody użytkownika | zwykły (`write_file(*)` na `ask`) | `default` |
+| Edycja bez pytania: `acceptEdits` w Claude Code, `workspace-write` w Codexie | `acceptEdits` | `workspace-write`, zgody użytkownika | `accept-edits` (pod Codexem z `--sandbox` i `proceed-in-sandbox`) | `default` |
 | Automatyczny: `auto` w Claude Code, `auto_review` w Codexie, `build` w Pi | `auto` | `workspace-write`, `auto_review` | `auto` | `build` |
 | Pełny dostęp | bez ograniczeń | bez ograniczeń | bez ograniczeń | `yolo` |
 
-Tryby różnych CLI nie są identyczne. Codex w zwykłym trybie edytuje pliki
-projektu bez pytania, ale pilnuje tego piaskownica. Pi nie ma trybu edycji
-bez pytania, więc dostaje ostrożniejszy `default`. Pi bez rozszerzenia
+Tryby różnych CLI nie są identyczne. Pod zarządcą Claude Code albo Pi w zwykłym
+trybie z pytaniami agent Codex dostaje piaskownicę `read-only` (bez `--add-dir`),
+bo inaczej edytowałby pliki bez pytania. W trybie `plan` samego Claude Code
+powłoka zarządcy i agenta Claude Code nadal może zapisywać pliki. Pi nie ma
+trybu edycji bez pytania, więc dostaje ostrożniejszy `default`. Pi bez rozszerzenia
 `pi-permission-modes` nigdy nie pyta, dlatego agent dostaje tylko narzędzia
 odczytu, a w trybie edycji i automatycznym także `edit` i `write`.
 Adapter bez `write_args` zawsze tylko czyta.
@@ -145,9 +148,11 @@ Agent działa bez okna i nikt nie odpowie tam na prośbę o zgodę. Gdy tryb
 wymaga zgody, CLI odmawia, a zarządca od razu podaje Ci nazwę agenta
 i narzędzia. Możesz wtedy przełączyć tryb swojego CLI.
 
-Zespół tylko do odczytu uruchomisz przez `parley codex --sandbox read-only`,
-`parley claude --permission-mode plan` albo `parley pi --perm plan`. Bez
-rozszerzenia użyj `parley pi --tools read,grep,find,ls`.
+Zespół bez zapisu plików (także z powłoki) uruchomisz przez
+`parley codex --sandbox read-only` albo `parley pi --perm plan`. Bez
+rozszerzenia użyj `parley pi --tools read,grep,find,ls`. W
+`parley claude --permission-mode plan` wyłączone są narzędzia edycji, ale
+powłoka Claude Code działa według jego reguł.
 
 Agent tego samego CLI dostaje też opcje narzędzi zarządcy.
 
@@ -339,13 +344,23 @@ narzędzia mogą też działać poza katalogiem projektu.
 | Codex | Jeśli zarządca, konfiguracja i wybrany profil nie określają piaskownicy, Parley przekazuje `--sandbox workspace-write`. Obowiązują zasady zgód i zaufania Codexa. Parley oznacza wykryte wymagane serwery jako opcjonalne na czas uruchomienia. |
 | Claude Code | `--permission-prompts none` zachowuje tryb uprawnień, reguły i hooki. Nierozstrzygnięte prośby kończą się odmową. Wymaga Claude Code 2.1.259 lub nowszego. |
 | Pi | Używa LM Studio. Pi stosuje zapisane zaufanie i ustawienie `defaultProjectTrust`. Polecenia powłoki mogą działać z prawami konta użytkownika. |
-| Antigravity (`agy`) | Stosuje własny tryb i reguły. Od wersji 1.5.14 tryb `auto` pozwala czytać pliki poza projektem. W trybie `auto` Parley podpowiada agentowi, by polecenia wymagające sieci, lokalnych połączeń/gniazd, informacji o procesach, plików poza projektem oraz testy i kompilacje uruchamiał poza piaskownicą terminala (`BypassSandbox: true`, pod oceną trybu `auto`). Operacja wymagająca interaktywnej zgody może zostać odrzucona mimo poprawnego zakończenia procesu. |
+| Antigravity (`agy`) | Stosuje własny tryb i reguły. Od wersji 1.5.14 tryb `auto` pozwala czytać pliki poza projektem. W trybie `ask` Parley ustawia `write_file(*)` na `ask`, w `auto` (oraz w `accept-edits` pod Codexem i Pi) dopuszcza w sesyjnym `--settings` zapis w katalogach tymczasowych (`/tmp`, `$TMPDIR`) i przekazuje katalogi `--add-dir` zarządcy (z zachowaniem jego zakazów oraz reguł z `settings.json` użytkownika), a pod Codexem `workspace-write` włącza też `--sandbox` z `toolPermission: proceed-in-sandbox`. W `auto` podpowiada, by polecenia wymagające sieci, lokalnych połączeń/gniazd, informacji o procesach, plików poza projektem, zapisów w `.git`, symulatorów, urządzeń, przeglądarki, testów i kompilacji oraz nadpisywanie istniejących plików spoza git, projektu, `--add-dir` i katalogów tymczasowych uruchamiał przez `run_command` poza piaskownicą (`BypassSandbox: true`, pod oceną trybu `auto`), a bez potrzeby nie czytał `.env`. Jeśli nieobsłużona prośba o zgodę przerwie turę `agy` bez odpowiedzi, Parley automatycznie wznawia tę samą sesję (do 2 razy, w `ask` raz) z informacją o odmowie, bez ponawiania ani obchodzenia operacji. |
 
-**Tryb tylko do odczytu wyłącza MCP**, bo serwer mógłby zapisywać pliki
-poza piaskownicą. Sieć i wyszukiwanie działają w Claude Code, Codexie
-i Antigravity. Pi nie ma wbudowanego wyszukiwania.
-W tym trybie Codex pomija pliki `.rules` przez `--ignore-rules`, bo reguła
-`allow` może uruchomić polecenie poza piaskownicą.
+W trybie `auto_review` agent Codex prosi od razu o ocenę poleceń, które
+wymagają wyjścia z piaskownicy, np. kompilacji, testów i zapisu w `.git`.
+W dzienniku zespołu zdarzenie `permission_denied` podaje agenta, CLI, tryb
+i narzędzie bez argumentów polecenia.
+
+W trybie `plan` zarządcy Claude Code agent Claude Code używa własnego trybu
+`plan` z regułami projektu, powłoką (która nadal może zapisywać) i MCP.
+Pod zarządcą Codex tylko do odczytu oraz Pi w trybie `plan` ten agent ma
+narzędzia odczytu i sieci bez powłoki, MCP i hooków projektu (`disableAllHooks`),
+przy zachowaniu reguł `deny` projektu.
+Pozostali agenci tylko do odczytu mają wyłączone MCP, bo serwery mogą
+zapisywać pliki poza piaskownicą. Agent Codex wyłącza też wtyczki i pomija
+pliki `.rules` (w tym zakazy), bo reguła `allow` może uruchomić polecenie
+poza piaskownicą. Pod zarządcą Codex jego powłoka nie ma wtedy sieci.
+Wyszukiwanie w Codexie podlega osobnym ustawieniom CLI.
 `models` i `list` pokazują wykryte lokalnie nazwy serwerów bez nawiązywania
 połączeń z tymi serwerami. Lista może być niepełna i obejmować wpisy
 z projektów, którym CLI jeszcze nie ufa. Agent nie uruchomi własnego

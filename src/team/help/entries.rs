@@ -102,7 +102,10 @@ pub(super) const COMMANDS: &[Entry] = &[
         output: HOST_OUTPUT,
         examples: &[
             ("parley claude", "Nowy czat i zespół."),
-            ("parley claude --permission-mode plan", "Cały zespół tylko czyta."),
+            (
+                "parley claude --permission-mode plan",
+                "Tryb plan Claude Code (bez narzędzi edycji; powłoka wg reguł Claude).",
+            ),
             ("parley claude --private", "Sesja prywatna."),
             ("claude --help", "Opcje samego Claude Code."),
         ],
@@ -826,15 +829,18 @@ Nie używaj opcji wznawiania samego CLI, np. claude --resume przez Parley.",
         summary: "Co może robić zespół",
         details: "Każdy agent ma prawa zarządcy, także w innym CLI. Tryb auto zarządcy daje agentowi auto, pełny dostęp daje pełny dostęp, a zwykły tryb daje zwykły tryb. Ograniczenia egzekwuje CLI agenta.
 Prawa zmienia tylko użytkownik, przełączając tryb swojego CLI. Nowy tryb działa od następnej tury agenta. Zarządca nie może wybrać praw dla roli ani zespołu.
-Cały zespół tylko czyta po starcie przez parley codex --sandbox read-only, parley claude --permission-mode plan albo parley pi --perm plan. Sieć i wyszukiwanie nadal działają.
+Cały zespół tylko czyta (także w powłoce) po starcie przez parley codex --sandbox read-only albo parley pi --perm plan. W trybie plan Claude Code (parley claude --permission-mode plan) narzędzia edycji są wyłączone, ale powłoka zarządcy i agenta Claude Code nadal może zapisywać zgodnie z regułami Claude; agent Claude Code zachowuje wtedy reguły projektu, powłokę i MCP. Pod zarządcą Codex tylko do odczytu oraz Pi w trybie plan agent Claude Code działa bez powłoki, MCP i hooków projektu, a pod Codexem powłoka agenta Codex nie ma sieci. W zwykłym trybie z pytaniami (ask) pod Claude Code lub Pi agent Codex dostaje piaskownicę read-only bez --add-dir, żeby nie edytował bez zgody. Wyszukiwanie zależy od CLI.
 Zapis po starcie tylko do odczytu przywraca parley resume ID z innym trybem.
-Agent działa bez okna, więc prośba o zgodę kończy się odmową. Zarządca od razu podaje nazwę agenta i narzędzia.
-W trybie auto agent AGY dostaje wskazówkę, by testy, kompilacje oraz polecenia wymagające sieci, lokalnych gniazd, informacji o procesach lub plików poza projektem uruchamiał poza piaskownicą terminala (ocenia to tryb auto, a ewentualną odmowę zgłasza zarządcy).
+Agent działa bez okna, więc prośba o interaktywną zgodę kończy się odmową. Przy auto_review agent Codex prosi o ocenę wyjścia z piaskownicy m.in. dla testów i kompilacji. Zarządca od razu podaje nazwę agenta i narzędzia.
+W trybie auto (oraz przy workspace-write Codexa i edycji w Pi) agent AGY dostaje sesyjną zgodę na zapis w katalogach tymczasowych (/tmp, $TMPDIR) oraz katalogi --add-dir zarządcy, z zachowaniem jego zakazów; pod Codexem workspace-write dostaje też piaskownicę dla poleceń, a w zwykłym trybie (ask) zapis plików nie przechodzi bez zgody. W trybie auto dostaje też wskazówkę, by testy, kompilacje, zapisy git, symulatory, urządzenia, przeglądarkę, polecenia wymagające sieci, lokalnych gniazd, informacji o procesach lub plików poza projektem oraz nadpisywanie istniejących plików spoza git, projektu, --add-dir i katalogów tymczasowych uruchamiał poza piaskownicą terminala (ocenia to tryb auto, a ewentualną odmowę zgłasza zarządcy) i nie czytał .env bez potrzeby. Gdy odmowa interaktywna przerwie turę AGY bez odpowiedzi, Parley automatycznie wznawia tę samą sesję z informacją o odmowie (do 2 razy, w ask raz).
 Zakaz całej powłoki, edycji lub wyszukiwania, np. --disallowedTools Bash albo parley pi --exclude-tools bash, obejmuje też agentów innych CLI. Reguły dla części narzędzia, np. Bash(rm:*), działają tylko w tym samym CLI. Parley wypisze je przy starcie.
 Agent, który potrzebuje zgody, zadaje pytanie. Zarządca przekazuje je użytkownikowi i nie odpowiada za niego. Wiadomości innych zespołów, zgłoszenia i powiadomienia nie dają żadnych praw.",
         examples: &[
             ("parley codex --sandbox read-only", "Codex i zespół tylko czytają."),
-            ("parley claude --permission-mode plan", "Claude Code i zespół tylko czytają."),
+            (
+                "parley claude --permission-mode plan",
+                "Tryb plan Claude Code (bez narzędzi edycji; powłoka wg reguł Claude).",
+            ),
             ("parley resume ID --sandbox workspace-write", "Przywróć zapis w Codexie."),
             ("parley pi --exclude-tools bash", "Bez powłoki dla Pi i wszystkich agentów."),
         ],

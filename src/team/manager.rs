@@ -55,8 +55,27 @@ struct Question {
     panel: bool,
 }
 
+fn displayed_permissions(profile: &Task, access: Permissions, native: &Access) -> Permissions {
+    if access == Permissions::ReadOnly
+        || (profile.backend == "codex" && native.codex_ask_read_only())
+    {
+        Permissions::ReadOnly
+    } else {
+        access
+    }
+}
+
 fn is_zero(turn: &u64) -> bool {
     *turn == 0
+}
+
+pub(super) struct AgyRecovery {
+    pub session: String,
+    pub actions: Vec<String>,
+    pub previous_access: Permissions,
+    pub previous_mode: (&'static str, Option<&'static str>),
+    pub previous_auto_sandbox: bool,
+    pub previous_approval: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -67,6 +86,30 @@ pub(super) struct Job {
     pub history: VecDeque<TurnSummary>,
     #[serde(skip)]
     pub denied: bool,
+    /// Distinct denied actions accumulated across AGY Ask-recovery attempts of one turn.
+    #[serde(skip)]
+    pub(super) carry_denied: Vec<String>,
+    /// Pending automatic resume of the same AGY session after an Ask turn abort.
+    #[serde(skip)]
+    pub(super) agy_recovery: Option<AgyRecovery>,
+    /// Number of automatic AGY Ask recoveries already used on the current task.
+    #[serde(skip)]
+    pub(super) ask_retries: u8,
+    /// Original start time of a logical turn spanning AGY Ask recoveries.
+    #[serde(skip)]
+    pub(super) recovery_started: Option<Instant>,
+    /// Expected AGY conversation ID during automatic recovery of a non-persistent turn.
+    #[serde(skip)]
+    pub(super) recovery_session: Option<String>,
+    /// Whether the resumed non-persistent process reported the expected conversation ID.
+    #[serde(skip)]
+    pub(super) recovery_session_seen: bool,
+    /// Whether the current turn started with AGY auto-sandbox escalation rights.
+    #[serde(skip)]
+    pub(super) turn_auto_sandbox: bool,
+    /// Effective Codex approval policy when the current turn started.
+    #[serde(skip)]
+    pub(super) turn_approval: Option<String>,
     /// Refused tools already reported in this turn.
     #[serde(skip)]
     warned_denied: Vec<String>,
@@ -81,17 +124,20 @@ pub(super) struct Job {
     pub generation: u64,
     pub profile: Task,
     #[serde(skip)]
-    access: Permissions,
+    pub(super) access: Permissions,
     /// The effective mode of the current turn and why it is lower than the
     /// manager's.
     #[serde(skip)]
-    mode: (&'static str, Option<&'static str>),
+    pub(super) mode: (&'static str, Option<&'static str>),
     #[serde(default)]
     pub round: Option<Round>,
     #[serde(default)]
     round_report: Option<String>,
     #[serde(default)]
     pub prior_usage: Option<Usage>,
+    /// Usage accumulated by earlier processes within the current logical turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_prior_usage: Option<Usage>,
     pub activity: monitor::Activity,
     pub info: Value,
     #[serde(skip)]
@@ -144,6 +190,14 @@ impl Job {
             turn: 0,
             history: VecDeque::new(),
             denied: false,
+            carry_denied: vec![],
+            agy_recovery: None,
+            ask_retries: 0,
+            recovery_started: None,
+            recovery_session: None,
+            recovery_session_seen: false,
+            turn_auto_sandbox: false,
+            turn_approval: None,
             warned_denied: vec![],
             warned_loop: false,
             warned_silence: false,
@@ -156,6 +210,7 @@ impl Job {
             round_report: None,
             info,
             prior_usage: None,
+            turn_prior_usage: None,
             activity: monitor::Activity::idle(),
             running: None,
             session_id: None,
@@ -175,6 +230,10 @@ impl Job {
 
     pub fn usage(&self) -> Option<Usage> {
         Usage::combine(self.prior_usage, self.activity.usage)
+    }
+
+    pub(super) fn turn_usage(&self) -> Option<Usage> {
+        Usage::combine(self.turn_prior_usage, self.activity.usage)
     }
 
     // Count only time the CLI process actually ran, never queue time.
@@ -334,10 +393,20 @@ impl Job {
         shared_id: Option<&str>,
     ) {
         self.denied = false;
+        self.carry_denied.clear();
+        self.agy_recovery = None;
+        self.ask_retries = 0;
+        self.recovery_started = None;
+        self.recovery_session = None;
+        self.recovery_session_seen = false;
+        self.turn_auto_sandbox =
+            native.agy_auto_sandbox(self.access == Permissions::WorkspaceWrite);
+        self.turn_approval = native.effective_approval().map(str::to_owned);
         self.warned_denied.clear();
         self.warned_silence = false;
         self.warned_loop = false;
         self.prior_usage = self.usage();
+        self.turn_prior_usage = None;
         let turn = self.inbox.pop_front().unwrap();
         let mut effective = self.profile.clone();
         effective.write = self.access == Permissions::WorkspaceWrite;
@@ -345,13 +414,16 @@ impl Job {
         let work_ms = self.info["work_ms"].take();
         self.info = json!(p);
         self.info["work_ms"] = work_ms;
-        self.info["permissions"] = json!(self.access);
+        self.info["permissions"] = json!(displayed_permissions(&self.profile, self.access, native));
         self.info["turn"] = json!(self.turn);
         self.info["queued"] = json!(self.inbox.len());
         self.result.clear();
-        const AGY_AUTO_SANDBOX: &str = "Run commands that need network, local connections or sockets, process info, or files outside the project, as well as test suites and builds, outside the sandbox right away (BypassSandbox: true); if the sandbox blocks a command, retry it outside the sandbox. Auto mode evaluates approval. Do not bypass a refusal; report it to the coordinator with the command name. Never call a test failed when only the sandbox blocked it.\n";
+        const CODEX_AUTO_SANDBOX: &str = "Request escalation (sandbox_permissions: require_escalated, with a justification) on the first attempt for commands that need network, localhost, sockets, process information, files outside the project, writes to .git (including git commit and git worktree), simulators, devices, browsers, builds or tests. If an ordinary command fails with a likely sandbox restriction, retry it with escalation. The automatic reviewer decides. Never bypass a refusal. Report the blocked operation to the coordinator. Do not report a sandbox restriction as a test failure.\n";
+        const AGY_AUTO_SANDBOX: &str = "Run commands that need network, local connections or sockets, process info, files outside the project, writes to .git (add, commit, checkout, worktree), simulators, devices, browsers, builds or tests outside the sandbox right away (BypassSandbox: true); if the sandbox blocks a command, retry it outside the sandbox. To edit an existing non-git file outside the project, added directories, and temp directories, choose run_command with BypassSandbox: true up front so auto mode can evaluate it (write_file/edit_file there cannot prompt in headless mode). Avoid reading .env files unless needed. Auto mode evaluates approval. If auto mode refuses an operation, never retry or work around it; report it to the coordinator with the tool or command name. Never call a test failed when only the sandbox blocked it.\n";
         let rights = if p.write {
             "You have the same rights as the manager of this team. Edit project files if the task needs it."
+        } else if p.backend == "codex" && !native.codex_read_network() {
+            "This task is read-only. Do not edit files or make changes. Shell network access is disabled."
         } else {
             "This task is read-only. Do not edit files or make changes. You can still use the network and search the web."
         };
@@ -360,6 +432,10 @@ impl Job {
             p.name,
             p.role.as_deref().unwrap_or(&p.name)
         );
+        if p.backend == "codex" && !reg.contains_key("codex") && native.codex_auto_sandbox(p.write)
+        {
+            prompt.push_str(CODEX_AUTO_SANDBOX);
+        }
         if p.backend == "agy" && !reg.contains_key("agy") && native.agy_auto_sandbox(p.write) {
             prompt.push_str(AGY_AUTO_SANDBOX);
         }
@@ -442,6 +518,42 @@ impl Job {
         }
     }
 
+    fn start_recovery(
+        &mut self,
+        prompt: &str,
+        session: &str,
+        reg: &config::Registry,
+        background: bool,
+        native: &Access,
+    ) {
+        self.turn_prior_usage = self.turn_usage();
+        self.prior_usage = self.usage();
+        self.activity.usage = None;
+        if !self.profile.persistent {
+            self.recovery_session = Some(session.to_owned());
+            self.recovery_session_seen = false;
+        }
+        let mut effective = self.profile.clone();
+        effective.write = self.access == Permissions::WorkspaceWrite;
+        self.info["permissions"] = json!(displayed_permissions(&self.profile, self.access, native));
+        self.activity.note("wznawia po odmowie");
+        match effective.launch(prompt, reg, background, Some(session), native) {
+            Ok(mut worker) => {
+                worker.stream.meter.resume(self.session_usage.take());
+                self.info["pid"] = json!(worker.child.id());
+                self.info["spawn_ms"] = json!(worker.spawn_ms);
+                self.info["status"] = json!("running");
+                self.running = Some(worker);
+            }
+            Err(e) => {
+                let error = format!("{e:#}");
+                self.info["code"] = json!("launch_failed");
+                self.info["error"] = json!(error);
+                self.finish("failed", error);
+            }
+        }
+    }
+
     fn warnings(&mut self, events: &mut Events, metrics: &diagnostics::Metrics) {
         if self.denied {
             // One event per tool, so the user learns everything that failed.
@@ -481,7 +593,7 @@ impl Job {
         if self.turn == 0 || self.history.back().is_some_and(|t| t.turn == self.turn) {
             return;
         }
-        let usage = self.activity.usage;
+        let usage = self.turn_usage();
         self.history.push_back(TurnSummary {
             turn: self.turn,
             status: match code {
@@ -769,6 +881,13 @@ impl Team {
             }
             let metrics = diagnostics::metrics(j, super::project::now());
             j.warnings(&mut self.events, &metrics);
+            for tool in std::mem::take(&mut j.activity.denials) {
+                self.journal.event(
+                    "permission_denied",
+                    Some(j),
+                    json!({"turn":j.turn,"mode":j.mode.0,"tool":tool}),
+                );
+            }
             if previous != j.session_id {
                 self.journal.event("session_attached", Some(j), json!({}));
             }
@@ -780,11 +899,18 @@ impl Team {
                 );
             }
             if j.running.is_none() {
-                finished = true;
-                let elapsed = j.finish_clock(started);
-                j.outcome_notified =
-                    self.journal
-                        .ended(j, j.info["status"].as_str().unwrap_or("failed"), elapsed);
+                if j.agy_recovery.is_some() {
+                    j.recovery_started.get_or_insert(started);
+                } else {
+                    finished = true;
+                    let origin = j.recovery_started.take().unwrap_or(started);
+                    let elapsed = j.finish_clock(origin);
+                    j.outcome_notified = self.journal.ended(
+                        j,
+                        j.info["status"].as_str().unwrap_or("failed"),
+                        elapsed,
+                    );
+                }
             }
             changed |= usage != j.activity.usage
                 || previous != j.session_id
@@ -845,7 +971,16 @@ impl Team {
             };
             return ("read-only", Some(reason));
         }
-        (self.native.level().name(), None)
+        let level = self.native.level();
+        if j.profile.backend == "codex" && self.native.codex_ask_read_only() {
+            return (
+                level.name(),
+                Some(
+                    "Codex cannot ask before editing the project, so Parley runs it with a read-only sandbox in ask mode.",
+                ),
+            );
+        }
+        (level.name(), None)
     }
 
     pub(super) fn writable(&self) -> bool {
@@ -858,10 +993,11 @@ impl Team {
                 continue;
             }
             let access = self.access_for(&self.jobs[i].profile);
+            let shown = displayed_permissions(&self.jobs[i].profile, access, &self.native);
             let j = &mut self.jobs[i];
-            if j.access != access || j.info["permissions"] != json!(access) {
+            if j.access != access || j.info["permissions"] != json!(shown) {
                 j.access = access;
-                j.info["permissions"] = json!(access);
+                j.info["permissions"] = json!(shown);
                 j.activity.dirty = true;
             }
         }
@@ -874,18 +1010,101 @@ impl Team {
 
     /// Deliver the results of ended turns without starting anything.
     fn complete_ended(&mut self) {
-        while let Some(i) = self
-            .jobs
-            .iter()
-            .position(|j| j.running.is_none() && j.current.is_some() && j.waiting.is_empty())
-        {
+        while let Some(i) = self.jobs.iter().position(|j| {
+            j.running.is_none()
+                && j.agy_recovery.is_none()
+                && j.current.is_some()
+                && j.waiting.is_empty()
+        }) {
             self.complete(i);
+        }
+    }
+
+    fn abort_agy_recovery(&mut self, i: usize, reason: &str) {
+        let j = &mut self.jobs[i];
+        if !j.profile.persistent {
+            j.session_usage = None;
+        }
+        j.info["code"] = json!("permission_denied");
+        j.finish("failed", reason.to_owned());
+        let elapsed = j.recovery_started.take().map_or(0, |s| j.finish_clock(s));
+        j.outcome_notified = self.journal.ended(j, "failed", elapsed);
+    }
+
+    /// Resume the same AGY session once or twice after a headless Ask refusal
+    /// aborted the turn, without escalating rights or bypassing the refusal.
+    fn resume_agy_recoveries(&mut self) {
+        if self.closed {
+            return;
+        }
+        for i in 0..self.jobs.len() {
+            let Some(recovery) = self.jobs[i].agy_recovery.take() else {
+                continue;
+            };
+            if self.jobs[i].paused || self.jobs[i].current.is_none() {
+                if self.jobs[i].current.is_some() {
+                    self.abort_agy_recovery(i, "CLI denied permission");
+                }
+                continue;
+            }
+            self.native.refresh();
+            let new_access = self.access_for(&self.jobs[i].profile);
+            let new_mode = self.mode(&self.jobs[i]);
+            let new_auto_sandbox = self
+                .native
+                .agy_auto_sandbox(new_access == Permissions::WorkspaceWrite);
+            let new_approval = self.native.effective_approval();
+            if new_access != recovery.previous_access
+                || new_mode != recovery.previous_mode
+                || new_auto_sandbox != recovery.previous_auto_sandbox
+                || new_approval != recovery.previous_approval.as_deref()
+            {
+                self.abort_agy_recovery(
+                    i,
+                    "CLI denied permission (manager mode or permissions changed)",
+                );
+                continue;
+            }
+            let job = &mut self.jobs[i];
+            job.access = new_access;
+            job.mode = new_mode;
+            job.ask_retries = job.ask_retries.saturating_add(1);
+            let attempt = job.ask_retries;
+            let names = if recovery.actions.is_empty() {
+                "a tool call".to_owned()
+            } else {
+                recovery.actions.join(", ")
+            };
+            let prompt = format!(
+                "Parley · Your previous tool call ({names}) was refused or could not prompt for approval in headless mode, which aborted the turn. Do NOT repeat that operation and do NOT try to work around a refusal by switching tools or shell commands. Continue any remaining allowed parts of the task, or stop and report the refusal (naming {names}) to the coordinator."
+            );
+            job.start_recovery(
+                &prompt,
+                &recovery.session,
+                &self.registry,
+                self.background,
+                &self.native,
+            );
+            if job.running.is_some() {
+                self.journal.event(
+                    "agy_ask_resumed",
+                    Some(job),
+                    json!({"turn":job.turn,"attempt":attempt,"actions":recovery.actions,"mode":job.mode.0}),
+                );
+            } else {
+                let elapsed = job
+                    .recovery_started
+                    .take()
+                    .map_or(0, |s| job.finish_clock(s));
+                job.outcome_notified = self.journal.ended(job, "failed", elapsed);
+            }
         }
     }
 
     fn schedule(&mut self) {
         // A parent waiting for children holds no process slot.
         loop {
+            self.resume_agy_recoveries();
             self.complete_ended();
             if self
                 .parallel
@@ -1426,7 +1645,8 @@ impl Team {
             j.set_group(p.group.clone());
         }
         if restart && let Some(w) = &j.running {
-            let elapsed = j.finish_clock(w.started);
+            let started = j.recovery_started.take().unwrap_or(w.started);
+            let elapsed = j.finish_clock(started);
             self.journal.ended(j, "restarted", elapsed);
             j.remember_turn("restarted");
         }
@@ -1440,6 +1660,15 @@ impl Team {
             j.info["next"] = json!(p);
         } else if restart {
             j.running = None;
+            j.agy_recovery = None;
+            j.ask_retries = 0;
+            j.carry_denied.clear();
+            j.recovery_started = None;
+            j.recovery_session = None;
+            j.recovery_session_seen = false;
+            if !j.profile.persistent {
+                j.session_usage = None;
+            }
             let turn = j.current.take().unwrap();
             j.inbox.push_front(turn);
             j.info["status"] = json!("queued");
@@ -1525,13 +1754,26 @@ impl Team {
                 j.paused = true;
             }
             if names.contains(&j.profile.name) {
-                if let Some(w) = &j.running {
-                    let elapsed = j.finish_clock(w.started);
+                if let Some(started) = j
+                    .recovery_started
+                    .take()
+                    .or_else(|| j.running.as_ref().map(|w| w.started))
+                {
+                    let elapsed = j.finish_clock(started);
                     self.journal.ended(j, "stopped", elapsed);
                     j.remember_turn("stopped");
                 }
                 if j.current.is_none() {
                     j.current = j.inbox.pop_front();
+                }
+                j.agy_recovery = None;
+                j.ask_retries = 0;
+                j.carry_denied.clear();
+                j.recovery_started = None;
+                j.recovery_session = None;
+                j.recovery_session_seen = false;
+                if !j.profile.persistent {
+                    j.session_usage = None;
                 }
                 j.paused = false;
                 j.inbox.clear();
@@ -1774,7 +2016,7 @@ impl Team {
         {
             let p = &j.profile;
             let record = json!({"team":self.id,"session":j.session_id,"ts_ms":super::project::now(),"agent":p.name,"backend":p.backend,
-                "model":j.activity.model.as_ref().or(p.model.as_ref()),"effort":j.activity.effort.as_ref().or(p.effort.as_ref()),"usage":j.activity.usage,
+                "model":j.activity.model.as_ref().or(p.model.as_ref()),"effort":j.activity.effort.as_ref().or(p.effort.as_ref()),"usage":j.turn_usage(),
                 "duration_ms":j.info["duration_ms"],"from":turn.from,"question":turn.text,"answer":j.result,"file":j.activity.file});
             if let Err(e) = super::memory::record(&record) {
                 eprintln!("parley memory: {e}")
@@ -2042,9 +2284,11 @@ impl Team {
             self.jobs = state.jobs;
         }
         for i in 0..self.jobs.len() {
-            self.jobs[i].access = self.access_for(&self.jobs[i].profile);
+            let access = self.access_for(&self.jobs[i].profile);
+            let shown = displayed_permissions(&self.jobs[i].profile, access, &self.native);
             let j = &mut self.jobs[i];
-            j.info["permissions"] = json!(j.access);
+            j.access = access;
+            j.info["permissions"] = json!(shown);
         }
         if self.jobs.iter().any(|j| j.info["work_ms"].is_null()) {
             let mut log = super::journal::WorkLog::default();
@@ -2157,10 +2401,23 @@ impl Team {
         }
         let mut interrupted = false;
         for j in &mut self.jobs {
-            if let Some(w) = &j.running {
+            let pending_recovery = j.agy_recovery.take().is_some();
+            let started = if j.running.is_some() || pending_recovery {
+                j.recovery_started
+                    .take()
+                    .or_else(|| j.running.as_ref().map(|w| w.started))
+            } else {
+                None
+            };
+            if let Some(started) = started {
                 interrupted = true;
-                let elapsed = j.finish_clock(w.started);
+                let elapsed = j.finish_clock(started);
                 self.journal.ended(j, "interrupted", elapsed);
+            }
+            j.recovery_session = None;
+            j.recovery_session_seen = false;
+            if !j.profile.persistent {
+                j.session_usage = None;
             }
         }
         if changed || interrupted {
@@ -2454,4 +2711,156 @@ fn parent_without_confirmation_returns_each_unresolved_child_question_once() {
         assert_eq!(questions[0]["turn"], 1);
         assert!(team.jobs[1].asked() && !team.jobs[1].question.seen);
     }
+}
+
+#[test]
+fn agy_pending_recovery_respects_pause_and_team_close() {
+    // 1. Paused job with pending AGY recovery does NOT spawn a new process; fails cleanly.
+    let mut team = Team::default();
+    let mut job = Job::new(Task {
+        name: "a".into(),
+        backend: "agy".into(),
+        ..Default::default()
+    });
+    job.turn = 1;
+    job.paused = true;
+    job.current = Some(Turn::new("task".into(), None));
+    job.info["status"] = json!("running");
+    job.agy_recovery = Some(AgyRecovery {
+        session: "agy-conv-paused".into(),
+        actions: vec!["read_file".into()],
+        previous_access: Permissions::WorkspaceWrite,
+        previous_mode: ("auto", None),
+        previous_auto_sandbox: true,
+        previous_approval: None,
+    });
+    job.recovery_started = Some(Instant::now());
+    team.jobs.push(job);
+    team.resume_agy_recoveries();
+    assert!(team.jobs[0].running.is_none());
+    assert!(team.jobs[0].agy_recovery.is_none());
+    assert_eq!(team.jobs[0].info["status"], "failed");
+    assert_eq!(team.jobs[0].info["code"], "permission_denied");
+
+    // 2. Team::close while AGY recovery is pending does NOT complete or spawn a recovery;
+    //    it keeps `current` intact and clears `agy_recovery` cleanly.
+    let mut team = Team::default();
+    let mut job = Job::new(Task {
+        name: "b".into(),
+        backend: "agy".into(),
+        ..Default::default()
+    });
+    job.turn = 1;
+    job.current = Some(Turn::new("task".into(), None));
+    job.info["status"] = json!("running");
+    job.agy_recovery = Some(AgyRecovery {
+        session: "agy-conv-close".into(),
+        actions: vec!["write_file".into()],
+        previous_access: Permissions::WorkspaceWrite,
+        previous_mode: ("auto", None),
+        previous_auto_sandbox: true,
+        previous_approval: None,
+    });
+    job.recovery_started = Some(Instant::now());
+    team.jobs.push(job);
+    Team::close([&mut team]);
+    assert!(team.closed);
+    assert!(team.jobs[0].running.is_none());
+    assert!(team.jobs[0].agy_recovery.is_none());
+    assert!(team.jobs[0].current.is_some());
+}
+
+#[test]
+fn agy_recovery_duration_uses_original_start_on_stop_restart_and_close() {
+    use std::process::{Command, Stdio};
+
+    let make_worker = || Worker {
+        plain: true,
+        spawn_ms: 0,
+        stream: super::stream::Stream::default(),
+        child: Command::new("sleep")
+            .arg("10")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+        background: false,
+        interrupt_codex: false,
+        _guard: None,
+        out: tempfile::tempfile().unwrap(),
+        err: tempfile::tempfile().unwrap(),
+        started: Instant::now(),
+    };
+    let origin = Instant::now() - Duration::from_millis(500);
+
+    // 1. stop while resumed process is running uses recovery_started, not w.started.
+    let mut team = Team::default();
+    let mut job = Job::new(Task {
+        name: "a".into(),
+        backend: "agy".into(),
+        model: Some("orbit-4-wave-high".into()),
+        effort: Some("high".into()),
+        ..Default::default()
+    });
+    job.turn = 1;
+    job.current = Some(Turn::new("task".into(), None));
+    job.info["status"] = json!("running");
+    job.recovery_started = Some(origin);
+    job.running = Some(make_worker());
+    assert!(job.running_ms() >= 450, "running_ms={}", job.running_ms());
+    team.jobs.push(job);
+    let stopped = team.stop("a", false, false).unwrap();
+    assert!(stopped["duration_ms"].as_u64().unwrap() >= 450, "{stopped}");
+    assert!(
+        team.jobs[0].history[0].duration_ms >= 450,
+        "duration_ms={}",
+        team.jobs[0].history[0].duration_ms
+    );
+
+    // 2. update(restart=true) while resumed process is running uses recovery_started.
+    let mut team = Team::default();
+    let mut job = Job::new(Task {
+        name: "a".into(),
+        backend: "agy".into(),
+        model: Some("orbit-4-wave-high".into()),
+        effort: Some("high".into()),
+        ..Default::default()
+    });
+    job.turn = 1;
+    job.current = Some(Turn::new("task".into(), None));
+    job.info["status"] = json!("running");
+    job.recovery_started = Some(origin);
+    job.running = Some(make_worker());
+    team.jobs.push(job);
+    team.update(&json!({"name":"a","restart":true})).unwrap();
+    assert!(
+        team.jobs[0].history[0].duration_ms >= 450,
+        "duration_ms={}",
+        team.jobs[0].history[0].duration_ms
+    );
+    // Clean up any restarted worker process.
+    let _ = team.stop("a", false, false);
+
+    // 3. Team::close while resumed process is running uses recovery_started.
+    let mut team = Team::default();
+    let mut job = Job::new(Task {
+        name: "a".into(),
+        backend: "agy".into(),
+        model: Some("orbit-4-wave-high".into()),
+        effort: Some("high".into()),
+        ..Default::default()
+    });
+    job.turn = 1;
+    job.current = Some(Turn::new("task".into(), None));
+    job.info["status"] = json!("running");
+    job.recovery_started = Some(origin);
+    job.running = Some(make_worker());
+    team.jobs.push(job);
+    Team::close([&mut team]);
+    assert!(
+        team.jobs[0].info["duration_ms"].as_u64().unwrap() >= 450,
+        "{}",
+        team.jobs[0].info
+    );
 }

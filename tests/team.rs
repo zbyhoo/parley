@@ -760,7 +760,10 @@ fn mixed_batch_starts_immediately_and_only_shares_requested_diff() {
     let args = fs::read_to_string(d.join("agy.args")).unwrap();
     assert!(args.contains("--model\norbit-4-wave-high"));
     assert!(!args.contains("--sandbox") && !args.contains("command(*)"));
-    assert!(!args.contains("write_file(*)"));
+    assert!(
+        !args.contains("\"deny\"") && args.contains("\"ask\":[\"write_file(*)\"]"),
+        "{args}"
+    );
     for cli in ["codex", "claude", "agy"] {
         let prompt = fs::read_to_string(d.join(format!("{cli}.in"))).unwrap();
         assert_eq!(prompt.contains("SHARED_PATCH"), cli != "claude");
@@ -1138,8 +1141,7 @@ enabled=false
             "codex",
             vec![
                 "--ignore-rules",
-                "default_permissions=\"parley_read\"",
-                "permissions.parley_read.network={enabled=true}",
+                "read-only",
                 "--disable",
                 "apps",
                 "plugins",
@@ -1155,7 +1157,6 @@ enabled=false
         (
             "agy",
             vec![
-                "--sandbox",
                 "--disable-slash-commands",
                 "command(*)",
                 "mcp(*)",
@@ -1171,13 +1172,10 @@ enabled=false
             "claude",
             vec![
                 "--strict-mcp-config",
-                "--safe-mode",
-                "--restricted",
                 "--disable-slash-commands",
-                "dontAsk",
+                "plan",
                 "--tools",
                 "Read,Grep,Glob,WebSearch,WebFetch",
-                "--allowedTools",
             ],
             vec![
                 "--permission-prompts",
@@ -1233,6 +1231,24 @@ enabled=false
                 .find(|r| r["name"] == backend)
                 .unwrap();
             let readonly = access == "read-only";
+            if readonly && backend == "codex" {
+                assert!(
+                    flags.contains("--sandbox\nread-only") && !flags.contains("enabled=true"),
+                    "{flags}"
+                );
+            }
+            if backend == "agy" {
+                let sandbox = flags.lines().any(|f| f == "--sandbox");
+                let proceed = flags.contains("\"toolPermission\":\"proceed-in-sandbox\"");
+                match access {
+                    "default" => assert!(sandbox && proceed, "{flags}"),
+                    "read-only" => assert!(sandbox && !proceed, "{flags}"),
+                    _ => assert!(
+                        !sandbox && !proceed && flags.contains("--mode\nauto"),
+                        "{flags}"
+                    ),
+                }
+            }
             for arg in &read {
                 assert_eq!(
                     if arg.starts_with("--") {
@@ -4627,6 +4643,7 @@ fn production_code_has_no_agent_model_families() {
         let mut line = line
             .to_ascii_lowercase()
             .replace(".gemini/antigravity-cli/log", "")
+            .replace(".gemini/antigravity-cli/settings.json", "")
             .replace(".gemini/config/mcp_config.json", "")
             .replace("potion-multilingual-128m", "")
             .replace("potion-38ebd7f", "");

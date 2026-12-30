@@ -392,11 +392,34 @@ fn output(mut file: &File) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
 }
 
+fn push_carry_denied(list: &mut Vec<String>, action: &str) {
+    if action == stream::MORE_DENIED {
+        if !list.iter().any(|a| a == stream::MORE_DENIED) {
+            list.push(stream::MORE_DENIED.into());
+        }
+        return;
+    }
+    if list.iter().any(|a| a == action) {
+        return;
+    }
+    let has_more = list.last().is_some_and(|a| a == stream::MORE_DENIED);
+    let real_len = list.len() - usize::from(has_more);
+    if real_len < stream::MAX_DENIED {
+        if has_more {
+            list.insert(real_len, action.to_owned());
+        } else {
+            list.push(action.to_owned());
+        }
+    } else if !has_more {
+        list.push(stream::MORE_DENIED.into());
+    }
+}
+
 impl Job {
     fn add_usage(&self, result: &mut Value) {
         result["group"] = json!(self.profile.group);
         result["usage"] = json!(self.usage());
-        result["turn_usage"] = json!(self.activity.usage);
+        result["turn_usage"] = json!(self.turn_usage());
     }
 
     fn selection_info(&self) -> Value {
@@ -410,7 +433,8 @@ impl Job {
 
     pub(super) fn running_ms(&self) -> u64 {
         self.running.as_ref().map_or(0, |w| {
-            u64::try_from(w.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+            let started = self.recovery_started.unwrap_or(w.started);
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
         })
     }
 
@@ -439,6 +463,11 @@ impl Job {
 
     fn finish(&mut self, status: &str, result: String) {
         self.running = None;
+        self.recovery_session = None;
+        self.recovery_session_seen = false;
+        if !self.profile.persistent {
+            self.session_usage = None;
+        }
         self.info["status"] = json!(status);
         self.activity.finish(status, &result);
         self.result = result;
@@ -469,29 +498,54 @@ impl Job {
                     Some(&self.profile.backend),
                 )
                 .inspect_err(|_| self.info["code"] = json!("stream_error"))?;
-            if self.denied != w.stream.denied || self.info.get("denied").is_none() {
-                self.denied = w.stream.denied;
+            if exit.is_some() && self.profile.backend == "codex" {
+                w.stream.codex_stderr(&w.err, &mut self.activity);
+            }
+            if w.stream.denied {
+                self.denied = true;
+                for action in &w.stream.denied_actions {
+                    push_carry_denied(&mut self.carry_denied, action);
+                }
+                if self.carry_denied.is_empty()
+                    && let Some(action) = &w.stream.denied_action
+                {
+                    push_carry_denied(&mut self.carry_denied, action);
+                }
+            }
+            if self.info.get("denied").is_none() || self.info["denied"] != json!(self.denied) {
                 self.info["denied"] = json!(self.denied);
             }
-            if let Some(action) = &w.stream.denied_action {
+            if let Some(action) = self.carry_denied.first() {
                 self.info["denied_action"] = json!(action);
-                self.info["denied_actions"] = json!(w.stream.denied_actions);
+                self.info["denied_actions"] = json!(self.carry_denied);
             } else if !self.denied {
                 let info = self.info.as_object_mut().unwrap();
                 info.remove("denied_action");
                 info.remove("denied_actions");
             }
-            if self.profile.persistent
+            if self.profile.persistent {
+                if let Some(id) = w.stream.session.take() {
+                    let valid = !w.stream.changed_session && session::valid_id(&id);
+                    let resumed = self.session_id.as_ref().is_none_or(|old| old == &id);
+                    if !valid || !resumed {
+                        self.info["code"] =
+                            json!(w.stream.limit_code.unwrap_or("session_mismatch"));
+                        ensure!(valid, "invalid session ID from CLI");
+                        bail!("CLI opened a different session instead of resuming the saved one");
+                    }
+                    self.session_id = Some(id);
+                }
+            } else if let Some(expected) = self.recovery_session.as_deref()
                 && let Some(id) = w.stream.session.take()
             {
                 let valid = !w.stream.changed_session && session::valid_id(&id);
-                let resumed = self.session_id.as_ref().is_none_or(|old| old == &id);
+                let resumed = expected == id;
                 if !valid || !resumed {
                     self.info["code"] = json!(w.stream.limit_code.unwrap_or("session_mismatch"));
                     ensure!(valid, "invalid session ID from CLI");
                     bail!("CLI opened a different session instead of resuming the saved one");
                 }
-                self.session_id = Some(id);
+                self.recovery_session_seen = true;
             }
             if self.session_id.is_some() {
                 self.session_usage = w.stream.meter.session_usage;
@@ -508,8 +562,8 @@ impl Job {
             }
             if exit.success()
                 && !w.plain
-                && self.profile.persistent
-                && self.session_id.is_none()
+                && ((self.profile.persistent && self.session_id.is_none())
+                    || (self.recovery_session.is_some() && !self.recovery_session_seen))
                 && w.stream.limit_code.is_none()
                 && !w.stream.terminal_denial
                 && w.stream.error.is_empty()
@@ -524,6 +578,54 @@ impl Job {
                 self.info["limit"] = json!(true);
             } else {
                 self.info.as_object_mut().unwrap().remove("limit");
+            }
+            let max_ask_retries = if self.mode.0 == "ask" { 1 } else { 2 };
+            let agy_session =
+                if self.profile.backend == "agy" && !w.plain && !w.stream.changed_session {
+                    if self.profile.persistent {
+                        self.session_id.clone()
+                    } else if self.recovery_session.is_some() {
+                        self.recovery_session_seen
+                            .then(|| self.recovery_session.clone())
+                            .flatten()
+                    } else {
+                        w.stream.session.take().filter(|id| session::valid_id(id))
+                    }
+                } else {
+                    None
+                };
+            if self.profile.backend == "agy"
+                && !w.plain
+                && exit.success()
+                && w.stream.agy_ask_abort
+                && w.stream.error.is_empty()
+                && w.stream.limit_code.is_none()
+                && text.is_empty()
+                && self.ask_retries < max_ask_retries
+                && let Some(session) = agy_session
+            {
+                self.session_usage = w.stream.meter.session_usage;
+                let actions = if w.stream.denied_actions.is_empty() {
+                    w.stream.denied_action.clone().into_iter().collect()
+                } else {
+                    std::mem::take(&mut w.stream.denied_actions)
+                };
+                self.agy_recovery = Some(manager::AgyRecovery {
+                    session,
+                    actions,
+                    previous_access: self.access,
+                    previous_mode: self.mode,
+                    previous_auto_sandbox: self.turn_auto_sandbox,
+                    previous_approval: self.turn_approval.clone(),
+                });
+                self.running = None;
+                self.activity.note("wznawia po odmowie");
+                return Ok(());
+            }
+            if !self.profile.persistent {
+                self.session_usage = None;
+                self.recovery_session = None;
+                self.recovery_session_seen = false;
             }
             if exit.success()
                 && w.stream.error.is_empty()
@@ -728,5 +830,45 @@ mod tests {
         worker.child.wait().unwrap();
         job.poll().unwrap();
         assert_eq!(job.result, "finished");
+    }
+
+    #[test]
+    fn push_carry_denied_preserves_more_refused_tools_marker() {
+        // Case 1: Stream already hit MAX_DENIED and appended MORE_DENIED (9 items).
+        let mut carried = Vec::new();
+        for i in 1..=stream::MAX_DENIED {
+            push_carry_denied(&mut carried, &format!("tool_{i}"));
+        }
+        push_carry_denied(&mut carried, stream::MORE_DENIED);
+        assert_eq!(carried.len(), stream::MAX_DENIED + 1);
+        assert_eq!(
+            carried.last().map(String::as_str),
+            Some(stream::MORE_DENIED)
+        );
+
+        // Additional duplicates or extra tools never duplicate the marker or exceed cap.
+        push_carry_denied(&mut carried, "tool_1");
+        push_carry_denied(&mut carried, "tool_extra");
+        push_carry_denied(&mut carried, stream::MORE_DENIED);
+        assert_eq!(carried.len(), stream::MAX_DENIED + 1);
+        assert_eq!(
+            carried
+                .iter()
+                .filter(|a| a.as_str() == stream::MORE_DENIED)
+                .count(),
+            1
+        );
+
+        // Case 2: Two recovery attempts together exceed MAX_DENIED distinct tools.
+        let mut across = Vec::new();
+        for i in 1..=5 {
+            push_carry_denied(&mut across, &format!("a_{i}"));
+        }
+        for i in 1..=4 {
+            push_carry_denied(&mut across, &format!("b_{i}"));
+        }
+        assert_eq!(across.len(), stream::MAX_DENIED + 1);
+        assert_eq!(across.last().map(String::as_str), Some(stream::MORE_DENIED));
+        assert!(!across.contains(&"b_4".to_owned()));
     }
 }

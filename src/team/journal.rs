@@ -292,7 +292,7 @@ impl Journal {
             "turn_finished",
             Some(job),
             json!({"status":status,"duration_ms":duration_ms,
-            "tools":job.activity.tools,"usage":job.activity.usage,"exit_code":job.info["exit_code"]}),
+            "tools":job.activity.tools,"usage":job.turn_usage(),"exit_code":job.info["exit_code"]}),
         )
     }
 }

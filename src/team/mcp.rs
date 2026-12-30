@@ -29,7 +29,7 @@ pub(super) fn reminder(private: bool) -> String {
 }
 
 const TEAM_SETUP: &str = "Preserve open questions. Never invent deadlines or budgets. Call models for the actual catalog. Apply quota, model and effort rules to every role. Respect explicit model and effort choices, cost and privacy. Choose by task, never by order or habit. Check unfamiliar models. For complex work or review use the strongest suitable model with high effort, higher only exceptionally. For routine work use midrange with medium effort, for simple tasks a fast model with low effort. Match levels across an independent panel. Tell the user the choices with one short reason. Specify model and effort per role on creation or backend change. Omit effort only if unsupported or optional. Resolve choice_required via update. Use list on resume and before replacement. Replace only on request. Use set_team for an idle roster, spawn for additions. Keep independent briefs free of previous answers. Wait for everyone after each phase.";
-const INSTRUCTIONS: &str = "Never edit project files to configure a team or probe credentials. Use round for panels and send for individuals. Resume interrupted work with resume_pending only on request. Every agent in every CLI automatically has the rights of this session, including network and web search. You cannot choose or lower them, and never skip a CLI because of its rights. If a task must not change files, say so in the brief. When a permission_denied event arrives, tell the user at once which agent could not use which tool, and that switching the mode of this CLI changes the rights of all agents from their next turn.";
+const INSTRUCTIONS: &str = "Never edit project files to configure a team or probe credentials. Use round for panels and send for individuals. Resume interrupted work with resume_pending only on request. Every agent in every CLI automatically has the rights of this session, subject to CLI limits on network and web search. Check list for actual shell and MCP access. You cannot choose or lower them, and never skip a CLI because of its rights. If a task must not change files, say so in the brief. When a permission_denied event arrives, tell the user at once which agent could not use which tool, and that switching the mode of this CLI changes the rights of all agents from their next turn.";
 const QUOTA_GUIDE: &str = "Choose the team yourself based on the task, model capabilities and current quota. Before assigning work, check remaining quota, reset times, short_window and headroom. Compare all installed providers before every assignment. headroom is the remaining quota percent minus the percent of time left in the longest window (weekly); short_window reports the 5 h gate (ok, tight, low, exhausted, unknown). Among providers whose short_window is not tight, when models are similarly suitable, choose the provider with the larger headroom, even if its remaining_percent is lower. Never start work on a tight provider while another suitable provider exists; if none exists, give it only small tasks. Large or parallel work uses up a 5 h window faster. headroom:null means unknown, so compare the windows in pace and never assume a value. AGY has pools with separate limits, status, short_window and headroom. Judge an AGY agent only by the pool whose scope names its model family. From AGY, use Gemini by default for implementation and research as well as review; other AGY pools (on_request:true) only at the user's explicit request. If a reading is missing or stale, call models before set_team or spawn. Claude's reading can stay stale after models. If its quota has a hint, pass it to the user once. Never run parley quota yourself. Never skip Claude because its reading is stale. Compare it as an estimate and consider its age. A long window renewed since the reading is unknown; a renewed short window resets to ok while the long window stays valid. A suitable task for Claude also refreshes its reading. Unknown does not mean full. A low or exhausted warning remains valid until reset; tight stays until a newer reading with a different short_window or reset. Check the relevant AGY pool. For quota_tight, keep active turns running, move queued and new work to another suitable provider, and start no new large tasks there. For low or exhausted quota, keep active turns running and immediately assign new work to another suitable installed provider. alternatives lists those available (non-tight before tight, largest headroom first, excluding on_request pools). null in alternative_headroom means unknown, listed last. An AGY pool is in parentheses after the backend. Spawn an agent if needed. If a provider limit ended a turn, check completed work and file changes first, then have a new agent finish only what remains. Preserve the role. Choose model and effort for the task and give a self-contained brief because the new agent has no chat history. Prefer a different CLI from the author's for review when possible. Keep existing agents unless the user requests removal. Ask first if changing providers conflicts with the user's explicit provider or model choice, privacy or cost constraints. Otherwise act without asking and tell the user what changed and why in one sentence afterward.";
 const PARALLEL: &str = "For implementation, start independent work in parallel. Give separate agents distinct files or responsibilities. Use one agent for small or indivisible tasks. Queue only dependent steps. Check web_search before promising online research.";
 const COLLABORATION: &str = "Spread work across suitable providers. For same-project collaboration share only relevant findings, plans and changes. Other reports and diffs require user authorization. With at least two eligible CLIs, default to cross-provider research and planning. Give the same question in one shared brief. Use shared_role and one round independent for parallel proposals, then round consult to compare and challenge them. Report agreement, disagreements and unverified claims. Merge into one plan, justify choices and bring key decisions and open questions to the user. Have an agent on a different CLI from the lead author's review the plan before implementation. Skip for small, obvious tasks. By default, assign code review to a different CLI. For large or risky changes use multiple other CLIs when available. Review independently, preferably in parallel. Have providers review each other's parts. Return findings to authors and recheck fixes. Trivial changes may skip review. If needed, use a separate agent on the same CLI and tell the user.";
@@ -415,10 +415,10 @@ fn call(team: &mut Team, params: &Value, shared: bool) -> Result<Value> {
                 let (mode, reason) = team.mode(j);
                 let mut row = status(j, detail || one.is_some());
                 let backend = &j.profile.backend;
-                let write = j.info["permissions"] == "workspace-write";
+                let write = j.access == super::agent::Permissions::WorkspaceWrite;
                 row["access"] = access
                     .entry((backend.clone(), write, mode))
-                    .or_insert_with(|| config::agent_tools(backend, write, mode))
+                    .or_insert_with(|| config::agent_tools(backend, write, mode, &team.native))
                     .clone();
                 if let Some(reason) = reason {
                     row["access"]["reason"] = json!(reason);
@@ -1060,7 +1060,6 @@ pub(super) fn serve(
     });
     let mut input: VecDeque<serde_json::Result<Value>> = VecDeque::new();
     let mut waits: Vec<(Instant, Value, Option<String>)> = vec![];
-    let mut closed = false;
     let mut model_ids = Vec::new();
     let mut lookup: Option<std::thread::JoinHandle<Result<Value>>> = None;
     let mut warned = HashSet::new();
@@ -1271,10 +1270,7 @@ pub(super) fn serve(
             }
             next_check = Instant::now() + Duration::from_secs(1);
         }
-        if lookup
-            .as_ref()
-            .is_some_and(|job| closed || job.is_finished())
-        {
+        if lookup.as_ref().is_some_and(|job| job.is_finished()) {
             let result = lookup
                 .take()
                 .unwrap()
@@ -1295,9 +1291,6 @@ pub(super) fn serve(
                     out,
                 )?;
             }
-        }
-        if closed {
-            break;
         }
         let mut i = 0;
         while i < waits.len() {
@@ -1388,8 +1381,27 @@ pub(super) fn serve(
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(msg) => msg,
                 Err(RecvTimeoutError::Disconnected) => {
-                    closed = true;
-                    continue;
+                    if let Some(job) = lookup.take() {
+                        let result = job
+                            .join()
+                            .unwrap_or_else(|_| Err(anyhow::anyhow!("model lookup failed")));
+                        for id in model_ids.drain(..) {
+                            let out = result
+                                .as_ref()
+                                .cloned()
+                                .map_err(|e| anyhow::anyhow!("{e:#}"));
+                            respond(
+                                &mut team,
+                                &mut warned,
+                                &mut shown,
+                                &notices,
+                                &id,
+                                "models",
+                                out,
+                            )?;
+                        }
+                    }
+                    break;
                 }
                 Err(RecvTimeoutError::Timeout) => continue,
             }

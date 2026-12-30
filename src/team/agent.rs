@@ -210,6 +210,7 @@ impl Task {
         prompt: &str,
         reg: &Registry,
         session: Option<&str>,
+        native: &super::launcher::access::Access,
     ) -> Result<Command> {
         let backend = self.backend.as_str();
         let mut input = tempfile::tempfile()?;
@@ -259,7 +260,11 @@ impl Task {
                     }
                     // An allow rule can execute a command outside the sandbox.
                     // Some exec versions also ignore the top-level approval flag.
-                    cmd.args(super::launcher::access::CODEX_READ);
+                    if native.codex_read_network() {
+                        cmd.args(super::launcher::access::CODEX_READ);
+                    } else {
+                        cmd.args(["--sandbox", "read-only"]);
+                    }
                     cmd.args(["--ignore-rules", "-c", "approval_policy=\"never\""]);
                 }
             }
@@ -270,31 +275,30 @@ impl Task {
                     "--verbose",
                     "--include-partial-messages",
                 ]);
-                if write {
-                    // Rules, permission mode and PermissionRequest hooks still apply.
-                    cmd.args(["--permission-prompts", "none"]);
-                    // Claude takes the last --settings. Access::limit adds
-                    // the Parley tool denial when the manager supplies one.
-                    if !cmd.get_args().any(|a| a == "--settings") {
+                let restricted_read = !write && !native.native_plan();
+                if !write {
+                    cmd.args(["--permission-mode", "plan"]);
+                    if restricted_read {
+                        // Codex read-only and Pi plan forbid shell writes. Load project
+                        // denials, but expose no shell, subagents, hooks or external tools.
                         cmd.args([
-                            "--settings",
-                            r#"{"deniedMcpServers":[{"serverName":"parley_team"}]}"#,
+                            "--strict-mcp-config",
+                            "--disable-slash-commands",
+                            "--tools",
+                            "Read,Grep,Glob,WebSearch,WebFetch",
                         ]);
                     }
-                } else {
-                    cmd.args([
-                        "--strict-mcp-config",
-                        "--safe-mode",
-                        "--restricted",
-                        "--disable-slash-commands",
-                        "--permission-mode",
-                        "dontAsk",
-                        "--tools",
-                        "Read,Grep,Glob,WebSearch,WebFetch",
-                        "--allowedTools",
-                        "WebSearch",
-                        "WebFetch",
-                    ]);
+                }
+                cmd.args(["--permission-prompts", "none"]);
+                // Claude takes the last --settings. Access::limit denies
+                // the Parley tools when the manager supplies one.
+                if !cmd.get_args().any(|a| a == "--settings") {
+                    let settings = if restricted_read {
+                        r#"{"deniedMcpServers":[{"serverName":"parley_team"}],"disableAllHooks":true}"#
+                    } else {
+                        r#"{"deniedMcpServers":[{"serverName":"parley_team"}]}"#
+                    };
+                    cmd.args(["--settings", settings]);
                 }
             }
             "agy" => {
@@ -343,7 +347,7 @@ impl Task {
                 level,
             ]);
         }
-        if let Some(id) = session.filter(|_| self.persistent) {
+        if let Some(id) = session.filter(|_| self.persistent || backend == "agy") {
             ensure!(super::session::valid_id(id), "invalid CLI session ID");
             let flag = match backend {
                 "codex" => "resume",
@@ -390,12 +394,12 @@ impl Task {
                 // the coordinator's dotted mcp_servers.* overrides.
                 settings.configure_servers(&mut cmd, write)?;
             }
-            native.apply(&self.backend, write, &mut cmd);
+            native.apply(&self.backend, write, &mut cmd)?;
             if write && self.backend == "codex" && native.codex_sandbox_open(sandbox.0, sandbox.1) {
                 cmd.args(["--sandbox", "workspace-write"]);
             }
         }
-        let mut cmd = self.command(cmd, prompt, reg, session)?;
+        let mut cmd = self.command(cmd, prompt, reg, session, native)?;
         let out = tempfile::tempfile()?;
         let err = tempfile::tempfile()?;
         let interrupt_codex = self.backend == "codex" && self.write;
@@ -486,7 +490,13 @@ fn codex_resume_respects_access_without_changing_user_config() {
         task.write = !read;
         for session in [None, Some("abc")] {
             let cmd = task
-                .command(Command::new("codex"), "check", &registry, session)
+                .command(
+                    Command::new("codex"),
+                    "check",
+                    &registry,
+                    session,
+                    &Default::default(),
+                )
                 .unwrap();
             let args = cmd
                 .get_args()

@@ -128,6 +128,9 @@ pub(super) struct Activity {
     // A single JSONL read can include several model switches.
     #[serde(skip)]
     pub reports: Vec<(Option<String>, Option<String>)>,
+    // Drain every occurrence into the journal, independently of MCP notification deduplication.
+    #[serde(skip)]
+    pub denials: Vec<String>,
     #[serde(skip)]
     pub(super) dirty: bool,
     /// Whole minutes of a silence past its threshold, as last published.
@@ -180,6 +183,7 @@ impl Activity {
             model: None,
             effort: None,
             reports: Vec::new(),
+            denials: Vec::new(),
             dirty: true,
             silent_minutes: 0,
         }
@@ -434,7 +438,9 @@ fn tree(jobs: &[Job], parent: Option<&str>, indent: &str, rows: &mut Vec<Value>)
         if j.activity.silent_minutes > 0 {
             info["silent_ms"] = serde_json::json!(j.activity.silent_minutes * 60_000);
         }
-        rows.push(serde_json::json!({"info":info,"activity":j.activity,"usage":j.usage(),"generation":j.generation,"prior_deltas":j.activity.prior_deltas,"repeated_at":times}));
+        let mut activity = serde_json::json!(j.activity);
+        activity["usage"] = serde_json::json!(j.turn_usage());
+        rows.push(serde_json::json!({"info":info,"activity":activity,"usage":j.usage(),"generation":j.generation,"prior_deltas":j.activity.prior_deltas,"repeated_at":times}));
         tree(
             jobs,
             Some(&j.profile.name),

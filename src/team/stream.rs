@@ -8,8 +8,8 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 
 /// Names of refused tools kept for one turn.
-const MAX_DENIED: usize = 8;
-const MORE_DENIED: &str = "more-refused-tools";
+pub(super) const MAX_DENIED: usize = 8;
+pub(super) const MORE_DENIED: &str = "more-refused-tools";
 
 #[derive(Default)]
 pub(super) struct Stream {
@@ -22,12 +22,16 @@ pub(super) struct Stream {
     pub limit_code: Option<&'static str>,
     pub denied: bool,
     pub terminal_denial: bool,
+    /// Headless AGY aborted a turn cleanly with empty response due to an Ask refusal.
+    pub agy_ask_abort: bool,
     rejected_window: bool,
     claude_limit_id: Option<String>,
     pi_running: bool,
     pub denied_action: Option<String>,
     /// Every distinct refused tool of this turn, oldest first.
     pub denied_actions: Vec<String>,
+    /// Match tool events against the final Claude/AGY summary or Codex stderr.
+    refused_attempts: std::collections::HashMap<String, usize>,
     mcp_calls: std::collections::HashSet<String>,
     pub completed: bool,
     pub changed_session: bool,
@@ -286,6 +290,34 @@ impl Stream {
         self.partial.shrink_to(16384);
     }
 
+    fn refusal(&mut self, a: &mut Activity, name: String) {
+        self.denied = true;
+        a.denials.push(name.clone());
+        if self.denied_actions.contains(&name) {
+            return;
+        }
+        match self.denied_actions.len() {
+            n if n < MAX_DENIED => {
+                self.denied_action.get_or_insert_with(|| name.clone());
+                self.denied_actions.push(name);
+            }
+            MAX_DENIED => self.denied_actions.push(MORE_DENIED.into()),
+            _ => {}
+        }
+    }
+
+    /// Codex can reject a patch before emitting any JSON item. Never relay
+    /// stderr, and count only refusals not already seen in the JSON stream.
+    pub fn codex_stderr(&mut self, file: &File, a: &mut Activity) {
+        let (patches, commands) = super::diagnostics::codex_denials(file);
+        for (tool, count) in [("apply_patch", patches), ("command_execution", commands)] {
+            let seen = self.refused_attempts.get(tool).copied().unwrap_or(0);
+            for _ in seen..count {
+                self.refusal(a, tool.into());
+            }
+        }
+    }
+
     fn event(&mut self, v: &Value, a: &mut Activity) {
         a.trace.observe(v, super::project::now());
         a.tools = a.trace.total;
@@ -376,6 +408,7 @@ impl Stream {
             self.denied_action = None;
             self.denied_actions.clear();
             self.terminal_denial = false;
+            self.agy_ask_abort = false;
             self.limit_code = None;
             self.answer.clear();
             self.error.clear();
@@ -408,6 +441,10 @@ impl Stream {
         let unstarted = item["type"] == "command_execution"
             && item["status"] == "failed"
             && item.get("exit_code").is_some_and(Value::is_null);
+        // A plain failed file_change without an approval/permission error can
+        // be an ordinary patch/write error; real Codex 0.180 patch refusals
+        // are reported via codex_stderr or explicit denied/declined status.
+        let patch = item["type"] == "file_change";
         let item_refused = kind == "item.completed"
             && (unstarted
                 || denied(&item["error"]["code"])
@@ -432,8 +469,15 @@ impl Stream {
         let names: Vec<&str> = if claude_warning {
             v["tool_name"].as_str().into_iter().collect()
         } else if item_refused {
-            let name = item["tool"].as_str().or(item["type"].as_str());
-            name.into_iter().collect()
+            if patch {
+                vec!["apply_patch"]
+            } else {
+                item["tool"]
+                    .as_str()
+                    .or(item["type"].as_str())
+                    .into_iter()
+                    .collect()
+            }
         } else if pi_refused {
             v["toolName"].as_str().into_iter().collect()
         } else if agy_refused {
@@ -454,20 +498,28 @@ impl Stream {
         let server = item["server"]
             .as_str()
             .filter(|s| item_refused && identifier(s));
-        for name in names.into_iter().filter(|s| identifier(s)) {
-            let name = server.map_or_else(|| name.to_owned(), |server| format!("{server}/{name}"));
-            if self.denied_actions.contains(&name) {
+        let refusal = refused || claude_warning || item_refused || pi_refused || agy_refused;
+        if refusal && names.is_empty() {
+            a.denials.push("unknown".into());
+        }
+        for name in names {
+            if !identifier(name) {
+                a.denials.push("unknown".into());
                 continue;
             }
-            match self.denied_actions.len() {
-                n if n < MAX_DENIED => {
-                    self.denied_action.get_or_insert_with(|| name.clone());
-                    self.denied_actions.push(name);
+            let name = server.map_or_else(|| name.to_owned(), |server| format!("{server}/{name}"));
+            let seen = self.refused_attempts.entry(name.clone()).or_default();
+            if actions.is_some() {
+                // A summary may repeat the warnings already journalled. Match
+                // one for one, keeping multiple refusals of the same tool.
+                if *seen > 0 {
+                    *seen -= 1;
+                    continue;
                 }
-                // Its own event says that the list is not complete.
-                MAX_DENIED => self.denied_actions.push(MORE_DENIED.into()),
-                _ => {}
+            } else {
+                *seen += 1;
             }
+            self.refusal(a, name);
         }
         let pi_end = kind == "message_end" && msg["role"] == "assistant";
         if pi_end {
@@ -514,15 +566,15 @@ impl Stream {
             } else {
                 &self.answer
             };
+            let empty_reply = reply.trim().is_empty();
             let cli_failed = v["is_error"] == true
                 || ((pi_end || kind == "turn.completed") && !self.error.is_empty())
                 || (v["event"] == "result" && v["result"]["status"] != "SUCCESS");
             let preserve = matches!(kind, "error" | "turn.failed")
                 || cli_failed
-                || (kind == "result"
-                    && reply.trim().is_empty()
-                    && self.limit_code == Some("output_limit"));
-            self.terminal_denial = (refused && !cli_failed && reply.trim().is_empty())
+                || (kind == "result" && empty_reply && self.limit_code == Some("output_limit"));
+            let previously_terminal = self.terminal_denial;
+            self.terminal_denial = (refused && !cli_failed && empty_reply)
                 || codes.iter().any(|c| denied(c))
                 || (matches!(kind, "turn.failed" | "turn.completed" | "error")
                     && [&v["status"], &v["code"], &v["error"]["code"]]
@@ -534,16 +586,20 @@ impl Stream {
                         .iter()
                         .all(|c| c.is_null() || c.as_str() == Some("")));
             self.denied |= self.terminal_denial;
-            if self.terminal_denial && self.denied_action.is_none() {
-                self.denied_action = [
+            if self.terminal_denial && !previously_terminal && !refusal {
+                let name = [
                     &v["tool_name"],
                     &v["error"]["tool"],
                     &v["error"]["tool_name"],
                 ]
                 .into_iter()
                 .filter_map(Value::as_str)
-                .find(|s| identifier(s))
-                .map(str::to_owned);
+                .find(|s| identifier(s));
+                if let Some(name) = name {
+                    self.refusal(a, name.to_owned());
+                } else {
+                    a.denials.push("unknown".into());
+                }
             }
             self.limit_code = codes
                 .iter()
@@ -552,6 +608,11 @@ impl Stream {
                 .or(self.limit_code.filter(|_| preserve))
                 .or((kind == "result" && self.rejected_window && cli_failed)
                     .then_some("usage_limit"));
+            self.agy_ask_abort = v["event"] == "result"
+                && !cli_failed
+                && refused
+                && empty_reply
+                && self.limit_code.is_none();
             if v["event"] == "result" && cli_failed && self.limit_code != Some("output_limit") {
                 self.answer.clear();
             }

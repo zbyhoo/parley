@@ -2136,7 +2136,7 @@ fn private_claude_hook_updates_the_team_and_never_grants_bypass() {
             ("", "--permission-mode\nacceptEdits\n"),
             ("auto", "--permission-mode\nauto\n"),
             ("bypassPermissions", "--permission-mode\nmanual\n"),
-            ("plan", "--permission-mode\ndontAsk\n"),
+            ("plan", "--permission-mode\nplan\n"),
             ("bypassPermissions", "--permission-mode\nmanual\n"),
             ("default", "--permission-mode\nmanual\n"),
         ],
@@ -2150,7 +2150,7 @@ fn leaving_plan_restores_a_bypass_from_the_start() {
         &["--dangerously-skip-permissions"],
         &[
             ("", bypass),
-            ("plan", "--permission-mode\ndontAsk\n"),
+            ("plan", "--permission-mode\nplan\n"),
             ("bypassPermissions", bypass),
             ("default", "--permission-mode\nmanual\n"),
         ],
@@ -2245,8 +2245,12 @@ fn check_modes(start: &[&str], steps: &[(&str, &str)]) {
         assert_eq!(end["result"], "ok", "{end}");
         let flags = fs::read_to_string(d.join("flags")).unwrap();
         assert!(flags.contains(expected), "{flags}");
-        assert_eq!(flags.contains("--add-dir\n/one\n--add-dir\n/two\n"), !read);
-        assert_eq!(flags.contains("--strict-mcp-config"), read);
+        assert!(flags.contains("--add-dir\n/one\n--add-dir\n/two\n"));
+        assert!(
+            !flags.contains("--strict-mcp-config")
+                && !flags.contains("--restricted")
+                && flags.contains("--permission-prompts\nnone\n")
+        );
         assert_eq!(
             flags.contains("dangerously"),
             expected.contains("dangerously")
@@ -2255,11 +2259,8 @@ fn check_modes(start: &[&str], steps: &[(&str, &str)]) {
             flags.contains("--disallowedTools\nWebFetch\nRead(.env)\nmcp__parley_team\n"),
             "{flags}"
         );
-        assert_eq!(
-            flags.lines().filter(|s| *s == "--settings").count(),
-            usize::from(!read)
-        );
-        assert_eq!(flags.lines().any(|s| s == settings), !read);
+        assert_eq!(flags.lines().filter(|s| *s == "--settings").count(), 1);
+        assert!(flags.lines().any(|s| s == settings));
         assert_eq!(
             rpc("list", json!({}))["settings"]["mode"] == "read-only",
             read

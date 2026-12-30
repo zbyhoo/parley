@@ -300,7 +300,7 @@ command="true"
             && flags.contains("--disable plugins")
             && flags.contains("--disable apps")
             && flags.contains("--ignore-rules")
-            && flags.contains(r#"default_permissions="parley_read""#),
+            && flags.contains("--sandbox read-only"),
         "{flags}"
     );
     assert!(flags.contains(r#"mcp_servers={"fixture.test".enabled=false,"second".enabled=false}"#));
@@ -314,6 +314,10 @@ fn run_worker(backend: &str, events: &[Value], exit: u8) -> Value {
 }
 
 fn run_worker_with_stderr(backend: &str, events: &[Value], exit: u8, stderr: &str) -> Value {
+    run_logged(backend, events, exit, stderr).0
+}
+
+fn run_logged(backend: &str, events: &[Value], exit: u8, stderr: &str) -> (Value, Vec<Value>) {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
     let model = match backend {
@@ -371,7 +375,61 @@ exit {exit}
             .unwrap();
         assert_eq!(saved.status.code(), Some(1), "{saved:?}");
     }
-    reply
+    let first = |path| fs::read_dir(path).unwrap().next().unwrap().unwrap().path();
+    let log = fs::read_to_string(first(first(p.join(".local/state/parley/logs")))).unwrap();
+    let denials = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["event"] == "permission_denied")
+        .collect();
+    (reply, denials)
+}
+
+#[test]
+fn codex_refusals_are_logged_per_attempt_without_command_or_path() {
+    let patch_failed = json!({"type":"item.completed","item":{"type":"file_change","status":"failed","changes":[{"path":"/PRIVATE_VALUE/secret"}]}});
+    let patch_declined = json!({"type":"item.completed","item":{"type":"file_change","status":"declined","changes":[{"path":"/PRIVATE_VALUE/secret"}]}});
+    let err = "2026-12-30 ERROR codex_core::tools::router: error=patch rejected: writing outside of the project; rejected by user approval settings /STDERR_CANARY";
+    let err_twice = format!("{err}\n{err}");
+    let cmd = "exec_command failed: CreateProcess approval request failed: STDERR_CANARY";
+    for (mut events, stderr, tools) in [
+        // Plain failed file_change without approval rejection in stderr is a normal write error, not a denial.
+        (
+            vec![patch_failed.clone()],
+            "apply_patch failed: hunk did not match",
+            vec![],
+        ),
+        // Two patch rejections in stderr with failed file_change events log 2 denials without double counting.
+        (
+            vec![patch_failed.clone(), patch_failed],
+            err_twice.as_str(),
+            vec!["apply_patch", "apply_patch"],
+        ),
+        // Explicit declined file_change deduplicates against the matching stderr line.
+        (vec![patch_declined], err, vec!["apply_patch"]),
+        (vec![], err, vec!["apply_patch"]),
+        (vec![], cmd, vec!["command_execution"]),
+        (
+            vec![],
+            "build failed: permission denied /STDERR_CANARY",
+            vec![],
+        ),
+    ] {
+        events.push(json!({"type":"item.completed","item":{"type":"agent_message","text":"ok"}}));
+        events.push(json!({"type":"turn.completed"}));
+        let (reply, log) = run_logged("codex", &events, 0, stderr);
+        assert_eq!(reply["result"], "ok", "{reply}");
+        assert_eq!(reply["denied"], !tools.is_empty(), "{reply}");
+        assert_eq!(log.len(), tools.len(), "{log:?}");
+        for (row, tool) in log.iter().zip(tools) {
+            assert_eq!(reply["denied_action"], tool);
+            assert_eq!(row["agent"], "worker");
+            assert_eq!(row["backend"], "codex");
+            assert!(row["mode"].as_str().is_some_and(|s| !s.is_empty()));
+            assert_eq!(row["tool"], tool);
+            assert!(!row.to_string().contains("PRIVATE_VALUE"));
+        }
+    }
 }
 
 #[test]
@@ -793,7 +851,7 @@ fn headless_tool_refusals_report_only_an_identifier_and_remediation() {
         (
             "claude",
             json!({"type":"system","subtype":"permission_denied","tool_name":"mcp__Ray__ping","tool_input":{"path":"PRIVATE_VALUE"}}),
-            json!({"type":"result","result":"ok"}),
+            json!({"type":"result","result":"ok","permission_denials":[{"tool_name":"mcp__Ray__ping"}]}),
             "mcp__Ray__ping",
         ),
         (
@@ -809,7 +867,11 @@ fn headless_tool_refusals_report_only_an_identifier_and_remediation() {
                 .push(json!({"type":"item.completed","item":{"type":"agent_message","text":"ok"}}));
         }
         events.push(answer);
-        let reply = run_worker(backend, &events, 0);
+        let (reply, log) = run_logged(backend, &events, 0, "");
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0]["tool"], expected);
+        assert_eq!(log[0]["backend"], backend);
+        assert!(!log[0].to_string().contains("PRIVATE_VALUE"));
         assert_eq!(reply["result"], "ok", "{reply}");
         assert_eq!(reply["denied"], true, "{reply}");
         assert_eq!(reply["denied_action"], expected, "{reply}");
