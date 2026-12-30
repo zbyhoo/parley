@@ -1,6 +1,6 @@
 # Zmiany w Parley
 
-## Niewydane
+## 2.2.1 (2026-12-30)
 
 - Agentom AGY w trybie `auto` (także po wznowieniu i przełączeniu trybu
   zarządcy) Parley dodaje w instrukcji wskazówkę, by testy, kompilacje oraz
