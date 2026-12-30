@@ -34,7 +34,10 @@ fn install(root: &Path) {
                 r#"{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}
 {"type":"turn.completed"}"#
             }
-            "agy" => r#"{"event":"result","result":{"status":"SUCCESS","response":"ok"}}"#,
+            "agy" => {
+                r#"{"event":"init","conversation_id":"agy-conv-1"}
+{"event":"result","result":{"status":"SUCCESS","response":"ok"}}"#
+            }
             _ => {
                 r#"{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"ok"}]}}"#
             }
@@ -50,7 +53,7 @@ if test -z "$PARLEY_WORKER"; then
     printf '%s\n' "PARLEY_HOOK_OPTIONS=\"$(printf %s "$PARLEY_HOOK_OPTIONS" | sed 's/["\\]/\\&/g')\"" "$@"
     exit 0
 fi
-cat >/dev/null
+cat > "$0.in"
 printf '%s\n' "$@" > "$0.args"
 cat <<'EOF'
 {answer}
@@ -709,4 +712,155 @@ fn an_unknown_codex_mode_drops_the_bypass_and_warns() {
             "{args}"
         );
     }
+}
+
+#[test]
+fn agy_auto_gets_sandbox_guidance_across_switches_and_resume_without_extra_flags() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    install(root);
+    settings(root, json!(["npm:pi-permission-modes"]));
+    let read_in = |name: &str| fs::read_to_string(root.join(format!("{name}.in"))).unwrap();
+    let read_args = |name: &str| {
+        fs::read_to_string(root.join(format!("{name}.args")))
+            .unwrap()
+            .trim_end()
+            .replace('\n', " ")
+    };
+
+    let mut manager = Manager::launch(root, "claude", &["--permission-mode", "auto"]);
+    manager.switch("auto");
+    let args = manager.agents();
+    assert_eq!(args[2], writing(["", "", "--mode auto", ""])[2]);
+    assert!(
+        !args[2].contains("--dangerously-skip-permissions") && !args[2].contains("command(*)"),
+        "{}",
+        args[2]
+    );
+    let agy_in = read_in("agy");
+    for phrase in [
+        "BypassSandbox: true",
+        "Auto mode evaluates approval",
+        "Do not bypass a refusal",
+        "Never call a test failed when only the sandbox blocked it",
+    ] {
+        assert!(agy_in.contains(phrase), "missing {phrase:?} in {agy_in}");
+    }
+    for other in ["claude", "codex", "pi"] {
+        assert!(
+            !read_in(other).contains("BypassSandbox"),
+            "{other} should not receive AGY sandbox guidance"
+        );
+    }
+
+    // Read, Ask and Edits must omit the guidance on AGY too.
+    for (mode, expected) in [
+        ("plan", None),
+        (
+            "default",
+            Some(["--permission-mode manual", USER, ORDINARY, "--perm default"]),
+        ),
+        (
+            "acceptEdits",
+            Some([
+                "--permission-mode acceptEdits",
+                USER,
+                "--mode accept-edits",
+                "--perm default",
+            ]),
+        ),
+    ] {
+        manager.switch(mode);
+        let got = manager.agents();
+        let want = expected.map_or_else(|| READ.map(String::from), writing);
+        assert_eq!(got[2], want[2], "{mode}");
+        assert!(
+            !read_in("agy").contains("BypassSandbox"),
+            "mode={mode} should not get BypassSandbox guidance"
+        );
+    }
+
+    // Persistent AGY agent resumed across mode switches (acceptEdits -> auto -> acceptEdits).
+    manager.switch("acceptEdits");
+    manager.call(
+        "spawn",
+        json!({"agents":[{"name":"worker","backend":"agy","model":"orbit-4-wave-high","effort":"high","persistent":true,"task":"turn 1"}]}),
+    );
+    assert_eq!(
+        manager.call("wait", json!({"name":"worker"}))["result"],
+        "ok"
+    );
+    assert!(!read_in("agy").contains("BypassSandbox"));
+
+    manager.switch("auto");
+    manager.call("send", json!({"name":"worker","message":"turn 2"}));
+    assert_eq!(
+        manager.call("wait", json!({"name":"worker"}))["result"],
+        "ok"
+    );
+    let resumed_args = read_args("agy");
+    assert!(
+        resumed_args.contains("--conversation agy-conv-1")
+            && resumed_args.contains("--mode auto")
+            && !resumed_args.contains("--dangerously-skip-permissions")
+            && !resumed_args.contains("command(*)"),
+        "{resumed_args}"
+    );
+    assert!(read_in("agy").contains("BypassSandbox: true"));
+
+    manager.switch("acceptEdits");
+    manager.call("send", json!({"name":"worker","message":"turn 3"}));
+    assert_eq!(
+        manager.call("wait", json!({"name":"worker"}))["result"],
+        "ok"
+    );
+    assert!(!read_in("agy").contains("BypassSandbox"));
+    drop(manager);
+
+    // Full mode (--dangerously-skip-permissions) must also omit the Auto sandbox guidance.
+    let mut full = Manager::launch(root, "claude", &["--dangerously-skip-permissions"]);
+    let got = full.agents();
+    assert_eq!(got[2], writing(FULL)[2]);
+    assert!(!read_in("agy").contains("BypassSandbox"));
+    drop(full);
+
+    // Denied shell in Auto mode must not advise BypassSandbox.
+    let mut no_shell = Manager::launch(
+        root,
+        "claude",
+        &["--permission-mode", "auto", "--disallowedTools", "Bash"],
+    );
+    no_shell.switch("auto");
+    let got = no_shell.agents();
+    assert!(got[2].contains("command(*)"), "{}", got[2]);
+    assert!(!read_in("agy").contains("BypassSandbox"));
+    drop(no_shell);
+
+    // Codex with approval_policy=never keeps --mode auto on AGY but omits BypassSandbox,
+    // and newer turn metadata overrides the launch approval_policy.
+    let mut codex_never = Manager::launch(
+        root,
+        "codex",
+        &[
+            "--sandbox",
+            "workspace-write",
+            "-a",
+            "never",
+            "-c",
+            "approvals_reviewer=auto_review",
+        ],
+    );
+    let got = codex_never.agents();
+    assert_eq!(got[2], writing(["", "", "--mode auto", ""])[2]);
+    assert!(!read_in("agy").contains("BypassSandbox"));
+    codex_never.meta = json!({"x-codex-turn-metadata":{
+        "sandbox_mode":"workspace-write","auto_review_enabled":true,"approval_policy":"on-request"}});
+    let got = codex_never.agents();
+    assert_eq!(got[2], writing(["", "", "--mode auto", ""])[2]);
+    assert!(read_in("agy").contains("BypassSandbox: true"));
+    codex_never.meta = json!({"x-codex-turn-metadata":{
+        "sandbox_mode":"workspace-write","auto_review_enabled":true,"approval_policy":"never"}});
+    let got = codex_never.agents();
+    assert_eq!(got[2], writing(["", "", "--mode auto", ""])[2]);
+    assert!(!read_in("agy").contains("BypassSandbox"));
 }

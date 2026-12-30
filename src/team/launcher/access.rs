@@ -324,6 +324,9 @@ pub(in crate::team) struct Access {
     /// The latest rights sent by Codex with a tool call.
     #[serde(skip)]
     codex: Option<Level>,
+    /// The latest approval_policy sent by Codex with a tool call.
+    #[serde(skip)]
+    codex_approval: Option<String>,
     /// Codex stopped reporting rights that Parley knows.
     #[serde(skip)]
     unclear: bool,
@@ -695,6 +698,9 @@ impl Access {
             return;
         }
         let turn = &meta["x-codex-turn-metadata"];
+        if let Some(policy) = turn["approval_policy"].as_str() {
+            self.codex_approval = Some(policy.to_owned());
+        }
         let known = match turn["sandbox_mode"].as_str() {
             Some("read-only") => Some(Level::Read),
             Some("danger-full-access") => Some(Level::Full),
@@ -737,6 +743,21 @@ impl Access {
         if let Some(mode) = self.path().and_then(|p| read_mode(&self.host, &p)) {
             self.live = Some(mode);
         }
+    }
+
+    fn effective_approval(&self) -> Option<&str> {
+        self.codex_approval.as_deref().or(self.approval.as_deref())
+    }
+
+    /// Whether an AGY worker runs in Auto mode with shell commands enabled.
+    pub(in crate::team) fn agy_auto_sandbox(&self, write: bool) -> bool {
+        let codex_no_escalation =
+            self.host == "codex" && self.effective_approval() == Some("never");
+        write
+            && !self.read_only()
+            && self.level() == Level::Auto
+            && !self.denied().shell
+            && !codex_no_escalation
     }
 
     pub(in crate::team) fn level(&self) -> Level {
@@ -1850,5 +1871,147 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn agy_auto_sandbox_matches_auto_level_only() {
+        let parse = |host: &str, opts: &[&str]| {
+            let opts: Vec<_> = opts.iter().map(|s| s.to_string()).collect();
+            Access::parse(host, &opts)
+        };
+        assert!(parse("claude", &["--permission-mode", "auto"]).agy_auto_sandbox(true));
+        assert!(!parse("claude", &["--permission-mode", "auto"]).agy_auto_sandbox(false));
+        assert!(
+            !parse(
+                "claude",
+                &["--permission-mode", "auto", "--disallowedTools", "Bash"]
+            )
+            .agy_auto_sandbox(true)
+        );
+        for opts in [
+            &["--permission-mode", "plan"][..],
+            &[][..],
+            &["--permission-mode", "acceptEdits"][..],
+            &["--dangerously-skip-permissions"][..],
+        ] {
+            assert!(
+                !parse("claude", opts).agy_auto_sandbox(true),
+                "claude {opts:?}"
+            );
+        }
+        assert!(
+            parse(
+                "codex",
+                &[
+                    "-s",
+                    "workspace-write",
+                    "-c",
+                    "approvals_reviewer=auto_review"
+                ]
+            )
+            .agy_auto_sandbox(true)
+        );
+        // Codex with approval_policy=never without full access cannot leave its sandbox:
+        // mode stays Auto (--mode auto unchanged), but AGY gets no BypassSandbox hint.
+        for opts in [
+            &[
+                "--sandbox",
+                "workspace-write",
+                "-a",
+                "never",
+                "-c",
+                "approvals_reviewer=auto_review",
+            ][..],
+            &[
+                "-sworkspace-write",
+                "-anever",
+                "-c",
+                "approvals_reviewer=auto_review",
+            ][..],
+            &[
+                "--sandbox=workspace-write",
+                "--ask-for-approval",
+                "never",
+                "-c",
+                "approvals_reviewer=auto_review",
+            ][..],
+            &[
+                "--sandbox=workspace-write",
+                "--ask-for-approval=never",
+                "-c",
+                "approvals_reviewer=auto_review",
+            ][..],
+            &[
+                "--sandbox",
+                "workspace-write",
+                "-c",
+                "approval_policy=never",
+                "-c",
+                "approvals_reviewer=auto_review",
+            ][..],
+            &[
+                "--sandbox",
+                "workspace-write",
+                "--config",
+                "approval_policy=\"never\"",
+                "-c",
+                "approvals_reviewer=auto_review",
+            ][..],
+        ] {
+            let access = parse("codex", opts);
+            assert_eq!(access.level(), Level::Auto, "{opts:?}");
+            assert_eq!(other(&access, "agy", true), "--mode auto", "{opts:?}");
+            assert!(!access.agy_auto_sandbox(true), "{opts:?}");
+        }
+        // Later launch option overrides an earlier -a never.
+        assert!(
+            parse(
+                "codex",
+                &[
+                    "-s",
+                    "workspace-write",
+                    "-a",
+                    "never",
+                    "-c",
+                    "approval_policy=on-request",
+                    "-c",
+                    "approvals_reviewer=auto_review",
+                ]
+            )
+            .agy_auto_sandbox(true)
+        );
+        // Newer turn metadata overrides launch approval_policy in both directions.
+        let mut from_never = parse(
+            "codex",
+            &[
+                "-s",
+                "workspace-write",
+                "-a",
+                "never",
+                "-c",
+                "approvals_reviewer=auto_review",
+            ],
+        );
+        assert!(!from_never.agy_auto_sandbox(true));
+        // Metadata without approval_policy preserves the launch option.
+        from_never.observe_call(&json!({"x-codex-turn-metadata":{
+            "sandbox_mode":"workspace-write","auto_review_enabled":true}}));
+        assert!(!from_never.agy_auto_sandbox(true));
+        // Metadata switching approval_policy to on-request enables the guidance.
+        from_never.observe_call(&json!({"x-codex-turn-metadata":{
+            "sandbox_mode":"workspace-write","auto_review_enabled":true,"approval_policy":"on-request"}}));
+        assert_eq!(from_never.level(), Level::Auto);
+        assert!(from_never.agy_auto_sandbox(true));
+        // Metadata switching approval_policy to never disables it again.
+        from_never.observe_call(&json!({"x-codex-turn-metadata":{
+            "sandbox_mode":"workspace-write","auto_review_enabled":true,"approval_policy":"never"}}));
+        assert_eq!(from_never.level(), Level::Auto);
+        assert!(!from_never.agy_auto_sandbox(true));
+        // Full access remains Level::Full (never Auto) even with -a never.
+        let full_never = parse("codex", &["-s", "danger-full-access", "-a", "never"]);
+        assert_eq!(full_never.level(), Level::Full);
+        assert!(!full_never.agy_auto_sandbox(true));
+        assert!(parse("pi", &["--perm", "build"]).agy_auto_sandbox(true));
+        assert!(!parse("pi", &["--perm", "yolo"]).agy_auto_sandbox(true));
     }
 }

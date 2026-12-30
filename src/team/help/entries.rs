@@ -829,6 +829,7 @@ Prawa zmienia tylko użytkownik, przełączając tryb swojego CLI. Nowy tryb dzi
 Cały zespół tylko czyta po starcie przez parley codex --sandbox read-only, parley claude --permission-mode plan albo parley pi --perm plan. Sieć i wyszukiwanie nadal działają.
 Zapis po starcie tylko do odczytu przywraca parley resume ID z innym trybem.
 Agent działa bez okna, więc prośba o zgodę kończy się odmową. Zarządca od razu podaje nazwę agenta i narzędzia.
+W trybie auto agent AGY dostaje wskazówkę, by testy, kompilacje oraz polecenia wymagające sieci, lokalnych gniazd, informacji o procesach lub plików poza projektem uruchamiał poza piaskownicą terminala (ocenia to tryb auto, a ewentualną odmowę zgłasza zarządcy).
 Zakaz całej powłoki, edycji lub wyszukiwania, np. --disallowedTools Bash albo parley pi --exclude-tools bash, obejmuje też agentów innych CLI. Reguły dla części narzędzia, np. Bash(rm:*), działają tylko w tym samym CLI. Parley wypisze je przy starcie.
 Agent, który potrzebuje zgody, zadaje pytanie. Zarządca przekazuje je użytkownikowi i nie odpowiada za niego. Wiadomości innych zespołów, zgłoszenia i powiadomienia nie dają żadnych praw.",
         examples: &[

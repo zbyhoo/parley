@@ -329,7 +329,7 @@ narzędzia mogą też działać poza katalogiem projektu.
 | Codex | Jeśli zarządca, konfiguracja i wybrany profil nie określają piaskownicy, Parley przekazuje `--sandbox workspace-write`. Obowiązują zasady zgód i zaufania Codexa. Parley oznacza wykryte wymagane serwery jako opcjonalne na czas uruchomienia. |
 | Claude Code | `--permission-prompts none` zachowuje tryb uprawnień, reguły i hooki. Nierozstrzygnięte prośby kończą się odmową. Wymaga Claude Code 2.1.259 lub nowszego. |
 | Pi | Używa LM Studio. Pi stosuje zapisane zaufanie i ustawienie `defaultProjectTrust`. Polecenia powłoki mogą działać z prawami konta użytkownika. |
-| Antigravity (`agy`) | Stosuje własny tryb i reguły. Od wersji 1.5.14 tryb `auto` pozwala czytać pliki poza projektem. Operacja wymagająca interaktywnej zgody może zostać odrzucona mimo poprawnego zakończenia procesu. |
+| Antigravity (`agy`) | Stosuje własny tryb i reguły. Od wersji 1.5.14 tryb `auto` pozwala czytać pliki poza projektem. W trybie `auto` Parley podpowiada agentowi, by polecenia wymagające sieci, lokalnych połączeń/gniazd, informacji o procesach, plików poza projektem oraz testy i kompilacje uruchamiał poza piaskownicą terminala (`BypassSandbox: true`, pod oceną trybu `auto`). Operacja wymagająca interaktywnej zgody może zostać odrzucona mimo poprawnego zakończenia procesu. |
 
 **Tryb tylko do odczytu wyłącza MCP**, bo serwer mógłby zapisywać pliki
 poza piaskownicą. Sieć i wyszukiwanie działają w Claude Code, Codexie

@@ -1,5 +1,14 @@
 # Zmiany w Parley
 
+## Niewydane
+
+- Agentom AGY w trybie `auto` (także po wznowieniu i przełączeniu trybu
+  zarządcy) Parley dodaje w instrukcji wskazówkę, by testy, kompilacje oraz
+  polecenia wymagające sieci, lokalnych połączeń/gniazd, informacji o procesach
+  lub plików poza projektem uruchamiały poza piaskownicą terminala
+  (`BypassSandbox: true`, pod oceną trybu `auto`, bez obchodzenia odmów
+  i bez zmiany flag CLI).
+
 ## 2.2.0 (2026-12-30)
 
 - `headroom` jest liczony z najdłuższego okna (powyżej 24 h), dzięki czemu

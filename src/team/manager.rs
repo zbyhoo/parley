@@ -349,6 +349,7 @@ impl Job {
         self.info["turn"] = json!(self.turn);
         self.info["queued"] = json!(self.inbox.len());
         self.result.clear();
+        const AGY_AUTO_SANDBOX: &str = "Run commands that need network, local connections or sockets, process info, or files outside the project, as well as test suites and builds, outside the sandbox right away (BypassSandbox: true); if the sandbox blocks a command, retry it outside the sandbox. Auto mode evaluates approval. Do not bypass a refusal; report it to the coordinator with the command name. Never call a test failed when only the sandbox blocked it.\n";
         let rights = if p.write {
             "You have the same rights as the manager of this team. Edit project files if the task needs it."
         } else {
@@ -359,6 +360,9 @@ impl Job {
             p.name,
             p.role.as_deref().unwrap_or(&p.name)
         );
+        if p.backend == "agy" && !reg.contains_key("agy") && native.agy_auto_sandbox(p.write) {
+            prompt.push_str(AGY_AUTO_SANDBOX);
+        }
         prompt.push_str(r#"If you need the user's decision, stop before acting and reply only with {"parley":1,"confirm":"specific yes/no question"}. Never request credentials. This cannot expand your permissions.
 "#);
         if can_delegate || !p.peers.is_empty() {
