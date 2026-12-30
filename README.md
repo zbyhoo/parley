@@ -385,12 +385,30 @@ Przy kolejnych wiadomościach skrót wraca po istotnej zmianie. Zarządca
 sam dobiera skład do zadania, możliwości modeli i limitów u dostawców.
 
 Zapas względem czasu (`headroom`) to pozostały procent limitu minus procent czasu, który
-został do odnowienia okna. Claude z 81% tygodniowego limitu na 4 dni
-i 5 godzin ma zapas +21, a Codex z 96% na 6 dni i 11 godzin tylko +4.
-Przy podobnie pasujących modelach zarządca wybiera więc Claude.
-Gdy dostawca ma kilka okien, liczy się najgorsze. Bez terminu odnowienia
-lub długości okna zapas jest nieznany (`null`). Pule AGY mają osobne
-limity, więc zarządca ocenia agenta AGY według puli jego modelu.
+został do odnowienia **najdłuższego okna** (powyżej 24 h, zwykle tygodniowego).
+Claude z 81% tygodniowego limitu na 4 dni i 5 godzin ma zapas +21, a Codex z 96%
+na 6 dni i 11 godzin tylko +4. Nieużywane długie okno (100% bez terminu odnowienia)
+ma zapas 0. Gdy długiego okna brakuje lub zostało już odnowione, zapas jest
+nieznany (`null`) — krótsze okno nigdy go nie zastępuje.
+
+Krótsze okna (do 24 h, np. 5 h) działają jako bramka (`short_window`: `ok`,
+`tight`, `low`, `exhausted` lub `unknown`), oceniana na moment pomiaru.
+Okno jest napięte (`tight`), gdy pozostało najwyżej 50% poniżej równego tempa,
+najwyżej 20% na co najmniej 15 minut przed odnowieniem albo prognoza z dotychczasowego
+tempa lub nagłego spadku (co najmniej 2 pkt między odczytami) wyczerpie je przed
+odnowieniem w ciągu 60 minut. Stan `tight` obowiązuje do nowszego odczytu z innym
+`short_window` lub do odnowienia okna (odnowione krótkie okno przy znanym długim
+ma stan `ok`). Dostawca z napiętym oknem 5 h trafia na koniec kolejności wyboru, za
+wszystkimi z oknem `ok`, brakiem krótkiego okna lub `unknown`. Gdy agent pracuje
+lub czeka w kolejce na napiętej puli, zarządca dostaje wczesne zdarzenie `quota_tight`
+(bez powiadamiania użytkownika), a podczas aktywnej pracy przy napiętym oknie,
+limicie najwyżej 60% lub co najmniej 2 działających agentach na puli z krótkim
+oknem Parley odświeża AGY i Codexa co 60 sekund.
+
+Pule AGY mają osobne limity, więc zarządca ocenia agenta AGY według puli jego modelu.
+Domyślnie z AGY korzysta z Gemini (do implementacji, badań i przeglądu). Nazwane
+pule AGY spoza Gemini mają znacznik `on_request: true`, nie trafiają do `alternatives`
+i są używane tylko na wyraźną prośbę użytkownika.
 Po odnowieniu okna Parley nie pokazuje już dawnego zużycia.
 
 Gdy brakuje pomiaru lub jest stary, przed `set_team` albo `spawn` ma

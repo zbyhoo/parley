@@ -230,6 +230,9 @@ pub(super) fn sample(now: u64) -> Vec<Provider> {
         windows,
         read_at_ms,
         source: "test".into(),
+        observed: Default::default(),
+        history: Default::default(),
+        expired_short: Default::default(),
     };
     vec![
         provider(

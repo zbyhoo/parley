@@ -4622,6 +4622,49 @@ fn legacy_aliases_require_an_unambiguous_catalog_match() {
 
 #[test]
 fn production_code_has_no_agent_model_families() {
+    fn banned_word(path: &Path, line: &str) -> Option<&'static str> {
+        let mut line = line
+            .to_ascii_lowercase()
+            .replace(".gemini/antigravity-cli/log", "")
+            .replace(".gemini/config/mcp_config.json", "")
+            .replace("potion-multilingual-128m", "")
+            .replace("potion-38ebd7f", "");
+        if path.ends_with(Path::new("src/team/quota.rs")) {
+            line = line
+                .replace("outside gemini are used only", "")
+                .replace("eq_ignore_ascii_case(\"gemini\")", "");
+        } else if path.ends_with(Path::new("src/team/mcp.rs")) {
+            line = line.replace("from agy, use gemini by default", "");
+        } else if path.ends_with(Path::new("src/team/help/entries.rs")) {
+            line = line
+                .replace("domyślnie z agy zarządca używa gemini", "")
+                .replace("nazwane pule spoza gemini", "");
+        }
+        for word in line.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if let Some(&bad) = [
+                "gemini", "neon", "carbon", "opus", "sonnet", "haiku", "gpt", "llama", "qwen",
+                "mistral", "deepseek", "potion",
+            ]
+            .iter()
+            .find(|&&w| w == word)
+            {
+                return Some(bad);
+            }
+        }
+        None
+    }
+    // Hardcoded model IDs must still be caught even inside files with narrow phrase exceptions.
+    for file in [
+        "src/team/quota.rs",
+        "src/team/mcp.rs",
+        "src/team/help/entries.rs",
+    ] {
+        assert_eq!(
+            banned_word(Path::new(file), "const DEFAULT: &str = \"gemini-3-pro\";"),
+            Some("gemini"),
+            "{file}"
+        );
+    }
     fn scan(dir: &Path) {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -4644,23 +4687,8 @@ fn production_code_has_no_agent_model_families() {
                     }
                     continue;
                 }
-                let line = line
-                    .to_ascii_lowercase()
-                    .replace(".gemini/antigravity-cli/log", "")
-                    .replace(".gemini/config/mcp_config.json", "")
-                    .replace("potion-multilingual-128m", "")
-                    .replace("potion-38ebd7f", "");
-                for word in line.split(|c: char| !c.is_ascii_alphanumeric()) {
-                    assert!(
-                        ![
-                            "gemini", "neon", "carbon", "opus", "sonnet", "haiku", "gpt", "llama",
-                            "qwen", "mistral", "deepseek", "potion"
-                        ]
-                        .contains(&word),
-                        "{}:{}: {word}",
-                        path.display(),
-                        i + 1
-                    );
+                if let Some(word) = banned_word(&path, line) {
+                    panic!("{}:{}: {word}", path.display(), i + 1);
                 }
             }
         }

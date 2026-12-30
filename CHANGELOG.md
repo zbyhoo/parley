@@ -1,5 +1,24 @@
 # Zmiany w Parley
 
+## Niewydane
+
+- `headroom` jest liczony z najdłuższego okna (powyżej 24 h), dzięki czemu
+  świeże lub nieużywane okno 5 h nie zasłania zapasu tygodniowego (nieużywane
+  długie okno ma zapas `0`, a brak lub odnowienie długiego okna daje `null`).
+- Krótkie okna (do 24 h) działają jako osobna bramka `short_window` (`ok`,
+  `tight`, `low`, `exhausted`, `unknown`), oceniana na czas pomiaru wraz
+  z prognozą tempa zużycia (średniego i nagłego spadku między odczytami).
+  Lista `alternatives` ustawia dostawców z `ok`/brakiem krótkiego okna przed
+  `unknown` i `tight`, a dopiero wewnątrz według `headroom`.
+- Nazwane pule AGY spoza Gemini otrzymują `on_request: true`, nie trafiają do
+  `alternatives` i są używane tylko na wyraźną prośbę użytkownika; domyślnym
+  wyborem z AGY (do implementacji, badań i przeglądu) jest Gemini.
+- Gdy działający lub czekający w kolejce agent korzysta z puli, której krótkie
+  okno weszło w `tight`, zarządca dostaje jednorazowe zdarzenie `quota_tight`
+  na okno (bez powiadamiania użytkownika), a odświeżanie aktywnych pul AGY
+  i Codexa przy `tight`, ≤ 60% lub co najmniej 2 działających agentach na puli
+  z krótkim oknem przyspiesza do 60 sekund.
+
 ## 2.1.0 (2026-12-28)
 
 - `parley sessions` pokazuje czas ostatniej aktywności, temat rozmowy z CLI

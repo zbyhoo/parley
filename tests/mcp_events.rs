@@ -408,7 +408,9 @@ fn every_quota_view_shows_the_headroom_of_the_worst_window() {
     };
     let check = |claude: &Value, codex: &Value| {
         assert_eq!(claude["headroom"], 21, "{claude}");
+        assert_eq!(claude["short_window"], "ok", "{claude}");
         assert_eq!(codex["headroom"], 4, "{codex}");
+        assert!(codex.get("short_window").is_none(), "{codex}");
         let weekly = &claude["pace"][1];
         assert_eq!(weekly["window"], "7 dni");
         assert_eq!(weekly["remaining_percent"], 81.);
@@ -469,16 +471,20 @@ fn an_agy_agent_is_judged_by_the_pool_of_its_model() {
     let (rows, page) = c.call("spawn", role("A", "claude-opus-5-5-high"));
     assert!(page.is_null(), "{page}");
     assert!(rows[0].get("quota_warning").is_none(), "{rows}");
-    let order = json!(["claude", "codex", "agy (Claude and GPT models)"]);
-    let room = json!({"claude":21,"codex":4,"agy (Claude and GPT models)":null});
+    let order = json!(["claude", "codex"]);
+    let room = json!({"claude":21,"codex":4});
     let check = |pools: &Value| {
         assert_eq!(pools[0]["scope"], "Claude and GPT models");
         assert_eq!(pools[0]["status"], "ok");
         assert_eq!(pools[0]["remaining_percent"], 62.);
-        assert!(pools[0]["headroom"].is_null());
+        assert_eq!(pools[0]["headroom"], 48);
+        assert_eq!(pools[0]["short_window"], "ok");
+        assert_eq!(pools[0]["on_request"], true);
         assert_eq!(pools[1]["scope"], "Gemini Models");
         assert_eq!(pools[1]["status"], "low");
-        assert_eq!(pools[1]["headroom"], -75);
+        assert_eq!(pools[1]["short_window"], "low");
+        assert!(pools[1]["headroom"].is_null());
+        assert!(pools[1].get("on_request").is_none());
     };
     let pools = &rows[0]["quota"]["agy"]["pools"];
     check(pools);
@@ -496,9 +502,7 @@ fn an_agy_agent_is_judged_by_the_pool_of_its_model() {
     let summary = page["events"][0]["summary"].as_str().unwrap();
     assert!(
         summary.contains("agy Gemini Models (5 h)")
-            && summary.ends_with(
-                "Do wyboru: claude, codex, agy (Claude and GPT models) (zapas nieznany)"
-            ),
+            && summary.ends_with("Do wyboru: claude, codex"),
         "{summary}"
     );
 }
@@ -529,9 +533,12 @@ fn managers_route_new_work_automatically_within_user_constraints() {
                 "Before assigning work, check remaining quota",
                 "Compare all installed providers before every assignment",
                 "similarly suitable, choose the provider with the larger headroom, even if its remaining_percent is lower",
+                "Never start work on a tight provider while another suitable provider exists",
+                "From AGY, use Gemini by default for implementation and research as well as review",
+                "other AGY pools (on_request:true) only at the user's explicit request",
                 "headroom:null means unknown",
                 "Judge an AGY agent only by the pool whose scope names its model family",
-                "alternatives lists those available, largest headroom first",
+                "alternatives lists those available (non-tight before tight, largest headroom first, excluding on_request pools)",
                 "Never skip Claude because its reading is stale",
                 "Unknown does not mean full",
                 "keep your turn open and call wait() repeatedly",

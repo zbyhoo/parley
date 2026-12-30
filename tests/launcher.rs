@@ -760,7 +760,7 @@ fn manager_role_reaches_mcp_and_resumed_coordinators_in_both_modes() {
                 "Queue only dependent steps",
                 "Check web_search before promising online research",
                 "recheck fixes",
-                "remaining quota, reset times and headroom",
+                "remaining quota, reset times, short_window and headroom",
                 "choose the provider with the larger headroom",
                 "Unknown does not mean full",
                 "immediately assign new work to another suitable installed provider",

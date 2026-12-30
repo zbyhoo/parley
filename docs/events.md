@@ -37,7 +37,7 @@ Przy `may_have_changed_files: true` sprawdź pliki przed ponowieniem zadania.
 | `question` | `confirmation_required` | Agent czeka na decyzję użytkownika. |
 | `error` | `launch_failed`, `exit_nonzero`, `empty_result`, `stream_error`, `session_mismatch`, `invalid_action`, `permission_denied`, `worker_error` | Tura zakończyła się błędem. |
 | `limit` | `rate_limit`, `usage_limit`, `output_limit`, `budget_limit`, `turn_limit`, `timeout`, `provider_limit` | Osiągnięto limit. |
-| `quota` | `quota_low`, `quota_exhausted` | Mały lub wyczerpany limit dostawcy wskazanego przez `backend`. Sam alarm nie kończy tury. |
+| `quota` | `quota_tight`, `quota_low`, `quota_exhausted` | Napięte okno krótkie (`quota_tight`, bez powiadomienia użytkownika) albo mały/wyczerpany limit dostawcy wskazanego przez `backend`. Sam alarm nie kończy tury. |
 | `permission_denied` | `permission_denied` | CLI zgłosiło odmowę. Agent może pracować dalej. Każde nowe narzędzie w turze daje osobne zdarzenie. Po ośmiu nazwach `more-refused-tools` oznacza kolejne. Od razu podaj użytkownikowi nazwę agenta i narzędzia. |
 | `silence` | `no_progress` | Brak postępu przez 5 minut lub 30 minut przy otwartej operacji. |
 | `loop` | `repeated_tool` | Możliwa pętla po co najmniej czterech takich samych wywołaniach z rzędu w ciągu minuty. |
@@ -155,20 +155,31 @@ Quota pi {"status":"local"}
 ```
 
 `headroom` to pozostały procent limitu minus procent czasu, który został do
-odnowienia okna, w pełnych punktach. Dodatni oznacza, że limit starczy przy
-równym zużyciu. Przy kilku oknach decyduje najgorsze, a `pace` podaje dane
-każdego z nich. Pule AGY są liczone osobno. Bez pomiaru, terminu
-odnowienia lub długości któregoś okna `headroom` ma wartość `null`.
-`models` podaje `headroom` i `pace` obok surowych `windows`, a dla AGY
+odnowienia **najdłuższego okna** (powyżej 24 h), w pełnych punktach. Dodatni
+oznacza, że limit starczy przy równym zużyciu; nieużywane długie okno (100% bez
+terminu odnowienia) ma `0`. Gdy długiego okna brakuje, zostało odnowione lub nie
+ma długości/terminu, `headroom` wynosi `null` — krótkie okno (do 24 h) nigdy go
+nie zastępuje. Pole `pace` nadal podaje zapas każdego okna z osobna.
+
+Krótkie okno (do 24 h, np. 5 h) zwraca osobny stan `short_window`: `ok`, `tight`,
+`low`, `exhausted` albo `unknown` (pomijane, gdy dostawca nie ma krótkiego okna).
+Stan jest oceniany na czas pomiaru, więc `tight` obowiązuje do nowszego odczytu
+z innym `short_window` lub do odnowienia okna. Krótkie okno odnowione po odczycie
+ma stan `ok`, o ile długie okno ma znany odczyt. Pule AGY są liczone osobno; nazwane pule
+AGY spoza Gemini mają `on_request: true`, nie trafiają do `alternatives` i są
+używane wyłącznie na wyraźną prośbę użytkownika.
+`models` podaje `headroom`, `short_window` i `pace` obok surowych `windows`, a dla AGY
 listę `pools` z osobnym wierszem każdej puli. Agenta AGY oceniaj według
 puli, której `scope` zawiera rodzinę jego modelu.
 Okno odnowione po odczycie traci dawne zużycie. Pozostałe okna zostają.
 
 Wybierz skład według zadania, możliwości modeli i aktualnego zapasu.
-Przy podobnie pasujących modelach wybierz dostawcę z większym `headroom`,
-nawet gdy ma mniejszy `remaining_percent`.
+Spośród dostawców, których krótkie okno nie jest `tight`, przy podobnie pasujących
+modelach wybierz większy `headroom`, nawet gdy `remaining_percent` jest mniejszy.
 Przy brakującym lub starym pomiarze wywołaj `models` przed `set_team` lub
-`spawn`. Podczas pracy zespołu Parley odświeża limity AGY, Codexa i Claude w tle.
+`spawn`. Podczas pracy zespołu Parley odświeża limity AGY, Codexa i Claude w tle
+(dla AGY i Codexa co 60 s zamiast 5 min, gdy działa agent z krótkim oknem `tight`
+lub ≤ 60%, albo co najmniej 2 agentów na puli z krótkim oknem; backoff błędów bez zmian).
 `models` czeka do 3 sekund na pomiar, jeśli odświeżanie trwa lub jest
 już możliwe. Pozostałe polecenia MCP działają w tym czasie.
 Limit Claude pochodzi z API Anthropic oraz z `rate_limit_event` podczas
@@ -179,9 +190,9 @@ Nie pomijaj wtedy Claude. Porównaj go jako szacunek z uwzględnieniem `age_s`.
 Na macOS odczyt z pęku kluczy w tle wymaga zgody podczas uruchomienia
 [`parley quota`](../README.md#ile-zostało-do-wykorzystania) przez użytkownika.
 
-Hook wiadomości powtarza skrót po zmianie stanu, okna, terminu odnowienia,
-listy dostawców lub przedziału pozostałego limitu (co 5 punktów procentowych). Sam
-upływ czasu do odnowienia nie powoduje powtórki. Prywatne Pi pobiera
+Hook wiadomości powtarza skrót po zmianie stanu, `short_window`, `on_request`,
+okna, terminu odnowienia, listy dostawców lub przedziału pozostałego limitu
+(co 5 punktów procentowych). Sam upływ czasu do odnowienia nie powoduje powtórki. Prywatne Pi pobiera
 skrót przed pierwszą turą i sprawdza zmiany przed kolejnymi, bez wysyłania
 treści wiadomości do hooka. W katalogu tymczasowym Parley przechowuje tylko
 odcisk ostatniego skrótu dla sesji.
@@ -211,11 +222,12 @@ czas do odnowienia i wiek pomiaru. Brak wartości lub `null` oznacza brak
 danych. `stale` oznacza stary odczyt, `unknown` brak lub niepełny pomiar,
 `local` pracę lokalną. AGY ma w `pools` osobny wiersz dla każdej puli.
 
-Przy `low` i `exhausted` w `alternatives` są tylko zainstalowane CLI
-z aktualnym pomiarem, bez małych i wyczerpanych limitów. Pula AGY ma
-nazwę w nawiasie po `agy`. Lista zaczyna się od największego `headroom`,
-którego wartości podaje `alternative_headroom`. Pozycje z `null` mają
-nieznany zapas i są na końcu. Claude może się tam znaleźć na podstawie
+Przy `tight`, `low` i `exhausted` w `alternatives` są tylko zainstalowane CLI
+z aktualnym pomiarem, bez małych i wyczerpanych limitów oraz bez pul `on_request`.
+Pula AGY ma nazwę w nawiasie po `agy`. Lista jest ułożona kolejno: krótkie okno
+`ok` lub brak krótkiego okna, potem `unknown`, potem `tight`; wewnątrz każdej
+grupy pełne odczyty przed niepełnymi, większy `headroom` pierwszy, `null` na końcu.
+Wartości zapasu podaje `alternative_headroom`. Claude może się tam znaleźć na podstawie
 starszego lub niepełnego odczytu. Wtedy `estimates.claude` zawsze podaje
 `remaining_percent` i `age_s`. Te same pola zawiera `quota_warning`.
 Okno odnowione po odczycie nie unieważnia pozostałych. Jeśli znany jest
@@ -223,8 +235,12 @@ termin odnowienia, `low` i `exhausted` pozostają widoczne z wiekiem pomiaru do 
 lub nowszego odczytu. [Reguła ostrzegania](../README.md#ile-zostało-do-wykorzystania)
 uwzględnia czas do odnowienia.
 
-Gdy agent ma w profilu danego dostawcę, pierwszy niski odczyt i wyczerpanie
-limitu trafiają do kolejki jako osobne alarmy `quota` (`agent: null`, `turn: 0`).
+Gdy agent ma w profilu danego dostawcę, pierwszy niski odczyt (`quota_low`)
+i wyczerpanie limitu (`quota_exhausted`) trafiają do kolejki jako osobne alarmy
+`quota` (`agent: null`, `turn: 0`). Gdy krótkie okno wejdzie w stan `tight`
+i z tej puli korzysta działający lub czekający w kolejce agent, zarządca dostaje
+wcześniej jedno zdarzenie `quota_tight` na okno do resetu (z `alternatives`, bez
+powiadamiania użytkownika). Późniejsze `quota_low` i `quota_exhausted` nadal przychodzą.
 Alarmy powstają w tle tylko podczas pracy zespołu. Dla AGY podają nazwę
 puli i dotyczą tylko pul, z których korzystają modele agentów. Jeśli
 odczyt nie ma puli dla rodziny modelu, jej limit jest nieznany i nie ma

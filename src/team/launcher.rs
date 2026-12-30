@@ -223,10 +223,11 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
         "refresh-agy" if alias && rest.is_empty() => {
             super::quota::guarded(|| config::refresh_agy(&config::Registry::new()))
         }
-        "refresh-quota" if alias && rest.len() == 1 => {
+        "refresh-quota" if alias && !rest.is_empty() => {
             let parent = rest[0].parse()?;
+            let fast = &rest[1..];
             super::quota::guarded(|| {
-                super::quota::refresh_for(parent);
+                super::quota::refresh_for(parent, fast);
                 Ok(())
             })
         }

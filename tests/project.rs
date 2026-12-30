@@ -1676,6 +1676,88 @@ fn quota_guides_roster_selection_before_any_mcp_call() {
 }
 
 #[test]
+fn quota_hook_reports_short_window_and_on_request_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let cache = d.join(".local/state/parley/quota");
+    create_private_dir(&cache);
+    for name in ["claude", "agy"] {
+        cli(d, name, "true");
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let write_record = |name: &str, windows: Value| {
+        let path = cache.join(format!("{name}.json"));
+        let data = json!({"read_at_ms":now,"attempted_at_ms":now,"windows":windows});
+        fs::write(&path, data.to_string()).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let week_reset = now + 72 * 3_600_000;
+    let short_reset = now + 4 * 3_600_000; // 80% of 5 h left
+    write_record(
+        "claude",
+        json!([
+            {"scope":"seven_day","label":"7 dni","remaining_percent":85.0,"resets_at_ms":week_reset},
+            {"scope":"five_hour","label":"5 h","remaining_percent":51.0,"resets_at_ms":short_reset}
+        ]),
+    );
+    write_record(
+        "agy",
+        json!([
+            {"scope":"Gemini","label":"7 dni","remaining_percent":85.0,"resets_at_ms":week_reset},
+            {"scope":"Gemini","label":"5 h","remaining_percent":93.0,"resets_at_ms":short_reset}
+        ]),
+    );
+    let context = |event: &str, source: &str| {
+        let output = coordinator_hook(
+            d,
+            "claude",
+            Some("run"),
+            json!({"session_id":"digest-test","hook_event_name":event,"source":source}),
+        );
+        if output.is_empty() {
+            return String::new();
+        }
+        let value: Value = serde_json::from_str(&output).unwrap();
+        value["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let start = context("SessionStart", "startup");
+    assert!(start.contains("\"short_window\":\"ok\""), "{start}");
+    assert!(!start.contains("\"on_request\":true"), "{start}");
+    // 51% -> 50% stays in the same 5-point bucket (50), yet short_window flips ok -> tight.
+    write_record(
+        "claude",
+        json!([
+            {"scope":"seven_day","label":"7 dni","remaining_percent":85.0,"resets_at_ms":week_reset},
+            {"scope":"five_hour","label":"5 h","remaining_percent":50.0,"resets_at_ms":short_reset}
+        ]),
+    );
+    let tight = context("UserPromptSubmit", "");
+    assert!(
+        tight.contains("Quota claude ") && tight.contains("\"short_window\":\"tight\""),
+        "{tight}"
+    );
+    // Changing AGY scope to a non-Gemini named pool adds on_request:true and refreshes the digest.
+    write_record(
+        "agy",
+        json!([
+            {"scope":"Claude and GPT models","label":"7 dni","remaining_percent":85.0,"resets_at_ms":week_reset},
+            {"scope":"Claude and GPT models","label":"5 h","remaining_percent":93.0,"resets_at_ms":short_reset}
+        ]),
+    );
+    let req = context("UserPromptSubmit", "");
+    assert!(
+        req.contains("Quota agy ") && req.contains("\"on_request\":true"),
+        "{req}"
+    );
+}
+
+#[test]
 fn session_start_includes_explicit_choice_guidance() {
     let dir = tempfile::tempdir().unwrap();
     let guide = hook(

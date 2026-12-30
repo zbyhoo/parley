@@ -412,7 +412,14 @@ pub(super) fn quota_context(host: &str, native: &str, first: bool) -> String {
             let row = p.summary(at);
             text.push_str(&format!("\nQuota {name} {row}"));
             let tightest = p.tightest(at).map(|w| (&w.scope, &row["window"]));
-            (name, &row["status"], tightest).hash(&mut hash);
+            (
+                name,
+                &row["status"],
+                &row["short_window"],
+                &row["on_request"],
+                tightest,
+            )
+                .hash(&mut hash);
             // Any window can decide the headroom, not only the tightest one.
             for w in &p.windows {
                 let bucket = w.remaining_percent.map(|n| (n / 5.) as u8);

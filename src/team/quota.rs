@@ -30,6 +30,54 @@ pub struct Window {
     pub resets_at_ms: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Reading {
+    pub(super) remaining_percent: f64,
+    pub(super) at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) resets_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShortState {
+    Ok,
+    Unknown,
+    Tight,
+    Low,
+    Exhausted,
+}
+
+impl ShortState {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Unknown => "unknown",
+            Self::Tight => "tight",
+            Self::Low => "low",
+            Self::Exhausted => "exhausted",
+        }
+    }
+
+    fn severity(self) -> u8 {
+        match self {
+            Self::Ok => 0,
+            Self::Unknown => 1,
+            Self::Tight => 2,
+            Self::Low => 3,
+            Self::Exhausted => 4,
+        }
+    }
+
+    fn order_tier(self) -> u8 {
+        match self {
+            Self::Ok => 0,
+            Self::Unknown => 1,
+            Self::Tight => 2,
+            Self::Low | Self::Exhausted => 3,
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Provider {
     pub backend: String,
@@ -37,9 +85,27 @@ pub struct Provider {
     pub windows: Vec<Window>,
     pub read_at_ms: Option<u64>,
     pub source: String,
+    #[serde(skip)]
+    pub(super) observed: BTreeMap<String, u64>,
+    #[serde(skip)]
+    pub(super) history: BTreeMap<String, Vec<Reading>>,
+    #[serde(skip)]
+    pub(super) expired_short: BTreeSet<String>,
 }
 
 const INTERVAL_MS: u64 = 5 * 60 * 1000;
+const FAST_INTERVAL_MS: u64 = 60 * 1000;
+const SHORT_WINDOW_MAX_MS: u64 = 24 * 3_600_000;
+const MIN_PREV_GAP_MS: u64 = 45_000;
+const HISTORY_MAX_AGE_MS: u64 = 10 * 60_000;
+const HISTORY_STEP_MS: u64 = 15_000;
+const MAX_HISTORY: usize = 48;
+const MAX_HISTORY_TOTAL: usize = 512;
+const MIN_BURST_DROP_BP: i64 = 200;
+const RESET_JITTER_MS: u64 = 60_000;
+const TIGHT_RESET_MIN_MS: u64 = 15 * 60_000;
+const TIGHT_FORECAST_MAX_MIN: f64 = 60.0;
+const FAST_REFRESH_MAX_PERCENT: f64 = 60.0;
 const TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_WINDOWS: usize = 256;
@@ -48,6 +114,15 @@ const BACKOFF_MS: u64 = 6 * INTERVAL_MS;
 const USAGE: &str = "claude-usage";
 const ACTIVE: [&str; 3] = ["agy", "codex", USAGE];
 pub(super) const ACTION: &str = "Keep active turns running. Route new work to another suitable installed CLI, largest headroom first. Spawn if needed. Ask first if user choices, privacy or cost conflict. Otherwise act now and report afterward.";
+const TIGHT_ACTION: &str = "Keep active turns running. Route queued and new work to another suitable provider, largest headroom first. Do not start new large tasks here.";
+
+fn same_reset(a: Option<u64>, b: Option<u64>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if a.abs_diff(b) <= RESET_JITTER_MS)
+}
+
+fn percent_bp(pct: f64) -> i64 {
+    (pct * 100.0).round() as i64
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -123,7 +198,7 @@ impl Provider {
 
 // Persist only measurements, sanitized labels, timestamps and failure codes.
 // Attempts (including failed reads) are throttled independently of successes.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Record {
     attempted_at_ms: u64,
     read_at_ms: Option<u64>,
@@ -133,6 +208,9 @@ struct Record {
     // Claude may update a single window without refreshing its siblings.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     observed: BTreeMap<String, u64>,
+    // Short bounded reading history per window (~10 min), for burst forecasts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    history: BTreeMap<String, Vec<Reading>>,
 }
 
 fn recent(ts: u64, at: u64) -> bool {
@@ -145,7 +223,7 @@ impl Record {
         if file.metadata().ok()?.len() > MAX_BYTES as u64 {
             return None;
         }
-        let record: Self = serde_json::from_reader(file.take(MAX_BYTES as u64)).ok()?;
+        let mut record: Self = serde_json::from_reader(file.take(MAX_BYTES as u64)).ok()?;
         if record.read_at_ms.is_none() != record.windows.is_empty()
             || record.windows.len() > MAX_WINDOWS
             || record.windows.iter().any(|w| {
@@ -158,24 +236,143 @@ impl Record {
         {
             return None;
         }
+        record.trim_history();
         Some(record)
     }
 
+    fn trim_history(&mut self) {
+        let short_keys: BTreeSet<String> = self
+            .windows
+            .iter()
+            .filter(|w| w.is_short())
+            .map(Window::key)
+            .collect();
+        self.history.retain(|k, list| {
+            if !short_keys.contains(k) {
+                return false;
+            }
+            list.retain(|r| (0.0..=100.0).contains(&r.remaining_percent));
+            if list.len() > MAX_HISTORY {
+                let drop = list.len() - MAX_HISTORY;
+                list.drain(..drop);
+            }
+            !list.is_empty()
+        });
+        let mut total: usize = self.history.values().map(Vec::len).sum();
+        while total > MAX_HISTORY_TOTAL {
+            let Some(key) = self
+                .history
+                .iter()
+                .max_by_key(|(_, list)| list.len())
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(list) = self.history.get_mut(&key) {
+                if !list.is_empty() {
+                    list.remove(0);
+                    total -= 1;
+                }
+                if list.is_empty() {
+                    self.history.remove(&key);
+                }
+            }
+        }
+    }
+
     fn save(&self, dir: &Path, backend: &str) -> Result<()> {
-        let file = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(&file, self)?;
+        let mut bytes = serde_json::to_vec(self)?;
+        if bytes.len() > MAX_BYTES && !self.history.is_empty() {
+            let mut trimmed = self.clone();
+            trimmed.trim_history();
+            bytes = serde_json::to_vec(&trimmed)?;
+            while bytes.len() > MAX_BYTES && !trimmed.history.is_empty() {
+                let Some(key) = trimmed
+                    .history
+                    .iter()
+                    .max_by_key(|(_, list)| list.len())
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                if let Some(list) = trimmed.history.get_mut(&key) {
+                    let drop = (list.len() / 2).max(1);
+                    list.drain(..drop);
+                    if list.is_empty() {
+                        trimmed.history.remove(&key);
+                    }
+                }
+                bytes = serde_json::to_vec(&trimmed)?;
+            }
+        }
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        std::io::Write::write_all(&mut file, &bytes)?;
         file.persist(dir.join(format!("{backend}.json")))?;
         Ok(())
     }
 
     fn waiting(&self, at: u64) -> bool {
+        self.waiting_with(at, INTERVAL_MS)
+    }
+
+    fn waiting_with(&self, at: u64, interval_ms: u64) -> bool {
         let pause = if self.failure == Some(Reason::RateLimited) {
             BACKOFF_MS
-        } else {
+        } else if self.failure.is_some() {
             INTERVAL_MS
+        } else {
+            interval_ms
         };
         at.checked_sub(self.attempted_at_ms)
             .is_some_and(|age| age < pause)
+    }
+
+    fn merge_history(
+        candidates: impl IntoIterator<Item = Reading>,
+        reset: Option<u64>,
+        new_at: u64,
+    ) -> Vec<Reading> {
+        let mut items: Vec<Reading> = candidates
+            .into_iter()
+            .filter(|r| {
+                same_reset(r.resets_at_ms, reset)
+                    && r.at_ms < new_at
+                    && new_at - r.at_ms <= HISTORY_MAX_AGE_MS
+            })
+            .collect();
+        items.sort_by_key(|r| r.at_ms);
+        let mut kept: Vec<Reading> = Vec::new();
+        for r in items {
+            if kept
+                .last()
+                .is_none_or(|last| r.at_ms.saturating_sub(last.at_ms) >= HISTORY_STEP_MS)
+            {
+                kept.push(r);
+            }
+        }
+        if kept.len() > MAX_HISTORY {
+            let drop = kept.len() - MAX_HISTORY;
+            kept.drain(..drop);
+        }
+        kept
+    }
+
+    fn record_history(&mut self, old: &Window, old_at: Option<u64>, new: &Window, new_at: u64) {
+        let key = new.key();
+        if !new.is_short() || !same_reset(old.resets_at_ms, new.resets_at_ms) {
+            self.history.remove(&key);
+            return;
+        }
+        let existing = self.history.remove(&key).unwrap_or_default();
+        let added = old.remaining_percent.zip(old_at).map(|(pct, ts)| Reading {
+            remaining_percent: pct,
+            at_ms: ts,
+            resets_at_ms: old.resets_at_ms,
+        });
+        let kept = Self::merge_history(existing.into_iter().chain(added), new.resets_at_ms, new_at);
+        if !kept.is_empty() {
+            self.history.insert(key, kept);
+        }
     }
 
     // Events and direct readings keep separate files, so a slow request never
@@ -187,14 +384,64 @@ impl Record {
         let mut used = false;
         for mut new in probe.windows {
             let at = probe.observed.get(&new.scope).copied().unwrap_or(latest);
+            let key = new.key();
             if let Some(i) = self.windows.iter().position(|w| w.scope == new.scope) {
-                let old = &self.windows[i];
+                let old = self.windows[i].clone();
                 let seen = self.observed.get(&old.scope).copied().or(self.read_at_ms);
                 if old.remaining_percent.is_some() && seen >= Some(at) {
+                    if !old.is_short() {
+                        self.history.remove(&key);
+                    } else if let Some(seen_at) = seen {
+                        let kept = Self::merge_history(
+                            self.history
+                                .remove(&key)
+                                .into_iter()
+                                .flatten()
+                                .chain(probe.history.get(&key).into_iter().flatten().copied())
+                                .chain(new.remaining_percent.map(|pct| Reading {
+                                    remaining_percent: pct,
+                                    at_ms: at,
+                                    resets_at_ms: new.resets_at_ms,
+                                })),
+                            old.resets_at_ms,
+                            seen_at,
+                        );
+                        if !kept.is_empty() {
+                            self.history.insert(key, kept);
+                        }
+                    }
                     continue;
                 }
                 new.resets_at_ms = new.resets_at_ms.or(old.resets_at_ms.filter(|&t| t > at));
+                if !new.is_short() {
+                    self.history.remove(&key);
+                } else {
+                    let kept = Self::merge_history(
+                        self.history
+                            .remove(&key)
+                            .into_iter()
+                            .flatten()
+                            .chain(probe.history.get(&key).into_iter().flatten().copied())
+                            .chain(old.remaining_percent.zip(seen).map(|(pct, t)| Reading {
+                                remaining_percent: pct,
+                                at_ms: t,
+                                resets_at_ms: old.resets_at_ms,
+                            })),
+                        new.resets_at_ms,
+                        at,
+                    );
+                    if !kept.is_empty() {
+                        self.history.insert(key, kept);
+                    }
+                }
                 self.windows.remove(i);
+            } else if new.is_short()
+                && let Some(list) = probe.history.get(&key)
+            {
+                let kept = Self::merge_history(list.iter().copied(), new.resets_at_ms, at);
+                if !kept.is_empty() {
+                    self.history.insert(key, kept);
+                }
             }
             self.observed.insert(new.scope.clone(), at);
             self.windows.push(new);
@@ -231,9 +478,14 @@ impl Record {
             .map(pool)
             .collect();
         let mut partial = false;
+        let mut expired_short = BTreeSet::new();
         self.windows.retain_mut(|w| {
             if !w.renewed(seen(w), at) {
                 return true;
+            }
+            let drop_sibling = current.contains(&pool(w));
+            if drop_sibling && w.is_short() {
+                expired_short.insert(pool(w).unwrap_or_default());
             }
             // Preserve the stale status of a previously measured provider
             // when all readings expired, without advertising old amounts.
@@ -241,7 +493,7 @@ impl Record {
             w.resets_at_ms = None;
             w.label = w.period().to_owned(); // Without the old balance.
             partial |= current.is_empty();
-            !current.contains(&pool(w))
+            !drop_sibling
         });
         if claude {
             // Freshness belongs to the provider in the public API, so date
@@ -262,12 +514,17 @@ impl Record {
             Some(ts) if partial || !recent(ts, at) => Status::Stale,
             _ => Status::Ok,
         };
+        let keys: BTreeSet<_> = self.windows.iter().map(Window::key).collect();
+        self.history.retain(|k, _| keys.contains(k));
         Provider {
             backend: backend.into(),
             status,
             windows: self.windows,
             read_at_ms: self.read_at_ms,
             source: source.into(),
+            observed: self.observed,
+            history: self.history,
+            expired_short,
         }
     }
 }
@@ -334,6 +591,10 @@ impl Window {
         self.label.split(" · ").next().unwrap()
     }
 
+    fn key(&self) -> String {
+        format!("{}:{}", self.scope, self.period())
+    }
+
     fn duration_ms(&self) -> Option<u64> {
         let (count, unit) = self.period().split_once(' ')?;
         let minutes = match unit {
@@ -346,6 +607,16 @@ impl Window {
         n.checked_mul(minutes * 60_000).filter(|&ms| ms > 0)
     }
 
+    fn is_short(&self) -> bool {
+        self.duration_ms()
+            .is_some_and(|ms| ms <= SHORT_WINDOW_MAX_MS)
+    }
+
+    fn is_long(&self) -> bool {
+        self.duration_ms()
+            .is_some_and(|ms| ms > SHORT_WINDOW_MAX_MS)
+    }
+
     // Without a known deadline a window still ends after its full length.
     fn renewed(&self, read: Option<u64>, at: u64) -> bool {
         match (self.resets_at_ms, read, self.duration_ms()) {
@@ -356,11 +627,14 @@ impl Window {
     }
 
     /// Remaining quota minus the remaining time of the window, both in percent.
-    /// Above zero the quota outlasts the window at an even pace. None without
-    /// a measurement, a future reset or a known length.
+    /// Above zero the quota outlasts the window at an even pace. An unused long
+    /// window (100% with no reset time) has headroom 0.
     fn headroom(&self, at: u64) -> Option<f64> {
         let left = self.remaining_percent?;
         let length = self.duration_ms()?;
+        if self.is_long() && left == 100.0 && self.resets_at_ms.is_none() {
+            return Some(0.0);
+        }
         let time = self.resets_at_ms.filter(|&end| end > at)? - at;
         Some(left - time.min(length) as f64 * 100. / length as f64)
     }
@@ -376,16 +650,146 @@ impl Window {
 }
 
 impl Provider {
+    fn window_read_at(&self, w: &Window) -> Option<u64> {
+        self.observed.get(&w.scope).copied().or(self.read_at_ms)
+    }
+
     // A measured shortage remains relevant until a new reading or a reset.
     pub fn low_window(&self, w: &Window, at: u64) -> bool {
+        let read = self.window_read_at(w);
         match w.resets_at_ms {
-            Some(end) => end > at && self.read_at_ms.is_some_and(|t| t <= at && w.is_low(t)),
+            Some(end) => end > at && read.is_some_and(|t| t <= at && w.is_low(t)),
             // A Claude window of known length is cleared once it must have ended.
             None => {
                 (self.status == Status::Ok || (self.estimated(at) && w.duration_ms().is_some()))
                     && w.is_low(at)
             }
         }
+    }
+
+    fn has_known_long(&self, at: u64) -> bool {
+        self.windows.iter().any(|w| {
+            w.is_long() && w.remaining_percent.is_some() && !w.renewed(self.window_read_at(w), at)
+        })
+    }
+
+    fn short_state_of(&self, w: &Window, at: u64) -> ShortState {
+        if self.low_window(w, at) {
+            return if w.remaining_percent == Some(0.0) {
+                ShortState::Exhausted
+            } else {
+                ShortState::Low
+            };
+        }
+        let Some(r) = w.remaining_percent else {
+            return ShortState::Unknown;
+        };
+        let read = self.window_read_at(w);
+        if w.renewed(read, at) {
+            return if self.has_known_long(at) {
+                ShortState::Ok
+            } else {
+                ShortState::Unknown
+            };
+        }
+        let Some(length) = w.duration_ms() else {
+            return ShortState::Unknown;
+        };
+        let Some(end) = w.resets_at_ms else {
+            return if r < 100.0 {
+                ShortState::Unknown
+            } else {
+                ShortState::Ok
+            };
+        };
+        let Some(t) = read.filter(|&t| t <= at) else {
+            return ShortState::Unknown;
+        };
+        if end <= t {
+            return ShortState::Unknown;
+        }
+        let rem_ms = end.saturating_sub(t).min(length);
+        let rem_min = rem_ms as f64 / 60_000.0;
+        let t_pct = rem_ms as f64 * 100.0 / length as f64;
+        let h = r - t_pct;
+        if r <= 50.0 && h < 0.0 {
+            return ShortState::Tight;
+        }
+        if r <= 20.0 && rem_ms >= TIGHT_RESET_MIN_MS {
+            return ShortState::Tight;
+        }
+        let elapsed_ms = length.saturating_sub(rem_ms);
+        let avg_rate = if 100.0 - r >= 10.0 && elapsed_ms > 0 {
+            (100.0 - r) / (elapsed_ms as f64 / 60_000.0)
+        } else {
+            0.0
+        };
+        let r_bp = percent_bp(r);
+        let burst_rate = self
+            .history
+            .get(&w.key())
+            .and_then(|list| {
+                list.iter()
+                    .filter(|prev| {
+                        same_reset(prev.resets_at_ms, w.resets_at_ms)
+                            && t.checked_sub(prev.at_ms)
+                                .is_some_and(|dt| dt >= MIN_PREV_GAP_MS)
+                            && percent_bp(prev.remaining_percent) - r_bp >= MIN_BURST_DROP_BP
+                    })
+                    .max_by_key(|prev| prev.at_ms)
+            })
+            .and_then(|prev| {
+                let dt_ms = t.checked_sub(prev.at_ms)?;
+                let drop_bp = percent_bp(prev.remaining_percent) - r_bp;
+                Some((drop_bp as f64 / 100.0) / (dt_ms as f64 / 60_000.0))
+            })
+            .unwrap_or(0.0);
+        let rate = avg_rate.max(burst_rate);
+        if rate > 0.0 {
+            let mins_to_empty = r / rate;
+            if mins_to_empty < rem_min && mins_to_empty <= TIGHT_FORECAST_MAX_MIN {
+                return ShortState::Tight;
+            }
+        }
+        ShortState::Ok
+    }
+
+    pub(super) fn short_window_state(&self, at: u64) -> Option<ShortState> {
+        let state = self
+            .windows
+            .iter()
+            .filter(|w| w.is_short())
+            .map(|w| self.short_state_of(w, at))
+            .max_by_key(|s| s.severity());
+        let expired = self.scope().map_or(!self.expired_short.is_empty(), |s| {
+            self.expired_short.contains(s)
+        });
+        if expired {
+            let expired_state = if self.has_known_long(at) {
+                ShortState::Ok
+            } else {
+                ShortState::Unknown
+            };
+            Some(match state {
+                Some(s) if s.severity() > expired_state.severity() => s,
+                _ => expired_state,
+            })
+        } else {
+            state
+        }
+    }
+
+    /// Named AGY pools outside Gemini are used only on explicit user request.
+    pub(super) fn on_request(&self) -> bool {
+        let Some(scope) = self.scope() else {
+            return false;
+        };
+        if unnamed(scope) || !scope.chars().any(char::is_alphabetic) {
+            return false;
+        }
+        !scope
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w.eq_ignore_ascii_case("gemini"))
     }
 
     // Without a usable login nothing refreshes Claude between its turns.
@@ -405,7 +809,7 @@ impl Provider {
         if self.status != Status::Ok && !estimate {
             return None;
         }
-        let was_low = |w: &Window| estimate && self.read_at_ms.is_some_and(|t| w.is_low(t));
+        let was_low = |w: &Window| estimate && self.window_read_at(w).is_some_and(|t| w.is_low(t));
         if self
             .windows
             .iter()
@@ -423,6 +827,9 @@ impl Provider {
         let mut text = self.label();
         if let Some(t) = self.read_at_ms.filter(|_| self.estimated(at)) {
             text.push_str(&format!(" (szacunek sprzed {})", reset_in(at - t)));
+        }
+        if self.short_window_state(at) == Some(ShortState::Tight) {
+            text.push_str(" (krótkie okno napięte)");
         }
         if self.headroom(at).is_none() {
             text.push_str(" (zapas nieznany)");
@@ -478,12 +885,31 @@ impl Provider {
         }
         pools
             .into_values()
-            .map(|windows| Self {
-                backend: self.backend.clone(),
-                windows,
-                status: self.status,
-                read_at_ms: self.read_at_ms,
-                source: self.source.clone(),
+            .map(|windows| {
+                let keys: BTreeSet<_> = windows.iter().map(Window::key).collect();
+                let history = self
+                    .history
+                    .iter()
+                    .filter(|(k, _)| keys.contains(*k))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let scope = windows.first().map(|w| w.scope.as_str()).unwrap_or("");
+                let expired_short = self
+                    .expired_short
+                    .contains(scope)
+                    .then(|| scope.to_owned())
+                    .into_iter()
+                    .collect();
+                Self {
+                    backend: self.backend.clone(),
+                    windows,
+                    status: self.status,
+                    read_at_ms: self.read_at_ms,
+                    source: self.source.clone(),
+                    observed: self.observed.clone(),
+                    history,
+                    expired_short,
+                }
             })
             .collect()
     }
@@ -496,12 +922,25 @@ impl Provider {
         })
     }
 
-    /// The worst window decides, so one unknown window makes it unknown.
-    /// Split AGY into pools first, because they do not share a limit.
+    /// Headroom of the longest window (> 24 h), null when missing or unknown.
+    /// Short windows never change it. Split AGY into pools first.
     /// Rounded to whole percentage points.
     pub(super) fn headroom(&self, at: u64) -> Option<i64> {
+        let longest = self
+            .windows
+            .iter()
+            .filter(|w| w.is_long())
+            .filter_map(Window::duration_ms)
+            .max()?;
         let mut worst: Option<f64> = None;
-        for w in &self.windows {
+        for w in self
+            .windows
+            .iter()
+            .filter(|w| w.duration_ms() == Some(longest))
+        {
+            if w.renewed(self.window_read_at(w), at) {
+                return None;
+            }
             let n = w.headroom(at)?;
             worst = Some(worst.map_or(n, |m| m.min(n)));
         }
@@ -538,6 +977,12 @@ impl Provider {
         let mut row = json!({"status":status,"window":w.duration_ms().map(|_| w.period()),"remaining_percent":w.remaining_percent,
                "reset_in_s":reset.map(|ms| ms.div_ceil(1000)),"age_s":age.map(|ms| ms/1000),
                "headroom":self.headroom(at)});
+        if let Some(short) = self.short_window_state(at) {
+            row["short_window"] = json!(short.as_str());
+        }
+        if self.on_request() {
+            row["on_request"] = json!(true);
+        }
         if self.windows.len() > 1 {
             row["pace"] = json!(self.pace(at));
         }
@@ -574,9 +1019,9 @@ pub(super) fn row<'a>(report: &'a Value, p: &Provider) -> &'a Value {
         .unwrap_or(row)
 }
 
-// Installed providers that can take new work, the largest headroom first.
-// Those without a known headroom come last, after them incomplete readings. A raw percentage never decides,
-// because it ignores the time left to the reset.
+// Installed providers that can take new work. Low, exhausted and on_request
+// pools are excluded. Sorted by short window (ok/absent, unknown, tight),
+// then complete readings before partial, then larger headroom first, null last.
 fn alternatives(
     pools: &[Provider],
     at: u64,
@@ -584,12 +1029,13 @@ fn alternatives(
 ) -> Vec<(&Provider, f64)> {
     let mut found: Vec<_> = pools
         .iter()
-        .filter(|q| installed(&q.backend))
+        .filter(|q| installed(&q.backend) && !q.on_request())
         .filter_map(|q| Some((q, q.spare(at)?)))
         .collect();
     found.sort_by_key(|(q, _)| {
+        let tier = q.short_window_state(at).map_or(0, ShortState::order_tier);
         let partial = q.windows.iter().any(|w| w.remaining_percent.is_none());
-        (partial, std::cmp::Reverse(q.headroom(at)))
+        (tier, partial, std::cmp::Reverse(q.headroom(at)))
     });
     found
 }
@@ -606,16 +1052,38 @@ pub(super) fn check(team: &mut Team, providers: &[Provider], at: u64) -> Value {
             continue;
         }
         let mut row = p.summary(at);
-        if low(p, at).is_some() {
-            let others = alternatives(&pools, at, |b| config::installed(b, &team.registry));
-            if team
-                .jobs
-                .iter()
-                .any(|j| j.profile.backend == p.backend && p.serves(j.model(), &pools))
+        let is_low = low(p, at).is_some();
+        let is_tight = !is_low && p.short_window_state(at) == Some(ShortState::Tight);
+        if is_low || is_tight {
+            let others: Vec<_> = alternatives(&pools, at, |b| config::installed(b, &team.registry))
+                .into_iter()
+                .filter(|(q, _)| q.label() != p.label())
+                .collect();
+            if is_low
+                && team
+                    .jobs
+                    .iter()
+                    .any(|j| j.profile.backend == p.backend && p.serves(j.model(), &pools))
             {
                 let names: Vec<_> = others.iter().map(|(q, _)| q.mention(at)).collect();
                 for w in p.windows.iter().filter(|w| p.low_window(w, at)) {
                     changed |= alert(&mut team.events, p, w, at, &names);
+                }
+            }
+            if is_tight
+                && team.jobs.iter().any(|j| {
+                    matches!(j.info["status"].as_str(), Some("running" | "queued"))
+                        && j.profile.backend == p.backend
+                        && p.serves(j.model(), &pools)
+                })
+            {
+                let names: Vec<_> = others.iter().map(|(q, _)| q.mention(at)).collect();
+                for w in p
+                    .windows
+                    .iter()
+                    .filter(|w| w.is_short() && p.short_state_of(w, at) == ShortState::Tight)
+                {
+                    changed |= alert_tight(&mut team.events, p, w, at, &names);
                 }
             }
             // Names carry no notes. Estimates and headroom are given beside them.
@@ -690,6 +1158,93 @@ fn alert(events: &mut Events, p: &Provider, w: &Window, at: u64, others: &[Strin
     true
 }
 
+// Early warning for a tight short window while agents work or wait on the pool.
+// Delivered to the manager only (notified=true prevents user notifications).
+fn alert_tight(events: &mut Events, p: &Provider, w: &Window, at: u64, others: &[String]) -> bool {
+    let left = w.remaining_percent.unwrap();
+    let key = format!("{}:{}:{}", p.backend, w.scope, w.period());
+    let alerts = &mut events.quota_tight_alerts;
+    alerts.retain(|_, end| end.is_none_or(|t| t > at));
+    if let Some(&previous) = alerts.get(&key) {
+        match (previous, w.resets_at_ms) {
+            // A reset shift beyond same_reset() jitter marks a new window.
+            (Some(old), Some(new)) if !same_reset(Some(old), Some(new)) => {
+                alerts.remove(&key);
+            }
+            _ => {
+                let end = previous.or(w.resets_at_ms);
+                alerts.insert(key, end);
+                return end != previous;
+            }
+        }
+    }
+    let end = w.resets_at_ms;
+    let Some(event) = events.push_with_notification(None, "quota", "quota_tight", true) else {
+        return false;
+    };
+    event.backend = Some(p.backend.clone());
+    event.hint = TIGHT_ACTION.into();
+    let mut summary = p.backend.clone();
+    if p.backend == "agy" {
+        summary.push_str(&format!(" {}", w.scope));
+    }
+    summary.push_str(&format!(" ({}): okno napięte, zostało {left}%", w.period()));
+    if let Some(ms) = w.resets_at_ms.and_then(|t| t.checked_sub(at)) {
+        summary.push_str(&format!(", odnowienie za {}", reset_in(ms)));
+    }
+    if !others.is_empty() {
+        summary.push_str(&format!(". Do wyboru: {}", others.join(", ")));
+    }
+    event.summary = summary;
+    events.quota_tight_alerts.insert(key, end);
+    true
+}
+
+pub(super) fn needs_fast_refresh(p: &Provider, at: u64) -> bool {
+    matches!(p.backend.as_str(), "agy" | "codex")
+        && p.windows.iter().any(|w| {
+            w.is_short()
+                && !w.renewed(p.window_read_at(w), at)
+                && (p.short_state_of(w, at) == ShortState::Tight
+                    || w.remaining_percent
+                        .is_some_and(|r| r <= FAST_REFRESH_MAX_PERCENT))
+        })
+}
+
+pub(super) fn fast_backends(team: &Team, providers: &[Provider], at: u64) -> Vec<String> {
+    let pools = split(providers);
+    let mut fast = BTreeSet::new();
+    for p in &pools {
+        if !matches!(p.backend.as_str(), "agy" | "codex") {
+            continue;
+        }
+        let running = team
+            .jobs
+            .iter()
+            .filter(|j| {
+                (j.running.is_some() || j.info["status"] == "running")
+                    && j.profile.backend == p.backend
+                    && p.serves(j.model(), &pools)
+            })
+            .count();
+        if running == 0 {
+            continue;
+        }
+        if needs_fast_refresh(p, at) || (running >= 2 && p.short_window_state(at).is_some()) {
+            fast.insert(p.backend.clone());
+        }
+    }
+    fast.into_iter().collect()
+}
+
+fn interval_for(backend: &str, fast: &[String]) -> u64 {
+    if matches!(backend, "agy" | "codex") && fast.iter().any(|b| b == backend) {
+        FAST_INTERVAL_MS
+    } else {
+        INTERVAL_MS
+    }
+}
+
 pub(super) fn reset_in(ms: u64) -> String {
     let minutes = ms.div_ceil(60_000);
     let hours = minutes / 60;
@@ -713,6 +1268,10 @@ pub(super) fn reset_in(ms: u64) -> String {
 // A short-lived quota command owns signal handling and child cleanup. Never
 // change signal handlers of a running MCP server, worker or monitor.
 pub fn refresh_in_background() {
+    refresh_in_background_for(&[]);
+}
+
+pub(super) fn refresh_in_background_for(fast: &[String]) {
     static LAST_CHECK: AtomicU64 = AtomicU64::new(0);
     let at = now();
     let last = LAST_CHECK.load(Ordering::Relaxed);
@@ -723,17 +1282,21 @@ pub fn refresh_in_background() {
     {
         return;
     }
+    let fast: Vec<String> = fast
+        .iter()
+        .filter(|b| matches!(b.as_str(), "agy" | "codex"))
+        .cloned()
+        .collect();
     let _ = std::thread::Builder::new().spawn(move || {
         let Ok(dir) = session::private_dir("quota") else {
             return;
         };
-        if ACTIVE
-            .iter()
-            .all(|b| Record::load(&dir, b).is_some_and(|r| r.waiting(now())))
-        {
+        if ACTIVE.iter().all(|b| {
+            Record::load(&dir, b).is_some_and(|r| r.waiting_with(now(), interval_for(b, &fast)))
+        }) {
             return;
         }
-        run_refresh();
+        run_refresh(&fast);
     });
 }
 
@@ -752,14 +1315,14 @@ pub(super) fn refresh_for_models() -> Option<std::sync::mpsc::Receiver<()>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .spawn(move || {
-            run_refresh();
+            run_refresh(&[]);
             let _ = tx.send(());
         })
         .ok()?;
     Some(rx)
 }
 
-fn run_refresh() {
+fn run_refresh(fast: &[String]) {
     if let Ok(exe) = std::env::current_exe() {
         // Pass the owner's PID before spawn. The server may already be
         // gone by the time the helper initializes its first probe.
@@ -767,6 +1330,7 @@ fn run_refresh() {
         super::strip_hook_env(&mut cmd);
         let _ = cmd
             .args(["team", "refresh-quota", &std::process::id().to_string()])
+            .args(fast)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -843,15 +1407,15 @@ pub fn refresh() -> Vec<Provider> {
         && ["PARLEY_COORDINATOR", "PARLEY_WORKER", "PARLEY_RUN"]
             .iter()
             .all(|key| std::env::var_os(key).is_none());
-    refresh_all(unsafe { libc::getppid() }, manual);
+    refresh_all(unsafe { libc::getppid() }, manual, &[]);
     cached()
 }
 
-pub(super) fn refresh_for(parent: libc::pid_t) {
-    refresh_all(parent, false);
+pub(super) fn refresh_for(parent: libc::pid_t, fast: &[String]) {
+    refresh_all(parent, false, fast);
 }
 
-fn refresh_all(parent: libc::pid_t, manual: bool) {
+fn refresh_all(parent: libc::pid_t, manual: bool, fast: &[String]) {
     // This process and curl hold the token in memory, so neither may leave a
     // core dump. Only `parley quota` and `team refresh-quota` get here, and
     // both exit right after the reading.
@@ -873,14 +1437,17 @@ fn refresh_all(parent: libc::pid_t, manual: bool) {
         std::thread::scope(|scope| {
             for backend in ACTIVE {
                 let dir = &dir;
+                let interval = interval_for(backend, fast);
                 scope.spawn(move || {
                     let _ = if backend == USAGE {
                         let budget = if manual { long } else { budget };
-                        update(dir, backend, manual, budget, || {
+                        update(dir, backend, manual, interval, budget, || {
                             claude_usage(dir, &Access::current(), manual, budget)
                         })
                     } else {
-                        update(dir, backend, manual, budget, || fetch(backend, budget))
+                        update(dir, backend, manual, interval, budget, || {
+                            fetch(backend, budget)
+                        })
                     };
                 });
             }
@@ -906,6 +1473,7 @@ fn update(
     dir: &Path,
     backend: &str,
     manual: bool,
+    interval_ms: u64,
     budget: Budget,
     read: impl FnOnce() -> Result<(Vec<Window>, u64)>,
 ) -> Result<()> {
@@ -914,7 +1482,7 @@ fn update(
     let at = now();
     // The advice to run `parley quota` must work right after a background try.
     let consent = manual && record.failure == Some(Reason::Consent);
-    if record.waiting(at) && !consent {
+    if record.waiting_with(at, interval_ms) && !consent {
         return Ok(());
     }
     record.attempted_at_ms = at;
@@ -923,8 +1491,19 @@ fn update(
     match read() {
         Ok((windows, read_at)) if backend == USAGE => record.merge_claude(windows, read_at),
         Ok((windows, read_at)) => {
+            let old_windows = std::mem::take(&mut record.windows);
+            let old_at = record.read_at_ms;
+            for new in &windows {
+                let key = new.key();
+                if let Some(old) = old_windows.iter().find(|w| w.key() == key) {
+                    record.record_history(old, old_at, new, read_at);
+                } else {
+                    record.history.remove(&key);
+                }
+            }
             record.windows = windows;
             record.read_at_ms = Some(read_at);
+            record.trim_history();
         }
         Err(error) => record.failure = Some(Reason::classify(&error)),
     }
@@ -962,7 +1541,8 @@ impl Record {
                 .or_insert(self.read_at_ms.unwrap_or_default());
         }
         for mut new in windows {
-            if let Some(old) = self.windows.iter_mut().find(|w| w.scope == new.scope) {
+            if let Some(i) = self.windows.iter().position(|w| w.scope == new.scope) {
+                let old = self.windows[i].clone();
                 let ts = self.observed[&old.scope];
                 if ts > at {
                     continue;
@@ -976,8 +1556,9 @@ impl Record {
                     }
                     new.resets_at_ms = new.resets_at_ms.or(old.resets_at_ms);
                 }
-                *old = new;
-                self.observed.insert(old.scope.clone(), at);
+                self.record_history(&old, Some(ts), &new, at);
+                self.observed.insert(new.scope.clone(), at);
+                self.windows[i] = new;
             } else {
                 self.observed.insert(new.scope.clone(), at);
                 self.windows.push(new);
@@ -985,6 +1566,7 @@ impl Record {
             self.read_at_ms = Some(at.max(self.read_at_ms.unwrap_or_default()));
             self.attempted_at_ms = self.read_at_ms.unwrap_or_default();
         }
+        self.trim_history();
     }
 }
 
@@ -1916,8 +2498,14 @@ mod tests {
         let found = alternatives(&all, AT, |_| true);
         assert_eq!(found[0].0.headroom(AT), Some(21));
         assert_eq!(found[1].0.headroom(AT), Some(4));
-        // An unknown headroom comes last and says so, even with a full limit.
-        let all = [codex(100., None), claude(50.)];
+        // An unused long window (100% without reset) has headroom 0.
+        let unused = [codex(100., None), claude(50.)];
+        assert_eq!(unused[0].headroom(AT), Some(0));
+        assert_eq!(unused[1].headroom(AT), Some(-10));
+        assert_eq!(names(&unused), ["codex", "claude"]);
+        // A partly used window without reset has unknown headroom and comes last.
+        let all = [codex(80., None), claude(50.)];
+        assert_eq!(all[0].headroom(AT), None);
         assert_eq!(all[1].headroom(AT), Some(-10));
         assert_eq!(names(&all), ["claude", "codex"]);
         assert_eq!(all[0].mention(AT), "codex (zapas nieznany)");
@@ -1942,10 +2530,15 @@ mod tests {
         let all = split(&[p]);
         assert_eq!(all[0].summary(AT)["scope"], two);
         assert_eq!(all[0].summary(AT)["status"], "ok");
+        assert_eq!(all[0].summary(AT)["on_request"], true);
         assert_eq!(all[0].headroom(AT), Some(21));
         assert_eq!(all[1].summary(AT)["status"], "low");
-        assert_eq!(all[1].headroom(AT), Some(-75));
-        assert_eq!(names(&all), ["agy (Claude and GPT models)"]);
+        assert_eq!(all[1].summary(AT)["short_window"], "low");
+        assert!(all[1].summary(AT).get("on_request").is_none());
+        // Headroom comes from the long window even when the 5 h window is low.
+        assert_eq!(all[1].headroom(AT), Some(46));
+        // Non-Gemini named AGY pool is on_request and never an alternative.
+        assert!(names(&all).is_empty());
         for (model, first, second) in [
             (Some("claude-opus-5-5-high"), true, false),
             (Some("gpt-oss-120b"), true, false),
@@ -1959,16 +2552,16 @@ mod tests {
             assert_eq!(all[1].serves(model, &all), second, "{model:?}");
         }
         // A pool without a deadline or a measurement leaves the other intact.
-        for (read, row) in [
-            (AT, (one, "5 h", 100., None)),
-            (AT - 60_000, (one, "5 h", 5., Some(0))),
+        for (read, row, expected_alt) in [
+            (AT, (one, "5 h", 100., None), vec!["agy (Gemini Models)"]),
+            (AT - 60_000, (one, "5 h", 5., Some(0)), vec![]),
         ] {
             let p = reading("agy", read, &[row, (two, WEEK, 81., Some(101))]);
             assert!(p.status == Status::Ok);
             let all = split(&[p]);
             assert_eq!(all[0].headroom(AT), Some(21));
             assert_eq!(all[1].headroom(AT), None);
-            assert_eq!(names(&all)[0], "agy (Claude and GPT models)");
+            assert_eq!(names(&all), expected_alt);
         }
     }
 
@@ -1988,16 +2581,21 @@ mod tests {
         let mut agy = reading(
             "agy",
             AT,
-            &[("Pool", WEEK, 100., Some(1)), ("Pool", "5 h", 0., Some(1))],
+            &[
+                ("Gemini Models", WEEK, 100., Some(1)),
+                ("Gemini Models", "5 h", 0., Some(1)),
+            ],
         );
         agy.windows[1].remaining_percent = None;
         assert_eq!(agy.summary(AT)["status"], "unknown");
+        assert_eq!(agy.summary(AT)["short_window"], "unknown");
         let codex = reading("codex", AT, &[("primary", WEEK, 50., None)]);
         let claude = reading("claude", AT, &[("seven_day", WEEK, 50., Some(101))]);
-        assert_eq!(agy.headroom(AT), None);
+        // Weekly headroom is still known, yet unknown short window places it last.
+        assert_eq!(agy.headroom(AT), Some(99));
         assert_eq!(
             names(&[agy, codex, claude]),
-            ["claude", "codex", "agy (Pool)"]
+            ["claude", "codex", "agy (Gemini Models)"]
         );
     }
 
@@ -2064,33 +2662,1136 @@ mod tests {
         let row = spare.summary(AT);
         assert_eq!(row["window"], "7 dni");
         assert_eq!(row["headroom"], 21);
+        assert_eq!(row["short_window"], "ok");
         assert_eq!(row["pace"][0]["window"], "5 h");
         assert_eq!(row["pace"][0]["headroom"], 70);
         assert_eq!(row["pace"][1]["window"], "7 dni");
         assert_eq!(row["pace"][1]["headroom"], 21);
         assert!(!row.to_string().contains("seven_day"));
         assert!(week.summary(AT).get("pace").is_none());
-        // A short window can be worse than the weekly one.
-        let busy = claude(json!({"utilization":0.4,"resetsAt":hours(4)}));
+        assert!(week.summary(AT).get("short_window").is_none());
+        // A tight short window does not change the weekly headroom.
+        let busy = claude(json!({"utilization":0.6,"resetsAt":hours(4)}));
         let row = busy.summary(AT);
         assert_eq!(
-            (&row["window"], &row["headroom"]),
-            (&json!("5 h"), &json!(-20))
+            (&row["window"], &row["headroom"], &row["short_window"]),
+            (&json!("5 h"), &json!(21), &json!("tight"))
         );
-        // Nothing is guessed without a deadline, a length or a measurement.
+        assert_eq!(row["pace"][0]["headroom"], -40);
+        // Nothing is guessed for a long window without deadline, length or measurement.
         for p in [
             codex(json!(10080), Value::Null),
             codex(Value::Null, json!(hours(1))),
             codex(json!(10080), json!(AT / 1000)),
-            claude(json!({"utilization":0.0,"resetsAt":null})),
-            claude(json!({"utilization":null,"resetsAt":hours(1)})),
         ] {
             assert_eq!(p.headroom(AT), None);
             assert!(p.summary(AT)["headroom"].is_null());
         }
-        let part = claude(json!({"utilization":0.0,"resetsAt":null})).summary(AT);
-        assert!(part["pace"][0]["headroom"].is_null());
-        assert_eq!(part["pace"][1]["headroom"], 21);
+        // Unused or missing 5 h window leaves weekly headroom intact.
+        let unused_short = claude(json!({"utilization":0.0,"resetsAt":null})).summary(AT);
+        assert_eq!(unused_short["headroom"], 21);
+        assert_eq!(unused_short["short_window"], "ok");
+        assert!(unused_short["pace"][0]["headroom"].is_null());
+        assert_eq!(unused_short["pace"][1]["headroom"], 21);
+        let missing_short = claude(json!({"utilization":null,"resetsAt":hours(1)})).summary(AT);
+        assert_eq!(missing_short["headroom"], 21);
+        assert_eq!(missing_short["short_window"], "unknown");
+    }
+
+    #[test]
+    fn quota_cases_table_matches_blueprint() {
+        const WEEK_MS: u64 = 7 * 24 * 3_600_000;
+        const FIVE_H_MS: u64 = 5 * 3_600_000;
+        enum LongSpec {
+            Active(f64, f64), // R, T%
+            Renewed,
+            Unused,
+            None,
+        }
+        enum ShortSpec {
+            None,
+            Active {
+                r: f64,
+                rem_ms: u64,
+                prev: Option<(f64, u64)>, // (prev_r, ago_ms)
+            },
+            NoReset(f64),
+        }
+        let pct_ms = |length: u64, t_pct: f64| ((length as f64 * t_pct) / 100.0).round() as u64;
+        let build = |backend: &str,
+                     scope_long: &str,
+                     scope_short: &str,
+                     read_ago_ms: u64,
+                     long: LongSpec,
+                     short: ShortSpec|
+         -> Provider {
+            let read_at = AT - read_ago_ms;
+            let mut ws = Vec::new();
+            let mut history = BTreeMap::new();
+            match long {
+                LongSpec::Active(r, t_pct) => ws.push(Window {
+                    scope: scope_long.into(),
+                    label: WEEK.into(),
+                    remaining_percent: Some(r),
+                    resets_at_ms: Some(read_at + pct_ms(WEEK_MS, t_pct)),
+                }),
+                LongSpec::Renewed => ws.push(Window {
+                    scope: scope_long.into(),
+                    label: WEEK.into(),
+                    remaining_percent: Some(85.0),
+                    resets_at_ms: Some(AT - 60_000),
+                }),
+                LongSpec::Unused => ws.push(Window {
+                    scope: scope_long.into(),
+                    label: WEEK.into(),
+                    remaining_percent: Some(100.0),
+                    resets_at_ms: None,
+                }),
+                LongSpec::None => {}
+            }
+            match short {
+                ShortSpec::None => {}
+                ShortSpec::NoReset(r) => ws.push(Window {
+                    scope: scope_short.into(),
+                    label: "5 h".into(),
+                    remaining_percent: Some(r),
+                    resets_at_ms: None,
+                }),
+                ShortSpec::Active { r, rem_ms, prev } => {
+                    let reset = read_at + rem_ms;
+                    let w = Window {
+                        scope: scope_short.into(),
+                        label: "5 h".into(),
+                        remaining_percent: Some(r),
+                        resets_at_ms: Some(reset),
+                    };
+                    if let Some((prev_r, ago_ms)) = prev {
+                        history.insert(
+                            w.key(),
+                            vec![Reading {
+                                remaining_percent: prev_r,
+                                at_ms: read_at - ago_ms,
+                                resets_at_ms: Some(reset),
+                            }],
+                        );
+                    }
+                    ws.push(w);
+                }
+            }
+            Record {
+                windows: ws,
+                read_at_ms: Some(read_at),
+                history,
+                ..Default::default()
+            }
+            .provider(backend, "test", AT)
+        };
+
+        type Case = (
+            &'static str,
+            LongSpec,
+            ShortSpec,
+            u64,
+            Option<i64>,
+            Option<ShortState>,
+            bool,
+        );
+        let cases: &[Case] = &[
+            (
+                "Gemini today",
+                LongSpec::Active(84.7, 32.3),
+                ShortSpec::Active {
+                    r: 93.1,
+                    rem_ms: pct_ms(FIVE_H_MS, 85.0),
+                    prev: None,
+                },
+                0,
+                Some(52),
+                Some(ShortState::Ok),
+                false,
+            ),
+            (
+                "Claude today",
+                LongSpec::Active(60.0, 33.0),
+                ShortSpec::Active {
+                    r: 69.0,
+                    rem_ms: pct_ms(FIVE_H_MS, 80.0),
+                    prev: None,
+                },
+                0,
+                Some(27),
+                Some(ShortState::Ok),
+                false,
+            ),
+            (
+                "Codex today",
+                LongSpec::Active(98.0, 94.0),
+                ShortSpec::None,
+                0,
+                Some(4),
+                None,
+                false,
+            ),
+            (
+                "Fresh 5 h",
+                LongSpec::Active(85.0, 32.0),
+                ShortSpec::Active {
+                    r: 100.0,
+                    rem_ms: FIVE_H_MS,
+                    prev: None,
+                },
+                0,
+                Some(53),
+                Some(ShortState::Ok),
+                false,
+            ),
+            (
+                "Unused 5 h",
+                LongSpec::Active(45.7, 63.4),
+                ShortSpec::NoReset(100.0),
+                0,
+                Some(-18),
+                Some(ShortState::Ok),
+                false,
+            ),
+            (
+                "5 h burns fast",
+                LongSpec::Active(85.0, 32.0),
+                ShortSpec::Active {
+                    r: 40.0,
+                    rem_ms: pct_ms(FIVE_H_MS, 80.0),
+                    prev: None,
+                },
+                0,
+                Some(53),
+                Some(ShortState::Tight),
+                false,
+            ),
+            (
+                "5 h nearly gone",
+                LongSpec::Active(85.0, 32.0),
+                ShortSpec::Active {
+                    r: 18.0,
+                    rem_ms: pct_ms(FIVE_H_MS, 80.0),
+                    prev: None,
+                },
+                0,
+                Some(53),
+                Some(ShortState::Low),
+                true,
+            ),
+            (
+                "5 h small, resets in 45 min",
+                LongSpec::Active(85.0, 32.0),
+                ShortSpec::Active {
+                    r: 18.0,
+                    rem_ms: 45 * 60_000,
+                    prev: None,
+                },
+                0,
+                Some(53),
+                Some(ShortState::Tight),
+                false,
+            ),
+            (
+                "5 h small, resets in 10 min",
+                LongSpec::Active(85.0, 32.0),
+                ShortSpec::Active {
+                    r: 18.0,
+                    rem_ms: 10 * 60_000,
+                    prev: None,
+                },
+                0,
+                Some(53),
+                Some(ShortState::Ok),
+                false,
+            ),
+            (
+                "5 h used evenly",
+                LongSpec::Active(85.0, 32.0),
+                ShortSpec::Active {
+                    r: 45.0,
+                    rem_ms: pct_ms(FIVE_H_MS, 40.0),
+                    prev: None,
+                },
+                0,
+                Some(53),
+                Some(ShortState::Ok),
+                false,
+            ),
+            (
+                "Fast start",
+                LongSpec::Active(85.0, 32.0),
+                ShortSpec::Active {
+                    r: 51.0,
+                    rem_ms: pct_ms(FIVE_H_MS, 98.0),
+                    prev: None,
+                },
+                0,
+                Some(53),
+                Some(ShortState::Tight),
+                false,
+            ),
+            (
+                "Sudden burst",
+                LongSpec::Active(85.0, 32.0),
+                ShortSpec::Active {
+                    r: 60.0,
+                    rem_ms: pct_ms(FIVE_H_MS, 40.0),
+                    prev: Some((78.0, 5 * 60_000)),
+                },
+                0,
+                Some(53),
+                Some(ShortState::Tight),
+                false,
+            ),
+            (
+                "Exactly 15 min left",
+                LongSpec::Active(85.0, 32.0),
+                ShortSpec::Active {
+                    r: 18.0,
+                    rem_ms: 15 * 60_000,
+                    prev: None,
+                },
+                0,
+                Some(53),
+                Some(ShortState::Tight),
+                false,
+            ),
+            (
+                "Old reading",
+                LongSpec::Active(60.0, 33.0),
+                ShortSpec::Active {
+                    r: 40.0,
+                    rem_ms: pct_ms(FIVE_H_MS, 80.0),
+                    prev: None,
+                },
+                135 * 60_000,
+                Some(28),
+                Some(ShortState::Tight),
+                false,
+            ),
+            (
+                "Week renewed",
+                LongSpec::Renewed,
+                ShortSpec::Active {
+                    r: 18.0,
+                    rem_ms: 45 * 60_000,
+                    prev: None,
+                },
+                0,
+                None,
+                Some(ShortState::Tight),
+                false,
+            ),
+            (
+                "No reset, partly used",
+                LongSpec::Active(85.0, 32.0),
+                ShortSpec::NoReset(30.0),
+                0,
+                Some(53),
+                Some(ShortState::Unknown),
+                false,
+            ),
+            (
+                "Weekly low, 5 h full",
+                LongSpec::Active(8.0, 50.0),
+                ShortSpec::Active {
+                    r: 100.0,
+                    rem_ms: pct_ms(FIVE_H_MS, 90.0),
+                    prev: None,
+                },
+                0,
+                Some(-42),
+                Some(ShortState::Ok),
+                true,
+            ),
+            (
+                "Unused long window",
+                LongSpec::Unused,
+                ShortSpec::None,
+                0,
+                Some(0),
+                None,
+                false,
+            ),
+            (
+                "Short window only",
+                LongSpec::None,
+                ShortSpec::Active {
+                    r: 90.0,
+                    rem_ms: pct_ms(FIVE_H_MS, 80.0),
+                    prev: None,
+                },
+                0,
+                None,
+                Some(ShortState::Ok),
+                false,
+            ),
+        ];
+
+        for (name, long, short, read_ago, expected_headroom, expected_short, excluded) in cases {
+            let p = build(
+                "claude",
+                "seven_day",
+                "five_hour",
+                *read_ago,
+                match long {
+                    LongSpec::Active(r, t) => LongSpec::Active(*r, *t),
+                    LongSpec::Renewed => LongSpec::Renewed,
+                    LongSpec::Unused => LongSpec::Unused,
+                    LongSpec::None => LongSpec::None,
+                },
+                match short {
+                    ShortSpec::None => ShortSpec::None,
+                    ShortSpec::NoReset(r) => ShortSpec::NoReset(*r),
+                    ShortSpec::Active { r, rem_ms, prev } => ShortSpec::Active {
+                        r: *r,
+                        rem_ms: *rem_ms,
+                        prev: *prev,
+                    },
+                },
+            );
+            assert_eq!(p.headroom(AT), *expected_headroom, "{name}");
+            assert_eq!(p.short_window_state(AT), *expected_short, "{name}");
+            let row = p.summary(AT);
+            assert_eq!(
+                row.get("short_window").and_then(Value::as_str),
+                expected_short.map(ShortState::as_str),
+                "{name}"
+            );
+            assert_eq!(low(&p, AT).is_some(), *excluded, "{name}");
+            assert_eq!(
+                names(std::slice::from_ref(&p)).is_empty(),
+                *excluded,
+                "{name}"
+            );
+            if *name == "Old reading" {
+                // Once the short reset passes while the long window has a known
+                // reading, the fresh short window is ok (both on an already-loaded
+                // Provider and when re-loaded from the Record). Without a known
+                // long window it is unknown.
+                let after_reset = AT + 106 * 60_000;
+                assert_eq!(p.short_window_state(after_reset), Some(ShortState::Ok));
+                let t = AT - *read_ago;
+                let reloaded = Record {
+                    windows: vec![
+                        Window {
+                            scope: "seven_day".into(),
+                            label: WEEK.into(),
+                            remaining_percent: Some(60.0),
+                            resets_at_ms: Some(t + pct_ms(WEEK_MS, 33.0)),
+                        },
+                        Window {
+                            scope: "five_hour".into(),
+                            label: "5 h".into(),
+                            remaining_percent: Some(40.0),
+                            resets_at_ms: Some(t + pct_ms(FIVE_H_MS, 80.0)),
+                        },
+                    ],
+                    read_at_ms: Some(t),
+                    ..Default::default()
+                }
+                .provider("claude", "test", after_reset);
+                assert_eq!(
+                    reloaded.short_window_state(after_reset),
+                    Some(ShortState::Ok)
+                );
+                let after_both = t + pct_ms(WEEK_MS, 33.0) + 60_000;
+                assert_eq!(p.short_window_state(after_both), Some(ShortState::Unknown));
+            }
+        }
+
+        // Readings less than 45 s apart do not trigger a burst forecast.
+        let brief = build(
+            "claude",
+            "seven_day",
+            "five_hour",
+            0,
+            LongSpec::Active(85.0, 32.0),
+            ShortSpec::Active {
+                r: 60.0,
+                rem_ms: pct_ms(FIVE_H_MS, 40.0),
+                prev: Some((78.0, 30_000)),
+            },
+        );
+        assert_eq!(brief.short_window_state(AT), Some(ShortState::Ok));
+    }
+
+    #[test]
+    fn alternatives_order_today_and_tight_gate() {
+        const WEEK_MS: u64 = 7 * 24 * 3_600_000;
+        const FIVE_H_MS: u64 = 5 * 3_600_000;
+        let ms = |len: u64, pct: f64| ((len as f64 * pct) / 100.0).round() as u64;
+        let mk = |backend: &str, windows: Vec<Window>| {
+            Record {
+                windows,
+                read_at_ms: Some(AT),
+                ..Default::default()
+            }
+            .provider(backend, "test", AT)
+        };
+        let gemini = mk(
+            "agy",
+            vec![
+                Window {
+                    scope: "Gemini Models".into(),
+                    label: WEEK.into(),
+                    remaining_percent: Some(84.7),
+                    resets_at_ms: Some(AT + ms(WEEK_MS, 32.3)),
+                },
+                Window {
+                    scope: "Gemini Models".into(),
+                    label: "5 h".into(),
+                    remaining_percent: Some(93.1),
+                    resets_at_ms: Some(AT + ms(FIVE_H_MS, 85.0)),
+                },
+            ],
+        );
+        let claude = mk(
+            "claude",
+            vec![
+                Window {
+                    scope: "seven_day".into(),
+                    label: WEEK.into(),
+                    remaining_percent: Some(60.0),
+                    resets_at_ms: Some(AT + ms(WEEK_MS, 33.0)),
+                },
+                Window {
+                    scope: "five_hour".into(),
+                    label: "5 h".into(),
+                    remaining_percent: Some(69.0),
+                    resets_at_ms: Some(AT + ms(FIVE_H_MS, 80.0)),
+                },
+            ],
+        );
+        let codex = mk(
+            "codex",
+            vec![Window {
+                scope: "primary".into(),
+                label: WEEK.into(),
+                remaining_percent: Some(98.0),
+                resets_at_ms: Some(AT + ms(WEEK_MS, 94.0)),
+            }],
+        );
+        assert_eq!(
+            names(&[codex.clone(), claude.clone(), gemini.clone()]),
+            ["agy (Gemini Models)", "claude", "codex"]
+        );
+
+        // Tight 5 h window puts Gemini (+53) after Codex (+4).
+        let gemini_tight = mk(
+            "agy",
+            vec![
+                Window {
+                    scope: "Gemini Models".into(),
+                    label: WEEK.into(),
+                    remaining_percent: Some(85.0),
+                    resets_at_ms: Some(AT + ms(WEEK_MS, 32.0)),
+                },
+                Window {
+                    scope: "Gemini Models".into(),
+                    label: "5 h".into(),
+                    remaining_percent: Some(40.0),
+                    resets_at_ms: Some(AT + ms(FIVE_H_MS, 80.0)),
+                },
+            ],
+        );
+        assert_eq!(
+            names(&[gemini_tight.clone(), codex.clone()]),
+            ["codex", "agy (Gemini Models)"]
+        );
+
+        // Tier order: ok/absent -> unknown -> tight.
+        let gemini_unknown_short = mk(
+            "agy",
+            vec![
+                Window {
+                    scope: "Gemini Models".into(),
+                    label: WEEK.into(),
+                    remaining_percent: Some(85.0),
+                    resets_at_ms: Some(AT + ms(WEEK_MS, 32.0)),
+                },
+                Window {
+                    scope: "Gemini Models".into(),
+                    label: "5 h".into(),
+                    remaining_percent: Some(30.0),
+                    resets_at_ms: None,
+                },
+            ],
+        );
+        let claude_tight = mk(
+            "claude",
+            vec![
+                Window {
+                    scope: "seven_day".into(),
+                    label: WEEK.into(),
+                    remaining_percent: Some(90.0),
+                    resets_at_ms: Some(AT + ms(WEEK_MS, 20.0)),
+                },
+                Window {
+                    scope: "five_hour".into(),
+                    label: "5 h".into(),
+                    remaining_percent: Some(40.0),
+                    resets_at_ms: Some(AT + ms(FIVE_H_MS, 80.0)),
+                },
+            ],
+        );
+        assert_eq!(
+            names(&[claude_tight, gemini_unknown_short, codex]),
+            ["codex", "agy (Gemini Models)", "claude"]
+        );
+    }
+
+    #[test]
+    fn agy_on_request_marks_non_gemini_named_pools_only() {
+        let p = reading(
+            "agy",
+            AT,
+            &[
+                ("Gemini Models", WEEK, 85., Some(54)),
+                ("Claude and GPT models", WEEK, 95., Some(54)),
+                ("grupa 1", WEEK, 80., Some(54)),
+            ],
+        );
+        let pools = split(&[p]);
+        let by = |scope: &str| pools.iter().find(|p| p.scope() == Some(scope)).unwrap();
+        assert!(!by("Gemini Models").on_request());
+        assert!(by("Gemini Models").summary(AT).get("on_request").is_none());
+        assert!(by("Claude and GPT models").on_request());
+        assert_eq!(by("Claude and GPT models").summary(AT)["on_request"], true);
+        assert!(!by("grupa 1").on_request());
+        assert!(by("grupa 1").summary(AT).get("on_request").is_none());
+        // Even when only AGY is installed, Claude and GPT models is never an alternative.
+        let found: Vec<_> = alternatives(&pools, AT, |b| b == "agy")
+            .into_iter()
+            .map(|(p, _)| p.label())
+            .collect();
+        assert_eq!(found, ["agy (Gemini Models)", "agy (grupa 1)"]);
+    }
+
+    #[test]
+    fn quota_tight_event_fires_once_for_active_agents_without_notifying_user() {
+        let end = AT + 4 * 3_600_000;
+        let tight_agy = Record {
+            windows: vec![
+                Window {
+                    scope: "Gemini Models".into(),
+                    label: WEEK.into(),
+                    remaining_percent: Some(85.0),
+                    resets_at_ms: Some(AT + 54 * 3_600_000),
+                },
+                Window {
+                    scope: "Gemini Models".into(),
+                    label: "5 h".into(),
+                    remaining_percent: Some(40.0),
+                    resets_at_ms: Some(end),
+                },
+                Window {
+                    scope: "Claude and GPT models".into(),
+                    label: WEEK.into(),
+                    remaining_percent: Some(95.0),
+                    resets_at_ms: Some(AT + 54 * 3_600_000),
+                },
+            ],
+            read_at_ms: Some(AT),
+            ..Default::default()
+        }
+        .provider("agy", "test", AT);
+        let codex = reading("codex", AT, &[("primary", WEEK, 98., Some(158))]);
+
+        let mut team = Team::default();
+        // Idle agent on Gemini: no quota_tight event.
+        let mk_gemini_job = || {
+            crate::team::manager::Job::new(crate::team::Task {
+                name: "g".into(),
+                backend: "agy".into(),
+                model: Some("gemini-4-neon-high".into()),
+                ..Default::default()
+            })
+        };
+        team.jobs.push(mk_gemini_job());
+        let report = check(&mut team, &[tight_agy.clone(), codex.clone()], AT);
+        assert!(team.events.pending.is_empty());
+        assert_eq!(report["agy"]["pools"][1]["short_window"], "tight");
+
+        // Running agent on another pool: still no quota_tight event.
+        team.jobs.clear();
+        let mut other = crate::team::manager::Job::new(crate::team::Task {
+            name: "c".into(),
+            backend: "agy".into(),
+            model: Some("claude-opus-5-5-high".into()),
+            ..Default::default()
+        });
+        other.info["status"] = json!("running");
+        team.jobs.push(other);
+        check(&mut team, &[tight_agy.clone(), codex.clone()], AT);
+        assert!(team.events.pending.is_empty());
+
+        // Queued agent on Gemini: emits one quota_tight event, notified=true (no user alert).
+        let mut job = mk_gemini_job();
+        job.info["status"] = json!("queued");
+        team.jobs.push(job);
+        check(&mut team, &[tight_agy.clone(), codex.clone()], AT);
+        assert_eq!(team.events.pending.len(), 1);
+        let pending = &team.events.pending[0];
+        assert!(pending.notified, "quota_tight must not notify the user");
+        assert!(!pending.woken);
+        assert_eq!(pending.event.kind, "quota");
+        assert_eq!(pending.event.code, "quota_tight");
+        assert_eq!(pending.event.backend.as_deref(), Some("agy"));
+        assert!(pending.event.summary.contains("Gemini Models"));
+        assert!(pending.event.hint.contains("Keep active turns running"));
+        assert!(
+            pending.event.hint.contains("no new large tasks")
+                || pending.event.hint.contains("Do not start new large tasks")
+        );
+        assert!(json!(&pending.event).to_string().len() <= 576);
+
+        // Second check in the same window does not repeat quota_tight.
+        check(&mut team, &[tight_agy.clone(), codex.clone()], AT + 60_000);
+        assert_eq!(team.events.pending.len(), 1);
+
+        // Dropping into low later still emits quota_low.
+        let mut low_agy = tight_agy.clone();
+        low_agy.windows[1].remaining_percent = Some(15.0);
+        check(&mut team, &[low_agy, codex.clone()], AT + 120_000);
+        assert_eq!(team.events.pending.len(), 2);
+        assert_eq!(team.events.pending[1].event.code, "quota_low");
+        assert!(!team.events.pending[1].notified);
+
+        // After reset, a new tight window can fire quota_tight again.
+        let next_at = end + 60_000;
+        let next_tight = Record {
+            windows: vec![
+                Window {
+                    scope: "Gemini Models".into(),
+                    label: WEEK.into(),
+                    remaining_percent: Some(80.0),
+                    resets_at_ms: Some(next_at + 50 * 3_600_000),
+                },
+                Window {
+                    scope: "Gemini Models".into(),
+                    label: "5 h".into(),
+                    remaining_percent: Some(40.0),
+                    resets_at_ms: Some(next_at + 4 * 3_600_000),
+                },
+            ],
+            read_at_ms: Some(next_at),
+            ..Default::default()
+        }
+        .provider("agy", "test", next_at);
+        check(&mut team, &[next_tight, codex], next_at);
+        assert_eq!(team.events.pending.len(), 3);
+        assert_eq!(team.events.pending[2].event.code, "quota_tight");
+    }
+
+    #[test]
+    fn fast_refresh_interval_applies_only_to_running_tight_or_below_60_non_claude() {
+        let mk_provider = |backend: &str, scope: &str, r: f64| {
+            Record {
+                windows: vec![Window {
+                    scope: scope.into(),
+                    label: "5 h".into(),
+                    remaining_percent: Some(r),
+                    resets_at_ms: Some(AT + 4 * 3_600_000),
+                }],
+                read_at_ms: Some(AT),
+                ..Default::default()
+            }
+            .provider(backend, "test", AT)
+        };
+        let agy_55 = mk_provider("agy", "Gemini Models", 55.0);
+        let agy_70 = mk_provider("agy", "Gemini Models", 70.0);
+        let claude_40 = mk_provider("claude", "five_hour", 40.0);
+
+        let mut team = Team::default();
+        let mut agy_job = crate::team::manager::Job::new(crate::team::Task {
+            name: "g".into(),
+            backend: "agy".into(),
+            model: Some("gemini-4-neon-high".into()),
+            ..Default::default()
+        });
+        let mut claude_job = crate::team::manager::Job::new(crate::team::Task {
+            name: "c".into(),
+            backend: "claude".into(),
+            model: Some("claude-opus-5-6".into()),
+            ..Default::default()
+        });
+        // Nothing running -> no fast refresh.
+        agy_job.info["status"] = json!("queued");
+        team.jobs.push(agy_job);
+        assert!(fast_backends(&team, &[agy_55.clone(), claude_40.clone()], AT).is_empty());
+
+        // Running on AGY <= 60% -> fast refresh for agy only; running on Claude never fast-probes.
+        team.jobs[0].info["status"] = json!("running");
+        claude_job.info["status"] = json!("running");
+        team.jobs.push(claude_job);
+        assert_eq!(
+            fast_backends(&team, &[agy_55, claude_40.clone()], AT),
+            ["agy"]
+        );
+        // Running on AGY > 60% and ok with 1 agent -> no fast refresh.
+        assert!(fast_backends(&team, &[agy_70.clone(), claude_40.clone()], AT).is_empty());
+
+        // 2 running agents on the same pool with a short window -> fast refresh even above 60%.
+        let mut agy_job2 = crate::team::manager::Job::new(crate::team::Task {
+            name: "g2".into(),
+            backend: "agy".into(),
+            model: Some("gemini-4-neon-high".into()),
+            ..Default::default()
+        });
+        agy_job2.info["status"] = json!("running");
+        team.jobs.push(agy_job2);
+        assert_eq!(
+            fast_backends(&team, &[agy_70.clone(), claude_40.clone()], AT),
+            ["agy"]
+        );
+
+        // 2 running agents on Claude never fast-probe; 2 on Codex without a short window stay slow.
+        let mut claude_job2 = crate::team::manager::Job::new(crate::team::Task {
+            name: "c2".into(),
+            backend: "claude".into(),
+            model: Some("claude-opus-5-6".into()),
+            ..Default::default()
+        });
+        claude_job2.info["status"] = json!("running");
+        team.jobs.push(claude_job2);
+        let codex_week = reading("codex", AT, &[("primary", WEEK, 80., Some(100))]);
+        for name in ["x1", "x2"] {
+            let mut j = crate::team::manager::Job::new(crate::team::Task {
+                name: name.into(),
+                backend: "codex".into(),
+                model: Some("test-gpt".into()),
+                ..Default::default()
+            });
+            j.info["status"] = json!("running");
+            team.jobs.push(j);
+        }
+        assert!(fast_backends(&team, &[claude_40, codex_week], AT).is_empty());
+        // 2 running agents on Codex WITH a short window > 60% -> fast refresh.
+        let codex_short = mk_provider("codex", "primary", 61.0);
+        assert_eq!(fast_backends(&team, &[codex_short], AT), ["codex"]);
+        // 1 running agent on each of two separate AGY pools > 60% -> no fast refresh.
+        let agy_two_pools = Record {
+            windows: vec![
+                Window {
+                    scope: "Gemini Models".into(),
+                    label: "5 h".into(),
+                    remaining_percent: Some(65.0),
+                    resets_at_ms: Some(AT + 4 * 3_600_000),
+                },
+                Window {
+                    scope: "Claude and GPT models".into(),
+                    label: "5 h".into(),
+                    remaining_percent: Some(65.0),
+                    resets_at_ms: Some(AT + 4 * 3_600_000),
+                },
+            ],
+            read_at_ms: Some(AT),
+            ..Default::default()
+        }
+        .provider("agy", "test", AT);
+        team.jobs.clear();
+        for (name, model) in [("g", "gemini-4-neon-high"), ("c", "claude-opus-5-5-high")] {
+            let mut j = crate::team::manager::Job::new(crate::team::Task {
+                name: name.into(),
+                backend: "agy".into(),
+                model: Some(model.into()),
+                ..Default::default()
+            });
+            j.info["status"] = json!("running");
+            team.jobs.push(j);
+        }
+        assert!(fast_backends(&team, &[agy_two_pools], AT).is_empty());
+        let _ = agy_70;
+
+        // Interval and failure backoff behavior.
+        let mut rec = Record {
+            attempted_at_ms: AT,
+            read_at_ms: Some(AT),
+            ..Default::default()
+        };
+        assert!(rec.waiting_with(AT + 59_000, FAST_INTERVAL_MS));
+        assert!(!rec.waiting_with(AT + 60_000, FAST_INTERVAL_MS));
+        // Failure keeps 5 min backoff even when fast interval is requested.
+        rec.failure = Some(Reason::Failed);
+        assert!(rec.waiting_with(AT + 60_000, FAST_INTERVAL_MS));
+        assert!(!rec.waiting_with(AT + INTERVAL_MS, FAST_INTERVAL_MS));
+        // RateLimited keeps 30 min backoff.
+        rec.failure = Some(Reason::RateLimited);
+        assert!(rec.waiting_with(AT + INTERVAL_MS, FAST_INTERVAL_MS));
+        assert!(!rec.waiting_with(AT + BACKOFF_MS, FAST_INTERVAL_MS));
+    }
+
+    #[test]
+    fn old_records_without_previous_load_and_new_updates_store_previous() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agy.json");
+        let old_json = json!({
+            "attempted_at_ms": AT - 120_000,
+            "read_at_ms": AT - 120_000,
+            "windows": [{
+                "scope": "Gemini Models",
+                "label": "5 h",
+                "remaining_percent": 78.0,
+                "resets_at_ms": AT + 2 * 3_600_000
+            }]
+        });
+        std::fs::write(&path, old_json.to_string()).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded = Record::load(dir.path(), "agy").unwrap();
+        assert!(loaded.history.is_empty());
+
+        let reset = AT + 2 * 3_600_000;
+        let mut r = loaded;
+        let old = r.windows[0].clone();
+        let new = Window {
+            scope: "Gemini Models".into(),
+            label: "5 h".into(),
+            remaining_percent: Some(60.0),
+            resets_at_ms: Some(reset),
+        };
+        r.record_history(&old, r.read_at_ms, &new, AT);
+        r.windows[0] = new;
+        r.read_at_ms = Some(AT);
+        r.save(dir.path(), "agy").unwrap();
+        let reloaded = Record::load(dir.path(), "agy").unwrap();
+        let p = reloaded.provider("agy", "test", AT);
+        assert_eq!(p.short_window_state(AT), Some(ShortState::Tight));
+    }
+
+    #[test]
+    fn merge_claude_dense_readings_detect_burst_even_after_long_idle() {
+        let reset_s = (AT + 2 * 3_600_000) / 1000; // 40% of 5 h remaining at AT
+        let week_reset_s = (AT + 3 * 86_400_000) / 1000;
+        let event = |rem_pct: f64| {
+            claude(&json!({"unifiedWindows": {
+                "five_hour": {"utilization": (100.0 - rem_pct) / 100.0, "resetsAt": reset_s},
+                "seven_day": {"utilization": 0.15, "resetsAt": week_reset_s}
+            }}))
+        };
+        for idle in [false, true] {
+            for step_s in [5_u64, 20, 60] {
+                let mut rec = Record::default();
+                let start = AT - 5 * 60_000;
+                if idle {
+                    // Long idle at 90% before the 5-minute burst.
+                    rec.merge_claude(event(90.0), start - 60 * 60_000);
+                    rec.merge_claude(event(90.0), start - 20 * 60_000);
+                    rec.merge_claude(event(90.0), start - 2 * 60_000);
+                }
+                let steps = 300 / step_s;
+                for k in 0..=steps {
+                    let t = start + k * step_s * 1000;
+                    let rem = 78.0 - 18.0 * (k * step_s) as f64 / 300.0;
+                    rec.merge_claude(event(rem), t);
+                }
+                let p = rec.provider("claude", "rate_limit_event", AT);
+                assert_eq!(
+                    p.short_window_state(AT),
+                    Some(ShortState::Tight),
+                    "idle={idle}, step={step_s}s"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn small_wobble_is_not_tight_and_burst_recovers_once_stable() {
+        let week_reset_s = (AT + 3 * 86_400_000) / 1000;
+        let ev = |rem_pct: f64, r_s: u64| {
+            claude(&json!({"unifiedWindows": {
+                "five_hour": {"utilization": (100.0 - rem_pct) / 100.0, "resetsAt": r_s},
+                "seven_day": {"utilization": 0.15, "resetsAt": week_reset_s}
+            }}))
+        };
+        // Wobble 21.4 -> 21.0 -> 21.4% (1 min apart, 55 min left): stays ok throughout.
+        let reset_s = (AT + 55 * 60_000) / 1000;
+        let mut rec = Record::default();
+        rec.merge_claude(ev(21.4, reset_s), AT - 2 * 60_000);
+        rec.merge_claude(ev(21.0, reset_s), AT - 60_000);
+        assert_eq!(
+            rec.clone()
+                .provider("claude", "rate_limit_event", AT - 60_000)
+                .short_window_state(AT - 60_000),
+            Some(ShortState::Ok)
+        );
+        rec.merge_claude(ev(21.4, reset_s), AT);
+        assert_eq!(
+            rec.provider("claude", "rate_limit_event", AT)
+                .short_window_state(AT),
+            Some(ShortState::Ok)
+        );
+
+        // Gradual 63 -> 61.5 -> 60% every minute at 120 min left: picks newest reading
+        // satisfying BOTH >= 45 s and >= 2 pts (63% -> 3 pts in 2 min = 1.5/min -> 40 min -> tight).
+        let burst_reset_s = (AT + 2 * 3_600_000) / 1000;
+        let mut rec = Record::default();
+        rec.merge_claude(ev(63.0, burst_reset_s), AT - 2 * 60_000);
+        rec.merge_claude(ev(61.5, burst_reset_s), AT - 60_000);
+        rec.merge_claude(ev(60.0, burst_reset_s), AT);
+        assert_eq!(
+            rec.clone()
+                .provider("claude", "rate_limit_event", AT)
+                .short_window_state(AT),
+            Some(ShortState::Tight)
+        );
+        // Once steady around 60 -> 59.5% for a few minutes, rate from the older 63% reading
+        // drops below R/60 (3.5% in 4 min = 0.875/min -> 68 min > 60 min) and state returns to ok.
+        rec.merge_claude(ev(59.5, burst_reset_s), AT + 60_000);
+        rec.merge_claude(ev(59.5, burst_reset_s), AT + 2 * 60_000);
+        assert_eq!(
+            rec.provider("claude", "rate_limit_event", AT + 2 * 60_000)
+                .short_window_state(AT + 2 * 60_000),
+            Some(ShortState::Ok)
+        );
+
+        // Exact 2.0-point boundary with f64-imprecise decimals: 65.1 -> 63.1% in 1 min at 120 min left.
+        let mut rec = Record::default();
+        rec.merge_claude(ev(65.1, burst_reset_s), AT - 60_000);
+        rec.merge_claude(ev(63.1, burst_reset_s), AT);
+        assert_eq!(
+            rec.provider("claude", "rate_limit_event", AT)
+                .short_window_state(AT),
+            Some(ShortState::Tight)
+        );
+    }
+
+    #[test]
+    fn tight_alert_fires_again_when_reset_shifts_outside_jitter() {
+        let mut events = Events::default();
+        let make = |reset_ms: u64| {
+            Record {
+                windows: vec![Window {
+                    scope: "five_hour".into(),
+                    label: "5 h".into(),
+                    remaining_percent: Some(40.0),
+                    resets_at_ms: Some(reset_ms),
+                }],
+                read_at_ms: Some(AT),
+                ..Default::default()
+            }
+            .provider("claude", "test", AT)
+        };
+        // 16:00 (2 h after AT) -> first tight alert.
+        let r1600 = AT + 2 * 3_600_000;
+        let p1 = make(r1600);
+        assert!(alert_tight(&mut events, &p1, &p1.windows[0], AT, &[]));
+        assert_eq!(events.pending.len(), 1);
+        // Minor jitter (+30 s) stays deduplicated.
+        let p_jitter = make(r1600 + 30_000);
+        assert!(!alert_tight(
+            &mut events,
+            &p_jitter,
+            &p_jitter.windows[0],
+            AT + 10_000,
+            &[]
+        ));
+        assert_eq!(events.pending.len(), 1);
+        // Reset shifted to 17:10 (+70 min, outside same_reset tolerance) -> new window, new alert.
+        let r1710 = r1600 + 70 * 60_000;
+        let p2 = make(r1710);
+        assert!(alert_tight(
+            &mut events,
+            &p2,
+            &p2.windows[0],
+            AT + 20_000,
+            &[]
+        ));
+        assert_eq!(events.pending.len(), 2);
+        assert_eq!(events.pending[1].event.code, "quota_tight");
+        assert!(events.pending[1].notified);
+        // Same 17:10 window does not fire a third time.
+        assert!(!alert_tight(
+            &mut events,
+            &p2,
+            &p2.windows[0],
+            AT + 30_000,
+            &[]
+        ));
+        assert_eq!(events.pending.len(), 2);
+    }
+
+    #[test]
+    fn history_keeps_short_windows_only_and_never_exceeds_max_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        // Long windows never accumulate history; short windows do.
+        let mut rec = Record::default();
+        let short_reset = (AT + 2 * 3_600_000) / 1000;
+        let week_reset = (AT + 3 * 86_400_000) / 1000;
+        let ev = |s_used: f64, w_used: f64| {
+            claude(&json!({"unifiedWindows": {
+                "five_hour": {"utilization": s_used, "resetsAt": short_reset},
+                "seven_day": {"utilization": w_used, "resetsAt": week_reset}
+            }}))
+        };
+        rec.merge_claude(ev(0.20, 0.10), AT - 2 * 60_000);
+        rec.merge_claude(ev(0.25, 0.12), AT - 60_000);
+        rec.merge_claude(ev(0.30, 0.14), AT);
+        assert!(rec.history.contains_key("five_hour:5 h"));
+        assert!(!rec.history.contains_key("seven_day:7 dni"));
+
+        // Worst-case 256 max-length short windows with 48 readings each still save <= MAX_BYTES
+        // and load back cleanly.
+        let mut huge = Record {
+            attempted_at_ms: AT,
+            read_at_ms: Some(AT),
+            ..Default::default()
+        };
+        let end = AT + 2 * 3_600_000;
+        for i in 0..MAX_WINDOWS {
+            let scope = format!("pool-{i:03}-{}", "x".repeat(71));
+            assert_eq!(scope.len(), 80);
+            let w = Window {
+                scope: scope.clone(),
+                label: "5 h".into(),
+                remaining_percent: Some(50.0),
+                resets_at_ms: Some(end),
+            };
+            let list: Vec<Reading> = (0..MAX_HISTORY)
+                .map(|k| Reading {
+                    remaining_percent: 90.0 - k as f64 * 0.5,
+                    at_ms: AT - (MAX_HISTORY - k) as u64 * HISTORY_STEP_MS,
+                    resets_at_ms: Some(end),
+                })
+                .collect();
+            huge.history.insert(w.key(), list);
+            huge.windows.push(w);
+        }
+        huge.save(dir.path(), "agy").unwrap();
+        let size = std::fs::metadata(dir.path().join("agy.json"))
+            .unwrap()
+            .len() as usize;
+        assert!(size <= MAX_BYTES, "saved {size} > {MAX_BYTES}");
+        let loaded = Record::load(dir.path(), "agy").unwrap();
+        assert_eq!(loaded.windows.len(), MAX_WINDOWS);
+        assert!(!loaded.history.is_empty());
+    }
+
+    #[test]
+    fn spare_uses_each_windows_own_read_time_not_the_oldest() {
+        let mut rec = Record::default();
+        // Weekly reading from 180 min ago; fresh 5 h reading at 15% with 10 min left.
+        rec.merge_claude(
+            claude(&json!({"unifiedWindows": {
+                "seven_day": {"utilization": 0.40, "resetsAt": (AT + 3 * 86_400_000) / 1000}
+            }})),
+            AT - 180 * 60_000,
+        );
+        rec.merge_claude(
+            claude(&json!({"unifiedWindows": {
+                "five_hour": {"utilization": 0.85, "resetsAt": (AT + 10 * 60_000) / 1000}
+            }})),
+            AT,
+        );
+        let p = rec.provider("claude", "rate_limit_event", AT);
+        assert!(p.status == Status::Stale);
+        assert!(low(&p, AT).is_none());
+        assert_eq!(p.short_window_state(AT), Some(ShortState::Ok));
+        assert!(p.spare(AT).is_some());
+        assert_eq!(names(&[p]), ["claude"]);
     }
 
     #[test]
@@ -2350,7 +4051,7 @@ mod tests {
                 parent: None,
             };
             let cache = self.path("cache");
-            update(&cache, USAGE, manual, budget, || {
+            update(&cache, USAGE, manual, INTERVAL_MS, budget, || {
                 let result = claude_usage(&cache, &self.access, manual, budget);
                 if let Err(error) = &result {
                     assert!(!format!("{error:?} {error:#}").contains("CANARY"));
