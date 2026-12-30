@@ -1,6 +1,6 @@
 # Zmiany w Parley
 
-## Niewydane
+## 2.4.0 (2026-12-30)
 
 - Agent Codex przy automatycznej ocenie zgód dostaje instrukcję, by od razu
   prosić o wyjście z piaskownicy m.in. dla kompilacji, testów, sieci,
