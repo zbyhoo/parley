@@ -1,6 +1,6 @@
 # Zmiany w Parley
 
-## Niewydane
+## 2.2.0 (2026-12-30)
 
 - `headroom` jest liczony z najdłuższego okna (powyżej 24 h), dzięki czemu
   świeże lub nieużywane okno 5 h nie zasłania zapasu tygodniowego (nieużywane
