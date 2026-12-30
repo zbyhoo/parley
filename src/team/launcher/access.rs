@@ -654,12 +654,19 @@ impl Access {
         Ok(())
     }
 
+    fn mode_path(&self) -> Result<Option<PathBuf>> {
+        let Some(id) = self.marker.as_deref() else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid access marker"
+        );
+        Ok(Some(monitor::directory()?.join(format!("{id}.mode"))))
+    }
+
     fn path(&self) -> Option<PathBuf> {
-        let id = self.marker.as_deref()?;
-        if id.len() != 12 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        Some(monitor::directory().ok()?.join(format!("{id}.mode")))
+        self.mode_path().ok().flatten()
     }
 
     // Only the validated parent hook can report a live mode. A payload alone
@@ -680,16 +687,27 @@ impl Access {
                 None => return Ok(()),
             },
         };
-        let Some(path) = access.path() else {
+        let Some(path) = access.mode_path()? else {
             return Ok(());
         };
         if read_mode(host, &path).as_deref() == Some(mode) {
             return Ok(());
         }
-        let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-        tmp.write_all(mode.as_bytes())?;
-        tmp.persist(path)?;
-        Ok(())
+        // Until this is saved the server starts agents with the old rights and the
+        // hook rejects the message, so a passing error deserves another try.
+        let save = || -> Result<()> {
+            let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+            tmp.write_all(mode.as_bytes())?;
+            tmp.persist(&path)?;
+            Ok(())
+        };
+        for _ in 0..4 {
+            if save().is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        save()
     }
 
     /// Codex describes the rights of the current turn in every MCP call.

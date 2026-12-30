@@ -34,10 +34,230 @@ use manager::{Job, Team};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{Read, Seek};
+use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub(super) use launcher::run;
+
+pub(super) const STABLE_EXE_ENV: &str = "PARLEY_STABLE_EXE";
+pub(super) const CANONICAL_EXE_ENV: &str = "PARLEY_CANONICAL_EXE";
+
+/// Stable path (e.g. `/opt/homebrew/bin/parley`) and, when it is a symlink,
+/// its canonical target captured before an upgrade can unlink the symlink.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ExePaths {
+    pub stable: PathBuf,
+    pub canonical: Option<PathBuf>,
+}
+
+impl ExePaths {
+    #[cfg(test)]
+    pub fn from_stable(stable: PathBuf) -> Self {
+        let canonical = std::fs::canonicalize(&stable)
+            .ok()
+            .filter(|resolved| resolved != &stable);
+        Self { stable, canonical }
+    }
+
+    /// Discover `(stable, canonical)` on both macOS and Linux. On macOS
+    /// `current_exe()` keeps the symlink path; on Linux `/proc/self/exe` is
+    /// already resolved, so check `argv[0]` or `PATH` and verify it points to
+    /// the exact same file. Also accepts verified `(PARLEY_STABLE_EXE,
+    /// PARLEY_CANONICAL_EXE)` passed to child processes started via the
+    /// canonical Cellar path so helpers survive `brew cleanup`.
+    #[cfg(test)]
+    pub fn discover(
+        current_exe: PathBuf,
+        argv0: Option<&std::ffi::OsStr>,
+        path_env: Option<&std::ffi::OsStr>,
+        cwd: Option<&Path>,
+    ) -> Self {
+        Self::discover_with_env(current_exe, argv0, path_env, cwd, None, None)
+    }
+
+    pub fn discover_with_env(
+        current_exe: PathBuf,
+        argv0: Option<&std::ffi::OsStr>,
+        path_env: Option<&std::ffi::OsStr>,
+        cwd: Option<&Path>,
+        stable_env: Option<&std::ffi::OsStr>,
+        canonical_env: Option<&std::ffi::OsStr>,
+    ) -> Self {
+        let resolved = std::fs::canonicalize(&current_exe).unwrap_or_else(|_| current_exe.clone());
+        if current_exe != resolved {
+            return Self {
+                stable: current_exe,
+                canonical: Some(resolved),
+            };
+        }
+        if let Some(candidate) = find_argv0(argv0, path_env, cwd)
+            && candidate != resolved
+            && same_file(&candidate, &resolved)
+        {
+            return Self {
+                stable: candidate,
+                canonical: Some(resolved),
+            };
+        }
+        if let (Some(stable_raw), Some(canonical_raw)) = (stable_env, canonical_env) {
+            let stable = PathBuf::from(stable_raw);
+            let canonical = PathBuf::from(canonical_raw);
+            let clean = |p: &Path| {
+                p.is_absolute()
+                    && p.to_str()
+                        .is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            };
+            let matches_self = canonical == resolved || same_file(&canonical, &resolved);
+            let valid_stable = stable != resolved
+                && (same_file(&stable, &resolved)
+                    || (stable.file_name().is_some()
+                        && stable.file_name() == resolved.file_name()
+                        && (!stable.exists()
+                            || stable
+                                .symlink_metadata()
+                                .is_ok_and(|m| m.file_type().is_symlink()))));
+            if clean(&stable) && clean(&canonical) && matches_self && valid_stable {
+                return Self {
+                    stable,
+                    canonical: Some(resolved),
+                };
+            }
+        }
+        Self {
+            stable: current_exe,
+            canonical: None,
+        }
+    }
+
+    /// Prefer the canonical binary that launched this session while executable,
+    /// falling back to the stable symlink (e.g. after `brew cleanup`).
+    pub fn preferred(&self) -> &Path {
+        if let Some(canonical) = self.canonical.as_deref()
+            && is_executable(canonical)
+        {
+            canonical
+        } else if is_executable(&self.stable) {
+            &self.stable
+        } else {
+            self.canonical.as_deref().unwrap_or(&self.stable)
+        }
+    }
+
+    /// Program and arguments for an exec-based launcher (MCP server). Ordinary
+    /// non-symlink installs keep the direct executable and arguments unchanged;
+    /// symlink installs use `/bin/sh -c` to export both verified paths and
+    /// prefer the canonical binary of this session, falling back to the stable
+    /// symlink after cleanup.
+    pub fn exec_command(&self, args: &[&str]) -> Result<(String, Vec<String>)> {
+        if let Some(canonical) = &self.canonical {
+            let canonical_q = sh_quote(canonical)?;
+            let stable_q = sh_quote(&self.stable)?;
+            let script = format!(
+                "export {STABLE_EXE_ENV}={stable_q} {CANONICAL_EXE_ENV}={canonical_q}; if [ -x {canonical_q} ]; then exec {canonical_q} \"$@\"; elif [ -x {stable_q} ]; then exec {stable_q} \"$@\"; else echo 'parley: executable not found' >&2; exit 127; fi"
+            );
+            let mut full = Vec::with_capacity(args.len() + 3);
+            full.push("-c".into());
+            full.push(script);
+            full.push("parley".into());
+            full.extend(args.iter().map(|s| (*s).to_owned()));
+            Ok(("/bin/sh".into(), full))
+        } else {
+            let path = self
+                .stable
+                .to_str()
+                .context("non UTF-8 executable path")?
+                .to_owned();
+            Ok((path, args.iter().map(|s| (*s).to_owned()).collect()))
+        }
+    }
+}
+
+fn find_argv0(
+    argv0: Option<&std::ffi::OsStr>,
+    path_env: Option<&std::ffi::OsStr>,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let argv0 = argv0.filter(|s| !s.is_empty())?;
+    let bytes = argv0.as_bytes();
+    let abs = |p: PathBuf| -> Option<PathBuf> {
+        if p.is_absolute() {
+            Some(p)
+        } else {
+            cwd.map(|d| d.join(p))
+        }
+    };
+    if bytes.contains(&b'/') {
+        return abs(PathBuf::from(argv0)).filter(|p| is_executable(p));
+    }
+    let path_env = path_env?;
+    std::env::split_paths(path_env)
+        .filter_map(|dir| {
+            let full = if dir.as_os_str().is_empty() {
+                cwd?.join(argv0)
+            } else {
+                abs(dir.join(argv0))?
+            };
+            is_executable(&full).then_some(full)
+        })
+        .next()
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(ma) = std::fs::metadata(a) else {
+        return false;
+    };
+    let Ok(mb) = std::fs::metadata(b) else {
+        return false;
+    };
+    (ma.dev(), ma.ino()) == (mb.dev(), mb.ino())
+}
+
+pub(super) fn sh_quote(path: &Path) -> Result<String> {
+    let raw = path.to_str().context("non UTF-8 executable path")?;
+    ensure!(
+        !raw.chars().any(char::is_control),
+        "invalid executable path"
+    );
+    Ok(format!("'{}'", raw.replace('\'', "'\"'\"'")))
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    path.is_file() && unsafe { libc::access(cpath.as_ptr(), libc::X_OK) == 0 }
+}
+
+static SELF_EXE: OnceLock<ExePaths> = OnceLock::new();
+
+pub(super) fn exe_paths() -> Result<ExePaths> {
+    if let Some(paths) = SELF_EXE.get() {
+        return Ok(paths.clone());
+    }
+    let argv0 = std::env::args_os().next();
+    let path_env = std::env::var_os("PATH");
+    let cwd = std::env::current_dir().ok();
+    let stable_env = std::env::var_os(STABLE_EXE_ENV);
+    let canonical_env = std::env::var_os(CANONICAL_EXE_ENV);
+    let paths = ExePaths::discover_with_env(
+        std::env::current_exe()?,
+        argv0.as_deref(),
+        path_env.as_deref(),
+        cwd.as_deref(),
+        stable_env.as_deref(),
+        canonical_env.as_deref(),
+    );
+    Ok(SELF_EXE.get_or_init(|| paths).clone())
+}
+
+pub(super) fn current_exe() -> Result<PathBuf> {
+    Ok(exe_paths()?.preferred().to_path_buf())
+}
 
 // Coordinator hook options may contain private CLI settings. Neither
 // workers nor background quota and catalog probes need this channel.

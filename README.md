@@ -208,11 +208,21 @@ kolejnym udanym zapisem, możesz utracić najnowsze zmiany stanu zespołu
 i zdarzenia. Sprawdź wolne miejsce i prawa do katalogu stanu.
 
 W trakcie pracy zarządca dostaje zdarzenia w odpowiedziach narzędzi MCP.
-Zarządca utrzymuje turę otwartą i ponawia `wait()`, dopóki agenci pracują
-nad potrzebnymi wynikami. Wiadomość użytkownika dociera do zarządcy
-najpóźniej po bieżącym `wait()`, które trwa do 30 sekund. Zarządca
-obsługuje ją od razu i w razie potrzeby wraca do oczekiwania. Kończy turę, gdy zespół
-skończy pracę lub potrzebna jest decyzja użytkownika.
+Dopóki agenci pracują lub czekają w kolejce, Parley domyślnie utrzymuje turę
+zarządcy otwartą (także w `--private`) przez synchroniczny hook `Stop`
+w Claude Code i Codexie oraz `agent_before_settle` w Pi, bez obejść dla
+konkretnego terminala. Tura kończy się natychmiast, gdy agent zada pytanie,
+wszyscy agenci są wstrzymani, zarządca wywoła `yield_turn` (przed pytaniem
+do użytkownika albo na prośbę, by nie czekać), użytkownik przerwie turę
+(`Esc` / `Interrupt`), wystąpi błąd modelu (`StopFailure`), serwer MCP
+przestanie odpowiadać albo model dwukrotnie zignoruje prośbę bez `wait()`.
+Puste `wait()` trwa 30 sekund przy pierwszych dwóch przekroczeniach czasu,
+a potem 90 sekund (nigdy dłużej niż 90 s i z poszanowaniem krótszego limitu
+ustawionego przez użytkownika); każde zdarzenie kończy `wait()` od razu,
+a nowa wiadomość użytkownika lub wynik przywracają 30 sekund. Wiadomość
+użytkownika dociera do zarządcy najpóźniej po bieżącym `wait()`. Zarządca
+obsługuje ją od razu i w razie potrzeby wraca do oczekiwania. Kończy turę,
+gdy zespół skończy pracę lub potrzebna jest decyzja użytkownika.
 `wait()` czeka na zdarzenia z całego zespołu i wraca po pierwszym z nich.
 Jeśli zarządca czeka na wynik Anny, a Bartek zgłasza błąd, Parley przerywa
 oczekiwanie. Anna pracuje dalej. Niepotwierdzone zdarzenia zapisują się
@@ -745,8 +755,13 @@ na decyzję, treść pytania odczytasz tylko przez `wait({"name":"anna"})`.
 
 Przy integracji czytaj także drugi blok tekstowy odpowiedzi MCP.
 Może zawierać zdarzenia, przypomnienie o kolejce i powiadomienia
-o zgłoszeniach. `wait()` czeka do 30 sekund. `wait({"ack":[42]})`
-potwierdza obsłużone zdarzenie i czeka dalej. Podgląd ani samo
+o zgłoszeniach. `wait()` czeka do 30 sekund przy dwóch pierwszych pustych
+przekroczeniach czasu, potem do 90 sekund (z poszanowaniem krótszego limitu
+klienta), i wraca od razu przy pierwszym zdarzeniu. `wait({"ack":[42]})`
+potwierdza obsłużone zdarzenie i czeka dalej. `yield_turn`
+(`reason: "user_decision" | "user_requested_no_wait"`) pozwala zarządcy
+zakończyć turę mimo pracujących agentów i obowiązuje do następnej prawdziwej
+wiadomości użytkownika. Podgląd ani samo
 potwierdzenie nie oznaczają przeczytania pytania. Po odczycie pytania
 pierwszy `send` do tego agenta ma zawierać odpowiedź użytkownika.
 

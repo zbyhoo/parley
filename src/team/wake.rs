@@ -117,11 +117,11 @@ impl Phase {
             "SessionStart" if input["source"] != "compact" => *self = Self::Unknown,
             "UserPromptSubmit" | "Quota" => *self = Self::Working(turn),
             "PreToolUse" if !matches!(self, Self::Working(_)) => *self = Self::Working(turn),
-            "Stop" | "StopFailure" => {
+            "Stop" | "StopFailure" | "Interrupt" => {
                 if matches!(*self, Self::Working(Some(id)) if turn.is_some_and(|t| t != id)) {
                     return;
                 }
-                *self = if input["pending"] == true {
+                *self = if event == "Stop" && input["pending"] == true {
                     Self::Working(turn)
                 } else {
                     Self::Stopped(project::now())
@@ -346,6 +346,10 @@ fn receive(socket: UnixStream, host: &str, team: &str) -> Result<()> {
                 stream: (host != "codex").then_some(socket),
             });
         }
+        "StopFailure" | "Interrupt" => {
+            state.idle = None;
+            state.phase = Phase::Stopped(project::now());
+        }
         "SessionStart" | "UserPromptSubmit" | "PreToolUse" | "Detach" => {
             state.idle = None;
             state.phase = match event.as_str() {
@@ -372,7 +376,13 @@ pub(super) fn hook(host: &str, team: &str, native: &str, event: &str, turn: &str
         || host == "pi"
         || !matches!(
             event,
-            "SessionStart" | "UserPromptSubmit" | "PreToolUse" | "Detach" | "Stop"
+            "SessionStart"
+                | "UserPromptSubmit"
+                | "PreToolUse"
+                | "Detach"
+                | "Stop"
+                | "StopFailure"
+                | "Interrupt"
         )
     {
         return Ok(());
@@ -958,7 +968,7 @@ pub(super) fn startup(
     {
         return;
     }
-    let Ok(exe) = std::env::current_exe() else {
+    let Ok(exe) = super::current_exe() else {
         return;
     };
     let mut reader = Command::new(exe);
@@ -1542,6 +1552,7 @@ fn attention_never_loses_or_repeats_a_call() -> Result<()> {
                             worked: true,
                             asked,
                             questions: vec![],
+                            ..Default::default()
                         },
                     )
                     .unwrap()

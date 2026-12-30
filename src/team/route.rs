@@ -9,6 +9,188 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub(super) const KEY: &str = "PARLEY_HOOK_ROUTE";
+pub(super) const HEARTBEAT_INTERVAL_MS: u64 = 2_000;
+pub(super) const HEARTBEAT_STALE_MS: u64 = 6_000;
+pub(super) const CONTINUE_REASON: &str = "Agents are working. Call wait() now.";
+pub(super) const MAX_FORCED_CONTINUATIONS: u32 = 2;
+/// Wait for Claude's synchronous Stop handler (timeout=2 s) plus margin before
+/// treating an unanswered Stop as a real end-of-turn timeout.
+const SYNC_STOP_WAIT: Duration = Duration::from_millis(2_500);
+const STALE_RECHECK_DELAY: Duration = Duration::from_millis(150);
+
+fn turn_id_hash(input: &serde_json::Value) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let raw = input["turn_id"]
+        .as_str()
+        .or(input["prompt_id"].as_str())
+        .filter(|s| !s.is_empty())?;
+    let mut h = DefaultHasher::new();
+    raw.hash(&mut h);
+    Some(h.finish())
+}
+
+/// Per-turn state tracked atomically in `.route` for synchronous Stop/BeforeSettle
+/// decisions and Claude's dual (sync + asyncRewake) Stop handlers.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Turn {
+    /// Incremented only on real user messages (and chat switches / non-compact SessionStart).
+    /// Used to expire `yield_turn` and reset adaptive `wait` timeouts.
+    #[serde(default)]
+    pub user_gen: u64,
+    /// Incremented on every turn start (including wake signals).
+    #[serde(default)]
+    pub turn_gen: u64,
+    /// Hash of the active turn's `turn_id`/`prompt_id`, if reported by the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn_id: Option<u64>,
+    /// Turn generation ended by user interrupt, provider error or abort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_gen: Option<u64>,
+    /// Consecutive forced continuations without a finished `wait` in between.
+    #[serde(default)]
+    pub forced: u32,
+    /// `Activity.waits` snapshot when `forced` was last updated.
+    #[serde(default)]
+    pub forced_waits: u64,
+    /// Turn generation whose Stop side effects (memory::finish, idle presence) already ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finalized_gen: Option<u64>,
+    /// Number of synchronous Stop evaluations completed in the current `turn_gen`.
+    #[serde(default)]
+    pub sync_count: u32,
+    /// Number of asyncRewake Stop handlers claimed in the current `turn_gen`.
+    #[serde(default)]
+    pub async_count: u32,
+    /// Whether the most recent synchronous Stop in this `turn_gen` forced continuation.
+    #[serde(default)]
+    pub last_sync_continue: bool,
+    /// One-shot expectation for Codex's synthetic UserPromptSubmit after Stop block.
+    #[serde(default)]
+    pub expect_continuation: bool,
+    /// When the asyncRewake handler ended this turn because the synchronous one
+    /// ran out of time. A synchronous Stop that started earlier must not continue it.
+    #[serde(default)]
+    pub timed_out_ms: u64,
+}
+
+impl Turn {
+    fn initial() -> Self {
+        Self {
+            user_gen: 1,
+            turn_gen: 1,
+            ..Self::default()
+        }
+    }
+
+    fn advance(&mut self, real_user: bool, turn_id: Option<u64>) {
+        self.turn_gen = self.turn_gen.saturating_add(1).max(1);
+        if real_user {
+            self.user_gen = self.user_gen.saturating_add(1).max(1);
+        }
+        self.active_turn_id = turn_id;
+        self.forced = 0;
+        self.sync_count = 0;
+        self.async_count = 0;
+        self.last_sync_continue = false;
+        self.expect_continuation = false;
+        self.timed_out_ms = 0;
+    }
+
+    fn is_stale_turn(&self, input: &serde_json::Value) -> bool {
+        matches!(
+            (self.active_turn_id, turn_id_hash(input)),
+            (Some(current), Some(incoming)) if incoming != current
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StopDecision {
+    Continue,
+    End(&'static str),
+}
+
+pub(super) enum SyncStop {
+    Foreign,
+    Continue,
+    End {
+        id: String,
+        unavailable: bool,
+        finalize: bool,
+    },
+}
+
+pub(super) enum AsyncStop {
+    Skip,
+    Wake {
+        id: String,
+        unavailable: bool,
+        finalize: bool,
+    },
+}
+
+/// One shared decision for keeping the manager's turn open while agents work.
+pub(super) fn should_continue(
+    route: &Route,
+    activity: Option<&Activity>,
+    team_id: &str,
+    native: &str,
+    aborted: bool,
+    now: u64,
+) -> StopDecision {
+    if aborted {
+        return StopDecision::End("aborted");
+    }
+    if route.turn.ended_gen == Some(route.turn.turn_gen) {
+        return StopDecision::End("interrupted");
+    }
+    if route.pending {
+        return StopDecision::End("pending");
+    }
+    if route.current.unavailable.is_some() {
+        return StopDecision::End("unavailable");
+    }
+    if route.current.id != team_id {
+        return StopDecision::End("other_team");
+    }
+    if !route.current.native.is_empty() && route.current.native != native {
+        return StopDecision::End("other_chat");
+    }
+    let Some(activity) = activity else {
+        return StopDecision::End("no_activity");
+    };
+    if route
+        .server
+        .is_some_and(|pid| pid != activity.pid && monitor::process::parent(pid).is_some())
+    {
+        return StopDecision::End("old_server");
+    }
+    if !activity.alive() {
+        return StopDecision::End("dead_server");
+    }
+    if activity.heartbeat_ms == 0 || now.saturating_sub(activity.heartbeat_ms) > HEARTBEAT_STALE_MS
+    {
+        return StopDecision::End("stale_heartbeat");
+    }
+    if activity.asked {
+        return StopDecision::End("asked");
+    }
+    if !activity.busy {
+        return StopDecision::End("idle");
+    }
+    if activity.yielded.is_some() && activity.yielded_gen == route.turn.user_gen {
+        return StopDecision::End("yielded");
+    }
+    let effective_forced = if activity.waits != route.turn.forced_waits {
+        0
+    } else {
+        route.turn.forced
+    };
+    if effective_forced >= MAX_FORCED_CONTINUATIONS {
+        return StopDecision::End("ignored");
+    }
+    StopDecision::Continue
+}
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Chat {
@@ -52,6 +234,12 @@ pub(super) struct Route {
     hooked: bool,
     /// The Codex connection that received a call from the current thread.
     pub server: Option<u32>,
+    /// Per-turn continuation and finalization state.
+    #[serde(default)]
+    pub turn: Turn,
+    /// Optional shorter MCP tool timeout configured by the user (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_limit_ms: Option<u64>,
     pub current: Chat,
     previous: Vec<Chat>,
 }
@@ -61,6 +249,10 @@ pub(super) struct Seen {
     pub notice: Option<String>,
     pub switched: bool,
     pub unavailable: bool,
+    pub continuation: bool,
+    pub finalize: bool,
+    /// The event belongs to an earlier turn and must have no effect.
+    pub stale: bool,
 }
 
 fn write(path: &Path, route: &Route) -> Result<()> {
@@ -76,6 +268,7 @@ pub(super) fn install(
     id: &str,
     native: Option<&str>,
     limited: bool,
+    wait_limit_ms: Option<u64>,
 ) -> Result<()> {
     let pid = std::process::id();
     let path = monitor::directory()?.join(format!("{pid}-{}.route", launcher::short_id()?));
@@ -93,6 +286,8 @@ pub(super) fn install(
         active: 0,
         hooked: false,
         server: None,
+        turn: Turn::initial(),
+        wait_limit_ms,
         current: Chat {
             native: native.unwrap_or_default().into(),
             id: id.into(),
@@ -317,6 +512,7 @@ impl Route {
         self.pending = false;
         self.phase = Default::default();
         self.server = None;
+        self.turn.advance(true, None);
         Ok(match (back, notice) {
             (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
             (a, b) => a.or(b),
@@ -354,37 +550,99 @@ pub(super) fn hook(
             r.hooked = true;
             let mut notice = None;
             let mut switched = false;
+            let mut continuation = false;
+            let mut finalize = false;
+            let mut stale_turn = false;
             if r.current.native != native {
                 if !start && !(prompt && r.current.native.is_empty()) {
                     let wait = prompt || event == "PreToolUse";
                     return Ok((!wait || Instant::now() >= deadline).then_some(None));
                 }
                 let team = r.current.id.clone();
+                let was_empty = r.current.native.is_empty();
                 notice = r.select(native)?;
                 switched = true;
                 if r.current.id != team {
                     let _ = monitor::retarget(r.launcher, &r.current.id, &path);
                 }
+                if was_empty && (prompt || (start && input["source"] != "compact")) {
+                    r.turn.advance(true, turn_id_hash(input));
+                } else if prompt {
+                    r.turn.active_turn_id = turn_id_hash(input);
+                }
             } else if event == "SessionEnd"
                 && matches!(input["reason"].as_str(), Some("clear" | "resume"))
             {
                 r.pending = true;
-            } else if start || prompt || event == "Quota" {
+            } else if prompt {
+                let text = input["prompt"].as_str().unwrap_or("");
+                let is_wake = super::wake::is_signal(host, text);
+                let expected = std::mem::take(&mut r.turn.expect_continuation);
+                let incoming_tid = turn_id_hash(input);
+                let forced = expected && text.trim() == CONTINUE_REASON;
+                continuation =
+                    forced && (incoming_tid.is_none() || incoming_tid == r.turn.active_turn_id);
                 r.pending = false;
                 r.leaving = None;
+                if forced && !continuation {
+                    // Under a new ID this is a new turn for the phase and memory,
+                    // but it must not reset the limit of forced continuations.
+                    let count = r.turn.forced;
+                    r.turn.advance(false, incoming_tid);
+                    r.turn.forced = count;
+                } else if !continuation {
+                    r.turn.advance(!is_wake, incoming_tid);
+                }
+            } else if event == "Quota" {
+                r.pending = false;
+                r.leaving = None;
+                r.turn.advance(true, turn_id_hash(input));
+            } else if start {
+                r.pending = false;
+                r.leaving = None;
+                if input["source"] != "compact" {
+                    r.turn.advance(true, None);
+                }
+            } else if event == "PreToolUse" {
+                if r.turn.active_turn_id.is_none() {
+                    r.turn.active_turn_id = turn_id_hash(input);
+                }
             } else if event == "BeforeSwitch" {
                 let busy = status(&r.current.id).is_some_and(|(_, busy)| busy);
                 r.leaving = Some(busy || r.leaving == Some(true));
             } else if event == "SwitchCancelled" {
                 r.leaving = None;
+            } else if matches!(event, "Interrupt" | "StopFailure") {
+                stale_turn = r.turn.is_stale_turn(input);
+                if !stale_turn {
+                    r.turn.ended_gen = Some(r.turn.turn_gen);
+                    r.turn.expect_continuation = false;
+                }
+            } else if event == "Stop" {
+                stale_turn = r.turn.is_stale_turn(input);
+                if !stale_turn {
+                    if input["aborted"] == true {
+                        r.turn.ended_gen = Some(r.turn.turn_gen);
+                    }
+                    r.turn.expect_continuation = false;
+                    finalize = r.turn.finalized_gen != Some(r.turn.turn_gen);
+                    if finalize {
+                        r.turn.finalized_gen = Some(r.turn.turn_gen);
+                    }
+                }
             }
-            r.phase.observe(event, input);
+            if !continuation && !stale_turn {
+                r.phase.observe(event, input);
+            }
             r.active = super::project::now();
             Ok(Some(Some(Seen {
                 id: r.current.id.clone(),
                 notice,
                 switched,
                 unavailable: r.current.unavailable.is_some(),
+                continuation,
+                finalize,
+                stale: stale_turn,
             })))
         });
         match seen {
@@ -439,6 +697,230 @@ pub(super) fn foreground() -> Result<Option<std::fs::File>> {
     }
 }
 
+/// Briefly confirm a stale heartbeat (> 6 s) outside the route lock so a brief
+/// scheduler lag on a live server does not prematurely end the manager's turn.
+fn maybe_confirm_stale(path: &Path) {
+    let Ok(r) = read(path) else {
+        return;
+    };
+    let Some(a) = activity_at(path, &r.current.id) else {
+        std::thread::sleep(STALE_RECHECK_DELAY);
+        return;
+    };
+    let now = super::project::now();
+    if a.alive()
+        && a.busy
+        && !a.asked
+        && a.heartbeat_ms > 0
+        && now.saturating_sub(a.heartbeat_ms) > HEARTBEAT_STALE_MS
+    {
+        std::thread::sleep(STALE_RECHECK_DELAY);
+    }
+}
+
+/// Synchronous Stop gate for Claude Code and Codex. Decides before any side
+/// effect of Stop (idle phase, memory close, wake).
+pub(super) fn stop_sync(host: &str, native: &str, input: &serde_json::Value) -> Result<SyncStop> {
+    let path = env_path()?;
+    let started = super::project::now();
+    maybe_confirm_stale(&path);
+    edit(&path, |r| {
+        if !r.own(host)
+            || (!r.current.native.is_empty() && r.current.native != native)
+            || r.turn.is_stale_turn(input)
+        {
+            return Ok(SyncStop::Foreign);
+        }
+        r.hooked = true;
+        if started <= r.turn.timed_out_ms {
+            return Ok(SyncStop::End {
+                id: r.current.id.clone(),
+                unavailable: r.current.unavailable.is_some(),
+                finalize: false,
+            });
+        }
+        let now = super::project::now();
+        let activity = activity_at(&path, &r.current.id);
+        let decision = should_continue(r, activity.as_ref(), &r.current.id, native, false, now);
+        r.turn.sync_count = r.turn.sync_count.saturating_add(1);
+        r.turn.last_sync_continue = matches!(decision, StopDecision::Continue);
+        r.active = now;
+        match decision {
+            StopDecision::Continue => {
+                let waits = activity.as_ref().map_or(0, |a| a.waits);
+                if waits != r.turn.forced_waits {
+                    r.turn.forced = 0;
+                    r.turn.forced_waits = waits;
+                }
+                r.turn.forced = r.turn.forced.saturating_add(1);
+                r.turn.expect_continuation = true;
+                Ok(SyncStop::Continue)
+            }
+            StopDecision::End(_) => {
+                r.turn.expect_continuation = false;
+                r.phase.observe("Stop", input);
+                let finalize = r.turn.finalized_gen != Some(r.turn.turn_gen);
+                if finalize {
+                    r.turn.finalized_gen = Some(r.turn.turn_gen);
+                }
+                Ok(SyncStop::End {
+                    id: r.current.id.clone(),
+                    unavailable: r.current.unavailable.is_some(),
+                    finalize,
+                })
+            }
+        }
+    })
+}
+
+/// Asynchronous Stop wake handler for Claude Code (`asyncRewake: true`).
+/// Coordinates with `stop_sync` using per-turn sequence counts so both handler
+/// orders yield at most one memory close and zero wake-ups on continued turns.
+/// Waits through the full 2 s sync timeout (+ margin); if sync still did not
+/// complete, Claude ended the turn on timeout, so this handler marks the turn
+/// stopped, finalizes memory once and arms wake.
+pub(super) fn stop_async_wait(
+    host: &str,
+    native: &str,
+    input: &serde_json::Value,
+) -> Result<AsyncStop> {
+    let path = env_path()?;
+    let Some((turn_gen, my_seq, immediate)) = edit(&path, |r| {
+        if !r.own(host)
+            || (!r.current.native.is_empty() && r.current.native != native)
+            || r.turn.is_stale_turn(input)
+        {
+            return Ok(None);
+        }
+        r.hooked = true;
+        let turn_gen = r.turn.turn_gen;
+        let my_seq = r.turn.async_count.saturating_add(1);
+        r.turn.async_count = my_seq;
+        let immediate = if r.turn.sync_count >= my_seq {
+            if r.turn.sync_count > my_seq || r.turn.last_sync_continue {
+                Some(AsyncStop::Skip)
+            } else {
+                Some(AsyncStop::Wake {
+                    id: r.current.id.clone(),
+                    unavailable: r.current.unavailable.is_some(),
+                    finalize: false,
+                })
+            }
+        } else {
+            None
+        };
+        Ok(Some((turn_gen, my_seq, immediate)))
+    })?
+    else {
+        return Ok(AsyncStop::Skip);
+    };
+    if let Some(outcome) = immediate {
+        return Ok(outcome);
+    }
+    let deadline = Instant::now() + SYNC_STOP_WAIT;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        let Ok(r) = read(&path) else {
+            continue;
+        };
+        if r.turn.turn_gen != turn_gen
+            || r.pending
+            || (!r.current.native.is_empty() && r.current.native != native)
+            || r.turn.is_stale_turn(input)
+        {
+            return Ok(AsyncStop::Skip);
+        }
+        if r.turn.sync_count >= my_seq {
+            if r.turn.sync_count > my_seq || r.turn.last_sync_continue {
+                return Ok(AsyncStop::Skip);
+            }
+            return Ok(AsyncStop::Wake {
+                id: r.current.id,
+                unavailable: r.current.unavailable.is_some(),
+                finalize: false,
+            });
+        }
+    }
+    // Sync handler exceeded its 2 s timeout (killed by Claude) or never ran:
+    // Claude ended the turn, so mark Stopped, finalize memory once and arm wake.
+    edit(&path, |r| {
+        if !r.own(host)
+            || r.turn.turn_gen != turn_gen
+            || r.pending
+            || (!r.current.native.is_empty() && r.current.native != native)
+            || r.turn.is_stale_turn(input)
+        {
+            return Ok(AsyncStop::Skip);
+        }
+        if r.turn.sync_count >= my_seq {
+            if r.turn.sync_count > my_seq || r.turn.last_sync_continue {
+                return Ok(AsyncStop::Skip);
+            }
+            return Ok(AsyncStop::Wake {
+                id: r.current.id.clone(),
+                unavailable: r.current.unavailable.is_some(),
+                finalize: false,
+            });
+        }
+        let now = super::project::now();
+        r.turn.expect_continuation = false;
+        // Later Stops of this turn count on from here.
+        r.turn.sync_count = my_seq;
+        r.turn.last_sync_continue = false;
+        r.turn.timed_out_ms = now;
+        r.phase.observe("Stop", input);
+        r.active = now;
+        let finalize = r.turn.finalized_gen != Some(r.turn.turn_gen);
+        if finalize {
+            r.turn.finalized_gen = Some(r.turn.turn_gen);
+        }
+        Ok(AsyncStop::Wake {
+            id: r.current.id.clone(),
+            unavailable: r.current.unavailable.is_some(),
+            finalize,
+        })
+    })
+}
+
+/// Pre-settlement continuation gate for Pi (`agent_before_settle`).
+pub(super) fn before_settle(
+    host: &str,
+    native: &str,
+    aborted: bool,
+    input: &serde_json::Value,
+) -> Result<StopDecision> {
+    let path = env_path()?;
+    if !aborted {
+        maybe_confirm_stale(&path);
+    }
+    edit(&path, |r| {
+        if !r.own(host)
+            || (!r.current.native.is_empty() && r.current.native != native)
+            || r.turn.is_stale_turn(input)
+        {
+            return Ok(StopDecision::End("foreign"));
+        }
+        r.hooked = true;
+        let now = super::project::now();
+        r.active = now;
+        if aborted {
+            r.turn.ended_gen = Some(r.turn.turn_gen);
+            return Ok(StopDecision::End("aborted"));
+        }
+        let activity = activity_at(&path, &r.current.id);
+        let decision = should_continue(r, activity.as_ref(), &r.current.id, native, false, now);
+        if matches!(decision, StopDecision::Continue) {
+            let waits = activity.as_ref().map_or(0, |a| a.waits);
+            if waits != r.turn.forced_waits {
+                r.turn.forced = 0;
+                r.turn.forced_waits = waits;
+            }
+            r.turn.forced = r.turn.forced.saturating_add(1);
+        }
+        Ok(decision)
+    })
+}
+
 /// What a team tells the hooks and other connections of its window. This also
 /// covers temporary agents whose turns deliberately do not appear in the saved
 /// team. Only flags and turn numbers, never names or texts.
@@ -453,6 +935,18 @@ pub(super) struct Activity {
     pub asked: bool,
     /// Turns with a question which the window has to announce.
     pub questions: Vec<u64>,
+    /// Last heartbeat written by the live MCP server (epoch ms).
+    #[serde(default)]
+    pub heartbeat_ms: u64,
+    /// Number of finished `wait` calls (including timeouts) on this server.
+    #[serde(default)]
+    pub waits: u64,
+    /// Release reason recorded by `yield_turn`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yielded: Option<String>,
+    /// User-turn generation when `yielded` was recorded.
+    #[serde(default)]
+    pub yielded_gen: u64,
 }
 
 impl Activity {
@@ -478,7 +972,19 @@ pub(super) fn publish(id: &str, activity: &Activity) -> Result<()> {
 }
 
 fn read_activity(path: &Path) -> Option<Activity> {
-    serde_json::from_reader(journal::open(path, false).ok()?).ok()
+    // Atomic replacement can unlink the old inode between open and fstat
+    // (causing journal::open's nlink == 1 check to reject it). Retry briefly.
+    for attempt in 0..3 {
+        if let Ok(file) = journal::open(path, false).or_else(|_| journal::open(path, false))
+            && let Ok(act) = serde_json::from_reader(file)
+        {
+            return Some(act);
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    None
 }
 
 fn activity_at(route: &Path, id: &str) -> Option<Activity> {
@@ -638,10 +1144,333 @@ pub(super) fn fixture(current: &str, left: &[&str]) -> Result<()> {
         leaving: None,
         hooked: true,
         server: None,
+        turn: Turn::initial(),
+        wait_limit_ms: None,
         phase: Default::default(),
         active: 0,
         current: chat(current, false),
         previous: left.iter().map(|id| chat(id, true)).collect(),
     };
     write(&env_path()?, &route)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_route() -> Route {
+        Route {
+            host: "claude".into(),
+            pid: std::process::id(),
+            coordinator: Some(std::process::id()),
+            launcher: std::process::id(),
+            cwd: PathBuf::from("/"),
+            launch: "team1".into(),
+            limited: false,
+            pending: false,
+            leaving: None,
+            phase: super::super::wake::Phase::Working(None),
+            active: 100_000,
+            hooked: true,
+            server: None,
+            turn: Turn::initial(),
+            wait_limit_ms: None,
+            current: Chat {
+                native: "chat-1".into(),
+                id: "team1".into(),
+                unavailable: None,
+                left: false,
+                told: vec![],
+            },
+            previous: vec![],
+        }
+    }
+
+    fn sample_activity(now: u64) -> Activity {
+        Activity {
+            pid: std::process::id(),
+            jobs: true,
+            busy: true,
+            worked: true,
+            asked: false,
+            questions: vec![],
+            heartbeat_ms: now,
+            waits: 0,
+            yielded: None,
+            yielded_gen: 0,
+        }
+    }
+
+    #[test]
+    fn old_route_and_activity_files_deserialize_with_defaults() {
+        let old_activity: Activity = serde_json::from_str(
+            r#"{"pid":123,"jobs":true,"busy":true,"worked":true,"asked":false,"questions":[1]}"#,
+        )
+        .unwrap();
+        assert_eq!(old_activity.heartbeat_ms, 0);
+        assert_eq!(old_activity.waits, 0);
+        assert!(old_activity.yielded.is_none());
+        assert_eq!(old_activity.yielded_gen, 0);
+
+        let old_route: Route = serde_json::from_str(
+            r#"{"host":"claude","pid":1,"coordinator":null,"launcher":1,"cwd":"/","launch":"abc","limited":false,"pending":false,"hooked":true,"server":null,"current":{"native":"n1","id":"abc","unavailable":null},"previous":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(old_route.turn.user_gen, 0);
+        assert_eq!(old_route.turn.turn_gen, 0);
+        assert!(old_route.wait_limit_ms.is_none());
+    }
+
+    #[test]
+    fn should_continue_covers_every_decision_row() {
+        let now = 100_000;
+        let base_route = sample_route();
+        let base_act = sample_activity(now);
+
+        // 1. Active work + live server + fresh heartbeat -> Continue.
+        assert_eq!(
+            should_continue(&base_route, Some(&base_act), "team1", "chat-1", false, now),
+            StopDecision::Continue
+        );
+
+        // 2. Agent asks the user, even while others work -> End("asked").
+        let mut asked = base_act.clone();
+        asked.asked = true;
+        assert_eq!(
+            should_continue(&base_route, Some(&asked), "team1", "chat-1", false, now),
+            StopDecision::End("asked")
+        );
+
+        // 3. No active work (all suspended/paused/idle) -> End("idle").
+        let mut idle = base_act.clone();
+        idle.busy = false;
+        assert_eq!(
+            should_continue(&base_route, Some(&idle), "team1", "chat-1", false, now),
+            StopDecision::End("idle")
+        );
+
+        // 4. yield_turn valid for current user_gen, expires on next real user message.
+        let mut yielded = base_act.clone();
+        yielded.yielded = Some("user_decision".into());
+        yielded.yielded_gen = base_route.turn.user_gen;
+        assert_eq!(
+            should_continue(&base_route, Some(&yielded), "team1", "chat-1", false, now),
+            StopDecision::End("yielded")
+        );
+        // Wake signal advances turn_gen only -> yield_turn stays valid!
+        let mut after_wake = base_route.clone();
+        after_wake.turn.advance(false, None);
+        assert_eq!(
+            should_continue(&after_wake, Some(&yielded), "team1", "chat-1", false, now),
+            StopDecision::End("yielded")
+        );
+        // Real user message advances user_gen -> yield_turn expires!
+        let mut after_user = after_wake.clone();
+        after_user.turn.advance(true, None);
+        assert_eq!(
+            should_continue(&after_user, Some(&yielded), "team1", "chat-1", false, now),
+            StopDecision::Continue
+        );
+
+        // 5. Aborted / Interrupt / StopFailure -> End.
+        assert_eq!(
+            should_continue(&base_route, Some(&base_act), "team1", "chat-1", true, now),
+            StopDecision::End("aborted")
+        );
+        let mut interrupted = base_route.clone();
+        interrupted.turn.ended_gen = Some(interrupted.turn.turn_gen);
+        assert_eq!(
+            should_continue(&interrupted, Some(&base_act), "team1", "chat-1", false, now),
+            StopDecision::End("interrupted")
+        );
+
+        // 6. Missing, dead, or stuck (stale heartbeat) MCP server -> End.
+        assert_eq!(
+            should_continue(&base_route, None, "team1", "chat-1", false, now),
+            StopDecision::End("no_activity")
+        );
+        let mut dead = base_act.clone();
+        dead.pid = 0;
+        assert_eq!(
+            should_continue(&base_route, Some(&dead), "team1", "chat-1", false, now),
+            StopDecision::End("dead_server")
+        );
+        let mut stale = base_act.clone();
+        stale.heartbeat_ms = now - HEARTBEAT_STALE_MS - 1;
+        assert_eq!(
+            should_continue(&base_route, Some(&stale), "team1", "chat-1", false, now),
+            StopDecision::End("stale_heartbeat")
+        );
+        let mut zero_hb = base_act.clone();
+        zero_hb.heartbeat_ms = 0;
+        assert_eq!(
+            should_continue(&base_route, Some(&zero_hb), "team1", "chat-1", false, now),
+            StopDecision::End("stale_heartbeat")
+        );
+
+        // 7. /clear (pending), other team, other chat, unavailable -> End.
+        let mut pending = base_route.clone();
+        pending.pending = true;
+        assert_eq!(
+            should_continue(&pending, Some(&base_act), "team1", "chat-1", false, now),
+            StopDecision::End("pending")
+        );
+        assert_eq!(
+            should_continue(&base_route, Some(&base_act), "other", "chat-1", false, now),
+            StopDecision::End("other_team")
+        );
+        assert_eq!(
+            should_continue(&base_route, Some(&base_act), "team1", "chat-2", false, now),
+            StopDecision::End("other_chat")
+        );
+
+        // 8. Two forced continuations with no finished wait in between -> End("ignored").
+        //    Any finished wait resets the counter (10+ continuations keep working).
+        let mut r = base_route.clone();
+        let mut a = base_act.clone();
+        r.turn.forced = 1;
+        r.turn.forced_waits = 0;
+        assert_eq!(
+            should_continue(&r, Some(&a), "team1", "chat-1", false, now),
+            StopDecision::Continue
+        );
+        r.turn.forced = 2;
+        assert_eq!(
+            should_continue(&r, Some(&a), "team1", "chat-1", false, now),
+            StopDecision::End("ignored")
+        );
+        // Finished wait increments waits -> resets counter across 12 rounds.
+        for round in 1..=12 {
+            a.waits = round;
+            assert_eq!(
+                should_continue(&r, Some(&a), "team1", "chat-1", false, now),
+                StopDecision::Continue
+            );
+            r.turn.forced = 1;
+            r.turn.forced_waits = round;
+        }
+    }
+
+    #[test]
+    fn read_activity_survives_concurrent_atomic_replacement() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("team1.activity");
+        let write_one = |waits: u64| {
+            let act = Activity {
+                pid: std::process::id(),
+                jobs: true,
+                busy: true,
+                worked: true,
+                asked: false,
+                questions: vec![],
+                heartbeat_ms: 100_000 + waits,
+                waits,
+                yielded: None,
+                yielded_gen: 0,
+            };
+            let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            serde_json::to_writer(&file, &act).unwrap();
+            file.persist(&path).unwrap();
+        };
+        write_one(1);
+        let done = Arc::new(AtomicBool::new(false));
+        let writer_done = done.clone();
+        let writer_path = path.clone();
+        let writer_dir = dir.path().to_path_buf();
+        let writer = std::thread::spawn(move || {
+            let mut n = 2u64;
+            while !writer_done.load(Ordering::Relaxed) {
+                let act = Activity {
+                    pid: std::process::id(),
+                    jobs: true,
+                    busy: true,
+                    worked: true,
+                    asked: false,
+                    questions: vec![],
+                    heartbeat_ms: 100_000 + n,
+                    waits: n,
+                    yielded: None,
+                    yielded_gen: 0,
+                };
+                let file = tempfile::NamedTempFile::new_in(&writer_dir).unwrap();
+                serde_json::to_writer(&file, &act).unwrap();
+                file.persist(&writer_path).unwrap();
+                n += 1;
+            }
+        });
+        for _ in 0..300 {
+            let got = read_activity(&path);
+            assert!(
+                got.is_some(),
+                "atomic rename caused read_activity to return None"
+            );
+        }
+        done.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn stale_heartbeat_is_briefly_reconfirmed_before_releasing() {
+        let dir = tempfile::tempdir().unwrap();
+        let route_path = dir.path().join("window.route");
+        let act_path = route_path.with_extension("team1.activity");
+        let route = sample_route();
+        write(&route_path, &route).unwrap();
+        let write_act = |hb: u64| {
+            let act = Activity {
+                pid: std::process::id(),
+                jobs: true,
+                busy: true,
+                worked: true,
+                asked: false,
+                questions: vec![],
+                heartbeat_ms: hb,
+                waits: 0,
+                yielded: None,
+                yielded_gen: 0,
+            };
+            let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            serde_json::to_writer(&file, &act).unwrap();
+            file.persist(&act_path).unwrap();
+        };
+        // Start with stale heartbeat (> 6 s old), then refresh it 40 ms later.
+        let now = super::super::project::now();
+        write_act(now.saturating_sub(HEARTBEAT_STALE_MS + 1_000));
+        let bg_dir = dir.path().to_path_buf();
+        let bg_act = act_path.clone();
+        let refresher = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            let act = Activity {
+                pid: std::process::id(),
+                jobs: true,
+                busy: true,
+                worked: true,
+                asked: false,
+                questions: vec![],
+                heartbeat_ms: super::super::project::now(),
+                waits: 0,
+                yielded: None,
+                yielded_gen: 0,
+            };
+            let file = tempfile::NamedTempFile::new_in(&bg_dir).unwrap();
+            serde_json::to_writer(&file, &act).unwrap();
+            file.persist(&bg_act).unwrap();
+        });
+        maybe_confirm_stale(&route_path);
+        refresher.join().unwrap();
+        let fresh = activity_at(&route_path, "team1").unwrap();
+        assert_eq!(
+            should_continue(
+                &route,
+                Some(&fresh),
+                "team1",
+                "chat-1",
+                false,
+                super::super::project::now()
+            ),
+            StopDecision::Continue
+        );
+    }
 }

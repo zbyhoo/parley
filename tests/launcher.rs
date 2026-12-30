@@ -137,8 +137,10 @@ fn claude_registers_tool_outcomes_only_for_public_sessions() {
             .ends_with(" team hook claude")
     );
     assert_eq!(public["StopFailure"], public["PostToolUse"]);
-    assert!(private.get("StopFailure").is_none());
+    assert!(private.get("StopFailure").is_some());
+    assert!(private.get("PostToolUse").is_none());
     assert!(!codex.contains("hooks.StopFailure="));
+    assert!(codex.contains("hooks.Interrupt="));
     for event in REMOVED_HOOKS {
         assert!(public.get(event).is_none(), "{event}");
         assert!(private.get(event).is_none(), "{event}");
@@ -163,7 +165,7 @@ fn direct_coordinators_get_process_local_mcp_and_preserve_arguments() {
                     .lines()
                     .find(|line| line.starts_with("mcp_servers.parley_team="))
                     .unwrap();
-                assert!(config.contains("tool_timeout_sec=75"));
+                assert!(config.contains("tool_timeout_sec=120"));
                 for key in [
                     "TERM_PROGRAM",
                     "REX_BLOCK",
@@ -1368,9 +1370,20 @@ fn wake_requires_an_interactive_mode_and_both_terminal_descriptors() {
         if host == "claude" {
             let settings: Value = serde_json::from_str(config.lines().nth(5).unwrap()).unwrap();
             let hooks = &settings["hooks"];
-            let stop = &hooks["Stop"][0]["hooks"][0];
-            assert_eq!(stop["timeout"], if expected { 3600 } else { 2 });
-            assert_eq!(stop.get("asyncRewake").is_some(), expected);
+            let stop_handlers = hooks["Stop"][0]["hooks"].as_array().unwrap();
+            assert_eq!(stop_handlers.len(), if expected { 2 } else { 1 });
+            assert_eq!(stop_handlers[0]["timeout"], 2);
+            assert!(stop_handlers[0].get("asyncRewake").is_none());
+            if expected {
+                assert!(
+                    stop_handlers[0]["command"]
+                        .as_str()
+                        .unwrap()
+                        .contains("--sync")
+                );
+                assert_eq!(stop_handlers[1]["timeout"], 3600);
+                assert_eq!(stop_handlers[1]["asyncRewake"], true);
+            }
             assert!(hooks.get("StopFailure").is_some());
             for name in REMOVED_HOOKS {
                 assert!(hooks.get(name).is_none(), "{name}");
@@ -1490,13 +1503,15 @@ fn each_resume_gets_its_own_wake_channel() {
 
 #[test]
 fn claude_hook_names_have_independent_version_gates() {
-    for (version, failure, rewake) in [
-        (None, false, false),
-        (Some("2.1.333-rc"), false, false),
-        (Some("2.1.77"), false, false),
-        (Some("2.1.78"), true, false),
-        (Some("2.1.332"), true, false),
-        (Some("2.1.333"), true, true),
+    for (version, failure, rewake, interrupt) in [
+        (None, false, false, false),
+        (Some("2.1.333-rc"), false, false, false),
+        (Some("2.1.77"), false, false, false),
+        (Some("2.1.78"), true, false, false),
+        (Some("2.1.332"), true, false, false),
+        (Some("2.1.333"), true, true, false),
+        (Some("2.1.334"), true, true, false),
+        (Some("2.1.335"), true, true, true),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let d = tmp.path();
@@ -1523,15 +1538,19 @@ fn claude_hook_names_have_independent_version_gates() {
             assert!(hooks.get(event).is_some());
         }
         assert_eq!(hooks.get("StopFailure").is_some(), failure, "{version:?}");
+        assert_eq!(hooks.get("Interrupt").is_some(), interrupt, "{version:?}");
         for event in REMOVED_HOOKS {
             assert!(hooks.get(event).is_none(), "{version:?} {event}");
         }
-        let stop = &hooks["Stop"][0]["hooks"][0];
-        assert_eq!(stop.get("asyncRewake").is_some(), rewake);
-        assert_eq!(output.contains("wake-enabled"), rewake);
-        if !rewake {
-            assert_eq!(stop["timeout"], 2);
+        let stop_handlers = hooks["Stop"][0]["hooks"].as_array().unwrap();
+        assert_eq!(stop_handlers.len(), if rewake { 2 } else { 1 });
+        assert_eq!(stop_handlers[0]["timeout"], 2);
+        assert!(stop_handlers[0].get("asyncRewake").is_none());
+        if rewake {
+            assert_eq!(stop_handlers[1]["asyncRewake"], true);
+            assert_eq!(stop_handlers[1]["timeout"], 3600);
         }
+        assert_eq!(output.contains("wake-enabled"), rewake);
     }
 }
 
@@ -2440,4 +2459,430 @@ for child in {s,next_server,third_server,back}:
             "--sandbox\nread-only"
         }));
     }
+}
+
+#[test]
+fn symlink_upgrade_window_keeps_hooks_and_mcp_working_for_claude_codex_and_pi() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let space = d.join("brew space");
+    let v1_bin = space.join("Cellar/2.2.1/bin/parley");
+    let v2_bin = space.join("Cellar/2.2.2/bin/parley");
+    let link = space.join("bin/parley");
+    fs::create_dir_all(v1_bin.parent().unwrap()).unwrap();
+    fs::create_dir_all(v2_bin.parent().unwrap()).unwrap();
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_parley"), &v1_bin).unwrap();
+    fs::set_permissions(&v1_bin, fs::Permissions::from_mode(0o700)).unwrap();
+    // v2 is a distinct program that logs every invocation and delegates to the real binary.
+    fs::write(
+        &v2_bin,
+        format!(
+            "#!/bin/sh\necho \"v2:$*\" >> \"{}\"\nexec '{}' \"$@\"\n",
+            d.join("v2.log").display(),
+            env!("CARGO_BIN_EXE_parley")
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&v2_bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let python = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|p| p.join("python3"))
+        .find(|p| p.is_absolute() && p.is_file())
+        .unwrap();
+
+    for host in ["claude", "codex"] {
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_file(d.join("v2.log"));
+        symlink(&v1_bin, &link).unwrap();
+        let host_script = d.join(host);
+        fs::write(
+            &host_script,
+            r#"#!/bin/sh
+case "$1" in --version) echo "2.1.333"; exit 0 ;; esac
+exec "$PYTHON" "$HOST_PY" "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&host_script, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            d.join("host_upgrade.py"),
+            r#"
+import json, os, pathlib, subprocess, sys
+
+host = os.environ["HOST"]
+link = pathlib.Path(os.environ["LINK"])
+v1 = pathlib.Path(os.environ["V1"])
+v2 = pathlib.Path(os.environ["V2"])
+v2_log = pathlib.Path(os.environ["V2_LOG"])
+args = sys.argv[1:]
+
+hooks = {}
+mcp_cmd = None
+mcp_args = None
+mcp_env = dict(os.environ)
+if host == "claude":
+    settings = json.loads(args[args.index("--settings") + 1])["hooks"]
+    for ev in ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"]:
+        hooks[ev] = settings[ev][0]["hooks"][0]["command"]
+    mcp = json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]["parley_team"]
+    mcp_cmd, mcp_args = mcp["command"], mcp["args"]
+    mcp_env.update(mcp.get("env", {}))
+else:
+    for i, a in enumerate(args):
+        if a == "-c" and i + 1 < len(args):
+            val = args[i + 1]
+            if val.startswith("hooks."):
+                ev = val.split(".", 1)[1].split("=", 1)[0]
+                marker = 'command="'
+                start = val.index(marker) + len(marker)
+                raw = val[start - 1 : val.rindex("}]}")].rsplit("}", 1)[0]
+                hooks[ev] = json.loads(raw)
+            elif val.startswith("mcp_servers.parley_team="):
+                rest = val.split("=", 1)[1]
+                c0 = rest.index("command=") + len("command=")
+                c1 = rest.index(",args=")
+                mcp_cmd = json.loads(rest[c0:c1])
+                a0 = c1 + len(",args=")
+                a1 = rest.index(",cwd=")
+                mcp_args = json.loads(rest[a0:a1])
+
+assert os.path.realpath(os.environ["PARLEY_HOOK_EXE"]) == os.path.realpath(v1)
+for ev, cmd in hooks.items():
+    assert "2.2.1" not in cmd, f"version leaked into {ev} hook: {cmd}"
+
+def run_hook(ev, payload):
+    return subprocess.run(
+        ["/bin/sh", "-c", hooks[ev]],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+    )
+
+def probe_mcp():
+    req = (
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}})
+        + "\n"
+        + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        + "\n"
+    )
+    return subprocess.run([mcp_cmd, *mcp_args], input=req, text=True, capture_output=True, env=mcp_env)
+
+def assert_mcp_ok(res):
+    assert res.returncode == 0, res
+    lines = [json.loads(line) for line in res.stdout.splitlines() if line.strip()]
+    assert lines[0]["result"]["serverInfo"]["name"] == "parley_team", lines
+    assert any(t["name"] == "list" for t in lines[1]["result"]["tools"]), lines
+
+sid = "sess-upgrade"
+# 1. Symlink present -> SessionStart, PreToolUse and real MCP run via canonical v1.
+r = run_hook("SessionStart", {"session_id": sid, "hook_event_name": "SessionStart", "source": "startup"})
+assert r.returncode == 0 and "Parley manager" in r.stdout, r
+r = run_hook("PreToolUse", {"session_id": sid, "hook_event_name": "PreToolUse", "tool_name": "Read"})
+assert r.returncode == 0, r
+assert_mcp_ok(probe_mcp())
+assert not v2_log.exists()
+
+# 2. Simulate brew upgrade: unlink symlink! Hooks and real MCP still run via canonical v1.
+link.unlink()
+r = run_hook("PreToolUse", {"session_id": sid, "hook_event_name": "PreToolUse", "tool_name": "Edit"})
+assert r.returncode == 0, r
+r = run_hook("PostToolUse", {"session_id": sid, "hook_event_name": "PostToolUse"})
+assert r.returncode == 0, r
+assert_mcp_ok(probe_mcp())
+assert not v2_log.exists()
+
+# 3. Symlink returns pointing to v2 while v1 still exists -> open session stays on v1.
+os.symlink(v2, link)
+r = run_hook("PreToolUse", {"session_id": sid, "hook_event_name": "PreToolUse", "tool_name": "Bash"})
+assert r.returncode == 0, r
+assert_mcp_ok(probe_mcp())
+assert not v2_log.exists()
+
+# 4. Simulate brew cleanup: remove v1 while symlink points to v2 -> open session falls back to v2!
+v1_bak = v1.with_name("parley.bak")
+v1.rename(v1_bak)
+try:
+    r = run_hook("PreToolUse", {"session_id": sid, "hook_event_name": "PreToolUse", "tool_name": "Bash"})
+    assert r.returncode == 0, r
+    assert_mcp_ok(probe_mcp())
+    log = v2_log.read_text()
+    assert f"v2:team hook {host}" in log, log
+    assert "v2:team serve" in log, log
+
+    # 5. Both symlink and v1 missing -> enforcing PreToolUse exits 2, PostToolUse exits 0, MCP exits 127.
+    link.unlink()
+    r_pre = run_hook("PreToolUse", {"session_id": sid, "hook_event_name": "PreToolUse", "tool_name": "Bash"})
+    assert r_pre.returncode == 2 and "executable not found" in r_pre.stderr, r_pre
+    r_post = run_hook("PostToolUse", {"session_id": sid, "hook_event_name": "PostToolUse"})
+    assert r_post.returncode == 0 and r_post.stderr == "", r_post
+    r_mcp = probe_mcp()
+    assert r_mcp.returncode == 127 and "executable not found" in r_mcp.stderr, r_mcp
+finally:
+    v1_bak.rename(v1)
+"#,
+        )
+        .unwrap();
+
+        let out = Command::new(&link)
+            .current_dir(d)
+            .env_clear()
+            .env("PATH", format!("{}:/bin:/usr/bin", d.display()))
+            .env("HOME", common::home(d))
+            .env("HOST", host)
+            .env("PYTHON", &python)
+            .env("HOST_PY", d.join("host_upgrade.py"))
+            .env("LINK", &link)
+            .env("V1", &v1_bin)
+            .env("V2", &v2_bin)
+            .env("V2_LOG", d.join("v2.log"))
+            .args([host, "--no-monitor"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{host}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Verify a brand-new invocation through the updated symlink uses v2.
+    let _ = fs::remove_file(&link);
+    let _ = fs::remove_file(d.join("v2.log"));
+    symlink(&v2_bin, &link).unwrap();
+    let ver = Command::new(&link).arg("--version").output().unwrap();
+    assert!(ver.status.success(), "{ver:?}");
+    assert!(
+        fs::read_to_string(d.join("v2.log"))
+            .unwrap()
+            .contains("v2:--version")
+    );
+
+    // Also verify Pi extension: canonical first, launch-time MCP selection, cleanup fallback to v2,
+    // and blocking tool_call without advancing `sent` when mode changes (yolo -> plan) while missing.
+    if let Some(node) = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|p| p.join("node"))
+        .find(|p| p.is_absolute() && p.is_file())
+    {
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_file(d.join("v2.log"));
+        symlink(&v1_bin, &link).unwrap();
+        let pi_script = d.join("pi");
+        fs::write(
+            &pi_script,
+            format!(
+                r#"#!/bin/sh
+exec '{}' '{}' "$2"
+"#,
+                node.display(),
+                d.join("pi_upgrade.mjs").display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&pi_script, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            d.join("pi_upgrade.mjs"),
+            r#"
+import {mkdirSync, rmSync, rmdirSync, unlinkSync, symlinkSync, renameSync, readFileSync, existsSync} from "node:fs";
+import {dirname, join} from "node:path";
+import {spawnSync} from "node:child_process";
+import assert from "node:assert/strict";
+
+const mod = await import(process.argv[2]);
+const link = process.env.LINK;
+const v1 = process.env.V1;
+const v2 = process.env.V2;
+const v2Log = process.env.V2_LOG;
+const handlers = {};
+const registered = [];
+const pi = {
+  on(ev, fn) { (handlers[ev] ??= []).push(fn); },
+  registerMcpServer(name, cfg) { registered.push(cfg); },
+  sendMessage() {},
+};
+mod.default(pi);
+const emit = (ev, data, sid) => {
+  const ctx = {
+    sessionManager: { getSessionId: () => sid },
+    ui: { notify() {} },
+    isIdle: () => true,
+    hasPendingMessages: () => false,
+  };
+  let last;
+  for (const fn of handlers[ev] ?? []) {
+    const out = fn(data, ctx);
+    if (out !== undefined) last = out;
+  }
+  return last;
+};
+const probeMcp = (cfg, extraReq = []) => {
+  const reqs = [
+    {jsonrpc: "2.0", id: 1, method: "initialize", params: {protocolVersion: "2025-11-25"}},
+    {jsonrpc: "2.0", id: 2, method: "tools/list", params: {}},
+    ...extraReq,
+  ];
+  const req = reqs.map(r => JSON.stringify(r)).join("\n") + "\n";
+  return spawnSync(cfg.command, cfg.args, {input: req, encoding: "utf8", env: cfg.env});
+};
+const assertMcpOk = res => {
+  assert.equal(res.status, 0, res.stderr);
+  const lines = res.stdout.trim().split("\n").map(l => JSON.parse(l));
+  assert.equal(lines[0].result.serverInfo.name, "parley_team");
+  assert.ok(lines[1].result.tools.some(t => t.name === "list"));
+  return lines;
+};
+const listMode = cfg => {
+  const lines = assertMcpOk(probeMcp(cfg, [
+    {jsonrpc: "2.0", id: 3, method: "tools/call", params: {name: "list", arguments: {}}},
+  ]));
+  return JSON.parse(lines[2].result.content[0].text).settings.mode;
+};
+
+// 1. Start in yolo: session_start registers launch-time /bin/sh MCP wrapper and runs v1.
+process.env.PI_PERMISSION_MODE = "yolo";
+emit("session_start", { reason: "new" }, "pi-1");
+const mcp = registered.at(-1);
+assert.equal(mcp.command, "/bin/sh");
+emit("before_agent_start", { systemPrompt: "", prompt: "hi" }, "pi-1");
+assert.equal(listMode(mcp), "full");
+assert.ok(!existsSync(v2Log));
+
+// 2. Symlink unlinked (brew upgrade): hooks and real MCP keep working via canonical v1.
+unlinkSync(link);
+assert.equal(emit("tool_call", { toolName: "read" }, "pi-1"), undefined);
+assert.equal(listMode(mcp), "full");
+assert.ok(!existsSync(v2Log));
+
+// 3. Symlink returns pointing to v2 while v1 exists -> open session stays on v1.
+symlinkSync(v2, link);
+assert.equal(emit("tool_call", { toolName: "read" }, "pi-1"), undefined);
+assert.equal(listMode(mcp), "full");
+assert.ok(!existsSync(v2Log));
+
+// 3b. A1 regression: if writing `.mode` fails (e.g., `.mode` blocked by a directory so
+//     `.route` still succeeds and ONLY Access::observe fails) on yolo -> plan,
+//     hook MUST fail (exit 2, not silently return 0), tool_call MUST block and `sent` MUST NOT advance.
+const runtimeDir = dirname(process.env.PARLEY_HOOK_ROUTE);
+const accessMarker = JSON.parse(process.env.PARLEY_HOOK_ACCESS).marker;
+const modePath = join(runtimeDir, `${accessMarker}.mode`);
+rmSync(modePath, { force: true });
+mkdirSync(modePath);
+try {
+  process.env.PI_PERMISSION_MODE = "plan";
+  const blockedWrite = emit("tool_call", { toolName: "edit" }, "pi-1");
+  assert.equal(blockedWrite?.block, true, `expected block on .mode write failure: ${JSON.stringify(blockedWrite)}`);
+} finally {
+  rmdirSync(modePath);
+}
+// Once writable again, retry succeeds and effective MCP mode becomes read-only (plan).
+assert.equal(emit("tool_call", { toolName: "read" }, "pi-1"), undefined);
+assert.equal(listMode(mcp), "read-only");
+
+// Return to yolo before testing both-missing transition yolo -> plan.
+process.env.PI_PERMISSION_MODE = "yolo";
+assert.equal(emit("tool_call", { toolName: "read" }, "pi-1"), undefined);
+assert.equal(listMode(mcp), "full");
+
+// 4. Both missing when user switches yolo -> plan: tool_call MUST block and not advance `sent`.
+const v1Bak = v1 + ".bak";
+renameSync(v1, v1Bak);
+unlinkSync(link);
+try {
+  process.env.PI_PERMISSION_MODE = "plan";
+  const blocked = emit("tool_call", { toolName: "edit" }, "pi-1");
+  assert.equal(blocked?.block, true, `expected block on mode switch failure: ${JSON.stringify(blocked)}`);
+
+  // 5. After symlink points to v2 (brew cleanup state): tool_call retries PreToolUse via v2
+  //    (proving `sent` was not prematurely updated), effective MCP mode becomes read-only,
+  //    and already-registered MCP launches v2!
+  symlinkSync(v2, link);
+  assert.equal(emit("tool_call", { toolName: "read" }, "pi-1"), undefined);
+  assert.equal(listMode(mcp), "read-only");
+  const log = readFileSync(v2Log, "utf8");
+  assert.ok(log.includes("v2:team hook pi"), log);
+  assert.ok(log.includes("v2:team serve"), log);
+} finally {
+  renameSync(v1Bak, v1);
+}
+"#,
+        )
+        .unwrap();
+        let out = Command::new(&link)
+            .current_dir(d)
+            .env_clear()
+            .env("PATH", format!("{}:/bin:/usr/bin", d.display()))
+            .env("HOME", common::home(d))
+            .env("LINK", &link)
+            .env("V1", fs::canonicalize(&v1_bin).unwrap())
+            .env("V2", &v2_bin)
+            .env("V2_LOG", d.join("v2.log"))
+            .args(["pi", "--no-monitor"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "pi: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn codex_and_pi_default_to_120s_timeout_and_respect_shorter_user_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    cli(d, "codex", r#"printf '%s\n' "$@""#);
+    cli(d, "pi", r#"/bin/cat "$2""#);
+
+    // Defaults: 120 s in both Codex and Pi.
+    let codex_default = run(d, &["codex", "--no-monitor"]);
+    assert!(
+        codex_default.contains("tool_timeout_sec=120"),
+        "{codex_default}"
+    );
+    let pi_default = run(d, &["pi", "--no-monitor"]);
+    assert!(pi_default.contains("timeout:120,"), "{pi_default}");
+
+    // Shorter user timeout in Codex config.toml -> respected.
+    fs::create_dir_all(d.join(".codex")).unwrap();
+    fs::write(
+        d.join(".codex/config.toml"),
+        "[mcp_servers.parley_team]\ntool_timeout_sec = 45\n",
+    )
+    .unwrap();
+    let codex_file = run(d, &["codex", "--no-monitor"]);
+    assert!(codex_file.contains("tool_timeout_sec=45"), "{codex_file}");
+
+    // Shorter user timeout on Codex CLI (-c) overrides file and default.
+    let codex_cli = run(
+        d,
+        &[
+            "codex",
+            "--no-monitor",
+            "-c",
+            "mcp_servers.parley_team.tool_timeout_sec=25",
+        ],
+    );
+    assert!(codex_cli.contains("tool_timeout_sec=25"), "{codex_cli}");
+
+    // Shorter user timeout in Pi .pi/mcp.json -> respected; larger stays at 120.
+    fs::create_dir_all(d.join(".pi")).unwrap();
+    fs::write(
+        d.join(".pi/mcp.json"),
+        r#"{"mcpServers":{"parley_team":{"timeout":50}}}"#,
+    )
+    .unwrap();
+    let pi_short = run(d, &["pi", "--no-monitor"]);
+    assert!(pi_short.contains("timeout:50,"), "{pi_short}");
+
+    fs::write(
+        d.join(".pi/mcp.json"),
+        r#"{"mcpServers":{"parley_team":{"timeout":300}}}"#,
+    )
+    .unwrap();
+    let pi_long = run(d, &["pi", "--no-monitor"]);
+    assert!(pi_long.contains("timeout:120,"), "{pi_long}");
 }

@@ -248,10 +248,14 @@ fn private_launch_omits_all_wake_transports() {
     cli(d, "claude", r#"printf '%s\n' "$@" > capture"#);
     let public = capture(&["claude", "--no-monitor"]);
     let settings: Value = serde_json::from_str(public.lines().nth(5).unwrap()).unwrap();
-    let stop = &settings["hooks"]["Stop"][0]["hooks"][0];
-    assert_eq!(stop["timeout"], 3600);
-    assert_eq!(stop["asyncRewake"], true);
-    assert_eq!(stop["type"], "command");
+    let stop_handlers = settings["hooks"]["Stop"][0]["hooks"].as_array().unwrap();
+    assert_eq!(stop_handlers.len(), 2);
+    assert_eq!(stop_handlers[0]["timeout"], 2);
+    assert!(stop_handlers[0].get("asyncRewake").is_none());
+    assert_eq!(stop_handlers[0]["type"], "command");
+    assert_eq!(stop_handlers[1]["timeout"], 3600);
+    assert_eq!(stop_handlers[1]["asyncRewake"], true);
+    assert_eq!(stop_handlers[1]["type"], "command");
     let private = capture(&["claude", "--private", "--no-monitor"]);
     assert!(!private.contains("asyncRewake") && !private.contains("PARLEY_WAKE"));
     cli(d, "pi", r#"/bin/cat "$2" > capture"#);
@@ -778,11 +782,22 @@ extension({
   sendMessage:(msg,opts)=>{if(opts.triggerTurn)sent.push([msg,opts])},
   registerMcpServer:(_,config)=>servers.push(config)
 });
-function emit(name){return calls[name].map(f=>f({systemPrompt:"",prompt:""},ctx));}
+function emit(name,ev={}){return calls[name].map(f=>f({systemPrompt:"",prompt:"",...ev},ctx));}
 const server=createServer();
 server.listen(process.env.PARLEY_WAKE);
 await once(server,"listening");
 emit("session_start");
+// B3 regression: outcome:"error" in agent_before_settle must suppress wake in agent_settled
+// even when agent_settled arrives with aborted:false.
+emit("before_agent_start");
+let unexpectedWake=false;
+const onUnexpected=()=>unexpectedWake=true;
+server.on("connection",onUnexpected);
+emit("agent_before_settle",{outcome:"error",entries:[]});
+emit("agent_settled",{aborted:false});
+await new Promise(r=>setTimeout(r,150));
+server.off("connection",onUnexpected);
+assert.equal(unexpectedWake,false,"agent_settled armed wake after outcome:error");
 for(const scenario of ["pending","busy","idle","switched"]){
   emit("before_agent_start");
   const connection=once(server,"connection");

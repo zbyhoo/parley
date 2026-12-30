@@ -141,7 +141,7 @@ fn executable() -> Option<PathBuf> {
         })
 }
 
-pub(super) fn version() -> Result<Option<Version>> {
+pub(super) fn version(allow_probe: bool) -> Result<Option<Version>> {
     let Some(exe) = executable() else {
         return Ok(None);
     };
@@ -150,6 +150,9 @@ pub(super) fn version() -> Result<Option<Version>> {
     };
     if let Some(version) = installed_version(&exe, &path) {
         return Ok(Some(version));
+    }
+    if !allow_probe {
+        return Ok(None);
     }
     probe(&exe, cache_key(&exe, &path))
 }

@@ -1,7 +1,6 @@
 //! Only the foreground launcher may split its own pane. Never discover a
 //! target by focus, inspect other panes or pass the user's prompt to a shell.
 use anyhow::{Context, Result, ensure};
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -12,7 +11,7 @@ fn env(name: &str) -> Option<String> {
 }
 
 // The launcher has already classified the host's options and terminal.
-pub fn automatic(exe: &Path, id: &str) {
+pub(super) fn automatic(exe: &super::ExePaths, id: &str) {
     if let Err(e) = split(exe, id) {
         eprintln!("[parley] Nie udało się otworzyć panelu ({e:#}). Uruchom parley monitor {id}");
     }
@@ -51,20 +50,20 @@ fn call(cmd: &mut Command) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn split(exe: &Path, id: &str) -> Result<()> {
+fn split(exe: &super::ExePaths, id: &str) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let owner = std::process::id().to_string();
     if env("HERDR_ENV").as_deref() == Some("1") {
         let anchor = env("HERDR_PANE_ID").context("brak HERDR_PANE_ID")?;
-        let path = exe.to_str().context("non UTF-8 executable path")?;
-        ensure!(
-            !path.chars().any(char::is_control),
-            "invalid executable path"
-        );
-        let text = format!(
-            "exec '{}' monitor {id} --owner {owner}",
-            path.replace('\'', "'\"'\"'")
-        );
+        let stable = super::sh_quote(&exe.stable)?;
+        let text = if let Some(canonical) = &exe.canonical {
+            let canonical = super::sh_quote(canonical)?;
+            format!(
+                "if [ -x {canonical} ]; then exec {canonical} monitor {id} --owner {owner}; elif [ -x {stable} ]; then exec {stable} monitor {id} --owner {owner}; else echo 'parley: executable not found' >&2; exit 127; fi"
+            )
+        } else {
+            format!("exec {stable} monitor {id} --owner {owner}")
+        };
         let bytes = call(
             Command::new("herdr")
                 .args([
@@ -107,7 +106,7 @@ fn split(exe: &Path, id: &str) -> Result<()> {
                 .arg("--label")
                 .arg(format!("Parley {id}"))
                 .arg("--")
-                .arg(exe)
+                .arg(exe.preferred())
                 .args(["monitor", id, "--owner", &owner]),
         )?;
     }

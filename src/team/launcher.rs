@@ -208,12 +208,22 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
         "stats" => super::stats::show(rest),
         "notify" => super::notify::run(rest),
         "hook" if alias => {
-            let (host, role_only) = match rest {
-                [host] => (host, false),
-                [host, mode] if mode == "--role-only" => (host, true),
-                _ => bail!("invalid hook arguments"),
+            let mut role_only = false;
+            let mut sync_stop = false;
+            let Some((host, flags)) = rest.split_first() else {
+                bail!("invalid hook arguments");
             };
-            let _ = super::hooks::run(host, role_only);
+            for flag in flags {
+                match flag.as_str() {
+                    "--role-only" => role_only = true,
+                    "--sync" => sync_stop = true,
+                    _ => bail!("invalid hook arguments"),
+                }
+            }
+            if let Err(e) = super::hooks::run(host, role_only, sync_stop) {
+                eprintln!("parley: {e:#}");
+                std::process::exit(2);
+            }
             Ok(())
         }
         "logs" => journal::show(rest),
@@ -440,7 +450,9 @@ fn host_command(host: &str, private: bool) -> Command {
         .env_remove("PARLEY_SCREEN")
         .env_remove("PARLEY_PROJECT")
         .env_remove("PARLEY_DIR")
-        .env_remove("PARLEY_SELF");
+        .env_remove("PARLEY_SELF")
+        .env_remove(super::STABLE_EXE_ENV)
+        .env_remove(super::CANONICAL_EXE_ENV);
     if private {
         cmd.env("PARLEY_PRIVATE", "1");
     } else {
@@ -476,9 +488,10 @@ const CODEX_ENV: [&str; 21] = [
 
 fn codex_team(
     cmd: &mut Command,
-    exe: &std::path::Path,
+    exe: &super::ExePaths,
     args: &[&str],
     options: Option<&str>,
+    timeout_sec: u64,
 ) -> Result<()> {
     // Agents need the same environment as a CLI started in this terminal,
     // e.g. tokens, the SSH agent and proxies. Pass names, never values.
@@ -498,10 +511,11 @@ fn codex_team(
     let env = options.map_or(String::new(), |value| {
         format!("env={{{}={}}},", access::OPTIONS, codex::quote(value))
     });
+    let (command, full_args) = exe.exec_command(args)?;
     let config = format!(
-        "mcp_servers.parley_team={{command={},args={},cwd={},{env}env_vars=[{}],tool_timeout_sec=75,required=true}}",
-        json!(exe),
-        json!(args),
+        "mcp_servers.parley_team={{command={},args={},cwd={},{env}env_vars=[{}],tool_timeout_sec={timeout_sec},required=true}}",
+        json!(command),
+        json!(full_args),
         json!(std::env::current_dir()?),
         names.join(",")
     );
@@ -521,7 +535,7 @@ fn codex_team(
 // Its child owns the refresh in a separate session, with no controlling
 // terminal. On intermediary exit the system adopts and reaps that child.
 fn detach_agy() -> Result<()> {
-    let mut cmd = Command::new(std::env::current_exe()?);
+    let mut cmd = Command::new(super::current_exe()?);
     cmd.args(["team", "refresh-agy"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -830,8 +844,8 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
             own.join(", ")
         );
     }
-    let claude_version = if host == "claude" && !private && !worker {
-        claude::version()?
+    let claude_version = if host == "claude" && !worker {
+        claude::version(!private)?
     } else {
         None
     };
@@ -854,8 +868,12 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
         };
         eprintln!("Parley · Uprawnienia zespołu: {mode}");
     }
-    let exe = std::env::current_exe()?;
+    let exe = super::exe_paths()?;
     let mut cmd = host_command(host, private);
+    if let Some(canonical) = &exe.canonical {
+        cmd.env(super::STABLE_EXE_ENV, &exe.stable)
+            .env(super::CANONICAL_EXE_ENV, canonical);
+    }
     native.attach(&mut cmd)?;
     let options = native.server_options()?;
     // 2.1.333 added protection against rapid asyncRewake loops.
@@ -877,7 +895,7 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
         // exec replaces this process (including its threads). Keep refresh independent
         // of the host and never let it inherit the terminal or MCP streams.
         if config::installed("agy", &config::Registry::new()) {
-            let _ = Command::new(&exe)
+            let _ = Command::new(exe.preferred())
                 .args(["team", "refresh-agy", "--detach"])
                 .process_group(0)
                 .stdin(Stdio::null())
@@ -901,6 +919,12 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
         let _ = monitor::host_marker(host, &run_id, private || worker, shared);
         open_monitor();
     };
+    let user_timeout_ms = config::parley_tool_timeout_ms(host, &cli);
+    let client_timeout_sec = user_timeout_ms.map_or(120, |ms| (ms / 1000).clamp(1, 120));
+    let route_wait_limit_ms = match host {
+        "claude" => Some(user_timeout_ms.unwrap_or(120_000)),
+        _ => Some(client_timeout_sec.saturating_mul(1000)),
+    };
     match host {
         "codex" => {
             ensure!(
@@ -913,8 +937,21 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 args.extend(["--session", id]);
             }
             args.extend(["--id", &run_id]);
-            codex_team(&mut cmd, &exe, &args, options.as_deref())?;
-            super::route::install(&mut cmd, host, &run_id, resume, read_only)?;
+            codex_team(
+                &mut cmd,
+                &exe,
+                &args,
+                options.as_deref(),
+                client_timeout_sec,
+            )?;
+            super::route::install(
+                &mut cmd,
+                host,
+                &run_id,
+                resume,
+                read_only,
+                route_wait_limit_ms,
+            )?;
             super::hooks::bind(&mut cmd, resume)?;
             super::hooks::attach(&mut cmd, host, &run_id, private, claude_version)?;
             if let Some(id) = resume {
@@ -955,13 +992,20 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 "--id",
                 &run_id,
             ];
-            let config =
-                json!({"mcpServers":{"parley_team":{"command":exe,"env":env,"args":args}}});
+            let (command, full_args) = exe.exec_command(&args)?;
+            let config = json!({"mcpServers":{"parley_team":{"command":command,"env":env,"args":full_args}}});
             cmd.arg("--mcp-config").arg(config.to_string());
             if resume.is_none() {
                 cmd.arg("--session-id").arg(&id);
             }
-            super::route::install(&mut cmd, host, &run_id, Some(&id), read_only)?;
+            super::route::install(
+                &mut cmd,
+                host,
+                &run_id,
+                Some(&id),
+                read_only,
+                route_wait_limit_ms,
+            )?;
             super::hooks::bind(&mut cmd, Some(&id))?;
             super::hooks::attach(&mut cmd, host, &run_id, private, claude_version)?;
             if let Some((i, start)) = access::settings_value(&cli) {
@@ -987,7 +1031,14 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 "Pi wymaga MCP i zapisu sesji"
             );
             return super::quota::guarded(|| {
-                super::route::install(&mut cmd, host, &run_id, resume, read_only)?;
+                super::route::install(
+                    &mut cmd,
+                    host,
+                    &run_id,
+                    resume,
+                    read_only,
+                    route_wait_limit_ms,
+                )?;
                 let mut extension = tempfile::Builder::new()
                     .prefix("parley-")
                     .suffix(".mjs")
@@ -997,8 +1048,14 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                     cmd.env(access::OPTIONS, value);
                 }
                 extension.write_all(
-                    super::hooks::pi_extension(&exe, &run_id, private, channel.is_some())
-                        .as_bytes(),
+                    super::hooks::pi_extension(
+                        &exe,
+                        &run_id,
+                        private,
+                        channel.is_some(),
+                        client_timeout_sec,
+                    )?
+                    .as_bytes(),
                 )?;
                 cmd.arg("--extension").arg(extension.path());
                 if let Some(id) = resume {

@@ -2054,3 +2054,88 @@ fn integration_binary_suppresses_alerts_even_with_notify_on() {
     assert_eq!(ready, 0, "unexpected output on the test terminal");
     setting("status");
 }
+
+#[test]
+fn wait_respects_shorter_user_timeout_and_returns_immediately_on_event() {
+    for env_key in [
+        "MCP_TOOL_TIMEOUT",
+        "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS",
+        "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let _ = server(dir.path());
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_parley"));
+        cmd.env_clear()
+            .env("HOME", common::home(dir.path()))
+            .env("PATH", format!("{}:/bin:/usr/bin", dir.path().display()))
+            .env(env_key, "1600")
+            .current_dir(dir.path())
+            .args([
+                "team",
+                "serve",
+                "--coordinator",
+                "claude",
+                "claude-session",
+                "--id",
+                "test-team",
+            ]);
+        let mut c = Client::new(&mut cmd);
+        c.spawn("A", "DELAY_TEST");
+        // Empty timeout returns around 800 ms (half of 1600 ms < 5 s margin), well below 30 s.
+        let t0 = Instant::now();
+        let (v, _) = c.call("wait", json!({}));
+        assert_eq!(v, json!({"status":"timeout","hint":"wait()"}), "{env_key}");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(650) && elapsed < Duration::from_secs(4),
+            "{env_key}: unexpected wait timeout duration: {elapsed:?}"
+        );
+        // Releasing the worker during wait ends wait immediately.
+        let t1 = Instant::now();
+        c.send(json!({"id":9,"method":"tools/call","params":{"name":"wait","arguments":{}}}));
+        std::thread::sleep(Duration::from_millis(80));
+        fs::write(common::home(dir.path()).join("release"), "").unwrap();
+        let r = c.read();
+        assert_eq!(r["id"], 9);
+        let out: Value =
+            serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(out["status"], "events", "{env_key}");
+        assert!(
+            t1.elapsed() < Duration::from_secs(3),
+            "{env_key}: event should end wait immediately, took {:?}",
+            t1.elapsed()
+        );
+    }
+}
+
+#[test]
+fn yield_turn_is_exposed_in_public_and_private_and_validates_reason() {
+    for private in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = server(dir.path());
+        if private {
+            cmd.env("PARLEY_PRIVATE", "1");
+        }
+        let mut c = Client::new(&mut cmd);
+        let tools = c.request("tools/list", json!({}));
+        let yt = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "yield_turn")
+            .expect("yield_turn tool missing");
+        assert_eq!(
+            yt["inputSchema"]["properties"]["reason"]["enum"],
+            json!(["user_decision", "user_requested_no_wait"])
+        );
+        let (ok, _) = c.call("yield_turn", json!({"reason":"user_decision"}));
+        assert_eq!(ok, json!({"ok":true,"reason":"user_decision"}));
+        let (ok2, _) = c.call("yield_turn", json!({"reason":"user_requested_no_wait"}));
+        assert_eq!(ok2, json!({"ok":true,"reason":"user_requested_no_wait"}));
+        let err = c.request(
+            "tools/call",
+            json!({"name":"yield_turn","arguments":{"reason":"invalid"}}),
+        );
+        assert_eq!(err["isError"], true);
+    }
+}

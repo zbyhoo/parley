@@ -604,6 +604,10 @@ pub(super) struct Team {
     depth: Option<usize>,
     /// The last work, not the last time the team was opened or saved.
     updated_ms: Option<u64>,
+    /// Number of finished `wait` calls (including timeouts) on this server.
+    pub waits: u64,
+    /// Release reason and user-turn generation recorded by `yield_turn`.
+    pub yielded: Option<(String, u64)>,
 }
 
 impl Team {
@@ -638,6 +642,8 @@ impl Team {
             parallel: None,
             depth: None,
             updated_ms: None,
+            waits: 0,
+            yielded: None,
         })
     }
 
@@ -701,6 +707,13 @@ impl Team {
         session::shared(&self.id)
     }
     pub fn publish(&mut self) {
+        let now = super::project::now();
+        let (yielded, yielded_gen) = self
+            .yielded
+            .as_ref()
+            .map_or((None, 0), |(reason, turn_gen)| {
+                (Some(reason.clone()), *turn_gen)
+            });
         let activity = super::route::Activity {
             pid: std::process::id(),
             jobs: !self.jobs.is_empty(),
@@ -708,10 +721,21 @@ impl Team {
             worked: self.events.attention.worked,
             asked: self.jobs.iter().any(Job::asked),
             questions: self.events.attention.owed.clone(),
+            heartbeat_ms: now,
+            waits: self.waits,
+            yielded,
+            yielded_gen,
         };
-        if self.last_activity.as_ref() != Some(&activity)
-            && super::route::publish(&self.id, &activity).is_ok()
-        {
+        let needs_publish = match &self.last_activity {
+            None => true,
+            Some(prev) => {
+                let mut same_state = prev.clone();
+                same_state.heartbeat_ms = now;
+                same_state != activity
+                    || now.saturating_sub(prev.heartbeat_ms) >= super::route::HEARTBEAT_INTERVAL_MS
+            }
+        };
+        if needs_publish && super::route::publish(&self.id, &activity).is_ok() {
             self.last_activity = Some(activity);
         }
         let usage = self.usage();

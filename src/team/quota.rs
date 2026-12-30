@@ -1323,7 +1323,7 @@ pub(super) fn refresh_for_models() -> Option<std::sync::mpsc::Receiver<()>> {
 }
 
 fn run_refresh(fast: &[String]) {
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = super::current_exe() {
         // Pass the owner's PID before spawn. The server may already be
         // gone by the time the helper initializes its first probe.
         let mut cmd = Command::new(exe);

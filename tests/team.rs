@@ -256,8 +256,9 @@ fn parallel_wait_stop_and_collect() {
     c.send(2, "tools/list", json!({}));
     let response = c.read();
     let tools = response["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
     assert!(tools.iter().any(|tool| tool["name"] == "inspect"));
+    assert!(tools.iter().any(|tool| tool["name"] == "yield_turn"));
     for name in ["one", "two"] {
         let job = c.call(
             "spawn_agent",

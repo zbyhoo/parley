@@ -425,6 +425,8 @@ impl Task {
             .env_remove("PARLEY_LAUNCH")
             .env_remove("PARLEY_RUN")
             .env_remove("PARLEY_PROJECT")
+            .env_remove(super::STABLE_EXE_ENV)
+            .env_remove(super::CANONICAL_EXE_ENV)
             .stdout(out.try_clone()?)
             // Anonymous file, like stdout. Only inspect a bounded diagnostic
             // on failure. Never inherit a terminal or block on a full pipe.

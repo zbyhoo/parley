@@ -1,5 +1,42 @@
 # Zmiany w Parley
 
+## 2.3.0 (2026-12-30)
+
+- Hooki (Claude Code, Codex, rozszerzenie Pi), uruchamianie serwera MCP,
+  panel monitora Herdr oraz pomocniki w tle (`refresh-quota`, `memory index`)
+  używają w działającej sesji najpierw rozwiązanej (`canonical`) ścieżki binarki,
+  która uruchomiła sesję (np. `Cellar/<wersja>`), a stałego dowiązania dopiero,
+  gdy tamtej już nie ma (np. po `brew cleanup`). Chroni to otwarte sesje przed
+  oknem `brew upgrade` i wyścigiem między `-x` a `exec`, zachowując zgodność
+  wersji hooków z serwerem; nowe sesje i `parley resume` używają nowej wersji.
+  Gdy brakuje obu ścieżek, hooki egzekwujące reguły (`SessionStart`,
+  `UserPromptSubmit`, `PreToolUse`) blokują kodem `2` (a w Pi blokują `tool_call`
+  przy nieudanej zmianie trybu), pozostałe kończą się kodem `0`.
+- **Utrzymanie tury zarządcy podczas pracy agentów (domyślnie, także w `--private`):**
+  Parley decyduje w synchronicznym hooku `Stop` (Claude Code, Codex) oraz
+  `agent_before_settle` (Pi), czy tura zarządcy ma pozostać otwarta, dopóki
+  agenci pracują lub mają zadania w kolejce (bez obchodzenia terminala).
+  W Claude Code `asyncRewake` zostaje drugim handlerem `Stop` zsynchronizowanym
+  generacją tury (jedno zamknięcie pamięci i jedno powiadomienie w obu
+  kolejnościach). Tura zawsze kończy się przy pytaniu agenta, braku aktywnej
+  pracy, `yield_turn`, `Esc` (`Interrupt`), błędzie modelu (`StopFailure` /
+  `outcome !== "completed"`), martwym/zawieszonym serwerze MCP (heartbeat),
+  zmianie rozmowy albo po 2 zignorowanych kontynuacjach bez `wait()`.
+  Claude Code pokazuje to jako zwykłą wskazówkę hooka, nie jako błąd.
+- Dodano narzędzie MCP `yield_turn(reason: "user_decision" | "user_requested_no_wait")`
+  wyłącznie dla zarządcy, ważne do następnej prawdziwej wiadomości użytkownika
+  (sygnał budzenia nie unieważnia go).
+- Adaptacyjny czas `wait()` bez wyniku: 30 s dla dwóch pierwszych pustych
+  przekroczeń czasu, następnie 90 s (nigdy powyżej 90 s; każde zdarzenie kończy
+  `wait()` od razu, a nowa wiadomość użytkownika lub wynik resetują do 30 s).
+  Domyślny timeout klienta MCP w Codexie (`tool_timeout_sec`) i Pi (`timeout`)
+  podniesiono do 120 s z poszanowaniem krótszego limitu użytkownika.
+- **Uwaga dla Codexa:** po tej aktualizacji (nowy hook `Interrupt` oraz format
+  polecenia hooków dla instalacji z dowiązania, np. Homebrew) Codex jednorazowo
+  poprosi o ponowne zatwierdzenie hooków przez `/hooks`, a do tego czasu je
+  pomija. Kolejne aktualizacje nie zmieniają już treści polecenia hooka i nie
+  wymagają ponownego zatwierdzania.
+
 ## 2.2.1 (2026-12-30)
 
 - Naprawiono wyścig przy powrocie do wcześniejszej rozmowy w tym samym oknie

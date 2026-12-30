@@ -113,6 +113,7 @@ struct CodexServer {
     required: bool,
     disabled: bool,
     trusted_project: bool,
+    tool_timeout_sec: Option<u64>,
 }
 
 #[derive(Default)]
@@ -156,6 +157,13 @@ fn codex_settings(
                     server.get("required").and_then(toml::Value::as_bool) == Some(true);
                 info.disabled |=
                     server.get("enabled").and_then(toml::Value::as_bool) == Some(false);
+                if let Some(secs) = server
+                    .get("tool_timeout_sec")
+                    .and_then(|v| v.as_integer().map(|n| n as f64).or_else(|| v.as_float()))
+                    .filter(|&n| n.is_finite() && n > 0.0)
+                {
+                    info.tool_timeout_sec = Some(secs.floor().max(1.0) as u64);
+                }
                 // Only an active transport can accept a partial required=false override.
                 let slot = &mut info.transport;
                 if *slot != Transport::Unknown {
@@ -337,6 +345,89 @@ fn server_names(backend: &str) -> Result<Vec<String>> {
                 .then_some(name)
         })
         .collect())
+}
+
+fn parse_codex_timeout_override(expr: &str) -> Option<u64> {
+    if !expr.contains("parley_team") || !expr.contains("tool_timeout_sec") {
+        return None;
+    }
+    let table: toml::Table = toml::from_str(expr).ok()?;
+    let val = table
+        .get("mcp_servers")?
+        .get("parley_team")?
+        .get("tool_timeout_sec")?;
+    let secs = val
+        .as_integer()
+        .map(|n| n as f64)
+        .or_else(|| val.as_float())
+        .filter(|&n| n.is_finite() && n > 0.0)?;
+    Some(secs.floor().max(1.0) as u64)
+}
+
+/// Optional user-configured MCP tool timeout (in milliseconds) for `parley_team`.
+/// Used so Parley respects a shorter timeout set by the user in CLI config or env.
+pub(super) fn parley_tool_timeout_ms(host: &str, cli: &[String]) -> Option<u64> {
+    match host {
+        "claude" => [
+            "MCP_TOOL_TIMEOUT",
+            "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS",
+            "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT",
+        ]
+        .into_iter()
+        .filter_map(|key| {
+            std::env::var(key)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&ms| ms > 0)
+        })
+        .min(),
+        "codex" => {
+            let mut profile: Option<&str> = None;
+            let mut override_sec: Option<u64> = None;
+            let mut i = 0;
+            while i < cli.len() {
+                let arg = cli[i].as_str();
+                if arg == "--" {
+                    break;
+                }
+                if let Some(p) = arg.strip_prefix("--profile=") {
+                    profile = Some(p);
+                } else if matches!(arg, "-p" | "--profile") && i + 1 < cli.len() {
+                    profile = Some(cli[i + 1].as_str());
+                    i += 1;
+                } else if let Some(expr) = arg.strip_prefix("--config=") {
+                    if let Some(s) = parse_codex_timeout_override(expr) {
+                        override_sec = Some(s);
+                    }
+                } else if matches!(arg, "-c" | "--config") && i + 1 < cli.len() {
+                    if let Some(s) = parse_codex_timeout_override(&cli[i + 1]) {
+                        override_sec = Some(s);
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            let from_files = local_codex_settings(profile)
+                .ok()
+                .and_then(|s| s.servers.get("parley_team")?.tool_timeout_sec);
+            override_sec
+                .or(from_files)
+                .map(|secs| secs.saturating_mul(1000))
+        }
+        "pi" => {
+            let read_timeout = |path: PathBuf| -> Option<u64> {
+                let value: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+                let secs = value["mcpServers"]["parley_team"]["timeout"].as_f64()?;
+                (secs.is_finite() && secs > 0.0).then(|| (secs * 1000.0).floor().max(1.0) as u64)
+            };
+            let user = pi_dir().ok().and_then(|d| read_timeout(d.join("mcp.json")));
+            let project = std::env::current_dir()
+                .ok()
+                .and_then(|d| read_timeout(d.join(".pi/mcp.json")));
+            project.or(user)
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn agent_tools(backend: &str, write: bool, mode: &str) -> Value {

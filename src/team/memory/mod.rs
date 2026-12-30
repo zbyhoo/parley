@@ -219,7 +219,7 @@ fn store(db: &Db, v: &Value) -> Result<()> {
 
 pub(super) fn index_later() {
     if semantic()
-        && let Ok(exe) = std::env::current_exe()
+        && let Ok(exe) = super::current_exe()
         && let Ok(mut child) = Command::new(exe)
             .args(["memory", "index", "--auto"])
             .stdin(Stdio::null())
