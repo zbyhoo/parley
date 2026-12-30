@@ -71,6 +71,18 @@ the bump, then run `packaging/release.sh`. It works on macOS and Linux.
 8. **Report** the install commands (`brew install zbyhoo/parley/parley`,
    `yay -S parley-ai`) and which channels were actually published or skipped.
 
+9. **On a computer with Rex, install and restart the open sessions.** Open Parley
+   windows keep the old version until they restart. Upgrade first and check the version:
+   ```bash
+   brew update && brew upgrade zbyhoo/parley/parley && parley --version
+   rex run --label 'Restart Parley' --focus=false --keep-open -- \
+     python3 .claude/skills/release/restart-sessions.py
+   ```
+   Preview with `restart-sessions.py --dry-run`. The script waits until a session is
+   idle, has no open question and no typed text, then sends `/exit` and
+   `parley resume ID`. It restarts the current session too, so start it last, in its
+   own tab, and finish the report first.
+
 ## Common mistakes
 
 - Running `release.sh` before committing the `Cargo.toml` + `Cargo.lock` bump → the script aborts.
