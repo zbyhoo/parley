@@ -2,6 +2,10 @@
 
 ## 2.2.1 (2026-12-30)
 
+- Naprawiono wyścig przy powrocie do wcześniejszej rozmowy w tym samym oknie
+  (Codex/Pi): nowy serwer MCP przejmujący zespół bezpośrednio przy starcie
+  przejmuje stan powiadomień okna (`take_back`), a ponowne przekazanie
+  nieogłoszonego pytania nie gubi go — bez duplikowania ani utraty powiadomień.
 - Agentom AGY w trybie `auto` (także po wznowieniu i przełączeniu trybu
   zarządcy) Parley dodaje w instrukcji wskazówkę, by testy, kompilacje oraz
   polecenia wymagające sieci, lokalnych połączeń/gniazd, informacji o procesach

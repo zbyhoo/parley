@@ -339,7 +339,11 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
             };
             if let Some(id) = id {
                 let deadline = std::time::Instant::now() + super::wake::RECONNECT;
-                loop {
+                let activity = loop {
+                    // Read published activity before bind() overwrites it.
+                    let activity = route
+                        .as_ref()
+                        .and_then(|r| super::route::activity(&r.current.id));
                     match team.bind(id, existing) {
                         Err(e)
                             if matches!(
@@ -353,13 +357,20 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
                         // when that window ends.
                         Err(e) if route.is_some() && e.is::<std::fs::TryLockError>() => {
                             team.id.clear();
-                            break;
+                            break None;
                         }
                         result => {
                             result?;
-                            break;
+                            break activity;
                         }
                     }
+                };
+                if !team.id.is_empty()
+                    && let Some(r) = super::route::current().ok().flatten().or(route)
+                    && r.current.id == team.id
+                {
+                    super::wake::take_back(&mut team, &r.current, activity.as_ref());
+                    team.publish();
                 }
             }
             // MCP owns the request lock, including changes to the bound team.

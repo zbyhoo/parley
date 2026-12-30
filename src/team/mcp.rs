@@ -1136,7 +1136,7 @@ pub(super) fn serve(
                 *id == chat.id && at.is_none_or(|at| Instant::now() < at)
             });
             if !standby && chat.id != team.id && !waiting {
-                let owed = super::route::activity(&chat.id).map_or(vec![], |a| a.questions);
+                let activity = super::route::activity(&chat.id);
                 let known = parked.iter().position(|(t, _)| t.id == chat.id);
                 let next = match known {
                     Some(i) => Ok(parked.swap_remove(i)),
@@ -1156,7 +1156,7 @@ pub(super) fn serve(
                         retry = Some((chat.id.clone(), format!("{e:#}"), at));
                     }
                     Ok((mut next, lock)) => {
-                        wake::take_back(&mut next, chat, owed);
+                        wake::take_back(&mut next, chat, activity.as_ref());
                         team.transfer_monitor(&mut next);
                         next.show();
                         if listener.is_none() && lock.is_some() {

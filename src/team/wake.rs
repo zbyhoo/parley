@@ -168,6 +168,8 @@ pub(super) struct Progress {
     questions: Vec<u64>,
     /// The same, but the window still has to tell the user.
     pub owed: Vec<u64>,
+    /// Owed turns brought back from a previous hand-over, not yet announced.
+    unannounced: Vec<u64>,
     warned: bool,
 }
 
@@ -572,6 +574,10 @@ pub(super) fn hand_over(team: &mut Team) -> bool {
         if progress.questions.contains(&turn) || progress.owed.contains(&turn) {
             continue;
         }
+        if progress.unannounced.contains(&turn) {
+            progress.owed.push(turn);
+            continue;
+        }
         // The coordinator can have read the question without passing it on.
         // One restored from an earlier session has been answered for there.
         let event = team
@@ -586,6 +592,7 @@ pub(super) fn hand_over(team: &mut Team) -> bool {
             None => {}
         }
     }
+    progress.unannounced.clear();
     team.publish();
     let new = team.events.pending.iter().filter(|p| !p.notified);
     let ids: Vec<_> = new.map(|p| p.event.id).collect();
@@ -594,14 +601,25 @@ pub(super) fn hand_over(team: &mut Team) -> bool {
 
 /// The coordinator is back. The team calls the user itself about anything the
 /// window has not announced yet. Opening a team replaces its published state,
-/// so the caller reads the questions first.
-pub(super) fn take_back(team: &mut Team, chat: &super::route::Chat, mut owed: Vec<u64>) {
+/// so the caller reads the activity first.
+pub(super) fn take_back(
+    team: &mut Team,
+    chat: &super::route::Chat,
+    activity: Option<&super::route::Activity>,
+) {
+    let mut owed = activity.map_or(vec![], |a| a.questions.clone());
     owed.retain(|turn| !chat.told.contains(turn));
+    let left_unannounced = chat.left && activity.is_none_or(|a| a.worked);
     let busy = team.has_active_work();
     let progress = &mut team.events.attention;
     progress.owed.clear();
-    progress.questions.extend(&chat.told);
-    progress.worked = busy || chat.left || !owed.is_empty();
+    for &turn in &chat.told {
+        if !progress.questions.contains(&turn) {
+            progress.questions.push(turn);
+        }
+    }
+    progress.unannounced = owed;
+    progress.worked = busy || left_unannounced || !progress.unannounced.is_empty();
     if chat.left {
         let _ = super::route::returned(&team.id);
     }
@@ -747,6 +765,9 @@ fn decide(team: &mut Team, now: u64, notices: &[Value], phase: Phase) -> Result<
         let repeat = old.is_none() && !question && busy && progress.warned;
         if own {
             progress.questions = questions;
+            progress
+                .unannounced
+                .retain(|turn| !progress.questions.contains(turn));
             progress.warned = busy && (progress.warned || !question);
             if !busy {
                 progress.worked = false;
@@ -1596,8 +1617,9 @@ fn attention_never_loses_or_repeats_a_call() -> Result<()> {
                 back.id = "host".into();
                 back.coordinator = "claude".into();
                 route::fixture("host", &[])?;
+                let activity = route::activity("host");
                 back.bind("thread", false)?;
-                take_back(&mut back, &chat, vec![1]);
+                take_back(&mut back, &chat, activity.as_ref());
                 assert!(back.jobs[0].asked());
                 ticks(&mut back, working);
                 ticks(&mut back, stopped);
@@ -1649,6 +1671,7 @@ fn attention_never_loses_or_repeats_a_call() -> Result<()> {
                 back.id = "host".into();
                 back.coordinator = "claude".into();
                 route::fixture("host", &[])?;
+                let activity = route::activity("host");
                 back.bind("thread", false)?;
                 let kinds: Vec<_> = back
                     .events
@@ -1657,7 +1680,7 @@ fn attention_never_loses_or_repeats_a_call() -> Result<()> {
                     .map(|p| (&p.event.kind, &p.event.code, p.notified))
                     .collect();
                 assert_eq!(kinds.len(), 1, "{kinds:?}");
-                take_back(&mut back, &chat, vec![]);
+                take_back(&mut back, &chat, activity.as_ref());
                 ACTIVE.store(1, std::sync::atomic::Ordering::Relaxed);
                 ticks(&mut back, Some(Phase::Unknown));
                 ticks(&mut back, working);
@@ -1671,6 +1694,44 @@ fn attention_never_loses_or_repeats_a_call() -> Result<()> {
                         "praca zespołu zakończona"
                     },
                 );
+            }
+            // A question handed over twice before being announced must not be lost.
+            "rehandover" => {
+                route::fixture("new", &["host"])?;
+                team.jobs.push(agent("a", "running"));
+                assert!(!hand_over(&mut team));
+                team.jobs[0].info["question"] = json!(true);
+                team.jobs[0].info["status"] = json!("done");
+                push(&mut team, 0, "question");
+                assert!(!hand_over(&mut team));
+                assert!(team.events.pending.iter().all(|p| p.notified));
+                assert!(team.checkpoint());
+                drop(team);
+                // Nobody announced turn 1 yet (`chat.told` is empty).
+                let chat = route::current()?.unwrap().chat("host").unwrap().clone();
+                assert!(chat.told.is_empty());
+                let activity = route::activity("host");
+                assert_eq!(activity.as_ref().unwrap().questions, [1]);
+                let mut mid = Team::default();
+                mid.id = "host".into();
+                mid.coordinator = "claude".into();
+                route::fixture("host", &[])?;
+                mid.bind("thread", false)?;
+                take_back(&mut mid, &chat, activity.as_ref());
+                // Handed over a second time before the coordinator stops.
+                assert!(!hand_over(&mut mid));
+                let activity_again = route::activity("host");
+                assert_eq!(activity_again.as_ref().unwrap().questions, [1]);
+                assert!(mid.checkpoint());
+                drop(mid);
+                let mut back = Team::default();
+                back.id = "host".into();
+                back.coordinator = "claude".into();
+                back.bind("thread", false)?;
+                take_back(&mut back, &chat, activity_again.as_ref());
+                ticks(&mut back, working);
+                ticks(&mut back, stopped);
+                expect(1, "pytanie, wróć do sesji");
             }
             _ => unreachable!(),
         }
@@ -1687,6 +1748,7 @@ fn attention_never_loses_or_repeats_a_call() -> Result<()> {
         "together",
         "resumed",
         "unannounced",
+        "rehandover",
     ] {
         let d = tempfile::tempdir()?;
         let mock = d.path().join(if cfg!(target_os = "macos") {

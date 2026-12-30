@@ -914,6 +914,63 @@ finish(*{s,n,back})
 }
 
 #[test]
+fn resumed_codex_server_after_foreground_release_keeps_notification_state() {
+    for announced in [true, false] {
+        let body = r#"
+fg=pathlib.Path(os.environ["PARLEY_HOOK_ROUTE"]).with_suffix(".foreground")
+def wait_foreground_free():
+    def free():
+        with open(fg,"a+b") as f:
+            try:
+                fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                fcntl.flock(f,fcntl.LOCK_UN)
+                return True
+            except BlockingIOError:
+                return False
+    until(free)
+s=server()
+hook(first,source="startup")
+hook(first,"UserPromptSubmit")
+pathlib.Path("question").touch()
+spawn(s,first)
+pathlib.Path("release").touch()
+def read():
+    out=call(s,first,"wait",name="old-agent")
+    return isinstance(out,dict) and out.get("question") is True
+until(read)
+assert calls()==[]
+hook("second")
+if ANNOUNCED:
+    n=server()
+    assert eventually(n,"second")["agents"]==[]
+    called(1,"pytanie w poprzednim zespole, "+OLD)
+    turn("second")
+    hook(first,source="resume")
+    # Wait until `n` releases the foreground lock before `back` starts so `back`
+    # takes the direct bind path in launcher.rs instead of standby.
+    wait_foreground_free()
+    back=server()
+    assert eventually(back,first)["agents"][0]["name"]=="old-agent"
+    turn(first)
+    called(1,"pytanie")
+    finish(s,n,back)
+else:
+    # Wait until `s` parks `first` and releases foreground, without anyone announcing yet.
+    wait_foreground_free()
+    assert calls()==[]
+    hook(first,source="resume")
+    back=server()
+    assert eventually(back,first)["agents"][0]["name"]=="old-agent"
+    turn(first)
+    called(1,"pytanie, wróć do sesji")
+    finish(s,back)
+"#
+        .replace("ANNOUNCED", if announced { "True" } else { "False" });
+        scenario("codex", false, &[], &format!("{CALLS}{body}"));
+    }
+}
+
+#[test]
 fn a_window_calls_once_for_all_its_teams() {
     std::thread::scope(|scope| {
         for host in ["claude", "codex"] {
