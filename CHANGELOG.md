@@ -1,6 +1,6 @@
 # Zmiany w Parley
 
-## Niewydane
+## 2.5.0 (2026-12-31)
 
 - Dodano stan limitu `behind` (osobno dla pul AGY) przy wiarygodnym odczycie
   najdłuższego okna z `headroom <= -5` i histerezą wyjścia przy `headroom >= 0`
