@@ -146,6 +146,9 @@ pub(super) struct Job {
     #[serde(skip)]
     pub running: Option<Worker>,
     pub session_id: Option<String>,
+    /// Completed turns in the current conversation session.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    session_turns: u64,
     /// Last raw cumulative report for session_id, separate from role totals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_usage: Option<super::usage::Counters>,
@@ -228,6 +231,7 @@ impl Job {
             activity: monitor::Activity::idle(),
             running: None,
             session_id: None,
+            session_turns: 0,
             session_usage: None,
             clear_after_turn: false,
             paused: false,
@@ -374,6 +378,7 @@ impl Job {
             || self.profile.backend != profile.backend
         {
             self.session_id = None;
+            self.session_turns = 0;
             self.session_usage = None;
             self.memory.clear();
         }
@@ -656,9 +661,30 @@ impl Job {
         }
     }
 
+    /// True when reusing this idle persistent agent carries a long prior context.
+    fn has_long_context(&self) -> bool {
+        const LONG_CONTEXT_TURNS: u64 = 3;
+        let next = self.next_profile();
+        if !next.persistent || self.clear_after_turn || next.backend != self.profile.backend {
+            return false;
+        }
+        if self.session_id.is_none() && self.memory.is_empty() {
+            return false;
+        }
+        let turns = if self.session_turns > 0 {
+            self.session_turns
+        } else {
+            self.history.len() as u64
+        };
+        turns >= LONG_CONTEXT_TURNS || self.memory.len() >= LONG_CONTEXT_TURNS as usize
+    }
+
     fn remember_turn(&mut self, code: &str) {
         if self.turn == 0 || self.history.back().is_some_and(|t| t.turn == self.turn) {
             return;
+        }
+        if self.profile.persistent {
+            self.session_turns = self.session_turns.saturating_add(1);
         }
         let usage = self.turn_usage();
         self.history.push_back(TurnSummary {
@@ -1653,6 +1679,7 @@ impl Team {
         };
         let j = &mut self.jobs[i];
         let idle = !j.busy();
+        let long_context_hint = idle && j.has_long_context();
         if !is_answer {
             j.reason_for_first_task = false;
         }
@@ -1672,6 +1699,10 @@ impl Team {
         if unread {
             status["note"] = json!(
                 "Not taken as an answer. The agent asked a question you have not read yet, so this message waits at the end of its queue. Call wait to read the question, then send the user's reply."
+            );
+        } else if long_context_hint {
+            status["context_hint"] = json!(
+                "This agent already has a long conversation context. Keep using it only if this task needs its prior context; for a separate task prefer spawn for a clean context."
             );
         }
         attach_quota_notes(&mut status, &notes);
@@ -1974,6 +2005,20 @@ impl Team {
     }
 
     pub fn stop(&mut self, name: &str, remove: bool, recursive: bool) -> Result<Value> {
+        self.stop_inner(name, remove, recursive, false)
+    }
+
+    pub fn remove(&mut self, name: &str, recursive: bool, force: bool) -> Result<Value> {
+        self.stop_inner(name, true, recursive, force)
+    }
+
+    fn stop_inner(
+        &mut self,
+        name: &str,
+        remove: bool,
+        recursive: bool,
+        force: bool,
+    ) -> Result<Value> {
         let all = name == "all" && !remove;
         let mut names: Vec<_> = if all {
             self.jobs.iter().map(|j| j.profile.name.clone()).collect()
@@ -2001,6 +2046,42 @@ impl Team {
         };
         if !recursive && !all {
             names.truncate(1);
+        }
+        if remove && !force {
+            for j in &self.jobs {
+                if !names.contains(&j.profile.name) {
+                    continue;
+                }
+                let reason = if j.running.is_some() || j.agy_recovery.is_some() {
+                    Some("is running")
+                } else if !j.waiting.is_empty() {
+                    Some("is waiting for children")
+                } else if j.paused {
+                    Some("is paused")
+                } else if j.asked() {
+                    Some("has an open question")
+                } else if !j.inbox.is_empty() {
+                    Some("has queued messages")
+                } else if j.current.is_some() {
+                    Some("is busy")
+                } else if self
+                    .events
+                    .pending
+                    .iter()
+                    .any(|p| p.matches(j) && p.event.kind == "result")
+                {
+                    Some("has an unread result")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    anyhow::bail!(
+                        "cannot remove {}: {} (collect/resolve it first, or pass force:true on user request)",
+                        j.profile.name,
+                        reason
+                    );
+                }
+            }
         }
         // Stopping a suspended dependency is not consent to run the
         // parent's synthesis. Keep this latch even if other children finish later.
@@ -2965,9 +3046,12 @@ fn a_paused_delegation_does_not_hold_back_result_wakes() {
     child.paused = true;
     team.jobs.extend([parent, child]);
     team.events.push(None, "result", "completed");
-    assert_eq!(team.due_events(u64::MAX, false), [1]);
+    team.events.pending[0].event.ts_ms = 1000;
+    assert_eq!(team.due_events(1000, false), [1]);
+    // Work in progress can bring another result to join within 2 s.
     team.jobs[1].info["status"] = json!("queued");
-    assert!(team.due_events(u64::MAX, false).is_empty());
+    assert!(team.due_events(2999, false).is_empty());
+    assert_eq!(team.due_events(3000, false), [1]);
 }
 
 #[test]
@@ -3171,5 +3255,221 @@ fn agy_recovery_duration_uses_original_start_on_stop_restart_and_close() {
         team.jobs[0].info["duration_ms"].as_u64().unwrap() >= 450,
         "{}",
         team.jobs[0].info
+    );
+}
+
+#[test]
+fn send_adds_non_blocking_context_hint_only_for_idle_long_context_agents() {
+    let base_profile = || Task {
+        name: "old-task".into(),
+        backend: "claude".into(),
+        model: Some("model-a".into()),
+        effort: Some("medium".into()),
+        persistent: true,
+        ..Default::default()
+    };
+
+    // 1. Fresh idle agent (no session yet) -> no hint.
+    let job = Job::new(base_profile());
+    assert!(!job.has_long_context());
+
+    // 2. Idle persistent agent after 1 small turn -> no hint.
+    let mut job = Job::new(base_profile());
+    job.session_id = Some("sess-1".into());
+    job.session_turns = 1;
+    job.activity.usage = Some(Usage {
+        input: 4_000,
+        output: 500,
+        cached: 0,
+        total: 4_500,
+    });
+    assert!(!job.has_long_context());
+
+    // 3. Idle persistent agent after 3+ turns -> hint fires.
+    job.session_turns = 3;
+    assert!(job.has_long_context());
+
+    // 4. Single turn with large cumulative step tokens does NOT falsely trigger hint.
+    let mut one_turn = Job::new(base_profile());
+    one_turn.session_id = Some("sess-2".into());
+    one_turn.session_turns = 1;
+    one_turn.activity.usage = Some(Usage {
+        input: 110_000,
+        output: 2_000,
+        cached: 80_000,
+        total: 112_000,
+    });
+    assert!(!one_turn.has_long_context());
+
+    // 5. Pending clear_memory or non-persistent -> no hint even at 3+ turns.
+    one_turn.session_turns = 3;
+    assert!(one_turn.has_long_context());
+    one_turn.clear_after_turn = true;
+    assert!(!one_turn.has_long_context());
+    one_turn.clear_after_turn = false;
+    one_turn.profile.persistent = false;
+    assert!(!one_turn.has_long_context());
+
+    // 6. apply_pending resets session_turns on clear_memory and on backend change,
+    //    but keeps session_id and session_turns on model/effort/role change.
+    let mut keep = Job::new(base_profile());
+    keep.session_id = Some("sess-3".into());
+    keep.session_turns = 4;
+    let mut model_change = base_profile();
+    model_change.model = Some("model-b".into());
+    model_change.effort = Some("high".into());
+    model_change.role = Some("new role".into());
+    keep.next = Some(model_change);
+    let mut journal = Journal::default();
+    keep.apply_pending(&mut journal, false);
+    assert_eq!(keep.session_id.as_deref(), Some("sess-3"));
+    assert_eq!(keep.session_turns, 4);
+    assert!(keep.has_long_context());
+
+    let mut backend_change = base_profile();
+    backend_change.backend = "codex".into();
+    keep.next = Some(backend_change);
+    keep.apply_pending(&mut journal, false);
+    assert!(keep.session_id.is_none());
+    assert_eq!(keep.session_turns, 0);
+    assert!(!keep.has_long_context());
+
+    // 7. Team::send returns context_hint without blocking (enqueues normally).
+    let mut team = Team::default();
+    team.parallel = Some(0); // keep queued without spawning a real CLI binary
+    let mut idle_long = Job::new(base_profile());
+    idle_long.session_id = Some("sess-long".into());
+    idle_long.session_turns = 3;
+    team.jobs.push(idle_long);
+    let reply = team
+        .send("old-task", "follow-up".into(), false, true, None)
+        .unwrap();
+    assert_eq!(reply["queued"], 1);
+    let hint = reply["context_hint"].as_str().unwrap();
+    assert!(
+        hint.contains("long conversation context") && hint.contains("spawn"),
+        "{hint}"
+    );
+
+    // 8. Second send while busy (queued) does NOT emit context_hint.
+    let queued = team
+        .send("old-task", "another".into(), false, true, None)
+        .unwrap();
+    assert_eq!(queued["queued"], 2);
+    assert!(queued.get("context_hint").is_none(), "{queued}");
+}
+
+#[test]
+fn remove_protects_active_and_unread_agents_unless_forced() {
+    let make = |name: &str, parent: Option<&str>| {
+        Job::new(Task {
+            name: name.into(),
+            parent: parent.map(str::to_owned),
+            backend: "claude".into(),
+            model: Some("model-a".into()),
+            effort: Some("medium".into()),
+            persistent: true,
+            ..Default::default()
+        })
+    };
+
+    // 1. Queued messages -> refused without force, succeeds with force.
+    let mut team = Team::default();
+    let mut j = make("queued", None);
+    j.inbox.push_back(Turn::new("work".into(), None));
+    team.jobs.push(j);
+    let err = team.remove("queued", false, false).unwrap_err().to_string();
+    assert!(
+        err.contains("has queued messages") && err.contains("force:true"),
+        "{err}"
+    );
+    assert_eq!(
+        team.remove("queued", false, true).unwrap()["removed"],
+        json!(["queued"])
+    );
+
+    // 2. Open question -> refused without force.
+    let mut team = Team::default();
+    let mut j = make("asking", None);
+    j.info["status"] = json!("done");
+    j.info["question"] = json!(true);
+    team.jobs.push(j);
+    let err = team.remove("asking", false, false).unwrap_err().to_string();
+    assert!(err.contains("has an open question"), "{err}");
+    assert_eq!(
+        team.remove("asking", false, true).unwrap()["removed"],
+        json!(["asking"])
+    );
+
+    // 3. Paused -> refused without force.
+    let mut team = Team::default();
+    let mut j = make("paused", None);
+    j.paused = true;
+    team.jobs.push(j);
+    let err = team.remove("paused", false, false).unwrap_err().to_string();
+    assert!(err.contains("is paused"), "{err}");
+    assert_eq!(
+        team.remove("paused", false, true).unwrap()["removed"],
+        json!(["paused"])
+    );
+
+    // 4. Waiting for children -> refused without force.
+    let mut team = Team::default();
+    let mut parent = make("parent", None);
+    parent.waiting.push("child".into());
+    let child = make("child", Some("parent"));
+    team.jobs.push(parent);
+    team.jobs.push(child);
+    let err = team.remove("parent", true, false).unwrap_err().to_string();
+    assert!(err.contains("is waiting for children"), "{err}");
+    assert_eq!(
+        team.remove("parent", true, true).unwrap()["removed"],
+        json!(["parent", "child"])
+    );
+
+    // 5. Unread result on latest turn -> refused without force; once acked/collected -> succeeds.
+    let mut team = Team::default();
+    let mut j = make("unread", None);
+    j.turn = 2;
+    j.info["status"] = json!("done");
+    team.events.push(Some(&j), "result", "completed");
+    team.jobs.push(j);
+    let err = team.remove("unread", false, false).unwrap_err().to_string();
+    assert!(err.contains("has an unread result"), "{err}");
+    team.events.pending.clear();
+    assert_eq!(
+        team.remove("unread", false, false).unwrap()["removed"],
+        json!(["unread"])
+    );
+
+    // 6. Idle parent with busy/unread descendant under recursive -> refused without force.
+    let mut team = Team::default();
+    let parent = make("p", None);
+    let mut child = make("c", Some("p"));
+    child.turn = 1;
+    child.info["status"] = json!("done");
+    team.events.push(Some(&child), "result", "completed");
+    team.jobs.push(parent);
+    team.jobs.push(child);
+    let err = team.remove("p", true, false).unwrap_err().to_string();
+    assert!(
+        err.contains("cannot remove c: has an unread result"),
+        "{err}"
+    );
+    assert_eq!(
+        team.remove("p", true, true).unwrap()["removed"],
+        json!(["p", "c"])
+    );
+
+    // 7. Running worker (current set) -> refused without force.
+    let mut team = Team::default();
+    let mut j = make("busy", None);
+    j.current = Some(Turn::new("running".into(), None));
+    team.jobs.push(j);
+    let err = team.remove("busy", false, false).unwrap_err().to_string();
+    assert!(err.contains("is busy"), "{err}");
+    assert_eq!(
+        team.remove("busy", false, true).unwrap()["removed"],
+        json!(["busy"])
     );
 }

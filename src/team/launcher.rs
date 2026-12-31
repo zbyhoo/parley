@@ -487,7 +487,7 @@ fn host_command(host: &str, private: bool) -> Command {
 }
 
 // Codex gives an MCP server only basic variables and the ones listed by name.
-const CODEX_ENV: [&str; 21] = [
+const CODEX_ENV: [&str; 22] = [
     super::route::KEY,
     "PARLEY_HOOK_ACCESS",
     "PARLEY_WORKER",
@@ -503,6 +503,7 @@ const CODEX_ENV: [&str; 21] = [
     "TERM_PROGRAM",
     "REX_BLOCK",
     "TMUX",
+    "TMUX_PANE",
     "TERM",
     "KITTY_WINDOW_ID",
     "HERDR_ENV",
@@ -856,6 +857,9 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
     let opts = &cli[..cli.iter().position(|v| v == "--").unwrap_or(cli.len())];
     let interactive = interactive(host, opts);
     let mut native = access::Access::parse(host, opts);
+    if host == "claude" {
+        native.no_hooks = claude::hooks_off(opts);
+    }
     if !native.unsupported.is_empty() {
         eprintln!(
             "Parley · Te opcje dotyczą tylko zarządcy i nie ograniczą agentów: {}.",
@@ -910,7 +914,11 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
     let channel = (interactive
         && !private
         && !worker
-        && (host != "claude" || claude_version >= Some([2, 1, 333])))
+        && match host {
+            "claude" => claude_version >= Some([2, 1, 333]) && !native.no_hooks,
+            "codex" => !codex::hooks_off(opts),
+            _ => true,
+        })
     .then(|| super::wake::channel().ok())
     .flatten();
     if let Some(path) = &channel {
@@ -981,6 +989,7 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 resume,
                 read_only,
                 route_wait_limit_ms,
+                channel.is_some(),
             )?;
             super::hooks::bind(&mut cmd, resume)?;
             super::hooks::attach(&mut cmd, host, &run_id, private, claude_version)?;
@@ -1035,15 +1044,16 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 Some(&id),
                 read_only,
                 route_wait_limit_ms,
+                channel.is_some(),
             )?;
             super::hooks::bind(&mut cmd, Some(&id))?;
             super::hooks::attach(&mut cmd, host, &run_id, private, claude_version)?;
-            if let Some((i, start)) = access::settings_value(&cli) {
-                if native.no_hooks {
-                    eprintln!(
-                        "Parley · disableAllHooks w Twoich ustawieniach wyłącza hooki Parley. Agenci zachowają tryb ze startu, także gdy przełączysz go w trakcie rozmowy. Zmienisz go przez parley resume z nowym trybem."
-                    );
-                } else if let Some(value) = super::hooks::merge(&cmd, &cli[i][start..]) {
+            if native.no_hooks {
+                eprintln!(
+                    "Parley · disableAllHooks w Twoich ustawieniach wyłącza hooki Parley. Agenci zachowają tryb ze startu, także gdy przełączysz go w trakcie rozmowy. Zmienisz go przez parley resume z nowym trybem."
+                );
+            } else if let Some((i, start)) = access::settings_value(&cli) {
+                if let Some(value) = super::hooks::merge(&cmd, &cli[i][start..]) {
                     cli[i].replace_range(start.., &value);
                 } else {
                     // Claude ignores our --settings, but not hooks of a plugin.
@@ -1068,6 +1078,7 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                     resume,
                     read_only,
                     route_wait_limit_ms,
+                    channel.is_some(),
                 )?;
                 let mut extension = tempfile::Builder::new()
                     .prefix("parley-")

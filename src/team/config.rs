@@ -123,6 +123,9 @@ pub(super) struct CodexSettings {
     pub permission_profile: bool,
     pub exclude_slash_tmp: bool,
     pub exclude_tmpdir_env_var: bool,
+    /// The feature that runs hooks and its older name, which counts less.
+    pub hooks: Option<bool>,
+    pub codex_hooks: Option<bool>,
 }
 
 fn codex_settings(
@@ -152,6 +155,9 @@ fn codex_settings(
             settings.permission_profile |= layer.contains_key("default_permissions");
             settings.sandbox_configured |=
                 layer.contains_key("sandbox_mode") || layer.contains_key("default_permissions");
+            let feature = |name: &str| layer.get("features")?.get(name)?.as_bool();
+            settings.hooks = feature("hooks").or(settings.hooks);
+            settings.codex_hooks = feature("codex_hooks").or(settings.codex_hooks);
             if let Some(ws_val) = layer.get("sandbox_workspace_write") {
                 if let Some(ws) = ws_val.as_table() {
                     if let Some(val) = ws.get("exclude_slash_tmp") {

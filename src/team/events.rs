@@ -238,11 +238,11 @@ impl Events {
                 .collect();
         }
         let pending = self.pending.iter().filter(|p| !p.woken);
-        if let Some(alarm) = pending.clone().find(|p| p.event.kind != "result") {
-            if now.saturating_sub(alarm.event.ts_ms) < 2000 {
-                return vec![];
-            }
-        } else if busy {
+        // Every result wakes, not only the last one of the team. Join events
+        // that come close together, measured from the first one.
+        let alarm = pending.clone().find(|p| p.event.kind != "result");
+        let first = alarm.or_else(|| pending.clone().next().filter(|_| busy));
+        if first.is_some_and(|p| now.saturating_sub(p.event.ts_ms) < 2000) {
             return vec![];
         }
         pending.map(|p| p.event.id).collect()
@@ -318,6 +318,20 @@ impl Team {
             bail!("cannot save wake reservation")
         }
         Ok(true)
+    }
+
+    /// Undo reserve_wake for events whose signal was never delivered.
+    pub fn release_wake(&mut self, ids: &[u64]) {
+        let mut changed = false;
+        for p in &mut self.events.pending {
+            if p.woken && ids.contains(&p.event.id) {
+                p.woken = false;
+                changed = true;
+            }
+        }
+        if changed {
+            self.checkpoint();
+        }
     }
 
     pub fn due_events(&self, now_ms: u64, notify: bool) -> Vec<u64> {

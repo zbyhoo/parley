@@ -127,6 +127,7 @@ fn attempt(host: &str, wrapper: bool, flags: &[&str], body: &str) -> (tempfile::
             n=$((n+1)); test "$n" -lt 1000 || exit 1
             /bin/sleep 0.02
         done
+        if test -f fail_worker; then exit 7; fi
         text=old-result
         if test -f question; then text='{\"parley\":1,\"confirm\":\"Continue?\"}'; fi
         case "$0" in
@@ -1639,9 +1640,17 @@ import socket, sqlite3
 route_path=pathlib.Path(os.environ["PARLEY_HOOK_ROUTE"])
 wake_path=route_path.with_name(f"wake-{os.getpid()}-dualtest")
 os.environ["PARLEY_WAKE"]=str(wake_path)
+# The window was opened by an older version: no "wake" in its route.
+r=json.loads(route_path.read_text())
+r.pop("wake",None)
+new=route_path.with_name(route_path.name+".new")
+new.write_text(json.dumps(r)); new.chmod(0o600); new.replace(route_path)
 s=server()
 until(lambda: wake_path.exists())
-hook(first,source="startup")
+# Nothing may tell the manager to end its turn while Stop holds it open.
+for guide in [hook(first,source="startup"),rpc(s,"initialize")["instructions"]]:
+    assert "keep your turn open" in guide and "end your turn so" not in guide,guide
+assert "yield_turn" in [t["name"] for t in rpc(s,"tools/list")["tools"]]
 hook(first,"UserPromptSubmit",prompt="check dual stop",turn_id="t1")
 spawn(s,first)
 tid=team(s,first)
@@ -1739,8 +1748,367 @@ else:
     finish(s)
 "#
         .replace("MODE", &format!("{mode:?}"));
-        scenario("claude", false, &[], &format!("{CALLS}{body}"));
+        scenario("claude", false, &[], &format!("{CALLS}{WAKE}{body}"));
     }
+}
+
+/// Claude runs both Stop handlers at once: a short one that ends the turn and
+/// one that waits in the background to wake it.
+const WAKE: &str = r#"
+import sqlite3
+def rpc(s,method):
+    s.stdin.write(json.dumps(dict(jsonrpc="2.0",method=method,id=8,params={}))+"\n")
+    s.stdin.flush()
+    return json.loads(s.stdout.readline())["result"]
+def enable():
+    path=pathlib.Path(os.environ["PARLEY_HOOK_ROUTE"])
+    os.environ["PARLEY_WAKE"]=str(path.with_name(f"wake-{os.getpid()}-freewake"))
+    r=json.loads(path.read_text())
+    r["wake"]=True
+    new=path.with_name(path.name+".new")
+    new.write_text(json.dumps(r)); new.chmod(0o600); new.replace(path)
+def route(): return json.loads(pathlib.Path(os.environ["PARLEY_HOOK_ROUTE"]).read_text())
+def start_stop(sync,native,turn,text):
+    p=subprocess.Popen([exe,"team","hook","claude"]+(["--sync"] if sync else []),
+        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+    p.stdin.write(json.dumps(dict(session_id=native,hook_event_name="Stop",prompt_id=turn,last_assistant_message=text)))
+    p.stdin.close()
+    return p
+def end_turn(native,turn,text,late=False):
+    a=None if late else start_stop(False,native,turn,text)
+    p=start_stop(True,native,turn,text)
+    out=p.stdout.read()
+    assert p.wait(5)==0 and json.loads(out)=={},(out,p.stderr.read())
+    return a or start_stop(False,native,turn,text)
+def parked(p):
+    time.sleep(.4)
+    assert p.poll() is None,(p.returncode,p.stdout.read(),p.stderr.read())
+def woken(p):
+    assert p.wait(10)==2 and "Sygnał budzenia" in p.stderr.read(),p.returncode
+def answers():
+    dbs=list(pathlib.Path(".local/state/parley").rglob("memory.sqlite"))
+    if not dbs: return []
+    con=sqlite3.connect(dbs[0])
+    rows=con.execute("SELECT data FROM turns WHERE agent='coordinator'").fetchall()
+    con.close()
+    return [(d["team"],d["question"],d["answer"]) for d in (json.loads(r[0]) for r in rows) if d.get("answer")]
+"#;
+
+#[test]
+fn free_manager_ends_turn_and_wakes_on_completion_and_error_when_wake_enabled() {
+    for (fail_worker, late) in [(false, false), (true, false), (false, true)] {
+        let body = r#"
+enable()
+s=server()
+guide=rpc(s,"initialize")["instructions"]
+assert "end your turn so they can talk freely" in guide,guide
+assert len(guide[:guide.index("Never loop on idle.")+19].encode())<2048
+assert "yield_turn" not in [t["name"] for t in rpc(s,"tools/list")["tools"]]
+assert "end your turn so they can talk freely" in hook(first,source="startup")
+hook(first,"UserPromptSubmit",prompt="delegate",turn_id="t1")
+if FAIL_WORKER:
+    pathlib.Path("fail_worker").touch()
+spawn(s,first)
+# Both handlers in either order end the turn at once, though the agent works.
+a=end_turn(first,"t1","delegated",LATE)
+parked(a)
+assert answers()==[(launch,"delegate","delegated")],answers()
+pathlib.Path("release").touch()
+woken(a)
+assert answers()==[(launch,"delegate","delegated")]
+finish(s)
+"#
+        .replace("FAIL_WORKER", if fail_worker { "True" } else { "False" })
+        .replace("LATE", if late { "True" } else { "False" });
+        scenario("claude", false, &[], &format!("{WAKE}{body}"));
+    }
+}
+
+#[test]
+fn a_late_stop_saves_its_own_turn_and_leaves_the_next_one_alone() {
+    let body = r#"
+enable()
+s=server()
+hook(first,source="startup")
+hook(first,"UserPromptSubmit",prompt="one",turn_id="t1")
+spawn(s,first)
+# The user was faster than both handlers of the first turn.
+hook(first,"UserPromptSubmit",prompt="two",turn_id="t2")
+before=route()
+for sync in [False,True]:
+    p=start_stop(sync,first,"t1","answer one")
+    assert p.wait(5)==0 and p.stdout.read()=="",p.stderr.read()
+assert answers()==[(launch,"one","answer one")],answers()
+assert route()["turn"]==before["turn"] and route()["phase"]==before["phase"],(before,route())
+# An agent that ends now must not interrupt the turn in progress.
+pathlib.Path("release").touch()
+until(lambda: pathlib.Path("finished").exists())
+time.sleep(.5)
+assert "Working" in json.dumps(route()["phase"])
+# The next Stop is complete: memory, phase and one wake.
+a=end_turn(first,"t2","answer two")
+woken(a)
+assert answers()[1:]==[(launch,"two","answer two")],answers()
+# The same after /clear: the answer belongs to the previous team.
+hook(first,"UserPromptSubmit",prompt="three",turn_id="t3")
+hook(first,"SessionEnd",source="clear")
+hook("second")
+second=team(s,"second")
+hook("second","UserPromptSubmit",prompt="new",turn_id="n1")
+before=route()
+for sync in [False,True]:
+    p=start_stop(sync,first,"t3","answer three")
+    assert p.wait(5)==0 and p.stdout.read()=="",p.stderr.read()
+assert route()["turn"]==before["turn"] and route()["phase"]==before["phase"],(before,route())
+end_turn("second","n1","answer new")
+assert second!=launch
+assert answers()[2:]==[(launch,"three","answer three"),(second,"new","answer new")],answers()
+finish(s)
+"#;
+    scenario("claude", false, &[], &format!("{WAKE}{body}"));
+}
+
+#[test]
+fn every_finished_agent_wakes_an_idle_manager_once() {
+    let body = r#"
+enable()
+s=server()
+hook(first,source="startup")
+hook(first,"UserPromptSubmit",prompt="delegate",turn_id="t1")
+def add(name,task):
+    job=call(s,first,"spawn",agents=[dict(name=name,backend="codex",model="fixture",effort="high",persistent=True,task=task)])
+    assert isinstance(job,list),job
+add("slow","fixture")
+add("fast","quick-task")
+until(lambda: pathlib.Path("worker").exists() and pathlib.Path("worker-quick").exists())
+a=end_turn(first,"t1","delegated")
+parked(a)
+pathlib.Path("release-quick").touch()
+woken(a)
+assert not pathlib.Path("finished").exists()
+# The manager does not even read the result: no second signal for it.
+hook(first,"UserPromptSubmit",prompt="Sprawdzam",turn_id="t2")
+b=end_turn(first,"t2","read")
+time.sleep(2.5)
+parked(b)
+pathlib.Path("release").touch()
+woken(b)
+hook(first,"UserPromptSubmit",prompt="Sprawdzam",turn_id="t3")
+c=end_turn(first,"t3","done")
+time.sleep(2.5)
+parked(c)
+finish(s)
+assert c.wait(5)==0
+"#;
+    scenario("claude", false, &[], &format!("{WAKE}{body}"));
+}
+
+#[test]
+fn a_manager_without_working_hooks_is_told_to_wait() {
+    for host in ["claude", "codex"] {
+        let body = r#"
+enable()
+s=server()
+def reply(op,**arguments):
+    params=dict(name=op,arguments=arguments)
+    if not claude: params["_meta"]=dict(threadId=first)
+    s.stdin.write(json.dumps(dict(jsonrpc="2.0",method="tools/call",id=9,params=params))+"\n")
+    s.stdin.flush()
+    return json.loads(s.stdout.readline())["result"]["content"]
+def told(content): return any("wait_required" in c["text"] for c in content)
+# Disabled or not yet approved: no hook has run before the first call.
+assert told(reply("spawn",agents=[dict(name="old-agent",backend="codex" if claude else "claude",
+    model="fixture",effort="high",persistent=True,task="fixture")]))
+assert told(reply("list"))
+# Once the hooks run, a finished turn can be woken as usual.
+hook(first,"UserPromptSubmit",prompt="approved",turn_id="t1")
+assert not told(reply("list"))
+finish(s)
+"#;
+        scenario(host, false, &[], &format!("{WAKE}{body}"));
+    }
+}
+
+#[test]
+fn terminal_status_reports_working_blocked_clear_and_clears_on_sigkill() {
+    // Exercise real OSC 7501 delivery onto an actual PTY (including detached
+    // server fallback via route.tty like Pi, and SIGKILL cleanup via ClearGuard).
+    for term_program in ["rex", "ghostty"] {
+        let body = r#"
+import pty, select, fcntl
+master, slave = pty.openpty()
+slave_name = os.ttyname(slave)
+fcntl.fcntl(master, fcntl.F_SETFL, os.O_NONBLOCK)
+os.environ["PARLEY_TEST_STATUS_TTY"] = "1"
+os.environ["TERM_PROGRAM"] = __TERM_PROGRAM__
+os.environ.pop("REX_BLOCK", None)
+os.environ.pop("TMUX", None)
+
+route_path = pathlib.Path(os.environ["PARLEY_HOOK_ROUTE"])
+r = json.loads(route_path.read_text())
+r["tty"] = slave_name
+r["wake"] = True
+new = route_path.with_name(route_path.name + ".new")
+new.write_text(json.dumps(r)); new.chmod(0o600); new.replace(route_path)
+
+buf = bytearray()
+def read_pty(needle, timeout=6.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        rlist, _, _ = select.select([master], [], [], 0.05)
+        if rlist:
+            try:
+                chunk = os.read(master, 4096)
+                if chunk:
+                    buf.extend(chunk)
+            except BlockingIOError:
+                pass
+        if needle in buf:
+            return bytes(buf)
+    raise AssertionError(f"missing {needle!r} in {bytes(buf)!r}")
+
+def drain():
+    try:
+        while True: buf.extend(os.read(master, 4096))
+    except BlockingIOError: pass
+def rec(s): return b"\x1b]7501;id=parley/%d:" % s.pid
+try:
+    s = server()
+    hook(first, source="startup")
+    hook(first, "UserPromptSubmit")
+
+    # 1. Working state: id=parley with count only (never task text or agent name).
+    pathlib.Path("question").touch()
+    spawn(s, first, name="secret-agent")
+    data = read_pty(rec(s)+b"state=working:app=parley:title=UGFybGV5:msg=MSBhZ2VudCBwcmFjdWpl\x1b\\")
+    assert b"secret-agent" not in data, data
+    assert b"\x1b]9;4;" not in data, data
+
+    # A CLI clears all records of the terminal at the end of its turn. Ours
+    # comes back once, not with every turn of the server loop.
+    time.sleep(1.2)
+    call(s, first)
+    time.sleep(.2)
+    drain()
+    buf.clear()
+    hook(first, "Stop")
+    read_pty(rec(s)+b"state=working:")
+    time.sleep(1.5)
+    drain()
+    assert buf.count(b"state=working:") == 1, buf
+
+    # 2. Agent asks a question -> blocked (kind=question).
+    pathlib.Path("release").touch()
+    read_pty(rec(s)+b"state=blocked:kind=question:app=parley:title=UGFybGV5:msg=")
+
+    # 3. Stop clears status cleanly.
+    buf.clear()
+    call(s, first, "stop", name="all")
+    read_pty(rec(s)+b"state=clear\x1b\\")
+
+    # 4. Start work again, then hard-kill server with SIGKILL -> ClearGuard must clear!
+    pathlib.Path("question").unlink(missing_ok=True)
+    pathlib.Path("release").unlink(missing_ok=True)
+    pathlib.Path("worker").unlink(missing_ok=True)
+    buf.clear()
+    call(s, first, "send", name="secret-agent", message="secret-task-text")
+    read_pty(rec(s)+b"state=working:")
+    assert b"secret-task-text" not in bytes(buf)
+    buf.clear()
+    s.kill()
+    s.wait(timeout=5)
+    read_pty(rec(s)+b"state=clear\x1b\\")
+
+    # 5. A terminal that nobody reads. The server goes on and reports as soon
+    # as there is room again.
+    def fill():
+        fd = os.open(slave_name, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        try:
+            while True: os.write(fd, b"x")
+        except BlockingIOError: pass
+        os.close(fd)
+    os.set_blocking(slave, True)
+    import tty as ttymode
+    ttymode.setraw(slave)
+    hook("full", source="clear")
+    s = server()
+    hook("full", "UserPromptSubmit")
+    pathlib.Path("worker").unlink(missing_ok=True)
+    fill()
+    t = time.monotonic()
+    spawn(s, "full", name="agent-two")
+    for _ in range(5): call(s, "full")
+    assert time.monotonic() - t < 5
+    buf.clear()
+    read_pty(rec(s) + b"state=working:")
+    drain()
+    fill()
+    call(s, "full", "stop", name="all")
+    time.sleep(.5)
+    call(s, "full")
+    buf.clear()
+    read_pty(rec(s) + b"state=clear\x1b\\")
+    # 6. Still full when the server is gone: the guard waits and clears.
+    pathlib.Path("worker").unlink(missing_ok=True)
+    call(s, "full", "send", name="agent-two", message="again")
+    read_pty(rec(s) + b"state=working:")
+    drain()
+    fill()
+    s.kill()
+    s.wait(timeout=5)
+    time.sleep(.3)
+    buf.clear()
+    read_pty(rec(s) + b"state=clear\x1b\\")
+finally:
+    os.close(master)
+    os.close(slave)
+"#
+        .replace("__TERM_PROGRAM__", &format!("{term_program:?}"));
+        scenario("claude", false, &[], &body);
+    }
+}
+
+#[test]
+fn servers_of_one_window_clear_only_their_own_status() {
+    let body = r#"
+import pty
+master,slave=pty.openpty()
+os.set_blocking(master,False)
+os.environ["PARLEY_TEST_STATUS_TTY"]="1"
+os.environ["TERM_PROGRAM"]="rex"
+path=pathlib.Path(os.environ["PARLEY_HOOK_ROUTE"])
+r=json.loads(path.read_text())
+r["tty"]=os.ttyname(slave)
+new=path.with_name(path.name+".new")
+new.write_text(json.dumps(r)); new.chmod(0o600); new.replace(path)
+seen=b""
+def has(s,state):
+    global seen
+    try: seen+=os.read(master,65536)
+    except BlockingIOError: pass
+    return b"id=parley/%d:state=%s"%(s.pid,state) in seen
+def quick(s,native):
+    job=call(s,native,"spawn",agents=[dict(name="quick",backend="claude",model="fixture",effort="high",persistent=True,task="quick-task")])
+    assert isinstance(job,list),job
+old=server()
+hook(first,source="startup")
+spawn(old,first)
+until(lambda: has(old,b"working"))
+# /new in Codex: another connection, while the first one finishes its work.
+hook("second")
+n=server()
+eventually(n,"second")
+quick(n,"second")
+until(lambda: has(n,b"working"))
+pathlib.Path("release-quick").touch()
+until(lambda: has(n,b"clear"))
+time.sleep(.3)
+assert not has(old,b"clear"),seen
+pathlib.Path("release").touch()
+until(lambda: has(old,b"clear"))
+finish(old,n)
+"#;
+    scenario("codex", false, &[], body);
 }
 
 #[test]

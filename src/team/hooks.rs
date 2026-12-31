@@ -303,8 +303,14 @@ pub(super) fn pi_extension(
         json!(["team", "hook", "pi"])
     };
     let bridge = if private { PI_PRIVATE } else { PI_EVENTS };
+    let before_settle = if wake_enabled {
+        PI_BEFORE_SETTLE_WAKE
+    } else {
+        PI_BEFORE_SETTLE_POLL
+    };
     Ok(PI
         .replace("__PARLEY_EVENTS__", bridge)
+        .replace("__PARLEY_BEFORE_SETTLE__", before_settle)
         .replace("__PARLEY_WAKE__", if wake_enabled { PI_WAKE } else { "" })
         .replace("__PREVIOUS__", &json!(wake::PREVIOUS).to_string())
         .replace("__UNAVAILABLE__", &json!(UNAVAILABLE).to_string())
@@ -314,7 +320,7 @@ pub(super) fn pi_extension(
         .replace("__SIGNAL__", &json!(wake::SIGNAL).to_string())
         .replace(
             "__PARLEY_GUIDE__",
-            &json!(mcp::team_guide(private)).to_string(),
+            &json!(mcp::team_guide(private, wake_enabled)).to_string(),
         )
         .replace("__PARLEY_ENV__", env)
         .replace("__PARLEY_ID__", id)
@@ -393,13 +399,7 @@ export default function(pi) {
     if(!same(ctx) || ctx.hasPendingMessages()) return;
     const aborted = ev?.aborted === true || (ev?.outcome !== undefined && ev.outcome !== "completed");
     if(aborted) settleFailed=true;
-    try {
-      const out = execFileSync(parley(),__PARLEY_SETTLE_ARGS__,{input:JSON.stringify({hook_event_name:"BeforeSettle",session_id:native,turn_id:turn,aborted}),encoding:"utf8",timeout:1500,stdio:["pipe","pipe","ignore"]});
-      if(aborted || !out) return;
-      const decision = JSON.parse(out);
-      if(decision?.decision==="block" && decision.reason)
-        return {continue:true,entries:[...(ev?.entries??[]),{type:"custom_message",customType:"parley",content:decision.reason,display:false}]};
-    } catch {}
+    __PARLEY_BEFORE_SETTLE__
   });
   pi.on("before_agent_start",(ev,ctx)=>{
     settleFailed=false;
@@ -408,6 +408,16 @@ export default function(pi) {
   __PARLEY_EVENTS__
 }
 "#;
+
+const PI_BEFORE_SETTLE_WAKE: &str = "";
+
+const PI_BEFORE_SETTLE_POLL: &str = r#"try {
+      const out = execFileSync(parley(),__PARLEY_SETTLE_ARGS__,{input:JSON.stringify({hook_event_name:"BeforeSettle",session_id:native,turn_id:turn,aborted}),encoding:"utf8",timeout:1500,stdio:["pipe","pipe","ignore"]});
+      if(aborted || !out) return;
+      const decision = JSON.parse(out);
+      if(decision?.decision==="block" && decision.reason)
+        return {continue:true,entries:[...(ev?.entries??[]),{type:"custom_message",customType:"parley",content:decision.reason,display:false}]};
+    } catch {}"#;
 
 const PI_PRIVATE: &str = r#"
   pi.on("agent_settled",(ev,ctx)=>{
@@ -438,8 +448,12 @@ const PI_PRIVATE: &str = r#"
   });
 "#;
 const PI_EVENTS: &str = r#"
-  let listener;
-  const cancel = () => {listener?.destroy(); listener=undefined};
+  let listener,missed;
+  const cancel = () => {
+    if(!listener) return;
+    listener.destroy(); listener=undefined;
+    missed();
+  };
   pi.on("session_shutdown",cancel);
   const run = (ctx,hook_event_name,data={}) => {
     if(!same(ctx)) return {ok:true,text:""};
@@ -486,16 +500,30 @@ const PI_EVENTS: &str = r#"
 const PI_WAKE: &str = r#"
     const idle = () => same(ctx) && ctx.isIdle() && !ctx.hasPendingMessages();
     if(!process.env.PARLEY_WAKE || !idle()) return;
-    const socket=listener=createConnection(process.env.PARLEY_WAKE);
-    socket.unref();
-    socket.on("error",()=>socket.destroy());
-    socket.once("connect",()=>socket.write(JSON.stringify(["pi",team,native,"Stop",turn])+"\n"));
+    const report = event => {
+      const message=JSON.stringify(["pi",team,native,event,turn])+"\n";
+      const socket=createConnection(process.env.PARLEY_WAKE);
+      socket.unref();
+      socket.on("error",()=>socket.destroy());
+      socket.once("connect",()=>event==="Stop" ? socket.write(message) : socket.end(message));
+      return socket;
+    };
+    // The server can send the signal just before this listener is cancelled.
+    // Then it may repeat that signal after the turn that starts now.
+    missed = () => report("Missed");
+    const socket=listener=report("Stop");
     socket.once("data",data=>{
       socket.destroy();
-      if(socket!==listener || data.toString()!=="!" || !idle()) return;
-      listener=undefined;
-      pi.sendMessage({customType:"parley",content:__SIGNAL__,display:true},
-                     {triggerTurn:true,deliverAs:"followUp"});
+      if(data.toString()!=="!") return;
+      // Pi can be busy for a moment without a turn, e.g. while compacting.
+      const wake = () => {
+        if(socket!==listener) return;
+        if(!idle()){setTimeout(wake,300).unref(); return}
+        listener=undefined;
+        pi.sendMessage({customType:"parley",content:__SIGNAL__,display:true},
+                       {triggerTurn:true,deliverAs:"followUp"});
+      };
+      wake();
     });
 "#;
 
@@ -566,6 +594,21 @@ fn enter_project(private: bool) -> Result<()> {
         std::env::set_current_dir(std::env::var_os("PARLEY_PROJECT").context("missing project")?)?;
     }
     Ok(())
+}
+
+/// Save the answer of a turn whose Stop came after the next one had started.
+fn finish_late(host: &str, native: &str, turn: &str, input: &Value) -> Result<()> {
+    let Some(id) = super::route::late_stop(host, native, input) else {
+        return Ok(());
+    };
+    enter_project(false)?;
+    memory::finish(
+        &id,
+        native,
+        turn,
+        input["last_assistant_message"].as_str().unwrap_or(""),
+        &input["model"],
+    )
 }
 
 pub fn run(host: &str, role_only: bool, sync_stop: bool) -> Result<()> {
@@ -652,7 +695,7 @@ fn run_inner(
             host == "claude" && !sync_stop && !private && std::env::var_os("PARLEY_WAKE").is_some();
         if async_claude {
             match super::route::stop_async_wait(host, native, input)? {
-                super::route::AsyncStop::Skip => return Ok(()),
+                super::route::AsyncStop::Skip => return finish_late(host, native, turn, input),
                 super::route::AsyncStop::Wake {
                     id,
                     unavailable,
@@ -688,7 +731,8 @@ fn run_inner(
             }
         }
         match super::route::stop_sync(host, native, input)? {
-            super::route::SyncStop::Foreign => return Ok(()),
+            super::route::SyncStop::Foreign if private => return Ok(()),
+            super::route::SyncStop::Foreign => return finish_late(host, native, turn, input),
             super::route::SyncStop::Continue => {
                 println!("{}", keep_working(host));
                 return Ok(());
@@ -791,8 +835,14 @@ fn run_inner(
             )
         });
     }
+    let wake_enabled = !private
+        && routed
+        && super::route::current()
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.wake);
     let mut context = match event {
-        "SessionStart" => mcp::team_guide(private),
+        "SessionStart" => mcp::team_guide(private, wake_enabled),
         "UserPromptSubmit" => mcp::reminder(private),
         _ => String::new(),
     };

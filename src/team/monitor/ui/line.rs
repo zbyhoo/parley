@@ -6,6 +6,10 @@ pub(super) const OK: u8 = 32;
 pub(super) const WARN: u8 = 33;
 pub(super) const ACCENT: u8 = 36;
 
+pub(super) fn style(attr: u8, color: bool) -> u8 {
+    if !color && attr >= 30 { BOLD } else { attr }
+}
+
 pub(super) fn len(s: &str) -> usize {
     s.chars().map(width).sum()
 }
@@ -71,10 +75,46 @@ impl Line {
         self.pad(w);
     }
 
+    pub fn cell_at(&self, col: usize) -> Option<&str> {
+        let mut x = 0;
+        for (_, text) in &self.parts {
+            let w = len(text);
+            if x == col && w == 1 {
+                return Some(text.as_str());
+            }
+            if x + w > col {
+                return None;
+            }
+            x += w;
+        }
+        None
+    }
+
+    pub fn replace_cell(&mut self, col: usize, glyph: &str) -> bool {
+        debug_assert_eq!(len(glyph), 1);
+        let mut x = 0;
+        for (_, text) in &mut self.parts {
+            let w = len(text);
+            if x == col && w == 1 {
+                if text == glyph {
+                    return false;
+                }
+                text.clear();
+                text.push_str(glyph);
+                return true;
+            }
+            if x + w > col {
+                return false;
+            }
+            x += w;
+        }
+        false
+    }
+
     pub fn render(&self, color: bool) -> String {
         let mut out = String::new();
         for (attr, text) in &self.parts {
-            let attr = if !color && *attr >= 30 { BOLD } else { *attr };
+            let attr = style(*attr, color);
             out.push_str(&format!("\x1b[0;{attr}m"));
             out.push_str(text);
         }

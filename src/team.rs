@@ -22,6 +22,7 @@ mod requests;
 mod route;
 mod session;
 mod stats;
+mod status;
 mod stream;
 mod topic;
 mod usage;

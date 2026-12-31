@@ -1,5 +1,7 @@
 use super::line::{ACCENT, ERROR, Line, OK, WARN, len, panel};
-use super::{BOLD, DIM, Entry, NORMAL, SELECT, Snapshot, View, charts, details, fit, tokens};
+use super::{
+    BOLD, DIM, Entry, NORMAL, SELECT, Snapshot, Spinner, View, charts, details, fit, tokens,
+};
 
 fn show_actions(w: usize, view: &View) -> bool {
     w >= 62 && !view.models
@@ -36,14 +38,24 @@ impl Entry {
         selected: bool,
         view: &View,
         depth: usize,
-    ) -> Vec<Line> {
+    ) -> (Vec<Line>, Option<(usize, u8)>) {
         let (_, mark, state) = self.state(view.closed);
         let mut row = Line::new(ACCENT, if selected { "▸" } else { " " });
         if let Some(last) = last {
             row.put(DIM, self.branch(last, w.saturating_sub(38).min(14)));
             row.put(DIM, " ");
         }
-        row.put(self.tone(view.closed), format!("{mark} "));
+        let mark_col = row.cells;
+        let tone = self.tone(view.closed);
+        let animating = self.running() && !view.closed;
+        let mark = if animating {
+            super::spinner(view.frame)
+        } else {
+            mark
+        };
+        row.put(tone, mark);
+        row.put(tone, " ");
+        let spinner = (animating && mark_col < w).then_some((mark_col, tone));
         let start = row.cells;
         let name_w = (w / 5)
             .clamp(10, 14)
@@ -147,7 +159,7 @@ impl Entry {
             more.right(w, DIM, &used);
             rows.push(more);
         }
-        rows
+        (rows, spinner)
     }
 }
 
@@ -156,7 +168,7 @@ fn team_label(board: &Snapshot) -> String {
 }
 
 impl View {
-    fn roster(&mut self, w: usize, h: usize, t: u64) -> Vec<Line> {
+    fn roster(&mut self, w: usize, h: usize, t: u64, top: usize) -> (Vec<Line>, Vec<Spinner>) {
         let inner = w - 4;
         let count = self.boards.iter().map(|b| b.agents.len()).sum::<usize>();
         let several = self.boards.len() > 1;
@@ -181,9 +193,9 @@ impl View {
             if several {
                 let mut row = Line::new(BOLD, team_label(board));
                 row.right(inner, DIM, &tokens(board.usage));
-                items.push(vec![row]);
+                items.push((vec![row], None));
             } else if show_live {
-                items.push(vec![Line::new(ACCENT, format!("◆ {live}"))]);
+                items.push((vec![Line::new(ACCENT, format!("◆ {live}"))], None));
             }
             // For flat model lists only, reclaim branch cells for the model ID.
             let flat = self.models
@@ -195,7 +207,7 @@ impl View {
                 if selected {
                     focus = items.len();
                 }
-                let mut rows = j.tree_row(
+                let (mut rows, spinner) = j.tree_row(
                     inner,
                     (!flat).then_some(i + 1 == board.agents.len()),
                     t,
@@ -206,33 +218,44 @@ impl View {
                 if depth >= 2 && count * (depth + 1) + headers <= room {
                     rows.push(Line::default());
                 }
-                items.push(rows);
+                items.push((rows, spinner));
                 idx += 1;
             }
         }
         if count == 0 && !several {
-            items.push(vec![Line::new(DIM, "Czekam na pierwszego agenta…")]);
+            items.push((vec![Line::new(DIM, "Czekam na pierwszego agenta…")], None));
         }
         // Scroll by complete entries, so a child's model never hangs above its name.
         self.offset = self.offset.min(focus);
         let mut used = items[self.offset..=focus]
             .iter()
-            .map(Vec::len)
+            .map(|(rows, _)| rows.len())
             .sum::<usize>();
         while used > room && self.offset < focus {
-            used -= items[self.offset].len();
+            used -= items[self.offset].0.len();
             self.offset += 1;
         }
-        let mut rest = items[self.offset..].iter().map(Vec::len).sum::<usize>();
-        while self.offset > 0 && rest + items[self.offset - 1].len() <= room {
+        let mut rest = items[self.offset..]
+            .iter()
+            .map(|(rows, _)| rows.len())
+            .sum::<usize>();
+        while self.offset > 0 && rest + items[self.offset - 1].0.len() <= room {
             self.offset -= 1;
-            rest += items[self.offset].len();
+            rest += items[self.offset].0.len();
         }
         let mut body = vec![];
+        let mut spinners = vec![];
         self.page = 0;
-        for item in items.into_iter().skip(self.offset) {
+        for (item, spinner) in items.into_iter().skip(self.offset) {
             if body.len() + item.len() > room {
                 break;
+            }
+            if let Some((col, attr)) = spinner {
+                spinners.push(Spinner {
+                    row: top + 1 + body.len(),
+                    col: 2 + col,
+                    attr,
+                });
             }
             body.extend(item);
             self.page += 1;
@@ -252,16 +275,25 @@ impl View {
         } else {
             "TOKENY  CZAS"
         };
-        panel(
-            w,
-            h,
-            &title,
-            (if self.closed { WARN } else { DIM }, columns),
-            body,
+        (
+            panel(
+                w,
+                h,
+                &title,
+                (if self.closed { WARN } else { DIM }, columns),
+                body,
+            ),
+            spinners,
         )
     }
 
-    pub(super) fn dashboard(&mut self, w: usize, h: usize, t: u64) -> Vec<Line> {
+    pub(super) fn dashboard(
+        &mut self,
+        w: usize,
+        h: usize,
+        t: u64,
+        top: usize,
+    ) -> (Vec<Line>, Vec<Spinner>) {
         let t = if self.closed { self.closed_at } else { t };
         let count = self.boards.iter().map(|b| b.agents.len()).sum::<usize>();
         if self.boards.is_empty() {
@@ -274,10 +306,10 @@ impl View {
                 ),
                 Line::new(DIM, "Uruchom Parley w drugim panelu."),
             ];
-            return panel(w, h, "Zespół", (DIM, ""), rows);
+            return (panel(w, h, "Zespół", (DIM, ""), rows), vec![]);
         }
         if count == 0 {
-            return self.roster(w, h, t);
+            return self.roster(w, h, t, top);
         }
         let side = w >= 105 && h >= 13 && !self.expanded;
         let tree_w = if side { (w * 55 / 100).min(w - 46) } else { w };
@@ -302,10 +334,10 @@ impl View {
             let depth = (room / count).clamp(1, 3);
             (count * depth + headers + 2).min(h - min_detail)
         };
-        let mut tree = if tree_h > 0 {
-            self.roster(tree_w, tree_h, t)
+        let (mut tree, spinners) = if tree_h > 0 {
+            self.roster(tree_w, tree_h, t, top)
         } else {
-            vec![]
+            (vec![], vec![])
         };
         let j = self
             .boards
@@ -330,6 +362,6 @@ impl View {
         } else {
             tree.extend(profile);
         }
-        tree
+        (tree, spinners)
     }
 }

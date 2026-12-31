@@ -68,6 +68,10 @@ impl Reader {
         keys
     }
 
+    pub fn pending(&self) -> bool {
+        !self.seq.is_empty()
+    }
+
     /// No more input for now. Only a lone ESC is a key press. An unfinished
     /// sequence gets some time for its end, then it must not swallow other keys.
     pub fn timeout(&mut self) -> bool {

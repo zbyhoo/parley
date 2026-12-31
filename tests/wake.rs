@@ -253,7 +253,7 @@ fn private_launch_omits_all_wake_transports() {
     assert_eq!(stop_handlers[0]["timeout"], 2);
     assert!(stop_handlers[0].get("asyncRewake").is_none());
     assert_eq!(stop_handlers[0]["type"], "command");
-    assert_eq!(stop_handlers[1]["timeout"], 3600);
+    assert_eq!(stop_handlers[1]["timeout"], 604800);
     assert_eq!(stop_handlers[1]["asyncRewake"], true);
     assert_eq!(stop_handlers[1]["type"], "command");
     let private = capture(&["claude", "--private", "--no-monitor"]);
@@ -325,6 +325,17 @@ fn claude_and_pi_receive_one_reserved_notice_only_while_idle() {
             let mut data = String::new();
             socket.read_to_string(&mut data).unwrap();
             assert_eq!(data, "!");
+            // Pi was busy: the same notice wakes it again after its turn.
+            for (event, answer) in [("Missed", ""), ("Stop", "!")] {
+                let mut socket = UnixStream::connect(&host.socket).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(4)))
+                    .unwrap();
+                writeln!(socket, "{}", json!(["pi", "host", ID, event, "test"])).unwrap();
+                let mut data = String::new();
+                socket.read_to_string(&mut data).unwrap();
+                assert_eq!(data, answer);
+            }
         }
         assert_ne!(sql(host.d, "SELECT lease FROM notices"), "0");
         assert!(finish(server).status.success());
@@ -440,6 +451,7 @@ fn codex_queue_is_bounded_to_the_thread_and_does_not_block_ping() {
         echo $$ > queue.pid
         printf '%s\n' "$@" >> queue.args
         while [ ! -f queue.release ]; do /bin/sleep 0.05; done
+        test -f queue.done && exit 0
         : > queue.done
         exit 1"#,
     );
@@ -489,12 +501,18 @@ fn codex_queue_is_bounded_to_the_thread_and_does_not_block_ping() {
     fs::write(d.join("queue.release"), b"").unwrap();
     until(|| unsafe { libc::kill(pid, 0) } == -1);
     assert!(d.join("queue.done").exists());
-    assert!(finish(host.hook("Stop", ID, false)).status.success());
-    std::thread::sleep(Duration::from_millis(1200));
-    assert_eq!(
-        fs::read_to_string(d.join("queue.args")).unwrap(),
-        format!("queue\n--thread\n{ID}\n--message\n{SIGNAL}\n")
-    );
+    // The failed attempt gives the notice back to the next idle chat. The
+    // successful one keeps it.
+    let args = format!("queue\n--thread\n{ID}\n--message\n{SIGNAL}\n");
+    until(|| sql(d, "SELECT lease FROM notices") == "0");
+    for _ in 0..2 {
+        assert!(finish(host.hook("Stop", ID, false)).status.success());
+        std::thread::sleep(Duration::from_millis(1400));
+        assert_eq!(
+            fs::read_to_string(d.join("queue.args")).unwrap(),
+            args.repeat(2)
+        );
+    }
     assert!(finish(server).status.success());
 }
 
@@ -798,13 +816,20 @@ emit("agent_settled",{aborted:false});
 await new Promise(r=>setTimeout(r,150));
 server.off("connection",onUnexpected);
 assert.equal(unexpectedWake,false,"agent_settled armed wake after outcome:error");
+// Every connection sends one line.
+const messages=[];
+let arrived=()=>{};
+server.on("connection",s=>s.once("data",data=>{messages.push([s,JSON.parse(data.toString())]);arrived()}));
+const next=async()=>{
+  while(!messages.length) await new Promise(r=>arrived=r);
+  return messages.shift();
+};
 for(const scenario of ["pending","busy","idle","switched"]){
   emit("before_agent_start");
-  const connection=once(server,"connection");
+  // A cancelled listener reports the signal it could not use.
+  if(scenario==="busy"||scenario==="idle")assert.equal((await next())[1][3],"Missed");
   emit("agent_settled");
-  const [s]=await connection;
-  const [data]=await once(s,"data");
-  const [host,team,id,event]=JSON.parse(data.toString());
+  const [s,[host,team,id,event]]=await next();
   assert.equal(host,"pi");assert.equal(id,"original");assert.equal(event,"Stop");
   assert.equal(servers[0].env.PARLEY_RUN,team);
   pending=scenario==="pending";idle=scenario!=="busy";
@@ -814,6 +839,23 @@ for(const scenario of ["pending","busy","idle","switched"]){
   await closed;
   pending=false;idle=true;
 }
+// Busy without a turn: the signal waits for it.
+native="original";
+emit("before_agent_start");
+assert.equal((await next())[1][3],"Missed");
+emit("agent_settled");
+const [late]=await next();
+idle=false;
+late.end("!");
+await new Promise(r=>setTimeout(r,400));
+assert.equal(sent.length,1);
+idle=true;
+await new Promise(r=>setTimeout(r,400));
+assert.equal(sent.length,2);
+emit("before_agent_start");
+native="second";
+await new Promise(r=>setTimeout(r,50));
+assert.equal(messages.length,0,"a used signal is not missed");
 assert.equal(servers.length,1);
 assert(emit("before_agent_start")[0].systemPrompt.includes("Poprzedni zespół jest nadal podłączony"));
 emit("session_shutdown");
@@ -821,7 +863,7 @@ emit("session_start");
 assert.equal(servers.length,2);
 assert(servers[1].args.includes("second"));
 assert(emit("before_agent_start")[0].systemPrompt.includes("Parley manager"));
-assert.equal(sent.length,1);
+assert.equal(sent.length,2);
 assert.equal(sent[0][0].customType,"parley");
 assert.equal(sent[0][1].deliverAs,"followUp");
 console.log(sent[0][0].content);

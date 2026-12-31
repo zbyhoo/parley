@@ -662,3 +662,74 @@ fn delete_and_page_up_in_pieces_do_not_switch_local_views() {
     view.send(b"q");
     assert!(view.0.wait().unwrap().success());
 }
+
+#[test]
+fn working_agent_animates_in_tree_while_done_stays_static_and_keys_stay_responsive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    script(
+        d,
+        "pi",
+        r#"echo '{"type":"session","id":"fixture"}'
+if grep -q "STAY_RUNNING" /dev/stdin 2>/dev/null; then
+    exec sleep 30
+fi
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"ok"}],"usage":{"input":40,"output":10}}}'"#,
+    );
+    let mut client = Client::new(d, "anim", ("PARLEY_RUN", "anim"));
+    client.call(
+        "spawn",
+        json!({"agents":[
+            {"name":"busy","backend":"pi","model":"test","effort":"high","task":"STAY_RUNNING work"},
+            {"name":"ready","backend":"pi","model":"test","effort":"high","task":"quick work"}
+        ]}),
+    );
+    assert_eq!(
+        client.call("wait", json!({"name":"ready"}))["status"],
+        "done"
+    );
+
+    let mut view = Screen::open(d, &["--local"]);
+    let initial = view.until("ready");
+    assert!(
+        initial.contains("busy") && initial.contains('✓'),
+        "{initial:?}"
+    );
+
+    // Collect animation output for ~650 ms; expect multiple distinct braille frames
+    // and zero ANSI color codes because Screen::open sets NO_COLOR=1.
+    let mut fd = libc::pollfd {
+        fd: view.1.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let mut stream = initial;
+    let until = Instant::now() + Duration::from_millis(650);
+    while Instant::now() < until {
+        if unsafe { libc::poll(&mut fd, 1, 50) } > 0 {
+            let mut buf = [0; 4096];
+            let n = view.1.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            stream.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    }
+    let braille = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    let distinct = braille.iter().filter(|&&c| stream.contains(c)).count();
+    assert!(
+        distinct >= 3,
+        "expected >=3 spinner frames in PTY output, saw {distinct}: {stream:?}"
+    );
+    assert!(
+        !stream.contains("\x1b[0;3"),
+        "NO_COLOR must suppress ANSI colors during animation: {stream:?}"
+    );
+
+    // Keys respond immediately while animating: move selection and open/close details, then quit.
+    view.send(b"j\r");
+    let expanded = view.until("drzewo");
+    assert!(expanded.contains("ready"), "{expanded:?}");
+    view.send(b"q");
+    assert!(view.0.wait().unwrap().success());
+}

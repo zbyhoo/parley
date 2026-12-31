@@ -16,14 +16,124 @@ use anyhow::Result;
 use keys::Key;
 use line::{ACCENT, ERROR, Line, OK, WARN, len, panel};
 
+use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 pub(super) const NORMAL: u8 = 0;
 pub(super) const BOLD: u8 = 1;
 pub(super) const DIM: u8 = 2;
 pub(super) const SELECT: u8 = 7;
 pub(super) type Lines = Vec<(u8, String)>;
+
+/// Fixed 1-cell braille frames for working agents in the interactive tree.
+pub(super) const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const IDLE_POLL: Duration = Duration::from_millis(150);
+const FRAME_INTERVAL: Duration = Duration::from_millis(110);
+const SEQ_TIMEOUT: Duration = Duration::from_millis(150);
+
+pub(super) fn spinner(frame: usize) -> &'static str {
+    SPINNER[frame % SPINNER.len()]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Spinner {
+    pub row: usize,
+    pub col: usize,
+    pub attr: u8,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Tick {
+    RefreshData,
+    AnimateOnly,
+    Wait,
+}
+
+struct Schedule {
+    next_data: Instant,
+    next_frame: Option<Instant>,
+}
+
+impl Schedule {
+    fn new(now: Instant) -> Self {
+        Self {
+            next_data: now,
+            next_frame: None,
+        }
+    }
+
+    fn poll(&mut self, now: Instant) -> Tick {
+        if now >= self.next_data {
+            return Tick::RefreshData;
+        }
+        if let Some(due) = self.next_frame
+            && now >= due
+        {
+            let next = due + FRAME_INTERVAL;
+            self.next_frame = Some(if next > now {
+                next
+            } else {
+                now + FRAME_INTERVAL
+            });
+            return Tick::AnimateOnly;
+        }
+        Tick::Wait
+    }
+
+    fn on_data(&mut self, now: Instant, animating: bool) {
+        self.next_data = now + IDLE_POLL;
+        self.next_frame = if animating {
+            Some(match self.next_frame {
+                Some(t) if t > now => t,
+                _ => now + FRAME_INTERVAL,
+            })
+        } else {
+            None
+        };
+    }
+
+    fn on_draw(&mut self, now: Instant, animating: bool) {
+        if animating {
+            if self.next_frame.is_none() {
+                self.next_frame = Some(now + FRAME_INTERVAL);
+            }
+        } else {
+            self.next_frame = None;
+        }
+    }
+
+    fn advance_due_frame(&mut self, now: Instant) -> bool {
+        if let Some(due) = self.next_frame
+            && now >= due
+        {
+            let next = due + FRAME_INTERVAL;
+            self.next_frame = Some(if next > now {
+                next
+            } else {
+                now + FRAME_INTERVAL
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    fn timeout_ms(&self, now: Instant, seq_deadline: Option<Instant>) -> i32 {
+        let mut wake = self.next_data;
+        if let Some(t) = self.next_frame {
+            wake = wake.min(t);
+        }
+        if let Some(t) = seq_deadline {
+            wake = wake.min(t);
+        }
+        wake.saturating_duration_since(now)
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(i32::MAX as u128) as i32
+    }
+}
 
 unsafe extern "C" {
     fn wcwidth(ch: libc::wchar_t) -> libc::c_int;
@@ -331,6 +441,7 @@ struct View {
     message: Option<String>,
     closed_at: u64,
     limits: Vec<Provider>,
+    frame: usize,
 }
 
 impl View {
@@ -470,9 +581,23 @@ impl View {
         vec![top, tabs]
     }
 
+    #[cfg(test)]
     fn draw(&mut self, w: usize, h: usize, t: u64, pages: &mut super::pages::Pages) -> Vec<Line> {
+        self.draw_frame(w, h, t, pages).0
+    }
+
+    fn draw_frame(
+        &mut self,
+        w: usize,
+        h: usize,
+        t: u64,
+        pages: &mut super::pages::Pages,
+    ) -> (Vec<Line>, Vec<Spinner>) {
         if w < 38 || h < 10 {
-            return vec![Line::new(BOLD, " Parley · min. 38 × 10 · q wyjście")];
+            return (
+                vec![Line::new(BOLD, " Parley · min. 38 × 10 · q wyjście")],
+                vec![],
+            );
         }
         let mut rows = self.chrome(w, pages.tab as usize);
         if pages.tab != 0 {
@@ -485,7 +610,7 @@ impl View {
                 .collect();
             rows.extend(panel(w, h - 3, title.trim(), (NORMAL, ""), body));
             rows.push(Line::new(DIM, tip));
-            return rows;
+            return (rows, vec![]);
         }
         let tall = h >= limits::TALL && !self.limits.is_empty();
         if tall {
@@ -493,7 +618,8 @@ impl View {
             row.append(limits::compact(&self.limits, t * 1000, w - 2));
             rows.push(row);
         }
-        rows.extend(self.dashboard(w, h - 3 - usize::from(tall), t));
+        let (dash, spinners) = self.dashboard(w, h - 3 - usize::from(tall), t, rows.len());
+        rows.extend(dash);
         let mut foot = Line::new(NORMAL, " ");
 
         let keys = [
@@ -530,7 +656,7 @@ impl View {
             foot.right(w - 1, NORMAL, &pos);
         }
         rows.push(foot);
-        rows
+        (rows, spinners)
     }
 }
 
@@ -642,36 +768,132 @@ fn dimensions() -> (usize, usize) {
 struct Screen {
     prev: Vec<Line>,
     size: (usize, usize),
+    spinners: Vec<Spinner>,
 }
 
 impl Screen {
-    fn paint(&mut self, mut rows: Vec<Line>, (w, h): (usize, usize), color: bool) -> Result<()> {
+    fn paint(&mut self, rows: Vec<Line>, size: (usize, usize), color: bool) -> Result<()> {
+        self.paint_frame(rows, Vec::new(), size, color)
+    }
+
+    fn paint_frame(
+        &mut self,
+        rows: Vec<Line>,
+        spinners: Vec<Spinner>,
+        size: (usize, usize),
+        color: bool,
+    ) -> Result<()> {
         let mut out = io::stdout().lock();
+        self.paint_frame_to(rows, spinners, size, color, &mut out)?;
+        Ok(())
+    }
+
+    fn paint_frame_to(
+        &mut self,
+        mut rows: Vec<Line>,
+        spinners: Vec<Spinner>,
+        (w, h): (usize, usize),
+        color: bool,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        let mut buf = String::new();
         if (w, h) != self.size {
             self.prev.clear();
+            self.spinners.clear();
             self.size = (w, h);
-            write!(out, "\x1b[2J")?;
+            buf.push_str("\x1b[2J");
         }
-        for (i, row) in rows.iter_mut().enumerate() {
+        for row in &mut rows {
             row.resize(w);
+        }
+        if !spinners.is_empty() && spinners == self.spinners {
+            for s in &spinners {
+                if let (Some(prev), Some(curr)) = (self.prev.get_mut(s.row), rows.get(s.row))
+                    && prev != curr
+                    && let Some(glyph) = curr.cell_at(s.col)
+                    && prev.replace_cell(s.col, glyph)
+                    && prev == curr
+                {
+                    let attr = line::style(s.attr, color);
+                    let _ = write!(
+                        buf,
+                        "\x1b[{};{}H\x1b[0;{}m{}\x1b[0m",
+                        s.row + 1,
+                        s.col + 1,
+                        attr,
+                        glyph
+                    );
+                }
+            }
+        }
+        for (i, row) in rows.iter().enumerate() {
             if self.prev.get(i) != Some(row) {
-                write!(out, "\x1b[{};1H{}", i + 1, row.render(color))?;
+                let _ = write!(buf, "\x1b[{};1H{}", i + 1, row.render(color));
             }
         }
         self.prev = rows;
-        out.flush()?;
-        drop(out);
+        self.spinners = spinners;
+        if !buf.is_empty() {
+            out.write_all(buf.as_bytes())?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+
+    fn paint_spinners(&mut self, frame: usize, color: bool) -> Result<()> {
+        if self.spinners.is_empty() {
+            return Ok(());
+        }
+        let mut out = io::stdout().lock();
+        self.paint_spinners_to(frame, color, &mut out)?;
+        Ok(())
+    }
+
+    fn paint_spinners_to(
+        &mut self,
+        frame: usize,
+        color: bool,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        if self.spinners.is_empty() {
+            return Ok(());
+        }
+        let glyph = spinner(frame);
+        let mut buf = String::new();
+        for s in &self.spinners {
+            if let Some(row) = self.prev.get_mut(s.row)
+                && row.replace_cell(s.col, glyph)
+            {
+                let attr = line::style(s.attr, color);
+                let _ = write!(
+                    buf,
+                    "\x1b[{};{}H\x1b[0;{}m{}\x1b[0m",
+                    s.row + 1,
+                    s.col + 1,
+                    attr,
+                    glyph
+                );
+            }
+        }
+        if !buf.is_empty() {
+            out.write_all(buf.as_bytes())?;
+            out.flush()?;
+        }
         Ok(())
     }
 }
 
 fn input(buf: &mut [u8]) -> io::Result<Option<usize>> {
+    input_timeout(buf, 150)
+}
+
+fn input_timeout(buf: &mut [u8], timeout_ms: i32) -> io::Result<Option<usize>> {
     let mut fd = libc::pollfd {
         fd: 0,
         events: libc::POLLIN,
         revents: 0,
     };
-    if unsafe { libc::poll(&mut fd, 1, 150) } > 0 {
+    if unsafe { libc::poll(&mut fd, 1, timeout_ms) } > 0 {
         return io::stdin().read(buf).map(Some);
     }
     Ok(None)
@@ -771,6 +993,13 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
     let mut pages = super::pages::Pages::default();
     let mut limits_at = 0;
     let mut reader = keys::Reader::default();
+    let mut schedule = Schedule::new(Instant::now());
+    let mut need_data = true;
+    let mut need_draw = false;
+    let mut choosing = false;
+    let mut pick_boards: Vec<Snapshot> = Vec::new();
+    let mut seq_deadline: Option<Instant> = None;
+
     while !STOP.load(Ordering::Relaxed) {
         if let Some(pid) = owner
             && unsafe { libc::kill(pid, 0) } != 0
@@ -778,37 +1007,97 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
         {
             break;
         }
-        let mut boards = read()?;
-        if matches!(scope, Scope::Pick) && boards.len() == 1 {
-            scope = Scope::Id(boards[0].id.clone());
-        }
-        if !pages.project() {
-            scope.filter(&mut boards);
-        }
-        agy.fill(&mut boards);
-        super::fill_history(&mut boards, &mut history);
-
-        let choosing = matches!(scope, Scope::Pick) && boards.len() > 1;
-        pick = pick.min(boards.len().saturating_sub(1));
+        let instant = Instant::now();
         let (w, h) = dimensions();
-        let rows = if choosing {
-            chooser(&boards, pick, w, h)
-        } else {
-            view.sync(std::mem::take(&mut boards));
-            let t = now();
-            if limits_at <= t {
-                view.limits = quota::cached();
-                limits_at = t + 3;
+        if (w, h) != screen.size {
+            need_draw = true;
+        }
+        let mut animate_only = false;
+        if !need_data {
+            match schedule.poll(instant) {
+                Tick::RefreshData => need_data = true,
+                Tick::AnimateOnly => animate_only = true,
+                Tick::Wait => {}
             }
-            view.draw(w, h, t, &mut pages)
-        };
-        screen.paint(rows, (w, h), color)?;
+        }
+        if need_data {
+            let mut boards = read()?;
+            if matches!(scope, Scope::Pick) && boards.len() == 1 {
+                scope = Scope::Id(boards[0].id.clone());
+            }
+            if !pages.project() {
+                scope.filter(&mut boards);
+            }
+            agy.fill(&mut boards);
+            super::fill_history(&mut boards, &mut history);
+
+            choosing = matches!(scope, Scope::Pick) && boards.len() > 1;
+            pick = pick.min(boards.len().saturating_sub(1));
+            if choosing {
+                pick_boards = boards;
+            } else {
+                pick_boards.clear();
+                view.sync(boards);
+                let t = now();
+                if limits_at <= t {
+                    view.limits = quota::cached();
+                    limits_at = t + 3;
+                }
+            }
+            if schedule.advance_due_frame(instant) {
+                view.frame = view.frame.wrapping_add(1);
+            }
+            let (rows, spinners) = if choosing {
+                (chooser(&pick_boards, pick, w, h), Vec::new())
+            } else {
+                view.draw_frame(w, h, now(), &mut pages)
+            };
+            screen.paint_frame(rows, spinners, (w, h), color)?;
+            schedule.on_data(instant, !screen.spinners.is_empty());
+            need_data = false;
+            need_draw = false;
+        } else if need_draw {
+            if animate_only || schedule.advance_due_frame(instant) {
+                view.frame = view.frame.wrapping_add(1);
+            }
+            let (rows, spinners) = if choosing {
+                (chooser(&pick_boards, pick, w, h), Vec::new())
+            } else {
+                view.draw_frame(w, h, now(), &mut pages)
+            };
+            screen.paint_frame(rows, spinners, (w, h), color)?;
+            schedule.on_draw(instant, !screen.spinners.is_empty());
+            need_draw = false;
+        } else if animate_only {
+            // Animation-only tick: no file reads, limits queries, or data rebuilds.
+            view.frame = view.frame.wrapping_add(1);
+            screen.paint_spinners(view.frame, color)?;
+        }
+
+        let timeout_ms = schedule.timeout_ms(Instant::now(), seq_deadline);
         let mut buf = [0; 64];
-        let pressed = match input(&mut buf)? {
+        let pressed = match input_timeout(&mut buf, timeout_ms)? {
             Some(0) => break,
-            Some(n) => reader.read(&buf[..n]),
-            None if reader.timeout() => vec![Key::Byte(27)],
-            None => continue,
+            Some(n) => {
+                let keys = reader.read(&buf[..n]);
+                seq_deadline = reader.pending().then(|| Instant::now() + SEQ_TIMEOUT);
+                keys
+            }
+            None => {
+                if let Some(due) = seq_deadline
+                    && Instant::now() >= due
+                {
+                    let esc = reader.timeout();
+                    seq_deadline = reader.pending().then(|| Instant::now() + SEQ_TIMEOUT);
+                    if esc {
+                        vec![Key::Byte(27)]
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
         };
         for key in pressed {
             let (Key::Byte(c) | Key::Nav(c)) = key;
@@ -816,20 +1105,24 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
                 match c {
                     b'q' | b'Q' | 3 | 4 => return Ok(()),
                     10 | 13 => {
-                        view.message = Some(format!("Czekam na sesję {}", boards[pick].id));
-                        scope = Scope::Id(boards[pick].id.clone());
+                        view.message = Some(format!("Czekam na sesję {}", pick_boards[pick].id));
+                        scope = Scope::Id(pick_boards[pick].id.clone());
+                        need_data = true;
                         break;
                     }
-                    9 => pick = (pick + 1).min(boards.len() - 1),
-                    _ => pick = step(c, pick, h.saturating_sub(4) / 2, boards.len() - 1),
+                    9 => pick = (pick + 1).min(pick_boards.len() - 1),
+                    _ => pick = step(c, pick, h.saturating_sub(4) / 2, pick_boards.len() - 1),
                 }
+                need_draw = true;
                 continue;
             }
             let project_before = pages.project();
             if pages.press(key) {
                 if project_before != pages.project() {
                     view.reset();
+                    need_data = true;
                 }
+                need_draw = true;
                 continue;
             }
             match c {
@@ -839,6 +1132,7 @@ pub(super) fn run(once: bool, mut scope: Scope, owner: Option<i32>) -> Result<()
                 b'm' if !view.expanded && pages.tab == 0 => view.models = !view.models,
                 _ => view.go(c),
             }
+            need_draw = true;
         }
     }
     Ok(())
@@ -1344,5 +1638,321 @@ mod tests {
         j.info["duration_ms"] = json!(1234);
         assert_eq!(j.turn_time(100000), "00:01");
         assert_eq!(j.work_time(100000), "01:00");
+    }
+
+    #[test]
+    fn spinner_frames_have_fixed_single_cell_width_and_cycle() {
+        let mut seen = std::collections::HashSet::new();
+        for (i, frame) in SPINNER.iter().enumerate() {
+            let mut chars = frame.chars();
+            let ch = chars.next().unwrap();
+            assert!(chars.next().is_none(), "{frame:?}");
+            assert_eq!(width(ch), 1, "{frame:?}");
+            assert_eq!(len(frame), 1, "{frame:?}");
+            assert!(seen.insert(ch), "duplicate frame {frame:?}");
+            assert_eq!(spinner(i), *frame);
+            assert_eq!(spinner(i + SPINNER.len()), *frame);
+        }
+        assert_eq!(seen.len(), SPINNER.len());
+    }
+
+    #[test]
+    fn only_visible_running_agents_animate_and_other_states_stay_static() {
+        let mut v = View {
+            boards: team(&[
+                ("run", "running"),
+                ("ok", "done"),
+                ("err", "failed"),
+                ("tmo", "timeout"),
+                ("cfm", "needs_confirmation"),
+                ("ask", "ask"),
+                ("stp", "stopped"),
+                ("que", "queued"),
+                ("wai", "waiting"),
+                ("pau", "paused"),
+                ("idl", "idle"),
+                ("chc", "paused"),
+            ]),
+            ..Default::default()
+        };
+        v.boards[0].agents[11].info["choice_required"] = json!(true);
+        // Plain --once snapshot keeps the static dot.
+        assert!(
+            v.boards[0].agents[0]
+                .snapshot_row(false, now())
+                .contains("●")
+        );
+
+        let mut pages = super::super::pages::Pages::default();
+        let mut prev_static: Option<Vec<String>> = None;
+        for f in 0..SPINNER.len() {
+            v.frame = f;
+            let (mut rows, spinners) = v.draw_frame(120, 32, now(), &mut pages);
+            assert_eq!(spinners.len(), 1);
+            let s = spinners[0];
+            assert_eq!(s.attr, ACCENT);
+            for r in &mut rows {
+                r.resize(120);
+                assert_eq!(r.cells, 120);
+            }
+            assert_eq!(rows[s.row].cell_at(s.col), Some(spinner(f)));
+            let tree_lines: Vec<String> = rows
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| *idx != s.row)
+                .map(|(_, r)| r.plain())
+                .collect();
+            if let Some(expected) = &prev_static {
+                assert_eq!(
+                    &tree_lines, expected,
+                    "non-running row changed at frame {f}"
+                );
+            } else {
+                let joined = tree_lines.join("\n");
+                for (name, mark) in [
+                    ("ok", "✓"),
+                    ("err", "!"),
+                    ("tmo", "!"),
+                    ("cfm", "?"),
+                    ("ask", "?"),
+                    ("stp", "■"),
+                    ("que", "◷"),
+                    ("wai", "◌"),
+                    ("pau", "Ⅱ"),
+                    ("idl", "○"),
+                    ("chc", "○"),
+                ] {
+                    assert!(
+                        joined.lines().any(|l| l.contains(name) && l.contains(mark)),
+                        "missing static mark {mark} for {name} in:\n{joined}"
+                    );
+                }
+                prev_static = Some(tree_lines);
+            }
+        }
+
+        // Closed session stops animation and shows static dash.
+        v.closed = true;
+        let (rows, spinners) = v.draw_frame(120, 32, now(), &mut pages);
+        assert!(spinners.is_empty());
+        assert!(
+            rows.iter()
+                .map(Line::plain)
+                .any(|l| l.contains("run") && l.contains("–"))
+        );
+    }
+
+    #[test]
+    fn spinner_tracks_exact_cell_across_layouts_and_stops_when_hidden_or_scrolled_away() {
+        let mut v = View {
+            boards: team(&[
+                ("parent", "running"),
+                ("child", "running"),
+                ("done", "done"),
+            ]),
+            limits: limits::sample(1_000_000 * 1000),
+            frame: 3,
+            ..Default::default()
+        };
+        v.boards[0].agents[1].info["parent"] = json!("parent");
+        v.boards[0].agents[1].info["indent"] = json!("│ ");
+        let mut pages = super::super::pages::Pages::default();
+
+        for (w, h) in [(38, 12), (54, 24), (60, 28), (110, 26), (140, 32)] {
+            for models in [false, true] {
+                v.models = models;
+                let (mut rows, spinners) = v.draw_frame(w, h, 1_000_000, &mut pages);
+                assert!(!spinners.is_empty(), "{w}x{h} models={models}");
+                for r in &mut rows {
+                    r.resize(w);
+                }
+                for s in &spinners {
+                    assert_eq!(
+                        rows[s.row].cell_at(s.col),
+                        Some(spinner(v.frame)),
+                        "{w}x{h} models={models} spinner={s:?} row={:?}",
+                        rows[s.row].plain()
+                    );
+                }
+            }
+        }
+        v.models = false;
+
+        // Multi-board layout with headers.
+        let second = team(&[("other", "running")]).pop().unwrap();
+        v.boards.push(second);
+        let (mut rows, spinners) = v.draw_frame(120, 32, 1_000_000, &mut pages);
+        assert_eq!(spinners.len(), 3);
+        for r in &mut rows {
+            r.resize(120);
+        }
+        for s in &spinners {
+            assert_eq!(rows[s.row].cell_at(s.col), Some(spinner(v.frame)));
+        }
+
+        // Hidden by expanded details, other tabs, or too-small terminal.
+        v.expanded = true;
+        assert!(v.draw_frame(120, 32, 1_000_000, &mut pages).1.is_empty());
+        v.expanded = false;
+        for tab in 1..=4 {
+            pages.tab = tab;
+            assert!(v.draw_frame(120, 32, 1_000_000, &mut pages).1.is_empty());
+        }
+        pages.tab = 0;
+        assert!(v.draw_frame(37, 9, 1_000_000, &mut pages).1.is_empty());
+
+        // Scrolled off-screen: running agent at top, user scrolled to bottom.
+        let mut many: Vec<(String, &str)> = vec![("busy-0".into(), "running")];
+        for i in 1..20 {
+            many.push((format!("idle-{i:02}"), "idle"));
+        }
+        let refs: Vec<(&str, &str)> = many.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+        let mut scrolled = View {
+            boards: team(&refs),
+            selected: 19,
+            ..Default::default()
+        };
+        assert!(scrolled.draw_frame(80, 16, now(), &mut pages).1.is_empty());
+        scrolled.selected = 0;
+        assert_eq!(scrolled.draw_frame(80, 16, now(), &mut pages).1.len(), 1);
+    }
+
+    #[test]
+    fn animation_tick_redraws_only_changed_cells_respects_no_color_and_skips_data_reads() {
+        let mut v = View {
+            boards: team(&[("worker-a", "running"), ("worker-b", "done")]),
+            ..Default::default()
+        };
+        let mut pages = super::super::pages::Pages::default();
+        let mut scr = Screen::default();
+        let t = now();
+
+        let (rows, spinners) = v.draw_frame(80, 20, t, &mut pages);
+        assert_eq!(spinners.len(), 1);
+        let s = spinners[0];
+        let mut initial = Vec::new();
+        scr.paint_frame_to(rows, spinners, (80, 20), true, &mut initial)
+            .unwrap();
+        assert!(!initial.is_empty());
+
+        // Animation-only tick in color mode writes ONLY the 1-cell spinner with ACCENT.
+        let mut patch_color = Vec::new();
+        scr.paint_spinners_to(1, true, &mut patch_color).unwrap();
+        let expected_color = format!(
+            "\x1b[{};{}H\x1b[0;{}m{}\x1b[0m",
+            s.row + 1,
+            s.col + 1,
+            ACCENT,
+            spinner(1)
+        );
+        assert_eq!(String::from_utf8(patch_color).unwrap(), expected_color);
+
+        // Animation-only tick with NO_COLOR writes ONLY the 1-cell spinner with BOLD (no 3x color).
+        let mut patch_mono = Vec::new();
+        scr.paint_spinners_to(2, false, &mut patch_mono).unwrap();
+        let mono_text = String::from_utf8(patch_mono).unwrap();
+        assert_eq!(
+            mono_text,
+            format!(
+                "\x1b[{};{}H\x1b[0;{}m{}\x1b[0m",
+                s.row + 1,
+                s.col + 1,
+                BOLD,
+                spinner(2)
+            )
+        );
+        assert!(!mono_text.contains("\x1b[0;3"));
+
+        // Full paint with the same frame and unchanged data writes 0 bytes.
+        v.frame = 2;
+        let (rows, spinners) = v.draw_frame(80, 20, t, &mut pages);
+        let mut unchanged = Vec::new();
+        scr.paint_frame_to(rows, spinners, (80, 20), false, &mut unchanged)
+            .unwrap();
+        assert!(unchanged.is_empty());
+
+        // Full paint when only the spinner frame advanced still emits only the 1-cell patch.
+        v.frame = 3;
+        let (rows, spinners) = v.draw_frame(80, 20, t, &mut pages);
+        let mut cell_only = Vec::new();
+        scr.paint_frame_to(rows, spinners, (80, 20), true, &mut cell_only)
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(cell_only).unwrap(),
+            format!(
+                "\x1b[{};{}H\x1b[0;{}m{}\x1b[0m",
+                s.row + 1,
+                s.col + 1,
+                ACCENT,
+                spinner(3)
+            )
+        );
+
+        // Schedule regression: data keeps its 150 ms cadence, animation ticks skip data reads,
+        // sub-millisecond remainders round up to avoid spinning with timeout 0, and idle stays 150 ms.
+        let t0 = Instant::now();
+        let mut sched = Schedule::new(t0);
+        assert_eq!(sched.poll(t0), Tick::RefreshData);
+        sched.on_data(t0, true);
+        assert_eq!(
+            sched.timeout_ms(t0 + FRAME_INTERVAL - Duration::from_micros(500), None),
+            1
+        );
+        assert_eq!(
+            sched.timeout_ms(t0 + FRAME_INTERVAL - Duration::from_nanos(1), None),
+            1
+        );
+        assert_eq!(sched.timeout_ms(t0 + FRAME_INTERVAL, None), 0);
+
+        let mut data_times = vec![Duration::ZERO];
+        let mut anim_only = 0usize;
+        let mut frames = 0usize;
+        let mut now_sim = t0;
+        let end = t0 + Duration::from_secs(1);
+        while now_sim < end {
+            let wait = sched.timeout_ms(now_sim, None);
+            assert!(wait > 0);
+            now_sim += Duration::from_millis(wait as u64);
+            if now_sim > end {
+                break;
+            }
+            match sched.poll(now_sim) {
+                Tick::AnimateOnly => {
+                    anim_only += 1;
+                    frames += 1;
+                }
+                Tick::RefreshData => {
+                    if sched.advance_due_frame(now_sim) {
+                        frames += 1;
+                    }
+                    data_times.push(now_sim.duration_since(t0));
+                    sched.on_data(now_sim, true);
+                }
+                Tick::Wait => panic!("expected tick at {:?}", now_sim.duration_since(t0)),
+            }
+        }
+        assert_eq!(
+            data_times,
+            [0, 150, 300, 450, 600, 750, 900]
+                .map(Duration::from_millis)
+                .to_vec()
+        );
+        assert_eq!(anim_only, 9);
+        assert_eq!(frames, 9);
+
+        // Stopping animation restores the 150 ms idle poll with zero AnimateOnly ticks.
+        let stop_at = t0 + Duration::from_millis(900);
+        sched.on_draw(stop_at, false);
+        assert_eq!(
+            sched.timeout_ms(stop_at, None),
+            IDLE_POLL.as_millis() as i32
+        );
+        let next_idle = stop_at + IDLE_POLL;
+        assert_eq!(sched.poll(next_idle), Tick::RefreshData);
+        sched.on_data(next_idle, false);
+        assert_eq!(
+            sched.timeout_ms(next_idle, None),
+            IDLE_POLL.as_millis() as i32
+        );
     }
 }

@@ -11,7 +11,9 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-pub(super) const CLAUDE_STOP_TIMEOUT_SECS: u64 = 3600;
+// Agents can work for many hours after the manager's turn. Claude documents no
+// upper limit, but a timer in milliseconds has to fit in 31 bits (24 days).
+pub(super) const CLAUDE_STOP_TIMEOUT_SECS: u64 = 7 * 24 * 3600;
 
 pub(super) const SIGNAL: &str = "Parley · Sygnał budzenia. Sprawdź wait() i request_list. \
     Jeśli jest nowe zgłoszenie wysłane na polecenie użytkownika, przyjmij je i wykonaj od razu w ramach uprawnień zespołu, bez pytania. \
@@ -200,7 +202,26 @@ struct State {
     /// When several teams of the window started to call the user.
     settling: Option<Instant>,
     queue: Option<std::thread::JoinHandle<()>>,
+    /// The events of the last signal, and whether it never got through.
+    sent: Option<Reserved>,
+    missed: bool,
+    /// Signals since the given message of the user.
+    signals: (u64, u32),
 }
+
+/// Events marked as woken before their signal goes out, so that a crash cannot
+/// repeat it.
+struct Reserved {
+    team: String,
+    events: Vec<u64>,
+    /// The time of the reservation in the database of requests.
+    requests: Option<u64>,
+}
+
+// Claude stops waking after 8 signals in a row without the user. Leave some
+// for alarms and the end of all work. Then only the user can be called.
+const CLAUDE_SIGNALS: u32 = 8;
+const RESULT_SIGNALS: u32 = 6;
 
 // One stdio server per process. Only the receiver thread waits on a socket.
 // tick uses try_lock, and never holds the mutex across a checkpoint or CLI.
@@ -215,6 +236,9 @@ static STATE: Mutex<State> = Mutex::new(State {
     request_check: None,
     settling: None,
     queue: None,
+    sent: None,
+    missed: false,
+    signals: (0, 0),
 });
 
 pub(super) struct Server {
@@ -341,6 +365,10 @@ fn receive(socket: UnixStream, host: &str, team: &str) -> Result<()> {
                 && (state.turn.is_empty() || turn.is_empty() || state.turn == turn) =>
         {
             state.phase = Phase::Stopped(project::now());
+            // Pi reports a lost signal before its next Stop.
+            if host == "pi" && !state.missed {
+                state.sent = None;
+            }
             state.idle = Some(Idle {
                 native,
                 stream: (host != "codex").then_some(socket),
@@ -362,6 +390,8 @@ fn receive(socket: UnixStream, host: &str, team: &str) -> Result<()> {
                 state.turn = turn;
             }
         }
+        // Pi stopped listening before it could start a turn with a signal.
+        "Missed" => state.missed = true,
         _ => return Ok(()),
     }
     state.waking = None;
@@ -433,9 +463,11 @@ fn uuid(id: &str) -> bool {
         })
 }
 
-fn queue(native: &str, generation: u64) -> Result<()> {
-    if path().is_none() || STATE.lock().unwrap().generation != generation {
-        return Ok(());
+/// Returns false if Codex did not get the message.
+fn queue(native: &str, generation: u64) -> Result<bool> {
+    let current = || STATE.lock().unwrap().generation == generation;
+    if path().is_none() || !current() {
+        return Ok(false);
     }
     let child = quota::ChildGroup::spawn(
         Command::new("codex")
@@ -445,17 +477,87 @@ fn queue(native: &str, generation: u64) -> Result<()> {
             .stderr(Stdio::null()),
     )?;
     let start = Instant::now();
-    while STATE.lock().unwrap().generation == generation {
+    let mut stale = None;
+    loop {
         if let Some(info) = child.exited()? {
             ensure!(
                 info.si_code == libc::CLD_EXITED && unsafe { info.si_status() } == 0,
                 "queue failed"
             );
-            break;
+            return Ok(true);
+        }
+        // This very message can start the turn before the command ends.
+        if !current()
+            && stale.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(300)
+        {
+            return Ok(false);
         }
         ensure!(start.elapsed() < Duration::from_secs(10), "queue timeout");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Take back a reservation whose signal did not get through. Events read in
+/// the meantime are gone or marked by their own delivery.
+fn release(team: &mut Team, reserved: Reserved) {
+    if reserved.team != team.id {
+        return;
+    }
+    team.release_wake(&reserved.events);
+    if let Some(at) = reserved.requests
+        && let Err(e) = requests::release_wake(&team.id, at)
+    {
+        eprintln!("parley wake: {e}");
+    }
+}
+
+/// The manager has seen this event, so a lost signal does not matter for it.
+pub(super) fn seen(team: &str, id: u64) {
+    if let Some(sent) = &mut STATE.lock().unwrap().sent
+        && sent.team == team
+    {
+        sent.events.retain(|event| *event != id);
+    }
+}
+
+/// Send the signal, unless the user or a hook has changed the state since the
+/// reservation.
+fn signal(reserved: Reserved, generation: u64, user: u64) -> Result<(), Reserved> {
+    let mut state = STATE.lock().unwrap();
+    if state.generation != generation {
+        return Err(reserved);
+    }
+    let Some(mut idle) = state.idle.take() else {
+        return Err(reserved);
+    };
+    if let Some(socket) = &mut idle.stream {
+        if socket.write_all(b"!").is_err() {
+            return Err(reserved);
+        }
+    } else {
+        let thread = std::thread::Builder::new().spawn(move || {
+            let result = queue(&idle.native, generation);
+            if !matches!(result, Ok(true)) {
+                let mut state = STATE.lock().unwrap();
+                state.missed = true;
+                if state.generation == generation {
+                    state.waking = None;
+                }
+            }
+            if result.is_err() {
+                eprintln!("Parley · Nie udało się obudzić Codexa. Sprawdź wait().");
+            }
+        });
+        match thread {
+            Ok(thread) => state.queue = Some(thread),
+            Err(_) => return Err(reserved),
+        }
+    }
+    state.waking = Some((reserved.team.clone(), Instant::now()));
+    state.sent = Some(reserved);
+    state.missed = false;
+    let (at, count) = state.signals;
+    state.signals = (user, if at == user { count + 1 } else { 1 });
     Ok(())
 }
 
@@ -822,7 +924,7 @@ pub(super) fn tick(
         active(now);
         return decide(team, now, &[], Phase::Working(None));
     }
-    let (generation, ready, check, phase) = {
+    let (generation, ready, check, phase, missed) = {
         let Ok(mut state) = STATE.try_lock() else {
             return Ok(());
         };
@@ -842,6 +944,11 @@ pub(super) fn tick(
             drop(state);
             return decide(team, now, &[], Phase::Working(None));
         }
+        // No turn has started for a whole minute.
+        state.missed |= state.waking.take().is_some_and(|(id, _)| id == team.id);
+        let missed = std::mem::take(&mut state.missed)
+            .then(|| state.sent.take())
+            .flatten();
         let check = state
             .request_check
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
@@ -854,46 +961,60 @@ pub(super) fn tick(
                     && idle.connected()
                     && (team.coordinator != "codex" || uuid(&idle.native))
             });
-        (state.generation, ready, check, phase)
+        (state.generation, ready, check, phase, missed)
     };
+    if let Some(reserved) = missed {
+        release(team, reserved);
+    }
     if ready && path().is_some() {
-        let ids = team.due_events(now, false);
+        let mut ids = team.due_events(now, false);
+        let user = super::route::current()
+            .ok()
+            .flatten()
+            .map_or(0, |r| r.turn.user_gen);
+        let signals = STATE.lock().unwrap().signals;
+        let count = if team.coordinator == "claude" && signals.0 == user {
+            signals.1
+        } else {
+            0
+        };
+        let results_only = !team
+            .events
+            .pending
+            .iter()
+            .any(|p| !p.woken && p.event.kind != "result");
+        let spent = count >= CLAUDE_SIGNALS;
+        let held = spent || (count >= RESULT_SIGNALS && results_only && team.has_active_work());
+        if held {
+            ids.clear();
+        }
         let local = reserve(team, &ids, false);
-        let request = if notices.is_empty() || (!check && ids.is_empty()) {
+        let request = if spent || notices.is_empty() || (!check && ids.is_empty()) {
             Ok(false)
         } else {
-            requests::reserve_wake_for(&team.id, notices, false, team.writable())
+            requests::reserve_wake_for(&team.id, notices, now, team.writable())
         };
         if local || matches!(request, Ok(true)) {
-            let mut state = STATE.lock().unwrap();
-            if state.generation == generation
-                && let Some(mut idle) = state.idle.take()
-            {
-                if let Some(socket) = &mut idle.stream {
-                    socket.write_all(b"!")?;
-                } else {
-                    state.queue = Some(std::thread::Builder::new().spawn(move || {
-                        if queue(&idle.native, generation).is_err() {
-                            let mut state = STATE.lock().unwrap();
-                            if state.generation == generation {
-                                state.waking = None;
-                            }
-                            eprintln!("Parley · Nie udało się obudzić Codexa. Sprawdź wait().");
-                        }
-                    })?);
-                }
-                state.waking = Some((team.id.clone(), Instant::now()));
+            let reserved = Reserved {
+                team: team.id.clone(),
+                events: if local { ids } else { vec![] },
+                requests: matches!(request, Ok(true)).then_some(now),
+            };
+            if let Err(reserved) = signal(reserved, generation, user) {
+                release(team, reserved);
             }
             return request.map(|_| ());
         }
-        // A result waiting for other workers must not hide an already
-        // acknowledged question that still needs a decision.
-        if team.events.pending.iter().any(|p| {
-            !p.woken
-                && p.event.kind != "save_error"
-                && (p.event.kind != "result" || !team.has_active_work())
-                && team.save_failed().is_none()
-        }) {
+        // The manager is about to be woken, so do not call the user as well.
+        // Held results must not hide a question that still needs a decision.
+        if !held
+            && team.save_failed().is_none()
+            && team
+                .events
+                .pending
+                .iter()
+                .any(|p| !p.woken && p.event.kind != "save_error")
+        {
             decide(team, now, &[], Phase::Working(None))?;
             return request.map(|_| ());
         }
@@ -1015,7 +1136,8 @@ pub(super) fn start_requests(args: &[String]) -> Result<()> {
                 "wrong team"
             );
         }
-        let wake = !args.is_empty() && requests::reserve_wake_for(&id, &notices, false, true)?;
+        let wake =
+            !args.is_empty() && requests::reserve_wake_for(&id, &notices, project::now(), true)?;
         print!("{}", if wake { "wake" } else { "pending" });
     } else if requests::has_work(&id)? {
         print!("pending");
@@ -1118,7 +1240,7 @@ fn busy_delivery_keeps_question_pending_until_admitted() -> Result<()> {
 }
 
 #[test]
-fn results_wait_for_idle_and_alarms_coalesce_from_the_first_timestamp() {
+fn every_result_wakes_and_close_events_coalesce_from_the_first_timestamp() {
     use crate::team::{Job, Task};
     let mut team = Team::default();
     let mut job = Job::new(Task::default());
@@ -1126,19 +1248,35 @@ fn results_wait_for_idle_and_alarms_coalesce_from_the_first_timestamp() {
     team.jobs.push(job);
     team.events.push(None, "result", "completed");
     team.events.pending[0].event.ts_ms = 100;
-    assert!(team.due_events(60_100, false).is_empty());
-    assert_eq!(team.due_events(60_100, true), [1]);
-    team.jobs[0].info["status"] = json!("queued");
-    assert!(team.due_events(60_100, false).is_empty());
+    // The others still work: a second result joins the first one, but cannot
+    // put it off.
+    for status in ["running", "queued"] {
+        team.jobs[0].info["status"] = json!(status);
+        assert!(team.due_events(2099, false).is_empty());
+        assert_eq!(team.due_events(2100, false), [1]);
+        assert!(team.due_events(60_099, true).is_empty());
+        assert_eq!(team.due_events(60_100, true), [1]);
+    }
+    team.events.push(None, "result", "completed");
+    team.events.pending[1].event.ts_ms = 2000;
+    assert!(team.due_events(2099, false).is_empty());
+    assert_eq!(team.due_events(2100, false), [1, 2]);
+    // One signal per event.
+    team.events.pending[0].woken = true;
+    assert!(team.due_events(3999, false).is_empty());
+    assert_eq!(team.due_events(4000, false), [2]);
+    team.events.pending[0].woken = false;
+    team.events.pending.pop_back();
+    // Nobody is left to wait for.
     team.jobs[0].info["status"] = json!("idle");
-    assert_eq!(team.due_events(60_100, false), [1]);
+    assert_eq!(team.due_events(100, false), [1]);
     team.jobs[0].info["status"] = json!("running");
     team.events.push(None, "question", "question");
     team.events.pending[1].event.ts_ms = 1000;
     team.events.push(None, "error", "exit_nonzero");
     team.events.pending[2].event.ts_ms = 2800;
     assert!(team.due_events(2999, false).is_empty());
-    assert_eq!(team.due_events(3000, false), [1, 2, 3]);
+    assert_eq!(team.due_events(3000, false), [1, 3, 4]);
 }
 
 #[test]
@@ -1277,6 +1415,111 @@ fn coordinator_turn_controls_attention() -> Result<()> {
         team.jobs[0].info["status"] = json!("queued");
         tick(&mut team, &[], false, stopped)?;
         quiet();
+        if case == "cap" {
+            // Claude gives up after a series of signals. Save the last ones.
+            team.ack_events(&[1, 2, 3, 4])?;
+            team.jobs[0].info["status"] = json!("running");
+            let signal = |team: &mut Team| -> Result<bool> {
+                let (server, mut client) = UnixStream::pair()?;
+                server.set_nonblocking(true)?;
+                client.set_nonblocking(true)?;
+                tick(team, &[], false, working)?;
+                STATE.lock().unwrap().idle = Some(Idle {
+                    native: "thread".into(),
+                    stream: Some(server),
+                });
+                tick(team, &[], false, stopped)?;
+                Ok(client.read(&mut [0]).is_ok_and(|n| n == 1))
+            };
+            for n in 1..=8 {
+                push(&mut team, "result");
+                assert_eq!(signal(&mut team)?, n <= RESULT_SIGNALS, "{n}");
+            }
+            push(&mut team, "error");
+            assert!(signal(&mut team)?);
+            team.jobs[0].info["status"] = json!("done");
+            push(&mut team, "result");
+            assert!(signal(&mut team)?);
+            quiet();
+            // Claude ignores any more, so keep the event and call the user.
+            push(&mut team, "error");
+            assert!(!signal(&mut team)?);
+            assert!(!team.events.pending.back().unwrap().woken);
+            drain();
+            return Ok(());
+        }
+        if case == "lost" {
+            let idle = |team: &mut Team| -> Result<UnixStream> {
+                let (server, client) = UnixStream::pair()?;
+                server.set_nonblocking(true)?;
+                client.set_nonblocking(true)?;
+                tick(team, &[], false, working)?;
+                STATE.lock().unwrap().idle = Some(Idle {
+                    native: "thread".into(),
+                    stream: Some(server),
+                });
+                Ok(client)
+            };
+            let woken = |team: &Team| -> Result<Vec<bool>> {
+                let file = std::path::Path::new(".local/state/parley/teams/thread.json");
+                let saved: Value = serde_json::from_slice(&fs::read(file)?)?;
+                let memory: Vec<_> = team.events.pending.iter().map(|p| p.woken).collect();
+                let pending = saved["events"]["pending"].as_array().unwrap();
+                let disk: Vec<_> = pending.iter().map(|p| p["woken"] == true).collect();
+                assert_eq!(memory, disk);
+                Ok(memory)
+            };
+            team.jobs[0].info["status"] = json!("done");
+            // The user wrote between the reservation and the signal.
+            let mut client = idle(&mut team)?;
+            assert!(reserve(&mut team, &[1, 2, 3, 4], false));
+            assert_eq!(woken(&team)?, [true; 4]);
+            let reserved = Reserved {
+                team: "host".into(),
+                events: vec![1, 2, 3, 4],
+                requests: None,
+            };
+            let generation = STATE.lock().unwrap().generation;
+            let Err(reserved) = signal(reserved, generation + 1, 0) else {
+                bail!("sent a stale signal")
+            };
+            release(&mut team, reserved);
+            assert_eq!(woken(&team)?, [false; 4]);
+            assert!(client.read(&mut [0]).is_err());
+            // The listener is gone although it still looks connected.
+            let client = idle(&mut team)?;
+            if let Some(idle) = &STATE.lock().unwrap().idle {
+                let stream = idle.stream.as_ref().unwrap();
+                stream.shutdown(std::net::Shutdown::Write)?;
+            }
+            tick(&mut team, &[], false, stopped)?;
+            assert_eq!(woken(&team)?, [false; 4]);
+            assert_eq!(STATE.lock().unwrap().signals.1, 0);
+            drop(client);
+            // The next idle listener gets one signal for the same events.
+            let mut client = idle(&mut team)?;
+            tick(&mut team, &[], false, stopped)?;
+            client.read_exact(&mut [0])?;
+            assert_eq!(woken(&team)?, [true; 4]);
+            // Pi lost it, but the manager has read the first event since.
+            seen("host", 1);
+            STATE.lock().unwrap().missed = true;
+            let mut client = idle(&mut team)?;
+            assert_eq!(woken(&team)?, [true; 4]);
+            tick(&mut team, &[], false, stopped)?;
+            client.read_exact(&mut [0])?;
+            assert_eq!(woken(&team)?, [true; 4]);
+            assert_eq!(
+                STATE.lock().unwrap().sent.as_ref().unwrap().events,
+                [2, 3, 4]
+            );
+            // A delivered signal never repeats.
+            let mut client = idle(&mut team)?;
+            tick(&mut team, &[], false, stopped)?;
+            assert!(client.read(&mut [0]).is_err());
+            drain();
+            return Ok(());
+        }
         team.jobs[0].info["status"] = json!("done");
         match case.as_str() {
             "wake" | "expired" | "read" => {
@@ -1309,6 +1552,16 @@ fn coordinator_turn_controls_attention() -> Result<()> {
                     });
                     other.info["status"] = json!("running");
                     team.jobs.push(other);
+                    // The results wake the manager, who can still pass it on.
+                    tick(&mut team, &[], false, stopped)?;
+                    let mut byte = [0];
+                    client.read_exact(&mut byte)?;
+                    assert_eq!(byte, [b'!']);
+                    quiet();
+                    // The turn ends without the question. Call the user, also
+                    // while the other agent works.
+                    tick(&mut team, &[], false, working)?;
+                    team.ack_events(&[1, 2, 3, 4])?;
                     for _ in 0..5 {
                         tick(&mut team, &[], false, stopped)?;
                     }
@@ -1361,6 +1614,8 @@ fn coordinator_turn_controls_attention() -> Result<()> {
         ("private", "pytanie"),
         ("alarm", "limit"),
         ("off", ""),
+        ("cap", "błąd"),
+        ("lost", "praca zespołu zakończona"),
     ] {
         let d = tempfile::tempdir()?;
         let mock = d.path().join(if cfg!(target_os = "macos") {
@@ -1380,7 +1635,7 @@ fn coordinator_turn_controls_attention() -> Result<()> {
             .env("PARLEY_RUN", "host")
             .env("TEST_PARLEY_NOTIFIER", "on")
             .env("TEST_PARLEY_TURN_ALERT", case);
-        if matches!(case, "wake" | "expired" | "read") {
+        if matches!(case, "wake" | "expired" | "read" | "cap" | "lost") {
             child.env(
                 "PARLEY_WAKE",
                 format!(

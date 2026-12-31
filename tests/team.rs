@@ -5254,6 +5254,9 @@ fn closing_a_restored_question_clears_its_alarm_without_rereading() {
             c.call("send", json!({"name":"reader","message":"answer"}));
             let reply = c.call("wait", json!({"name":"reader"}));
             assert_eq!(reply["result"], "response-reader", "{reply}");
+        } else if action == "remove" {
+            c.reject("remove", json!({"name":"reader"}));
+            c.call("remove", json!({"name":"reader","force":true}));
         } else {
             c.call(action, json!({"name":"reader"}));
         }
@@ -5298,7 +5301,8 @@ fn events_coordinator_actions_do_not_emit_worker_outcomes() {
     c.call("spawn", json!({"agents":[a,b]}));
     let restarted = c.call("update", json!({"name":"active","restart":true}));
     assert_eq!(restarted["status"], "running");
-    c.call("remove", json!({"name":"removed"}));
+    c.reject("remove", json!({"name":"removed"}));
+    c.call("remove", json!({"name":"removed","force":true}));
     c.call("stop", json!({"name":"active"}));
     assert_eq!(c.call("wait", json!({}))["status"], "idle");
     let saved: Value = serde_json::from_slice(

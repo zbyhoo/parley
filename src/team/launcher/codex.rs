@@ -52,6 +52,101 @@ pub(super) fn interactive(opts: &[String]) -> bool {
     true
 }
 
+/// Whether the options or the configuration turn off the hooks of Codex. Hooks
+/// that wait for approval show up as a missing first hook instead.
+pub(super) fn hooks_off(opts: &[String]) -> bool {
+    hooks_off_in(opts, |profile| {
+        crate::team::config::local_codex_settings(profile)
+            .map_or([None; 2], |s| [s.hooks, s.codex_hooks])
+    })
+}
+
+fn hooks_off_in(opts: &[String], saved: impl Fn(Option<&str>) -> [Option<bool>; 2]) -> bool {
+    // The older name only counts when nothing sets the current one.
+    const NAMES: [&str; 2] = ["hooks", "codex_hooks"];
+    let mut profile = None;
+    let (mut config, mut enabled, mut disabled) = ([None; 2], [false; 2], [false; 2]);
+    let mut args = opts.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let (flag, value) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, value),
+            _ if takes_value(arg) => (arg, args.next().unwrap_or_default()),
+            _ if arg.starts_with("-c") || arg.starts_with("-p") => {
+                (&arg[..2], arg[2..].trim_start_matches('='))
+            }
+            _ => continue,
+        };
+        let table = || toml::from_str::<toml::Table>(value).ok();
+        match flag {
+            "-p" | "--profile" => profile = Some(value),
+            "-c" | "--config" => {
+                if let Some(features) = table().as_ref().and_then(|t| t.get("features")) {
+                    for (name, config) in NAMES.iter().zip(&mut config) {
+                        let set = features.get(name).and_then(toml::Value::as_bool);
+                        *config = set.or(*config);
+                    }
+                }
+            }
+            "--enable" | "--disable" => {
+                if let Some(i) = NAMES.iter().position(|name| *name == value) {
+                    let list = if flag == "--enable" {
+                        &mut enabled
+                    } else {
+                        &mut disabled
+                    };
+                    list[i] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let saved = saved(profile);
+    // --disable wins over --enable in any order, and both over -c.
+    let state = |i: usize| {
+        if disabled[i] {
+            Some(false)
+        } else if enabled[i] {
+            Some(true)
+        } else {
+            config[i].or(saved[i])
+        }
+    };
+    state(0).or(state(1)) == Some(false)
+}
+
+#[test]
+fn hooks_follow_the_precedence_of_codex() {
+    // Checked against `codex features list` 0.180.
+    let none = [None, None];
+    let (on, off) = (Some(true), Some(false));
+    for (args, saved, expected) in [
+        ("", none, false),
+        ("", [off, on], true),
+        ("", [on, off], false),
+        ("", [None, off], true),
+        ("--enable hooks", [off, None], false),
+        ("--enable hooks", [None, off], false),
+        ("--disable codex_hooks", none, true),
+        ("--disable=codex_hooks", none, true),
+        ("--disable codex_hooks", [on, None], false),
+        ("--disable hooks", [on, None], true),
+        ("--disable hooks --enable hooks", none, true),
+        ("--disable hooks -c features.hooks=true", none, true),
+        ("--disable web_search", none, false),
+        ("-c features.codex_hooks=false", none, true),
+        ("-cfeatures.hooks=false", none, true),
+        ("--config=features={hooks=false}", none, true),
+        ("-c features.hooks=true", [off, None], false),
+        ("-c model=\"x\" --search", none, false),
+        ("-m --disable hooks", none, false),
+    ] {
+        let opts: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
+        assert_eq!(hooks_off_in(&opts, |_| saved), expected, "{args} {saved:?}");
+    }
+    let opts = ["-p", "work"].map(str::to_owned);
+    assert!(hooks_off_in(&opts, |p| [Some(p != Some("work")), None]));
+}
+
 // Accept simple TOML strings only. Leave more complex syntax to Codex.
 fn string(value: &str) -> Option<String> {
     let value = value.trim();
@@ -268,7 +363,11 @@ pub(super) fn manager(cmd: &mut std::process::Command, cli: &mut [String]) -> Op
     let private = cmd
         .get_envs()
         .any(|(key, value)| key == "PARLEY_PRIVATE" && value.is_some_and(|v| v == "1"));
-    text.push_str(&mcp::manager_guide(private));
+    let wake_enabled = !private
+        && cmd
+            .get_envs()
+            .any(|(key, value)| key == "PARLEY_WAKE" && value.is_some());
+    text.push_str(&mcp::manager_guide(private, wake_enabled));
     text.push(' ');
     text.push_str(LEGACY);
     let value = serde_json::to_string(&text).ok()?;

@@ -37,6 +37,106 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_reader(BufReader::new(file.take(64 * 1024))).ok()
 }
 
+/// Whether the settings Claude will use turn off the hooks of Parley. What
+/// cannot be read here (MDM, remote policy) shows up as a missing first hook.
+pub(super) fn hooks_off(opts: &[String]) -> bool {
+    let system = Path::new(if cfg!(target_os = "macos") {
+        "/Library/Application Support/ClaudeCode"
+    } else {
+        "/etc/claude-code"
+    });
+    let user = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".claude")));
+    let sources = opts.iter().enumerate().rev().find_map(|(i, arg)| {
+        let value = arg.strip_prefix("--setting-sources")?;
+        match value.strip_prefix('=') {
+            Some(list) => Some(list.to_owned()),
+            None => value.is_empty().then(|| opts.get(i + 1).cloned())?,
+        }
+    });
+    hooks_off_in(
+        opts,
+        system,
+        user.as_deref(),
+        Path::new(""),
+        sources.as_deref(),
+    )
+}
+
+fn hooks_off_in(
+    opts: &[String],
+    system: &Path,
+    user: Option<&Path>,
+    project: &Path,
+    sources: Option<&str>,
+) -> bool {
+    let read = |path: PathBuf| super::access::settings(path.to_str()?);
+    // Later files of the policy win over the earlier ones.
+    let mut policy = vec![system.join("managed-settings.json")];
+    if let Ok(dir) = system.join("managed-settings.d").read_dir() {
+        let mut extra: Vec<_> = dir.flatten().map(|e| e.path()).collect();
+        extra.retain(|p| p.extension().is_some_and(|e| e == "json"));
+        extra.sort();
+        policy.extend(extra);
+    }
+    let policy: Vec<_> = policy.into_iter().rev().filter_map(read).collect();
+    let managed = |key: &str| policy.iter().find_map(|s| s[key].as_bool());
+    if managed("allowManagedHooksOnly") == Some(true) {
+        return true;
+    }
+    let used = |name: &str| sources.is_none_or(|s| s.split(',').any(|s| s.trim() == name));
+    let file = |name: &str, path: Option<PathBuf>| {
+        path.filter(|_| used(name)).and_then(read)?["disableAllHooks"].as_bool()
+    };
+    managed("disableAllHooks")
+        .or_else(|| {
+            let (i, start) = super::access::settings_value(opts)?;
+            super::access::settings(&opts[i][start..])?["disableAllHooks"].as_bool()
+        })
+        .or_else(|| file("local", Some(project.join(".claude/settings.local.json"))))
+        .or_else(|| file("project", Some(project.join(".claude/settings.json"))))
+        .or_else(|| file("user", user.map(|d| d.join("settings.json"))))
+        .unwrap_or(false)
+}
+
+#[test]
+fn hooks_are_off_by_the_strongest_settings_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let [system, user, project] = ["system", "user", "project"].map(|d| dir.path().join(d));
+    std::fs::create_dir_all(system.join("managed-settings.d")).unwrap();
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::create_dir_all(project.join(".claude")).unwrap();
+    let off = |opts: &[&str], sources: Option<&str>| {
+        let opts: Vec<_> = opts.iter().map(|s| s.to_string()).collect();
+        hooks_off_in(&opts, &system, Some(&user), &project, sources)
+    };
+    let set = |path: PathBuf, value: bool| {
+        std::fs::write(path, format!(r#"{{"disableAllHooks":{value}}}"#)).unwrap()
+    };
+    assert!(!off(&[], None));
+    set(user.join("settings.json"), true);
+    assert!(off(&[], None));
+    assert!(!off(&[], Some("project,local")));
+    set(project.join(".claude/settings.json"), false);
+    assert!(!off(&[], None));
+    set(project.join(".claude/settings.local.json"), true);
+    assert!(off(&[], None));
+    assert!(!off(&["--settings", r#"{"disableAllHooks":false}"#], None));
+    set(system.join("managed-settings.json"), false);
+    assert!(!off(&["--settings", r#"{"disableAllHooks":true}"#], None));
+    set(system.join("managed-settings.d/10.json"), true);
+    assert!(off(&[], None));
+    set(system.join("managed-settings.d/10.json"), false);
+    std::fs::write(
+        system.join("managed-settings.d/20.json"),
+        r#"{"allowManagedHooksOnly":true}"#,
+    )
+    .unwrap();
+    assert!(off(&[], None));
+}
+
 fn native(path: &Path) -> Option<Version> {
     let dir = path.parent()?;
     if dir.ends_with("versions") {

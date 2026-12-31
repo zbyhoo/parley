@@ -183,7 +183,7 @@ fn own_rule(rule: &str) -> bool {
     rule == "mcp__parley_team" || rule.starts_with("mcp__parley_team__")
 }
 
-fn settings(value: &str) -> Option<Value> {
+pub(super) fn settings(value: &str) -> Option<Value> {
     let parsed: Value = if value.trim_start().starts_with('{') {
         serde_json::from_str(value).ok()?
     } else {

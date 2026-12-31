@@ -1382,7 +1382,7 @@ fn wake_requires_an_interactive_mode_and_both_terminal_descriptors() {
                         .unwrap()
                         .contains("--sync")
                 );
-                assert_eq!(stop_handlers[1]["timeout"], 3600);
+                assert_eq!(stop_handlers[1]["timeout"], 604800);
                 assert_eq!(stop_handlers[1]["asyncRewake"], true);
             }
             assert!(hooks.get("StopFailure").is_some());
@@ -1392,6 +1392,7 @@ fn wake_requires_an_interactive_mode_and_both_terminal_descriptors() {
         } else if host == "pi" {
             assert!(config.contains("agent_settled"));
             assert_eq!(config.contains("triggerTurn:true"), expected);
+            assert_eq!(config.contains("BeforeSettle"), !expected);
         }
     };
     for host in ["claude", "codex", "pi"] {
@@ -1471,6 +1472,48 @@ fn wake_requires_an_interactive_mode_and_both_terminal_descriptors() {
     ] {
         check("pi", args, true, true, true);
     }
+    // Hooks turned off in a settings file leave nothing to wake Claude.
+    let user = common::home(d).join(".claude");
+    fs::create_dir_all(&user).unwrap();
+    let project = d.join(".claude");
+    fs::create_dir_all(&project).unwrap();
+    for dir in [&user, &project] {
+        let file = dir.join("settings.json");
+        fs::write(&file, r#"{"disableAllHooks":true}"#).unwrap();
+        let (_master, slave) = pty();
+        let out = parley(d)
+            .args(["claude", "--no-monitor"])
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("disableAllHooks"));
+        assert_eq!(fs::read_to_string(d.join("channel")).unwrap(), "");
+        let config = fs::read_to_string(d.join("config")).unwrap();
+        assert!(!config.contains("asyncRewake") && !config.contains("PARLEY_WAKE"));
+        check("codex", &[], true, true, true);
+        fs::remove_file(file).unwrap();
+    }
+    check("claude", &[], true, true, true);
+    // The same for Codex. Pi still loads an extension given by its path.
+    let config = common::home(d).join(".codex/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    for (args, saved) in [
+        (&["--disable", "codex_hooks"][..], ""),
+        (&["-c", "features.codex_hooks=false"], ""),
+        (&[], "[features]\ncodex_hooks = false\n"),
+        (&[], "[features]\nhooks = false\n"),
+    ] {
+        fs::write(&config, saved).unwrap();
+        interactive(d, &[&["codex", "--no-monitor"], args].concat(), &[]);
+        assert_eq!(fs::read_to_string(d.join("channel")).unwrap(), "");
+        let text = fs::read_to_string(d.join("config")).unwrap();
+        assert!(text.contains("keep your turn open"), "{args:?} {saved}");
+    }
+    check("codex", &["--enable", "hooks"], true, true, true);
+    fs::remove_file(config).unwrap();
+    check("pi", &["--no-extensions"], true, true, true);
 }
 
 #[test]
@@ -1549,7 +1592,7 @@ fn claude_hook_names_have_independent_version_gates() {
         assert!(stop_handlers[0].get("asyncRewake").is_none());
         if rewake {
             assert_eq!(stop_handlers[1]["asyncRewake"], true);
-            assert_eq!(stop_handlers[1]["timeout"], 3600);
+            assert_eq!(stop_handlers[1]["timeout"], 604800);
         }
         assert_eq!(output.contains("wake-enabled"), rewake);
     }

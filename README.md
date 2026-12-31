@@ -117,6 +117,20 @@ nie da się przekazać agentowi.
 - Zmiany domyślnie sprawdza agent z innego CLI. Gdy dostępne jest tylko
   jedno CLI, przegląd może wykonać inny agent tego samego dostawcy.
   Drobne zadanie może wykonać jeden agent.
+- Nowe, osobne zadanie domyślnie dostaje nowego agenta (`spawn`) z czystym
+  kontekstem i krótką nazwą od zadania (np. `poprawka-budzenia`), a nie od CLI,
+  modelu ani dawnej roli. Gdy w zespole ktoś już pracuje lub ma zostać, panel
+  również uruchamia się przez `spawn` z tym samym zadaniem zamiast `set_team`.
+  Do istniejącego agenta (`send`) zarządca wraca tylko wtedy, gdy potrzebny jest
+  jego kontekst (poprawki lub pytania do jego własnej pracy, dokończenie,
+  ponowne sprawdzenie uwag). Zmiana modelu, `effort` lub roli przez `update`
+  zachowuje rozmowę (nową sesję zaczyna `clear_memory: true` albo zmiana
+  backendu). Po odebraniu wyniku zarządca sam usuwa (`remove`) niepotrzebnych
+  agentów, których stworzył; `remove` domyślnie chroni agentów pracujących,
+  z kolejką, wstrzymanych, czekających na dzieci, z pytaniem lub nieodebranym
+  wynikiem (wyjątek: `force: true` na prośbę użytkownika). W zwykłej sesji
+  (bez `--private`) przy włączonej pamięci projektu udane tury trwałych agentów
+  pozostają w pamięci projektu.
 - Możesz ograniczyć liczbę agentów, wybór dostawcy i koszt albo poprosić
   o samo przygotowanie zespołu. Role bez zadań czekają na polecenie.
 
@@ -212,22 +226,29 @@ Samo ostrzeżenie nie zatrzymuje agenta ani nie ponawia zadania.
 kolejnym udanym zapisem, możesz utracić najnowsze zmiany stanu zespołu
 i zdarzenia. Sprawdź wolne miejsce i prawa do katalogu stanu.
 
-W trakcie pracy zarządca dostaje zdarzenia w odpowiedziach narzędzi MCP.
-Dopóki agenci pracują lub czekają w kolejce, Parley domyślnie utrzymuje turę
-zarządcy otwartą (także w `--private`) przez synchroniczny hook `Stop`
-w Claude Code i Codexie oraz `agent_before_settle` w Pi, bez obejść dla
-konkretnego terminala. Tura kończy się natychmiast, gdy agent zada pytanie,
-wszyscy agenci są wstrzymani, zarządca wywoła `yield_turn` (przed pytaniem
-do użytkownika albo na prośbę, by nie czekać), użytkownik przerwie turę
-(`Esc` / `Interrupt`), wystąpi błąd modelu (`StopFailure`), serwer MCP
-przestanie odpowiadać albo model dwukrotnie zignoruje prośbę bez `wait()`.
-Puste `wait()` trwa 30 sekund przy pierwszych dwóch przekroczeniach czasu,
-a potem 90 sekund (nigdy dłużej niż 90 s i z poszanowaniem krótszego limitu
-ustawionego przez użytkownika); każde zdarzenie kończy `wait()` od razu,
-a nowa wiadomość użytkownika lub wynik przywracają 30 sekund. Wiadomość
-użytkownika dociera do zarządcy najpóźniej po bieżącym `wait()`. Zarządca
-obsługuje ją od razu i w razie potrzeby wraca do oczekiwania. Kończy turę,
-gdy zespół skończy pracę lub potrzebna jest decyzja użytkownika.
+W zwykłej interaktywnej sesji w terminalu (Claude Code ≥ 2.1.333 bez
+`disableAllHooks`, Codex, Pi) zarządca kończy turę zaraz po zleceniu pracy
+i jest od razu dostępny do rozmowy. Gdy którykolwiek agent skończy albo pojawi
+się alarm lub pytanie, Parley budzi zarządcę automatycznie (`asyncRewake` w Claude Code,
+`codex queue` w Codexie, rozszerzenie w Pi), zachowując częściowo wpisany tekst
+w polu edycji. W tym czasie sam Parley informuje terminal o trwającej pracy
+ogólnymi sekwencjami **Program Status Protocol (OSC 7501)** pod własnym
+identyfikatorem serwera `id=parley/PID` (`working` z liczbą pracujących agentów, `blocked`
+z `kind=question` przy pytaniu, `clear` po zakończeniu, `stop`, zamknięciu lub
+awarii serwera — bez treści zadań ani nazw agentów). W `tmux` sekwencje przechodzą przez passthrough przy
+`allow-passthrough on|all`.
+
+Tam, gdzie budzenie nie działa pewnie (`-p`, `--print`, `codex exec`,
+przekierowane wejście/wyjście, starszy Claude Code `< 2.1.333`, `disableAllHooks`
+w dowolnym pliku ustawień, hooki Codeksa wyłączone opcją lub w `config.toml`,
+`--private`), Parley zachowuje dotychczasowe czekanie: utrzymuje turę otwartą
+w `wait()` (30 s, 30 s, potem 90 s z poszanowaniem krótszego limitu klienta)
+z narzędziem `yield_turn` na wypadek pytania do użytkownika lub prośby, by nie
+czekać. Gdy hooki okażą się wyłączone dopiero w trakcie sesji albo czekają na
+zatwierdzenie w Codexie, Parley mówi zarządcy przy odpowiedziach narzędzi, żeby
+nie kończył tury i wywoływał `wait()`. Sesje otwarte przed aktualizacją do końca
+działają po staremu.
+
 `wait()` czeka na zdarzenia z całego zespołu i wraca po pierwszym z nich.
 Jeśli zarządca czeka na wynik Anny, a Bartek zgłasza błąd, Parley przerywa
 oczekiwanie. Anna pracuje dalej. Niepotwierdzone zdarzenia zapisują się
@@ -237,7 +258,7 @@ Parley może obudzić bezczynny czat **tylko w interaktywnej sesji w terminalu**
 Przy `parley claude -p`, `parley codex exec`, `parley pi -p` lub przekierowaniu
 wejścia albo wyjścia Parley kończy pracę zaraz po odpowiedzi, bez nasłuchiwania.
 
-W Claude Code nasłuch przez hook `Stop` trwa około godziny od zakończenia
+W Claude Code nasłuch przez hook `Stop` trwa do 7 dni od zakończenia
 tury zarządcy. Po wygaśnięciu nasłuchu Parley nadal powiadamia o sprawach
 wymagających uwagi. Po wysłaniu sygnału budzenia czeka do 60 sekund,
 aż zarządca podejmie pracę.
@@ -250,7 +271,8 @@ Służy wyłącznie do sprawdzenia kolejki.
 gdy Codex o to poprosi. Ich stan sprawdzisz przez `/hooks`. Bez zatwierdzenia
 Parley nie obudzi zarządcy. Nadal działa domyślne powiadomienie systemowe.
 
-Parley podejmuje najwyżej jedną próbę budzenia na zdarzenie. Budzenie
+Jedno zdarzenie budzi zarządcę najwyżej raz. Gdy sygnał do niego nie dotrze,
+Parley ponowi go po następnej turze. Budzenie
 zależy od wersji i trybu CLI oraz działania hooków. Po zamknięciu czatu
 wróć przez `parley resume`.
 
@@ -767,14 +789,14 @@ rozmowie wystarczy, że opiszesz zarządcy, co chcesz zrobić.
 | Narzędzie | Zastosowanie |
 |---|---|
 | `models` | CLI, modele, narzędzia agentów i ostatnie pomiary w `quota`. |
-| `set_team`, `spawn` | Przygotowanie składu lub dodanie agentów. |
+| `set_team`, `spawn` | `spawn`: domyślnie nowy agent z czystym kontekstem i nazwą od zadania (także dla panelu, gdy inni agenci pracują lub mają zostać); `set_team`: podmiana całego bezczynnego składu lub nowy panel. |
 | `round` | Wspólne zadanie dla panelu. `independent` zbiera osobne odpowiedzi, `consult` udostępnia raporty poprzedniej rundy uczestnikom. |
-| `send` | Zadanie, wiadomość albo odpowiedź na pytanie. Zajęty agent dostaje kolejne zadanie do kolejki. `resume_pending: true` wznawia wstrzymaną pracę na żądanie. |
+| `send` | Dalsza wiadomość do istniejącego agenta (gdy potrzebny jest jego kontekst) albo odpowiedź na pytanie. Przy dłuższym kontekście (po kilku turach) bezczynnego agenta dodaje wskazówkę `context_hint`. Zajęty agent kolejkuje wiadomość; `resume_pending: true` wznawia wstrzymaną pracę na żądanie. |
 | `list` | Krótki stan zespołu, m.in. czas pracy `work_ms`, czas ciszy `silent_ms`, liczba narzędzi `tools` i powtórzeń `repeats`. |
 | `inspect` | Ostatnie operacje (`operations`), podsumowania tur (`turns`) albo oczyszczony podgląd wyniku (`result`). |
 | `wait` | Odbiór zdarzeń całego zespołu lub wyniku wskazanego agenta. |
-| `update` | Zmiana profilu lub ustawień. |
-| `stop`, `remove` | Zatrzymanie pracy z zachowaniem roli albo usunięcie roli. |
+| `update` | Zmiana profilu lub ustawień; zmiana modelu, `effort` lub roli zachowuje rozmowę, nową sesję otwiera `clear_memory: true` lub zmiana backendu. |
+| `stop`, `remove` | Zatrzymanie pracy z zachowaniem roli albo usunięcie niepotrzebnego agenta po odebraniu wyniku (`remove` odmawia dla pracujących, z kolejką, wstrzymanych, czekających na dzieci, z pytaniem lub nieodebranym wynikiem, chyba że podano `force: true` na prośbę użytkownika; w zwykłej sesji przy włączonej pamięci projektu udane tury trwałych agentów zostają w pamięci projektu). |
 
 Od 1.0 `list()` zwraca skrót. W odpowiedzi nadal są `agents`, `settings`
 i `usage`. Użyj `list({"detail":true})` dla pełnych danych wszystkich

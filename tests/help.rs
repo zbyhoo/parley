@@ -363,3 +363,17 @@ fn a_search_phrase_may_contain_the_flag() {
     let help = f.text(&["memory", "search", "--help"]);
     assert_eq!(help, f.text(&["help", "memory", "search"]));
 }
+
+#[test]
+fn agents_topic_explains_new_agent_default_and_cleanup() {
+    let f = Fixture::new();
+    let text = f.text(&["help", "agenci"]);
+    assert!(text.contains("nowego agenta (spawn)"));
+    assert!(text.contains("update nie czyści rozmowy"));
+    assert!(text.contains("zmiana backendu"));
+    assert!(text.contains("remove"));
+    assert!(text.contains("force: true"));
+    assert!(text.contains("udane tury trwałych agentów"));
+    assert!(text.contains("context_hint"));
+    f.untouched();
+}

@@ -1,5 +1,56 @@
 # Zmiany w Parley
 
+## Niewydane
+
+- Domyślna zasada zarządzania agentami dla każdego zarządcy (Claude Code, Codex,
+  Pi): każde osobne zadanie dostaje nowego agenta (`spawn`) z czystym kontekstem
+  i krótką nazwą od zadania (przy panelu, gdy inni agenci pracują lub mają
+  zostać, również `spawn` zamiast `set_team`); `send` służy wyłącznie do
+  kontynuacji wymagającej kontekstu (a przy wysyłce do bezczynnego agenta po
+  kilku turach zwraca nieblokującą wskazówkę `context_hint`); opis `update`
+  wyjaśnia, że zmiana modelu, `effort` lub roli nie czyści rozmowy (nową sesję
+  zaczyna dopiero `clear_memory: true` albo zmiana backendu); `remove`
+  domyślnie odmawia usunięcia agenta (i potomków przy `recursive`), który
+  pracuje, ma kolejkę, jest wstrzymany, czeka na dzieci, ma otwarte pytanie lub
+  nieodebrany wynik — chyba że podano jawne `force: true` na prośbę użytkownika
+  (w zwykłej sesji przy włączonej pamięci projektu udane tury trwałych agentów
+  pozostają w pamięci projektu). Zaktualizowano instrukcje MCP, opisy narzędzi,
+  temat `parley help agenci` oraz `README.md`.
+- W interaktywnym drzewie monitora przy każdym widocznym pracującym agencie
+  zamiast nieruchomej kropki wyświetlana jest 1-komórkowa animacja braille
+  (~9 kl./s, z poszanowaniem kolorów i `NO_COLOR`); klatki animacji przerysowują
+  wyłącznie zmienioną komórkę bez ponownego odczytu plików stanu ani limitów,
+  a pozostałe stany i odświeżanie przy braku widocznej pracy zostają bez zmian.
+- Zarządca w zwykłej interaktywnej sesji (Claude Code ≥ 2.1.333 bez
+  `disableAllHooks`, Codex, Pi) kończy turę od razu po zleceniu pracy zamiast
+  blokować rozmowę w pętli `wait()`. Budzi go istniejący mechanizm budzenia
+  (`asyncRewake`, `codex queue`, rozszerzenie Pi), a narzędzie `yield_turn`
+  i wymuszane kontynuacje zostają wyłącznie jako tryb zastępczy tam, gdzie
+  budzenie jest wyłączone lub niepewne (`-p`, `codex exec`, starszy Claude Code,
+  `disableAllHooks` w dowolnym pliku ustawień, hooki Codeksa wyłączone opcją lub
+  w `config.toml`, `--private`) i w sesjach otwartych
+  przed aktualizacją. Gdy hooki nie działają mimo to (np. niezatwierdzone
+  w Codexie), odpowiedzi narzędzi niosą `wait_required`.
+- Wynik każdego agenta budzi zarządcę od razu, a nie dopiero po pracy całego
+  zespołu. Bliskie zdarzenia (2 s) łączą się w jeden sygnał.
+- Nasłuch budzenia w Claude Code trwa do 7 dni zamiast godziny.
+- Spóźniony hook `Stop` zapisuje w pamięci odpowiedź swojej tury i nie zmienia
+  stanu następnej tury ani rozmowy po `/clear`.
+- Parley sam raportuje postęp agentów do terminala ogólnymi sekwencjami
+  Program Status Protocol (OSC 7501, osobny rekord serwera `id=parley/PID`: `working`
+  z liczbą pracujących agentów, `blocked` z `kind=question` przy pytaniu
+  agenta, `clear` po zakończeniu pracy, `stop`, zamknięciu lub awarii serwera
+  dzięki strażnikowi na zamknięcie potoku, bez treści zadań; przy pełnym
+  buforze terminala ponawia zapis i nigdy nie blokuje serwera MCP), także przez
+  passthrough w `tmux`. Po początku i końcu tury zarządcy powtarza rekord raz,
+  bo CLI potrafi wyczyścić wszystkie rekordy okna. W Pi serwer MCP używa
+  ścieżki TTY zapisanej przy starcie launchera.
+- Zdarzenie, którego sygnał budzenia nie dotarł (użytkownik właśnie napisał,
+  zerwane gniazdo, błąd `codex queue`, zajęte Pi, brak nowej tury przez minutę),
+  wraca do kolejki i budzi zarządcę po jego następnej turze. Po ośmiu sygnałach
+  bez wiadomości użytkownika Claude Code nie reaguje na kolejne, więc Parley
+  zostawia zdarzenia w kolejce i wysyła zwykłe powiadomienie.
+
 ## 2.5.0 (2026-12-31)
 
 - Dodano stan limitu `behind` (osobno dla pul AGY) przy wiarygodnym odczycie

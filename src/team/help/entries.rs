@@ -114,7 +114,7 @@ pub(super) const COMMANDS: &[Entry] = &[
             USE_RESUME,
             (
                 "disableAllHooks w Twoich ustawieniach wyłącza hooki Parley",
-                "Agenci zachowują tryb ze startu. Usuń disableAllHooks albo zmień tryb przez parley resume ID.",
+                "Agenci zachowują tryb ze startu, a zarządca czeka w wait() zamiast kończyć turę. Usuń disableAllHooks albo zmień tryb przez parley resume ID.",
             ),
         ],
         see: &["uprawnienia", "rozmowy", "resume"],
@@ -888,7 +888,8 @@ Gdy parley quota nie zmienia stale lub unknown:
         name: "powiadomienia",
         aliases: &["notifications"],
         summary: "Kiedy i gdzie pojawiają się powiadomienia",
-        details: "Dopóki agenci pracują lub mają zadania w kolejce, Parley domyślnie utrzymuje turę zarządcy otwartą (także w sesjach --private) przez hook Stop w Claude Code i Codexie oraz agent_before_settle w Pi, prosząc zarządcę o dalsze wait(). Tura kończy się od razu po pytaniu agenta, po wywołaniu yield_turn przez zarządcę, po Esc (Interrupt), błędzie modelu (StopFailure), zawieszeniu serwera MCP, zmianie rozmowy lub dwóch zignorowanych kontynuacjach bez wait(). Puste wait() trwa 30 s przez pierwsze dwa przekroczenia czasu, a potem 90 s (z poszanowaniem krótszego limitu klienta); każde zdarzenie kończy je od razu.
+        details: "W zwykłej interaktywnej sesji (Claude Code ≥ 2.1.333 bez disableAllHooks, Codex, Pi) zarządca kończy turę zaraz po zleceniu pracy, więc możesz z nim rozmawiać w trakcie działania agentów. Parley budzi go automatycznie po wyniku każdego agenta (bliskie wyniki łączy) lub przy alarmie/pytaniu, a terminal informuje ogólnymi sekwencjami Program Status Protocol (OSC 7501, rekord id=parley/PID ze stanem working/blocked i samą liczbą agentów, bez treści zadań). Stan znika po zakończeniu pracy, stop, zamknięciu i awarii serwera.
+Tam, gdzie automatyczne budzenie jest wyłączone lub niepewne (-p, przekierowane wejście/wyjście, starszy Claude Code, disableAllHooks, hooki Codexa bez zatwierdzenia, --private), zarządca nadal czeka w wait() (30 s, 30 s, potem 90 s; z możliwością yield_turn, gdy turę trzyma hook).
 Powiadomienie przychodzi tylko, gdy cała praca się skończyła, potrzebna jest decyzja użytkownika albo nie da się obudzić zarządcy. W trakcie tury zarządcy, także podczas wait(), nie ma powiadomień. Wyjątkiem jest pytanie zespołu z poprzedniej rozmowy w tym oknie.
 Koniec pracy oznacza, że zarządca skończył turę, żaden agent nie pracuje i nic nie czeka w kolejce. Wstrzymani agenci tego nie opóźniają. Przychodzi wtedy jedno powiadomienie. Sama rozmowa bez pracy agentów go nie wywołuje. Wiadomości między agentami i zespołami nie mają osobnych powiadomień.
 Po /clear lub /new pytanie poprzedniego zespołu daje jedno powiadomienie, a koniec jego pracy wchodzi w jedno wspólne z nowym zespołem. Oba podają parley resume ID.
@@ -906,5 +907,19 @@ Nie ma globalnego wyłącznika ani opcji dla wszystkich projektów. Użyj parley
             ("parley notify on", "Włącz w tym projekcie."),
         ],
         see: &["notify", "rozmowy"],
+    },
+    Topic {
+        name: "agenci",
+        aliases: &["agents", "zespół", "zespol"],
+        summary: "Nowe zadania, kontekst i sprzątanie agentów",
+        details: "Domyślna zasada zespołu: każde nowe, osobne zadanie dostaje nowego agenta (spawn) z czystym kontekstem i krótką nazwą od zadania (np. poprawka-budzenia), a nie od CLI, modelu ani dawnej roli. Przy panelu set_team podmienia cały bezczynny skład; gdy któryś agent pracuje albo ma zostać, zarządca uruchamia każdego uczestnika przez spawn z tym samym zadaniem.
+Do istniejącego agenta (send) zarządca wraca tylko wtedy, gdy potrzebny jest jego kontekst rozmowy: poprawki lub pytania do jego własnej pracy, dokończenie zadania albo ponowne sprawdzenie własnych uwag. Gdy send trafia do bezczynnego agenta po kilku turach w tej samej sesji, Parley dodaje krótką wskazówkę (context_hint) bez blokowania wywołania.
+Zmiana modelu, poziomu wysiłku (effort) lub roli przez update nie czyści rozmowy agenta. Nową sesję otwiera dopiero clear_memory: true albo zmiana backendu (CLI), która wymaga bezczynnego lub zatrzymanego agenta oraz podania modelu i effortu.
+Zarządca sam usuwa (remove) niepotrzebnych już agentów, których stworzył i których wynik odebrał. remove domyślnie odmawia usunięcia agenta (i potomków przy recursive), który pracuje, ma kolejkę, otwarte pytanie, jest wstrzymany, czeka na dzieci albo ma nieodebrany wynik; wymuszenie (force: true) wymaga wyraźnej prośby użytkownika. W zwykłej sesji (bez --private) przy włączonej pamięci projektu udane tury trwałych agentów pozostają w pamięci projektu.",
+        examples: &[
+            ("parley memory recent", "Zapisane wyniki usuniętych agentów."),
+            ("parley sessions", "Bieżące sesje i aktywni agenci."),
+        ],
+        see: &["rozmowy", "memory", "limity"],
     },
 ];

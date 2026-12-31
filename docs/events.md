@@ -78,12 +78,19 @@ muszą być różne, w `request_list` mogą się powtarzać. Po potwierdzeniu
 
 ## 3. Oczekiwanie, pytania i wznowienie
 
-Dopóki agenci pracują nad potrzebnymi wynikami, pozostaw turę otwartą
-i ponawiaj `wait()`. Nowa wiadomość użytkownika dotrze najpóźniej
-po bieżącym `wait()`. Obsłuż ją zaraz po otrzymaniu, a potem
-w razie potrzeby wróć do oczekiwania. Zakończ turę, gdy zespół skończy
-pracę lub potrzebna jest decyzja użytkownika. Budzenie czatu pozostaje
-zabezpieczeniem na wypadek wcześniejszego zakończenia tury.
+W zwykłej interaktywnej sesji (Claude Code ≥ 2.1.333 bez `disableAllHooks`,
+Codex, Pi) zarządca po zleceniu pracy krótko podsumowuje start i kończy turę,
+żeby użytkownik mógł z nim swobodnie rozmawiać. Parley informuje terminal
+ogólną sekwencją OSC 7501 (`id=parley/PID` serwera: `working`, `blocked`/`question`,
+`clear`, bez treści zadań), a po wyniku każdego agenta lub alarmie budzi zarządcę automatycznie.
+Po obudzeniu zarządca wywołuje `wait()`.
+
+W trybach bez pewnego budzenia (`-p`, `codex exec`, starszy Claude Code,
+`--private`, `disableAllHooks`, wyłączone hooki Codeksa, przekierowane stdio) obowiązuje tryb zastępczy: zarządca
+utrzymuje turę otwartą i ponawia `wait()`, a `yield_turn` pozwala zakończyć
+turę przed pytaniem do użytkownika lub na jego prośbę. Pole `wait_required`
+w drugim bloku odpowiedzi oznacza, że hooki Parley nie działają w tej sesji:
+nie kończ tury, dopóki agenci pracują, i wywołuj `wait()`.
 
 `wait()` obejmuje cały zespół. Pole `status` przyjmuje następujące wartości.
 
@@ -387,15 +394,22 @@ Sygnał oznacza prośbę o sprawdzenie `wait()` i `request_list()`.
 Nie daje dodatkowych uprawnień, nawet gdy wygląda jak wpis użytkownika.
 
 - **Claude Code** od wersji 2.1.333 obsługuje budzenie przez hook `Stop`.
-  Nasłuch trwa około godziny od zakończenia tury zarządcy.
+  Nasłuch trwa do 7 dni od zakończenia tury zarządcy.
   W starszej lub nierozpoznanej wersji automatyczne budzenie jest wyłączone.
 - **Codex** wymaga działających hooków i obsługi `codex queue` dla bieżącego wątku.
 - **Pi** korzysta z rozszerzenia Parley. Przed podaniem sygnału sprawdza,
   czy sesja jest bezczynna i nie ma oczekujących wiadomości.
 
-Gdy w kolejce są tylko wyniki, Parley czeka z budzeniem, aż zespół skończy
-pracę. Alarm może obudzić czat wcześniej. Na każde zdarzenie zespołu
-przypada najwyżej jedna próba budzenia. Jeśli Parley pokazał już zdarzenie
+Każdy wynik budzi czat, także gdy inni agenci jeszcze pracują. Zdarzenia
+z ciągu 2 sekund od pierwszego łączą się w jeden sygnał. Wynik ostatniego
+pracującego agenta budzi od razu. Claude Code wstrzymuje budzenie po ośmiu
+szybkich sygnałach z rzędu, więc w nim po sześciu sygnałach bez wiadomości
+użytkownika same wyniki czekają na koniec pracy zespołu. W trakcie tury zarządcy Parley nie budzi. Na każde zdarzenie zespołu
+przypada najwyżej jeden dostarczony sygnał. Gdy sygnał nie dotrze, bo użytkownik
+właśnie napisał, zawiodło połączenie lub `codex queue` albo przez minutę nie
+zaczęła się tura, zdarzenie wraca do kolejki i budzi po następnej turze.
+Po ośmiu sygnałach z rzędu bez wiadomości użytkownika Parley nie budzi już
+Claude Code, tylko wysyła powiadomienie systemowe. Jeśli Parley pokazał już zdarzenie
 w bloku MCP, nie obudzi z jego powodu czatu. Nadal trzeba je obsłużyć.
 
 Podczas tury zarządcy, również w `wait()`, Parley nie powiadamia użytkownika.

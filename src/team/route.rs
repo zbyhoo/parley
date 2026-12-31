@@ -130,6 +130,8 @@ pub(super) enum AsyncStop {
 }
 
 /// One shared decision for keeping the manager's turn open while agents work.
+/// Active only as a fallback when reliable post-turn wake is unavailable
+/// (non-interactive `-p`, older Claude, or `--private`).
 pub(super) fn should_continue(
     route: &Route,
     activity: Option<&Activity>,
@@ -138,6 +140,9 @@ pub(super) fn should_continue(
     aborted: bool,
     now: u64,
 ) -> StopDecision {
+    if route.wake {
+        return StopDecision::End("wake_enabled");
+    }
     if aborted {
         return StopDecision::End("aborted");
     }
@@ -240,6 +245,16 @@ pub(super) struct Route {
     /// Optional shorter MCP tool timeout configured by the user (ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_limit_ms: Option<u64>,
+    /// True when reliable post-turn wake is active, so the manager stays free
+    /// between turns instead of holding a turn open in `wait()`. The only
+    /// source of this decision: sessions opened by an older version lack it,
+    /// also when they have `PARLEY_WAKE`.
+    #[serde(default)]
+    pub wake: bool,
+    /// Controlling TTY recorded at launch time (used by detached MCP servers
+    /// such as Pi to report terminal status).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tty: Option<PathBuf>,
     pub current: Chat,
     previous: Vec<Chat>,
 }
@@ -269,6 +284,7 @@ pub(super) fn install(
     native: Option<&str>,
     limited: bool,
     wait_limit_ms: Option<u64>,
+    wake: bool,
 ) -> Result<()> {
     let pid = std::process::id();
     let path = monitor::directory()?.join(format!("{pid}-{}.route", launcher::short_id()?));
@@ -288,6 +304,8 @@ pub(super) fn install(
         server: None,
         turn: Turn::initial(),
         wait_limit_ms,
+        wake,
+        tty: super::status::current_tty(),
         current: Chat {
             native: native.unwrap_or_default().into(),
             id: id.into(),
@@ -430,6 +448,17 @@ impl Route {
 
     pub fn belongs(&self, id: &str) -> bool {
         self.current.id == id || self.previous.iter().any(|c| c.id == id)
+    }
+
+    /// Whether this window can wake its manager after a turn. Hooks can be
+    /// disabled or wait for approval: without the first one nothing would
+    /// report the end of the turn, so the manager has to wait() instead.
+    pub fn wakes(&self) -> bool {
+        self.wake && self.hooked
+    }
+
+    pub fn coordinator_pid(&self) -> u32 {
+        self.coordinator.unwrap_or(self.pid)
     }
 
     fn window(&self, route: &Path) -> Window {
@@ -719,11 +748,15 @@ fn maybe_confirm_stale(path: &Path) {
 }
 
 /// Synchronous Stop gate for Claude Code and Codex. Decides before any side
-/// effect of Stop (idle phase, memory close, wake).
+/// effect of Stop (idle phase, memory close, wake). When `route.wake` is true,
+/// `should_continue` immediately returns `End("wake_enabled")` so the manager
+/// stays free to converse while agents work.
 pub(super) fn stop_sync(host: &str, native: &str, input: &serde_json::Value) -> Result<SyncStop> {
     let path = env_path()?;
     let started = super::project::now();
-    maybe_confirm_stale(&path);
+    if read(&path).is_ok_and(|r| !r.wake) {
+        maybe_confirm_stale(&path);
+    }
     edit(&path, |r| {
         if !r.own(host)
             || (!r.current.native.is_empty() && r.current.native != native)
@@ -771,6 +804,22 @@ pub(super) fn stop_sync(host: &str, native: &str, input: &serde_json::Value) -> 
             }
         }
     })
+}
+
+/// The team of a Stop that arrived after its turn or chat was replaced. Only
+/// the memory of that turn may still be closed, never the state of the new one.
+pub(super) fn late_stop(host: &str, native: &str, input: &serde_json::Value) -> Option<String> {
+    turn_id_hash(input)?;
+    let mut r = current().ok()??;
+    if !r.own(host) {
+        return None;
+    }
+    let chat = if r.current.native == native {
+        r.turn.is_stale_turn(input).then_some(&r.current)
+    } else {
+        r.previous.iter().find(|c| c.native == native)
+    }?;
+    chat.unavailable.is_none().then(|| chat.id.clone())
 }
 
 /// Asynchronous Stop wake handler for Claude Code (`asyncRewake: true`).
@@ -890,7 +939,7 @@ pub(super) fn before_settle(
     input: &serde_json::Value,
 ) -> Result<StopDecision> {
     let path = env_path()?;
-    if !aborted {
+    if !aborted && read(&path).is_ok_and(|r| !r.wake) {
         maybe_confirm_stale(&path);
     }
     edit(&path, |r| {
@@ -1146,6 +1195,8 @@ pub(super) fn fixture(current: &str, left: &[&str]) -> Result<()> {
         server: None,
         turn: Turn::initial(),
         wait_limit_ms: None,
+        wake: false,
+        tty: None,
         phase: Default::default(),
         active: 0,
         current: chat(current, false),
@@ -1175,6 +1226,8 @@ mod tests {
             server: None,
             turn: Turn::initial(),
             wait_limit_ms: None,
+            wake: false,
+            tty: None,
             current: Chat {
                 native: "chat-1".into(),
                 id: "team1".into(),
@@ -1227,7 +1280,15 @@ mod tests {
         let base_route = sample_route();
         let base_act = sample_activity(now);
 
-        // 1. Active work + live server + fresh heartbeat -> Continue.
+        // 0. When reliable wake is enabled, manager stays free to converse.
+        let mut wake_route = base_route.clone();
+        wake_route.wake = true;
+        assert_eq!(
+            should_continue(&wake_route, Some(&base_act), "team1", "chat-1", false, now),
+            StopDecision::End("wake_enabled")
+        );
+
+        // 1. Fallback (wake disabled): active work + live server + fresh heartbeat -> Continue.
         assert_eq!(
             should_continue(&base_route, Some(&base_act), "team1", "chat-1", false, now),
             StopDecision::Continue

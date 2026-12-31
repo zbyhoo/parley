@@ -806,7 +806,7 @@ pub(super) fn notices(team: &str) -> Result<Vec<Value>> {
 pub(super) fn reserve_wake_for(
     team: &str,
     _notices: &[Value],
-    notify: bool,
+    now: u64,
     writable: bool,
 ) -> Result<bool> {
     check_team(team)?;
@@ -814,7 +814,39 @@ pub(super) fn reserve_wake_for(
     let Some(db) = existing_database()? else {
         return Ok(false);
     };
-    reserve_at(&db, &me, team, writable, notify, project::now())
+    reserve_at(&db, &me, team, writable, false, now)
+}
+
+/// Undo the reservation made at this time, whose signal was never delivered.
+pub(super) fn release_wake(team: &str, at: u64) -> Result<()> {
+    check_team(team)?;
+    let me = monitor::project_key()?;
+    let Some(db) = existing_database()? else {
+        return Ok(());
+    };
+    release_at(&db, &me, team, at)
+}
+
+fn release_at(db: &Db, me: &str, team: &str, at: u64) -> Result<()> {
+    let lease = (at + 60_000).to_string();
+    let mine = "project=?1 AND lease=?3
+         AND id IN (SELECT notice FROM notice_wakes WHERE team=?2)";
+    db.transaction(|| {
+        let ids = db.rows(
+            &format!("SELECT id FROM notices WHERE {mine}"),
+            &[me, team, &lease],
+        )?;
+        let ids = json!(ids).to_string();
+        db.run(
+            "UPDATE notices SET lease=0 WHERE id IN (SELECT value FROM json_each(?1))",
+            &[&ids],
+        )?;
+        db.run(
+            "DELETE FROM notice_wakes WHERE team=?2 AND notice IN (SELECT value FROM json_each(?1))",
+            &[&ids, team],
+        )?;
+        Ok(())
+    })
 }
 
 pub(super) fn reserve_attention(
@@ -985,6 +1017,12 @@ mod tests {
                 .unwrap(),
             ["4"]
         );
+        // A lost signal gives back its own reservation only.
+        release_at(&db, "b", "second", 100).unwrap();
+        release_at(&db, "b", "first", 99).unwrap();
+        assert!(!reserve_at(&db, "b", "first", true, false, 60099).unwrap());
+        release_at(&db, "b", "first", 100).unwrap();
+        assert!(reserve_at(&db, "b", "first", true, false, 100).unwrap());
         assert!(!reserve_at(&db, "b", "first", true, false, 60099).unwrap());
         assert!(!reserve_at(&db, "b", "first", true, true, 60099).unwrap());
         assert!(!reserve_at(&db, "b", "first", true, false, 60100).unwrap());
