@@ -140,9 +140,23 @@ fn quota(args: &[String]) -> Result<()> {
         "parley quota [--json]"
     );
     let providers = guarded(|| Ok(refresh()))?;
+    let now = super::project::now();
     if !args.is_empty() {
         let mut output = json!(providers);
         for (row, p) in output.as_array_mut().unwrap().iter_mut().zip(&providers) {
+            if p.scope().is_some() {
+                let pools = p.clone().pools();
+                row["pools"] = pools.iter().map(|pool| pool.summary(now)).collect();
+                if !pools.is_empty()
+                    && pools.iter().all(|pool| pool.is_behind(now))
+                    && row["status"] == "ok"
+                {
+                    row["status"] = json!("behind");
+                }
+            } else if p.is_behind(now) && row["status"] == "ok" {
+                row["status"] = json!("behind");
+                row["headroom"] = json!(p.headroom(now));
+            }
             if let Some(reason) = p.unknown_reason() {
                 row["reason"] = json!(reason);
             }
@@ -150,26 +164,37 @@ fn quota(args: &[String]) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&output)?);
         return Ok(());
     }
-    let now = super::project::now();
     for p in providers {
+        let behind_h = (p.scope().is_none() && p.status == Status::Ok && p.is_behind(now))
+            .then(|| p.headroom(now))
+            .flatten();
         let status = match p.status {
-            Status::Ok => "pozostało",
-            Status::Stale => "dane nieaktualne",
-            Status::Unknown => "brak danych",
-            Status::Local => "lokalnie, bez limitu dostawcy",
+            Status::Ok if behind_h.is_some() => {
+                format!("za szybko (zapas {})", behind_h.unwrap())
+            }
+            Status::Ok => "pozostało".into(),
+            Status::Stale => "dane nieaktualne".into(),
+            Status::Unknown => "brak danych".into(),
+            Status::Local => "lokalnie, bez limitu dostawcy".into(),
         };
         if let Some(reason) = p.unknown_reason() {
             println!("{:<8} {status} · {}", p.backend, reason.message());
         } else {
             println!("{:<8} {status}", p.backend);
         }
-        for w in p.windows {
+        for w in &p.windows {
             print!("  {} · {}", w.scope, w.label);
             if let Some(left) = w.remaining_percent {
                 print!("  {left}%");
             }
             if let Some(at) = w.resets_at_ms.filter(|&t| t > now) {
                 print!("  ·  odnowienie za {}", reset_in(at - now));
+            }
+            if p.scope().is_some()
+                && w.is_long()
+                && let Some(h) = p.pool_behind(&w.scope, now)
+            {
+                print!("  ·  za szybko (zapas {h})");
             }
             println!();
         }

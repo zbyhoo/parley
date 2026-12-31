@@ -50,6 +50,9 @@ pub(super) struct Events {
     /// Window identity -> renewal for tight short-window warning. Survives ack.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub quota_tight_alerts: BTreeMap<String, Option<u64>>,
+    /// Pool identity -> renewal for behind-pace warning. Survives ack and restart.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quota_behind_alerts: BTreeMap<String, Option<u64>>,
 }
 
 fn is_one(n: &u64) -> bool {
@@ -65,6 +68,7 @@ impl Default for Events {
             pending: VecDeque::new(),
             quota_alerts: BTreeMap::new(),
             quota_tight_alerts: BTreeMap::new(),
+            quota_behind_alerts: BTreeMap::new(),
         }
     }
 }
@@ -77,7 +81,10 @@ impl Events {
     }
 
     pub fn is_default(&self) -> bool {
-        self.next_id == 1 && self.next_turn == 1 && self.pending.is_empty()
+        self.next_id == 1
+            && self.next_turn == 1
+            && self.pending.is_empty()
+            && self.quota_behind_alerts.is_empty()
     }
 }
 

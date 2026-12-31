@@ -247,6 +247,24 @@ pub(super) fn agent(
     if let Some(parent) = j.info["parent"].as_str() {
         rows.push(field("Podlega", parent));
     }
+    if let Some(reason) = j.info["quota_reason"].as_str().filter(|s| !s.is_empty())
+        && room > rows.len() + 1
+    {
+        if expanded && room > rows.len() + 2 {
+            let max_lines = (room - rows.len()).min(2);
+            for (idx, s) in wrap(reason, inner.saturating_sub(11), max_lines)
+                .into_iter()
+                .enumerate()
+            {
+                rows.push(field(if idx == 0 { "Powód" } else { "" }, &s));
+            }
+        } else {
+            rows.push(field(
+                "Powód",
+                fit(reason, inner.saturating_sub(11)).trim_end(),
+            ));
+        }
+    }
     for (key, current) in [("model", j.model()), ("effort", j.effort())] {
         if let Some(v) = j.info[key].as_str().filter(|v| *v != current) {
             rows.push(Line::new(WARN, format!("Wybrany {key}  {v}")));

@@ -1,5 +1,43 @@
 # Zmiany w Parley
 
+## Niewydane
+
+- Dodano stan limitu `behind` (osobno dla pul AGY) przy wiarygodnym odczycie
+  najdłuższego okna z `headroom <= -5` i histerezą wyjścia przy `headroom >= 0`
+  lub po resecie okna (brak zapasu i nieaktualny odczyt nie wywołują `behind`).
+  Stan widać w `parley quota`, `models`, `list`, monitorze oraz hookach zamiast
+  mylącego `ok`.
+- Dodano jednorazowe zdarzenie `quota_behind` dla zarządcy (raz na epizod,
+  także gdy stan istnieje już przy starcie, bez duplikatów po restarcie i bez
+  powiadomień użytkownika).
+- Dodano opcjonalny parametr `quota_reason` (krótki, ogólny tekst do 200 znaków,
+  bez danych prywatnych ani treści zadania) w `spawn` (także z szablonu i na
+  górnym poziomie jako domyślny dla pozycji), w `set_team` (na górnym poziomie
+  i w pozycjach), w `round`, `update` (przy zmianie modelu lub CLI) oraz `send`.
+  Gdy dostawca jest w stanie `behind`, a inny zainstalowany dostawca ma
+  `headroom >= 0` i krótkie okno `ok` (poza pulami `on_request`), wywołanie bez
+  `quota_reason` niczego nie uruchamia (`set_team` atomowo) i zwraca pytanie
+  `quota_choice` (`action_taken: false`) z liczbami obu stron, alternatywami od
+  największego zapasu i dwiema równorzędnymi drogami; dowolny niepusty powód
+  uruchamia zlecenie od razu (bez oceny ani limitu wyjątków), obejmuje też
+  pierwsze zadanie agenta z `set_team`/szablonu/`update` oraz kolejkowane tury
+  po `update`, i trafia do dziennika (w `--private` tylko jako `true`), `list`
+  i szczegółów monitora. Bez alternatywy zlecenie rusza normalnie z `quota_note`;
+  trwające tury, delegacja w przyjętej turze (dziedziczy powód rodzica),
+  odpowiedź użytkownika na pytanie agenta, `stop`, wznowienia i zadania w kolejce
+  nie pytają o powód.
+- Poprawiono wykrywanie napiętego krótkiego okna (`tight`) i kolejność
+  `alternatives`: przy zapasie okna względem czasu (`remaining% >= % czasu`)
+  krótki skok zużycia nie daje fałszywego `tight` (wymagany trwały spadek co
+  najmniej 10 pkt w co najmniej 5 min potwierdzony najnowszym odczytem; stan
+  znika po nowszym odczycie, który go nie potwierdza), a dostawca `behind`
+  nigdy nie wyprzedza w `alternatives` dostawcy z dodatnim zapasem tygodniowym
+  i w tekstach zdarzeń jest oznaczany jako zużywany za szybko albo pomijany, gdy
+  dostępny jest inny.
+- Skrócono `QUOTA_GUIDE` i przeniesiono je na początek instrukcji MCP (zaraz po
+  `ROLE` i `request`, w pierwszych 2 KB razem z zasadą czekania, z odczytami
+  limitów na końcu), żeby Claude Code nie ucinał zasad.
+
 ## 2.4.0 (2026-12-30)
 
 - Agent Codex przy automatycznej ocenie zgód dostaje instrukcję, by od razu

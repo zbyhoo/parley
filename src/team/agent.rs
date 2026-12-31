@@ -112,6 +112,8 @@ pub(super) struct Task {
     pub task: Option<String>,
     #[serde(default, skip_serializing)]
     pub include_diff: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_reason: Option<String>,
 }
 
 impl Task {

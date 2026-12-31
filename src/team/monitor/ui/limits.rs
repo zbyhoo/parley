@@ -72,6 +72,8 @@ fn short(p: &Provider, name: &str, now: u64, full: bool) -> Line {
     };
     if p.low_window(window, now) {
         line.put(WARN, format!("{} mało", percent(n)));
+    } else if p.is_behind(now) {
+        line.put(WARN, format!("{} za szybko", percent(n)));
     } else {
         line.put(BOLD, percent(n));
     }
@@ -144,6 +146,10 @@ pub(super) fn provider(p: &Provider, now: u64, w: usize) -> Lines {
             Some(age) => format!(" · nieaktualny, sprzed {age}"),
             None => " · nieaktualny".to_owned(),
         },
+        Status::Ok if p.scope().is_none() && p.is_behind(now) => match p.headroom(now) {
+            Some(h) => format!(" · za szybko (zapas {h})"),
+            None => " · za szybko".to_owned(),
+        },
         _ => String::new(),
     };
     let mut lines = vec![(BOLD, format!("Limit {}{state}", label(&p.backend, 20)))];
@@ -160,7 +166,7 @@ pub(super) fn provider(p: &Provider, now: u64, w: usize) -> Lines {
             Some(n) => format!("  {remains}{}", percent(n)),
             None => "  nieznany".to_owned(),
         };
-        let style = if p.low_window(window, now) {
+        let mut style = if p.low_window(window, now) {
             text.push_str(" mało");
             WARN
         } else {
@@ -187,6 +193,16 @@ pub(super) fn provider(p: &Provider, now: u64, w: usize) -> Lines {
             }
         }
         text.push_str(&renewal);
+        if p.scope().is_some()
+            && !p.low_window(window, now)
+            && window.is_long()
+            && p.pool_behind(&window.scope, now).is_some()
+        {
+            style = WARN;
+            if len(&text) + 13 <= w {
+                text.push_str(" · za szybko");
+            }
+        }
         lines.push((style, text));
     }
     lines
@@ -233,6 +249,7 @@ pub(super) fn sample(now: u64) -> Vec<Provider> {
         observed: Default::default(),
         history: Default::default(),
         expired_short: Default::default(),
+        behind_latch: Default::default(),
     };
     vec![
         provider(
@@ -445,6 +462,70 @@ mod tests {
         let once = snapshot(&all, NOW).join("\n");
         for part in ["3% mało", "nieznany", "lokalny", "sprzed 05h00"] {
             assert!(once.contains(part), "{once}");
+        }
+    }
+
+    #[test]
+    fn behind_state_shows_in_compact_and_detail_per_pool() {
+        const WEEK_MS: u64 = 7 * 24 * 3_600_000;
+        let reset_87 = NOW + (WEEK_MS as f64 * 0.87).round() as u64;
+        let reset_50 = NOW + (WEEK_MS as f64 * 0.50).round() as u64;
+        let codex = Provider {
+            backend: "codex".into(),
+            status: Status::Ok,
+            windows: vec![window("7 dni", Some(75.0), Some(reset_87))],
+            read_at_ms: Some(NOW),
+            source: "test".into(),
+            observed: Default::default(),
+            history: Default::default(),
+            expired_short: Default::default(),
+            behind_latch: Default::default(),
+        };
+        assert_eq!(
+            short(&codex, "codex", NOW, false).plain(),
+            "codex 75% za szybko"
+        );
+        assert!(text(&codex, 80).contains("Limit codex · za szybko (zapas -12)"));
+
+        let agy = Provider {
+            backend: "agy".into(),
+            status: Status::Ok,
+            windows: vec![
+                Window {
+                    scope: "Gemini Models".into(),
+                    label: "7 dni".into(),
+                    remaining_percent: Some(75.0),
+                    resets_at_ms: Some(reset_87),
+                },
+                Window {
+                    scope: "Claude and GPT models".into(),
+                    label: "7 dni".into(),
+                    remaining_percent: Some(90.0),
+                    resets_at_ms: Some(reset_50),
+                },
+            ],
+            read_at_ms: Some(NOW),
+            source: "test".into(),
+            observed: Default::default(),
+            history: Default::default(),
+            expired_short: Default::default(),
+            behind_latch: Default::default(),
+        };
+        let line = compact(std::slice::from_ref(&agy), NOW, 120).plain();
+        assert!(line.contains("agy Gemini 75% za szybko"), "{line}");
+        assert!(
+            line.contains("agy Claude 90%") && !line.contains("agy Claude 90% za szybko"),
+            "{line}"
+        );
+        let detail = text(&agy, 100);
+        assert!(
+            detail.contains("Gemini Models") && detail.contains("za szybko"),
+            "{detail}"
+        );
+        for row in detail.lines() {
+            if row.contains("Claude and GPT models") {
+                assert!(!row.contains("za szybko"), "{row}");
+            }
         }
     }
 }

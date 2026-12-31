@@ -4171,9 +4171,19 @@ fn question_instructions_precede_model_and_panel_guidance() {
     c.send(1, "initialize", json!({}));
     let init = c.read();
     let guide = init["result"]["instructions"].as_str().unwrap();
+    let quota_end = guide
+        .find("finish only what remains.")
+        .map(|i| i + "finish only what remains.".len())
+        .unwrap();
+    assert!(quota_end < 2048, "QUOTA_GUIDE end {quota_end} >= 2048");
+    let wait_end = guide
+        .find("Never loop on idle.")
+        .map(|i| i + "Never loop on idle.".len())
+        .unwrap();
+    assert!(wait_end < 2048, "core wait rule end {wait_end} >= 2048");
     let question = guide.find("question:true").unwrap();
     assert!(guide.find("Parley manager").unwrap() < question);
-    assert!(question < guide.find("Call models").unwrap() && question < 1024);
+    assert!(question < guide.find("Call models").unwrap());
     assert!(guide[..guide.find("Call models").unwrap()].contains("send"));
 }
 

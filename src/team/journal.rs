@@ -261,6 +261,13 @@ impl Journal {
         if let Value::Object(details) = extra {
             row.as_object_mut().unwrap().extend(details);
         }
+        if self.private
+            && row
+                .get("quota_reason")
+                .is_some_and(|v| !v.is_null() && *v != json!(false))
+        {
+            row["quota_reason"] = json!(true);
+        }
         // One append per event. Logging failures must never cancel an agent.
         let mut line = row.to_string();
         line.push('\n');
@@ -271,10 +278,25 @@ impl Journal {
     }
 
     pub fn agent(&mut self, kind: &str, j: &Job) {
-        self.event(kind, Some(j), profile(&j.profile));
+        let mut extra = profile(&j.profile);
+        if let Some(reason) = &j.quota_reason {
+            extra["quota_reason"] = json!(reason);
+        }
+        self.event(kind, Some(j), extra);
     }
 
     pub fn change(&mut self, kind: &str, j: &Job, from: &Task, to: &Task) {
+        self.change_with_reason(kind, j, from, to, None);
+    }
+
+    pub fn change_with_reason(
+        &mut self,
+        kind: &str,
+        j: &Job,
+        from: &Task,
+        to: &Task,
+        quota_reason: Option<&str>,
+    ) {
         let old = profile(from);
         let mut changes = json!({});
         for (k, v) in profile(to).as_object().unwrap() {
@@ -282,8 +304,12 @@ impl Journal {
                 changes[k] = json!({"from":old[k],"to":v});
             }
         }
-        if changes != json!({}) {
-            self.event(kind, Some(j), json!({"changes":changes}));
+        if changes != json!({}) || quota_reason.is_some() {
+            let mut extra = json!({"changes":changes});
+            if let Some(reason) = quota_reason {
+                extra["quota_reason"] = json!(reason);
+            }
+            self.event(kind, Some(j), extra);
         }
     }
 
@@ -398,6 +424,7 @@ fn format_row(row: &Value) -> String {
         "status",
         "from",
         "to",
+        "quota_reason",
         "spawn_ms",
         "duration_ms",
         "exit_code",

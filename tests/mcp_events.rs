@@ -263,9 +263,9 @@ fn quota_alerts_follow_the_roster_and_survive_ack_and_resume() {
     let mut c = Client::new(&mut cmd);
     let init = c.request("initialize", json!({}));
     let guide = init["instructions"].as_str().unwrap();
-    assert!(guide.starts_with("Quota "));
-    assert!(guide.contains("Quota codex ") && guide.contains("\"remaining_percent\":16.0"));
-    assert!(guide.contains("Quota claude ") && guide.contains("\"status\":\"stale\""));
+    assert!(guide.starts_with("Parley launched this session"));
+    assert!(guide.contains("\nQuota codex ") && guide.contains("\"remaining_percent\":16.0"));
+    assert!(guide.contains("\nQuota claude ") && guide.contains("\"status\":\"stale\""));
     assert!(!guide.contains("Quota agy "));
     c.bind();
     let (list, page) = c.call("list", json!({}));
@@ -528,36 +528,34 @@ fn managers_route_new_work_automatically_within_user_constraints() {
             let init = c.request("initialize", json!({}));
             let guide = init["instructions"].as_str().unwrap();
             for phrase in [
-                "Choose the team yourself based on the task, model capabilities and current quota",
+                "Quota: default to the installed provider with the largest weekly headroom",
+                "Choose a behind provider only when its model is clearly better for this task",
+                "already having an open agent there is not a reason for a new separate task",
+                "On quota_choice, either route to a higher-headroom alternative",
+                "repeat the same call with a short generic quota_reason",
+                "Never start work on a tight short_window while another suitable provider exists",
+                "From AGY, use Gemini by default",
+                "on_request:true pools only on explicit user request",
+                "judge AGY by its model-family pool",
                 "call models before set_team or spawn",
-                "Before assigning work, check remaining quota",
-                "Compare all installed providers before every assignment",
-                "similarly suitable, choose the provider with the larger headroom, even if its remaining_percent is lower",
-                "Never start work on a tight provider while another suitable provider exists",
-                "From AGY, use Gemini by default for implementation and research as well as review",
-                "other AGY pools (on_request:true) only at the user's explicit request",
-                "headroom:null means unknown",
-                "Judge an AGY agent only by the pool whose scope names its model family",
-                "alternatives lists those available (non-tight before tight, largest headroom first, excluding on_request pools)",
-                "Never skip Claude because its reading is stale",
+                "never run parley quota yourself",
+                "Never skip stale Claude",
                 "Unknown does not mean full",
+                "headroom:null means compare pace",
                 "keep your turn open and call wait() repeatedly",
                 "Handle incoming user messages immediately, then resume waiting",
                 "Retry timeouts without commentary",
                 "End your turn when the team finishes or you need a user decision",
                 "Never loop on idle",
-                "low or exhausted quota",
+                "On quota_tight, quota_low or quota_exhausted",
                 "keep active turns running",
-                "immediately assign new work to another suitable installed provider",
-                "Spawn an agent if needed",
+                "immediately route new work to another suitable installed provider",
+                "spawn with self-contained brief",
                 "check completed work and file changes first",
                 "new agent finish only what remains",
-                "Preserve the role. Choose model and effort",
-                "Choose model and effort",
-                "self-contained brief",
-                "different CLI from the author's for review",
-                "Keep existing agents unless the user requests removal",
-                "explicit provider or model choice, privacy or cost",
+                "prefer another CLI for review",
+                "keep existing agents unless asked to remove",
+                "explicit user choice, privacy or cost",
                 "act without asking",
                 "one sentence afterward",
                 "Before answering how to use Parley, run parley help",
@@ -1625,7 +1623,7 @@ fn manager_instructions_separate_ownership_from_claim_and_preserve_user_decision
             matches!(mode, "private" | "worker" | "standalone")
         );
         for phrase in [
-            "Tell the user promptly about failures, denials and stalled agents. For provider limits, follow the quota rules below.",
+            "Tell the user promptly about failures, denials and stalled agents. For provider limits, follow the quota rules above.",
             "Read it with wait(name), ask the user and never answer for them.",
             "After that, your first send to the agent must be the user's reply.",
         ] {
@@ -2138,4 +2136,611 @@ fn yield_turn_is_exposed_in_public_and_private_and_validates_reason() {
         );
         assert_eq!(err["isError"], true);
     }
+}
+
+#[test]
+fn behind_quota_choice_event_atomic_set_team_reason_question_delegate_and_template() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let cache = home.join(".local/state/parley/quota");
+    fs::create_dir_all(&cache).unwrap();
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    const WEEK_MS: u64 = 7 * 24 * 3_600_000;
+    let write_quota = |backend: &str, windows: Value, age_ms: u64| {
+        let path = cache.join(format!("{backend}.json"));
+        let record = json!({
+            "attempted_at_ms": now - age_ms,
+            "read_at_ms": now - age_ms,
+            "windows": windows,
+        });
+        let tmp = cache.join(format!("{backend}.tmp"));
+        fs::write(&tmp, record.to_string()).unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(tmp, path).unwrap();
+    };
+    let week = |scope: &str, left: f64, frac: f64| {
+        json!({
+            "scope": scope,
+            "label": "7 dni",
+            "remaining_percent": left,
+            "resets_at_ms": now + (WEEK_MS as f64 * frac).round() as u64,
+        })
+    };
+    let short = |scope: &str, left: f64, hours: u64| {
+        json!({
+            "scope": scope,
+            "label": "5 h",
+            "remaining_percent": left,
+            "resets_at_ms": now + hours * 3_600_000,
+        })
+    };
+    // Exact user numbers: Codex 75% at 87% time left (-12), Claude +20, AGY Gemini +40,
+    // AGY Claude/GPT +50 (on_request, must be excluded from alternatives).
+    write_quota(
+        "codex",
+        json!([week("primary", 75.0, 0.87), short("short", 90.0, 3)]),
+        0,
+    );
+    write_quota(
+        "claude",
+        json!([week("seven_day", 70.0, 0.50), short("five_hour", 90.0, 3)]),
+        0,
+    );
+    write_quota(
+        "agy",
+        json!([
+            week("Gemini Models", 90.0, 0.50),
+            short("Gemini Models", 95.0, 3),
+            week("Claude and GPT models", 95.0, 0.45),
+        ]),
+        0,
+    );
+
+    // Custom deterministic codex fixture for this test (server() preserves existing files).
+    let codex_bin = home.join("codex");
+    fs::write(
+        &codex_bin,
+        r#"#!/bin/sh
+test "$PARLEY_WORKER" = 1 || exit 1
+input=$(cat)
+echo '{"type":"thread.started","thread_id":"fixture"}'
+case "$input" in
+  *Child\ results*)
+    printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"synthesized!"}}' ;;
+  *ASK_NOW*)
+    printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"parley\":1,\"confirm\":\"Continue?\"}"}}' ;;
+  *DELEGATE_FAST*)
+    printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"parley\":1,\"spawn\":[{\"name\":\"sub\",\"role\":\"helper\",\"task\":\"ok\"}]}"}}' ;;
+  *BLOCK_DELEGATE*)
+    : > "$HOME/blocked"
+    while test ! -f "$HOME/release"; do sleep 0.02; done
+    printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"parley\":1,\"spawn\":[{\"name\":\"sub2\",\"role\":\"helper\",\"task\":\"ok\"}]}"}}' ;;
+  *) printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done!"}}' ;;
+esac
+echo '{"type":"turn.completed"}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&codex_bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cmd = server(home);
+    fs::copy(&codex_bin, home.join("claude")).unwrap();
+    let agy = home.join("agy");
+    fs::write(
+        &agy,
+        "#!/bin/sh\nif [ \"$1\" = models ]; then echo gemini-4-neon-high; echo claude-opus-5-5-high; exit 0; fi\ncat >/dev/null\necho '{\"type\":\"result\",\"result\":\"ok\"}'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 1. Startup guide puts ROLE + request + QUOTA_GUIDE within 2 KB and Quota lines at the END.
+    let mut c = Client::new(&mut cmd);
+    let init = c.request("initialize", json!({}));
+    let guide = init["instructions"].as_str().unwrap();
+    assert!(guide.starts_with("Parley launched this session"), "{guide}");
+    let quota_end = guide
+        .find("finish only what remains.")
+        .map(|i| i + "finish only what remains.".len())
+        .unwrap();
+    assert!(quota_end < 2048, "QUOTA_GUIDE end {quota_end} >= 2048");
+    let quota_pos = guide.find("\nQuota ").unwrap();
+    assert!(quota_pos > guide.find("Call models").unwrap(), "{guide}");
+    assert!(
+        guide[quota_pos..].contains("Quota codex ")
+            && guide[quota_pos..].contains("\"status\":\"behind\""),
+        "{guide}"
+    );
+    // 2. Very first call at startup (bind/list) emits ONE quota_behind event (even with 0 agents!)
+    // and shows behind status.
+    let bound = c.bind();
+    let list: Value = serde_json::from_str(bound["content"][0]["text"].as_str().unwrap()).unwrap();
+    let page: Value = serde_json::from_str(bound["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(list["quota"]["codex"]["status"], "behind");
+    assert_eq!(list["quota"]["codex"]["headroom"], -12);
+    let ev = &page["events"][0];
+    assert_eq!(ev["kind"], "quota");
+    assert_eq!(ev["code"], "quota_behind");
+    assert_eq!(ev["backend"], "codex");
+    assert!(ev["agent"].is_null());
+    assert!(ev.to_string().len() <= 576);
+    c.call("wait", json!({"ack": [ev["id"]]}));
+
+    // Models also reports "behind" for codex and "ok" for Gemini pool.
+    let (models, page2) = c.call("models", json!({}));
+    assert!(page2.is_null(), "no duplicate quota_behind: {page2}");
+    assert_eq!(models["codex"]["quota"]["status"], "behind");
+    assert_eq!(models["agy"]["quota"]["pools"][1]["status"], "ok");
+
+    // 3. spawn without quota_reason returns quota_choice (NOT an error) and starts NOTHING.
+    let (choice, _) = c.call(
+        "spawn",
+        json!({"agents":[{"name":"cx","backend":"codex","model":"fixture","effort":"high","task":"work"}]}),
+    );
+    assert_eq!(choice["code"], "quota_choice");
+    assert_eq!(choice["action_taken"], false);
+    assert_eq!(choice["entries"][0]["headroom"], -12);
+    assert_eq!(choice["entries"][0]["remaining_percent"], 75.0);
+    let alts = choice["entries"][0]["alternatives"].as_array().unwrap();
+    assert_eq!(alts.len(), 2);
+    assert_eq!(alts[0]["provider"], "agy (Gemini Models)");
+    assert_eq!(alts[0]["headroom"], 40);
+    assert_eq!(alts[1]["provider"], "claude");
+    assert_eq!(alts[1]["headroom"], 20);
+    assert!(
+        c.call("list", json!({})).0["agents"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 4. Repeat exact same spawn with TOP-LEVEL quota_reason -> starts immediately, saves in list & journal.
+    let (spawned, _) = c.call(
+        "spawn",
+        json!({
+            "agents":[{"name":"cx","backend":"codex","model":"fixture","effort":"high","task":"work"}],
+            "quota_reason":"Codex lepiej zna ten kod"
+        }),
+    );
+    assert_eq!(spawned[0]["name"], "cx");
+    assert_eq!(spawned[0]["quota_reason"], "Codex lepiej zna ten kod");
+    assert_eq!(c.call("wait", json!({"name":"cx"})).0["status"], "done");
+    let listed = c.call("list", json!({})).0;
+    assert_eq!(
+        listed["agents"][0]["quota_reason"],
+        "Codex lepiej zna ten kod"
+    );
+
+    // Journal contains quota_reason.
+    let logs = Command::new(env!("CARGO_BIN_EXE_parley"))
+        .env_clear()
+        .env("HOME", common::home(home))
+        .env("PATH", home)
+        .current_dir(home)
+        .args(["logs", "--json"])
+        .output()
+        .unwrap();
+    let log_text = String::from_utf8(logs.stdout).unwrap();
+    assert!(
+        log_text.contains("\"quota_reason\":\"Codex lepiej zna ten kod\""),
+        "{log_text}"
+    );
+
+    // 5. set_team is atomic: two behind entries without reason -> returns BOTH in one response, leaves "cx" intact!
+    let (st_choice, _) = c.call(
+        "set_team",
+        json!({
+            "replace": ["cx"],
+            "agents": [
+                {"name":"c1","role":"r1","backend":"codex","model":"fixture","effort":"high"},
+                {"name":"c2","role":"r2","backend":"codex","model":"fixture","effort":"high"},
+                {"name":"cl","role":"r3","backend":"claude","model":"fixture","effort":"high"}
+            ]
+        }),
+    );
+    assert_eq!(st_choice["code"], "quota_choice");
+    assert_eq!(st_choice["entries"].as_array().unwrap().len(), 2);
+    let still = c.call("list", json!({})).0;
+    assert_eq!(still["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(still["agents"][0]["name"], "cx");
+
+    // 5b. set_team with top-level quota_reason succeeds and covers the FIRST round/send without a second question!
+    let (st_ok, _) = c.call(
+        "set_team",
+        json!({
+            "replace": ["cx"],
+            "shared_role": "review",
+            "quota_reason": "panel porównawczy",
+            "agents": [
+                {"name":"c1","backend":"codex","model":"fixture","effort":"high"},
+                {"name":"cl","backend":"claude","model":"fixture","effort":"high"}
+            ]
+        }),
+    );
+    assert_eq!(st_ok["agents"].as_array().unwrap().len(), 2);
+    let (round_ok, _) = c.call(
+        "round",
+        json!({"phase":"independent","brief":"pierwsza runda"}),
+    );
+    assert!(
+        round_ok.is_array(),
+        "first task covered by set_team reason: {round_ok}"
+    );
+    assert_eq!(c.call("wait", json!({"name":"c1"})).0["status"], "done");
+    assert_eq!(c.call("wait", json!({"name":"cl"})).0["status"], "done");
+    // A second separate send on c1 DOES prompt again.
+    let (second_choice, _) = c.call("send", json!({"name":"c1","message":"drugie zadanie"}));
+    assert_eq!(second_choice["action_taken"], false);
+    // Restore single "cx" for remaining steps.
+    c.call("remove", json!({"name":"cl"}));
+    c.call("remove", json!({"name":"c1"}));
+    let (cx_back, _) = c.call(
+        "spawn",
+        json!({"agents":[{"name":"cx","backend":"codex","model":"fixture","effort":"high","task":"work","quota_reason":"powrót"}]}),
+    );
+    assert_eq!(cx_back[0]["name"], "cx");
+    assert_eq!(c.call("wait", json!({"name":"cx"})).0["status"], "done");
+
+    // 6. send without quota_reason prompts; send WITH quota_reason starts!
+    let (send_choice, _) = c.call("send", json!({"name":"cx","message":"next task"}));
+    assert_eq!(send_choice["code"], "quota_choice");
+    assert_eq!(send_choice["action_taken"], false);
+
+    // 7. Unread question advises wait(name) first; after wait(name), user's answer NEVER prompts and preserves reason.
+    let (asked_sent, _) = c.call(
+        "send",
+        json!({"name":"cx","message":"ASK_NOW","quota_reason":"dokończenie analizy"}),
+    );
+    assert_eq!(asked_sent["name"], "cx");
+    // Wait for question event without reading via wait(name) yet.
+    let (_, q_page) = c.call("wait", json!({}));
+    assert_eq!(q_page["events"][0]["kind"], "question");
+    let (unread_choice, _) = c.call("send", json!({"name":"cx","message":"queued before read"}));
+    assert_eq!(unread_choice["action_taken"], false);
+    assert!(
+        unread_choice["note"]
+            .as_str()
+            .is_some_and(|s| s.contains("wait(name=cx)")),
+        "{unread_choice}"
+    );
+    let asked = c.call("wait", json!({"name":"cx"})).0;
+    assert_eq!(asked["question"], true);
+    let (answered, _) = c.call("send", json!({"name":"cx","message":"tak, kontynuuj"}));
+    assert!(
+        answered.get("code").is_none(),
+        "answer must not ask quota_choice: {answered}"
+    );
+    assert_eq!(answered["quota_reason"], "dokończenie analizy");
+    assert_eq!(c.call("wait", json!({"name":"cx"})).0["status"], "done");
+
+    // 8. update changing group/role does NOT prompt; update changing backend/model to behind DOES prompt!
+    // Reason from update covers first send AND survives queued tasks!
+    let (grp, _) = c.call("update", json!({"name":"cx","group":"core"}));
+    assert_eq!(grp["group"], "core");
+    let (cl_spawn, _) = c.call(
+        "spawn",
+        json!({"agents":[{"name":"cl","backend":"claude","model":"fixture","effort":"high"}]}),
+    );
+    assert_eq!(cl_spawn[0]["name"], "cl");
+    let (upd_choice, _) = c.call(
+        "update",
+        json!({"name":"cl","backend":"codex","model":"fixture","effort":"high"}),
+    );
+    assert_eq!(upd_choice["code"], "quota_choice");
+    assert_eq!(
+        c.call("list", json!({"name":"cl"})).0["agents"][0]["backend"],
+        "claude"
+    );
+    let (upd_ok, _) = c.call(
+        "update",
+        json!({"name":"cl","backend":"codex","model":"fixture","effort":"high","quota_reason":"porównanie"}),
+    );
+    assert_eq!(upd_ok["backend"], "codex");
+    assert_eq!(upd_ok["quota_reason"], "porównanie");
+    // First send after update uses update's quota_reason without prompting again.
+    let (first_after_upd, _) = c.call("send", json!({"name":"cl","message":"pierwsze po update"}));
+    assert_eq!(first_after_upd["quota_reason"], "porównanie");
+    assert_eq!(c.call("wait", json!({"name":"cl"})).0["status"], "done");
+
+    // 8b. Update with quota_reason while running + queued task preserves reason on queued task.
+    fs::remove_file(home.join("blocked")).ok();
+    fs::remove_file(home.join("release")).ok();
+    c.call(
+        "send",
+        json!({"name":"cl","message":"BLOCK_DELEGATE","quota_reason":"stary powód"}),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !home.join("blocked").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Queue next task while running, update model with a new quota_reason, then send a second
+    // effort-only update during the same turn — it must preserve the pending quota_reason.
+    c.call(
+        "send",
+        json!({"name":"cl","message":"queued task","quota_reason":"stary powód"}),
+    );
+    c.call(
+        "update",
+        json!({"name":"cl","model":"fixture-v2","effort":"high","quota_reason":"nowy model"}),
+    );
+    let (second_upd, _) = c.call("update", json!({"name":"cl","effort":"medium"}));
+    assert_eq!(second_upd["next"]["effort"], "medium");
+    assert_eq!(second_upd["next"]["quota_reason"], "nowy model");
+    fs::write(home.join("release"), "").unwrap();
+    let _ = c.call("wait", json!({"name":"cl"}));
+    // Wait until both turns finish and acknowledge the queued task result.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let info = c.call("list", json!({"name":"cl"})).0["agents"][0].clone();
+        if info["status"] == "done" && info["queued"] == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let queued_done = c.call("wait", json!({"name":"cl"})).0;
+    assert_eq!(queued_done["status"], "done");
+    assert_eq!(queued_done["model"], "fixture-v2");
+    assert_eq!(queued_done["effort"], "medium");
+    assert_eq!(queued_done["quota_reason"], "nowy model");
+    // Drain any earlier turn result event for cl before restart test.
+    let (_, leftover) = c.call("wait", json!({}));
+    if let Some(evs) = leftover["events"].as_array()
+        && !evs.is_empty()
+    {
+        let ids: Vec<Value> = evs.iter().map(|e| e["id"].clone()).collect();
+        c.call("wait", json!({"ack": ids}));
+    }
+    let logs2 = Command::new(env!("CARGO_BIN_EXE_parley"))
+        .env_clear()
+        .env("HOME", common::home(home))
+        .env("PATH", home)
+        .current_dir(home)
+        .args(["logs", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8(logs2.stdout)
+            .unwrap()
+            .contains("\"quota_reason\":\"nowy model\"")
+    );
+    // Reset cl back to fixture model for template test.
+    c.call(
+        "update",
+        json!({"name":"cl","model":"fixture","effort":"high","quota_reason":"reset"}),
+    );
+
+    // 9. Template start via MCP uses the same shared check and covers first task without second prompt.
+    let (saved, _) = c.call("update", json!({"save_template":"tpl"}));
+    assert_eq!(saved["saved"], "tpl");
+    c.call("remove", json!({"name":"cl"}));
+    c.call("remove", json!({"name":"cx"}));
+    let (tpl_choice, _) = c.call("spawn", json!({"template":"tpl"}));
+    assert_eq!(tpl_choice["code"], "quota_choice");
+    assert!(
+        c.call("list", json!({})).0["agents"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let (tpl_ok, _) = c.call(
+        "spawn",
+        json!({"template":"tpl","quota_reason":"szablon użytkownika"}),
+    );
+    assert_eq!(tpl_ok.as_array().unwrap().len(), 2);
+    let (tpl_first, _) = c.call("send", json!({"name":"cx","message":"pierwsze z szablonu"}));
+    assert_eq!(tpl_first["quota_reason"], "szablon użytkownika");
+    assert_eq!(c.call("wait", json!({"name":"cx"})).0["status"], "done");
+
+    // 10. Server restart does NOT duplicate quota_behind while still in same episode!
+    drop(c);
+    let mut c = Client::new(&mut server(home));
+    assert!(c.bind()["content"][1].is_null());
+    let (_, after_restart) = c.call("list", json!({}));
+    assert!(
+        after_restart.is_null(),
+        "no duplicate after restart: {after_restart}"
+    );
+
+    // 11. Recovering to >= 0 exits behind, then dropping to <= -5 emits ONE new quota_behind!
+    write_quota(
+        "codex",
+        json!([week("primary", 90.0, 0.87), short("short", 90.0, 3)]),
+        0,
+    );
+    let (ok_list, ok_page) = c.call("list", json!({}));
+    assert_eq!(ok_list["quota"]["codex"]["status"], "ok");
+    assert!(ok_page.is_null());
+    write_quota(
+        "codex",
+        json!([week("primary", 75.0, 0.87), short("short", 90.0, 3)]),
+        0,
+    );
+    let (re_list, re_page) = c.call("list", json!({}));
+    assert_eq!(re_list["quota"]["codex"]["status"], "behind");
+    assert_eq!(re_page["events"][0]["code"], "quota_behind");
+    c.call("wait", json!({"ack": [re_page["events"][0]["id"]]}));
+
+    // 12. Delegation uses the same shared check: without parent reason -> quota_choice; with reason -> spawns child!
+    c.call("remove", json!({"name":"cx"}));
+    c.call("remove", json!({"name":"cl"}));
+    write_quota(
+        "codex",
+        json!([week("primary", 90.0, 0.87), short("short", 90.0, 3)]),
+        0,
+    );
+    c.call(
+        "spawn",
+        json!({"agents":[{"name":"boss","backend":"codex","model":"fixture","effort":"high","delegate":true}]}),
+    );
+    // Start task with quota_reason while codex is behind -> child inherits reason and succeeds.
+    write_quota(
+        "codex",
+        json!([week("primary", 75.0, 0.87), short("short", 90.0, 3)]),
+        0,
+    );
+    let wait_named = |c: &mut Client, name: &str| -> Value {
+        let mut ack: Option<Value> = None;
+        loop {
+            let args = match ack.take() {
+                Some(ids) => json!({"name": name, "ack": ids}),
+                None => json!({"name": name}),
+            };
+            let (res, page) = c.call("wait", args);
+            if res["interrupted"] == true {
+                let ids: Vec<Value> = page["events"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|e| e["id"].clone())
+                    .collect();
+                assert!(!ids.is_empty(), "{res} {page}");
+                ack = Some(json!(ids));
+                continue;
+            }
+            return res;
+        }
+    };
+    c.call(
+        "send",
+        json!({"name":"boss","message":"DELEGATE_FAST","quota_reason":"plan główny"}),
+    );
+    let delegated = wait_named(&mut c, "boss");
+    assert_eq!(
+        delegated["status"], "done",
+        "parent reason inherited by child: {delegated}"
+    );
+    assert!(
+        c.call("list", json!({})).0["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["name"] == "sub" && a["quota_reason"] == "plan główny"),
+        "child should have been created with inherited quota_reason"
+    );
+
+    // Parent started while codex was ok (no quota_reason), then codex drops to behind during turn:
+    // delegation inside an already-accepted turn ALWAYS succeeds without failing or losing work!
+    c.call("remove", json!({"name":"boss","recursive":true}));
+    fs::remove_file(home.join("blocked")).ok();
+    fs::remove_file(home.join("release")).ok();
+    write_quota(
+        "codex",
+        json!([week("primary", 90.0, 0.87), short("short", 90.0, 3)]),
+        0,
+    );
+    c.call("list", json!({}));
+    c.call(
+        "spawn",
+        json!({"agents":[{"name":"boss2","backend":"codex","model":"fixture","effort":"high","delegate":true,"task":"BLOCK_DELEGATE"}]}),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !home.join("blocked").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    write_quota(
+        "codex",
+        json!([week("primary", 75.0, 0.87), short("short", 90.0, 3)]),
+        0,
+    );
+    fs::write(home.join("release"), "").unwrap();
+    let ok_del = wait_named(&mut c, "boss2");
+    assert_eq!(ok_del["status"], "done", "{ok_del}");
+    assert!(
+        c.call("list", json!({})).0["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["name"] == "sub2")
+    );
+
+    // 13. When no eligible alternative exists (Claude tight, Gemini behind, AGY Claude/GPT on_request),
+    // proceeds without quota_reason and attaches quota_note.
+    write_quota(
+        "claude",
+        json!([week("seven_day", 70.0, 0.50), short("five_hour", 40.0, 4)]),
+        0,
+    );
+    write_quota(
+        "agy",
+        json!([
+            week("Gemini Models", 70.0, 0.85),
+            week("Claude and GPT models", 95.0, 0.45),
+        ]),
+        0,
+    );
+    let (no_alt, _) = c.call(
+        "spawn",
+        json!({"agents":[{"name":"solo","backend":"codex","model":"fixture","effort":"high"}]}),
+    );
+    assert_eq!(no_alt[0]["name"], "solo");
+    assert!(
+        no_alt[0]["quota_note"]
+            .as_str()
+            .is_some_and(|s| s.contains("headroom -12")),
+        "{no_alt}"
+    );
+
+    // 14. parley quota and parley quota --json show "behind" / "za szybko".
+    let q_json_out = Command::new(env!("CARGO_BIN_EXE_parley"))
+        .env_clear()
+        .env("HOME", common::home(home))
+        .env("PATH", home)
+        .current_dir(home)
+        .args(["quota", "--json"])
+        .output()
+        .unwrap();
+    assert!(q_json_out.status.success());
+    let q_json: Value = serde_json::from_slice(&q_json_out.stdout).unwrap();
+    let q_codex = q_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["backend"] == "codex")
+        .unwrap();
+    assert_eq!(q_codex["status"], "behind");
+    assert_eq!(q_codex["headroom"], -12);
+    let q_text_out = Command::new(env!("CARGO_BIN_EXE_parley"))
+        .env_clear()
+        .env("HOME", common::home(home))
+        .env("PATH", home)
+        .current_dir(home)
+        .arg("quota")
+        .output()
+        .unwrap();
+    let q_text = String::from_utf8(q_text_out.stdout).unwrap();
+    assert!(q_text.contains("za szybko (zapas -12)"), "{q_text}");
+
+    // 15. Private session redacts quota_reason text in the journal (records only quota_reason:true).
+    drop(c);
+    write_quota(
+        "claude",
+        json!([week("seven_day", 70.0, 0.50), short("five_hour", 90.0, 3)]),
+        0,
+    );
+    let mut priv_cmd = server_with_id(home, "privteam");
+    priv_cmd.env("PARLEY_PRIVATE", "1");
+    let mut pc = Client::new(&mut priv_cmd);
+    let (p_spawn, _) = pc.call(
+        "spawn",
+        json!({
+            "agents":[{"name":"px","backend":"codex","model":"fixture","effort":"high","task":"work"}],
+            "quota_reason":"TAJNY_POWOD_123"
+        }),
+    );
+    assert_eq!(p_spawn[0]["name"], "px");
+    let _ = pc.call("wait", json!({"name":"px"}));
+    drop(pc);
+    let priv_logs = Command::new(env!("CARGO_BIN_EXE_parley"))
+        .env_clear()
+        .env("HOME", common::home(home))
+        .env("PATH", home)
+        .current_dir(home)
+        .args(["logs", "privteam", "--json"])
+        .output()
+        .unwrap();
+    let priv_text = String::from_utf8(priv_logs.stdout).unwrap();
+    assert!(priv_text.contains("\"quota_reason\":true"), "{priv_text}");
+    assert!(!priv_text.contains("TAJNY_POWOD_123"), "{priv_text}");
 }

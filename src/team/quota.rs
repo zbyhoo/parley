@@ -78,6 +78,13 @@ impl ShortState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct BehindState {
+    pub(super) at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) resets_at_ms: Option<u64>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Provider {
     pub backend: String,
@@ -91,17 +98,23 @@ pub struct Provider {
     pub(super) history: BTreeMap<String, Vec<Reading>>,
     #[serde(skip)]
     pub(super) expired_short: BTreeSet<String>,
+    #[serde(skip)]
+    pub(super) behind_latch: BTreeMap<String, BehindState>,
 }
 
 const INTERVAL_MS: u64 = 5 * 60 * 1000;
 const FAST_INTERVAL_MS: u64 = 60 * 1000;
 const SHORT_WINDOW_MAX_MS: u64 = 24 * 3_600_000;
+const BEHIND_ENTER: i64 = -5;
+const BEHIND_EXIT: i64 = 0;
+pub(super) const MAX_QUOTA_REASON_CHARS: usize = 200;
 const MIN_PREV_GAP_MS: u64 = 45_000;
+const SUSTAINED_MIN_GAP_MS: u64 = 5 * 60_000;
+const SUSTAINED_MIN_DROP_BP: i64 = 500;
 const HISTORY_MAX_AGE_MS: u64 = 10 * 60_000;
 const HISTORY_STEP_MS: u64 = 15_000;
 const MAX_HISTORY: usize = 48;
 const MAX_HISTORY_TOTAL: usize = 512;
-const MIN_BURST_DROP_BP: i64 = 200;
 const RESET_JITTER_MS: u64 = 60_000;
 const TIGHT_RESET_MIN_MS: u64 = 15 * 60_000;
 const TIGHT_FORECAST_MAX_MIN: f64 = 60.0;
@@ -115,6 +128,7 @@ const USAGE: &str = "claude-usage";
 const ACTIVE: [&str; 3] = ["agy", "codex", USAGE];
 pub(super) const ACTION: &str = "Keep active turns running. Route new work to another suitable installed CLI, largest headroom first. Spawn if needed. Ask first if user choices, privacy or cost conflict. Otherwise act now and report afterward.";
 const TIGHT_ACTION: &str = "Keep active turns running. Route queued and new work to another suitable provider, largest headroom first. Do not start new large tasks here.";
+const BEHIND_ACTION: &str = "Prefer a higher-headroom alternative; use this provider only with quota_reason if its model is clearly better, user-named, or finishing work.";
 
 fn same_reset(a: Option<u64>, b: Option<u64>) -> bool {
     matches!((a, b), (Some(a), Some(b)) if a.abs_diff(b) <= RESET_JITTER_MS)
@@ -211,6 +225,9 @@ struct Record {
     // Short bounded reading history per window (~10 min), for burst forecasts.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     history: BTreeMap<String, Vec<Reading>>,
+    // Active behind-pace hysteresis latches per pool ("" for single-pool, scope for AGY).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    behind: BTreeMap<String, BehindState>,
 }
 
 fn recent(ts: u64, at: u64) -> bool {
@@ -237,6 +254,12 @@ impl Record {
             return None;
         }
         record.trim_history();
+        record
+            .behind
+            .retain(|k, _| k.len() <= 80 && !k.chars().any(char::is_control));
+        if record.behind.len() > MAX_WINDOWS {
+            record.behind.clear();
+        }
         Some(record)
     }
 
@@ -375,12 +398,69 @@ impl Record {
         }
     }
 
+    fn update_behind(&mut self, backend: &str, at: u64) {
+        let is_agy = backend == "agy";
+        let mut pools: BTreeSet<String> = BTreeSet::new();
+        for w in &self.windows {
+            pools.insert(if is_agy {
+                w.scope.clone()
+            } else {
+                String::new()
+            });
+        }
+        let observed = &self.observed;
+        let read_at = self.read_at_ms;
+        for pool_key in pools {
+            let Some((w, h, seen)) = longest_window_in(
+                &self.windows,
+                |win| !is_agy || win.scope == pool_key,
+                |win| observed.get(&win.scope).copied().or(read_at),
+                at,
+            ) else {
+                if let Some(prev) = self.behind.get(&pool_key)
+                    && prev.resets_at_ms.is_some_and(|end| end <= at)
+                {
+                    self.behind.remove(&pool_key);
+                }
+                continue;
+            };
+            let reset = w.resets_at_ms;
+            let seen = seen.unwrap_or(at);
+            let rounded = h.round() as i64;
+            let prev = self.behind.get(&pool_key).copied();
+            if rounded <= BEHIND_ENTER {
+                self.behind.insert(
+                    pool_key,
+                    BehindState {
+                        at_ms: seen,
+                        resets_at_ms: reset,
+                    },
+                );
+            } else if rounded >= BEHIND_EXIT {
+                self.behind.remove(&pool_key);
+            } else if let Some(prev) = prev.filter(|p| same_reset(p.resets_at_ms, reset)) {
+                self.behind.insert(
+                    pool_key,
+                    BehindState {
+                        at_ms: seen.max(prev.at_ms),
+                        resets_at_ms: reset.or(prev.resets_at_ms),
+                    },
+                );
+            } else {
+                self.behind.remove(&pool_key);
+            }
+        }
+        self.behind
+            .retain(|_, b| b.resets_at_ms.is_none_or(|end| end > at));
+    }
+
     // Events and direct readings keep separate files, so a slow request never
     // makes a worker drop an event. Newer percentages win window by window.
     fn combine(&mut self, probe: Self) -> bool {
         let Some(latest) = probe.read_at_ms else {
             return false;
         };
+        let probe_behind = probe.behind.get("").copied();
         let mut used = false;
         for mut new in probe.windows {
             let at = probe.observed.get(&new.scope).copied().unwrap_or(latest);
@@ -448,6 +528,30 @@ impl Record {
             used = true;
         }
         self.read_at_ms = self.read_at_ms.or(Some(latest));
+        if let Some(pb) = probe_behind {
+            self.behind
+                .entry(String::new())
+                .and_modify(|cur| {
+                    if same_reset(cur.resets_at_ms, pb.resets_at_ms) {
+                        cur.at_ms = cur.at_ms.max(pb.at_ms);
+                        cur.resets_at_ms = cur.resets_at_ms.or(pb.resets_at_ms);
+                    } else if pb.at_ms > cur.at_ms {
+                        *cur = pb;
+                    }
+                })
+                .or_insert(pb);
+        }
+        let observed = &self.observed;
+        let read_at = self.read_at_ms;
+        if let Some(t) = self
+            .windows
+            .iter()
+            .filter(|w| w.is_long())
+            .filter_map(|w| observed.get(&w.scope).copied().or(read_at))
+            .max()
+        {
+            self.update_behind("claude", t);
+        }
         used
     }
 
@@ -516,6 +620,8 @@ impl Record {
         };
         let keys: BTreeSet<_> = self.windows.iter().map(Window::key).collect();
         self.history.retain(|k, _| keys.contains(k));
+        self.behind
+            .retain(|_, b| b.resets_at_ms.is_none_or(|end| end > at));
         Provider {
             backend: backend.into(),
             status,
@@ -525,6 +631,7 @@ impl Record {
             observed: self.observed,
             history: self.history,
             expired_short,
+            behind_latch: self.behind,
         }
     }
 }
@@ -612,7 +719,7 @@ impl Window {
             .is_some_and(|ms| ms <= SHORT_WINDOW_MAX_MS)
     }
 
-    fn is_long(&self) -> bool {
+    pub(super) fn is_long(&self) -> bool {
         self.duration_ms()
             .is_some_and(|ms| ms > SHORT_WINDOW_MAX_MS)
     }
@@ -729,19 +836,44 @@ impl Provider {
             .history
             .get(&w.key())
             .and_then(|list| {
-                list.iter()
+                let rate_from = |prev: &Reading| -> Option<f64> {
+                    let dt_ms = t.checked_sub(prev.at_ms).filter(|&dt| dt > 0)?;
+                    let drop_bp = percent_bp(prev.remaining_percent) - r_bp;
+                    (drop_bp > 0).then_some((drop_bp as f64 / 100.0) / (dt_ms as f64 / 60_000.0))
+                };
+                // Above 50% remaining (and whenever h >= 0; r <= 50% with h < 0 already returned
+                // Tight above), short dips must not trigger tight. Require sustained consumption
+                // (>= 5 min, >= 5 pts) still confirmed by the newest reading in [45 s, 5 min).
+                let sustained = list
+                    .iter()
                     .filter(|prev| {
                         same_reset(prev.resets_at_ms, w.resets_at_ms)
                             && t.checked_sub(prev.at_ms)
-                                .is_some_and(|dt| dt >= MIN_PREV_GAP_MS)
-                            && percent_bp(prev.remaining_percent) - r_bp >= MIN_BURST_DROP_BP
+                                .is_some_and(|dt| dt >= SUSTAINED_MIN_GAP_MS)
+                    })
+                    .max_by_key(|prev| prev.at_ms)?;
+                if percent_bp(sustained.remaining_percent) - r_bp < SUSTAINED_MIN_DROP_BP {
+                    return None;
+                }
+                let rate = rate_from(sustained)?;
+                // If a newer reading exists between 45 s and 5 min ago, require it to still
+                // confirm the burn so a flat/recovering reading clears tight immediately.
+                if let Some(recent_prev) = list
+                    .iter()
+                    .filter(|prev| {
+                        same_reset(prev.resets_at_ms, w.resets_at_ms)
+                            && t.checked_sub(prev.at_ms).is_some_and(|dt| {
+                                (MIN_PREV_GAP_MS..SUSTAINED_MIN_GAP_MS).contains(&dt)
+                            })
                     })
                     .max_by_key(|prev| prev.at_ms)
-            })
-            .and_then(|prev| {
-                let dt_ms = t.checked_sub(prev.at_ms)?;
-                let drop_bp = percent_bp(prev.remaining_percent) - r_bp;
-                Some((drop_bp as f64 / 100.0) / (dt_ms as f64 / 60_000.0))
+                {
+                    let recent_rate = rate_from(recent_prev).unwrap_or(0.0);
+                    if recent_rate <= 0.0 || r / recent_rate > TIGHT_FORECAST_MAX_MIN {
+                        return None;
+                    }
+                }
+                Some(rate)
             })
             .unwrap_or(0.0);
         let rate = avg_rate.max(burst_rate);
@@ -828,6 +960,9 @@ impl Provider {
         if let Some(t) = self.read_at_ms.filter(|_| self.estimated(at)) {
             text.push_str(&format!(" (szacunek sprzed {})", reset_in(at - t)));
         }
+        if self.is_behind(at) {
+            text.push_str(" (zużywany za szybko)");
+        }
         if self.short_window_state(at) == Some(ShortState::Tight) {
             text.push_str(" (krótkie okno napięte)");
         }
@@ -900,6 +1035,13 @@ impl Provider {
                     .then(|| scope.to_owned())
                     .into_iter()
                     .collect();
+                let behind_latch = self
+                    .behind_latch
+                    .get(scope)
+                    .copied()
+                    .map(|b| (scope.to_owned(), b))
+                    .into_iter()
+                    .collect();
                 Self {
                     backend: self.backend.clone(),
                     windows,
@@ -909,6 +1051,7 @@ impl Provider {
                     observed: self.observed.clone(),
                     history,
                     expired_short,
+                    behind_latch,
                 }
             })
             .collect()
@@ -921,30 +1064,94 @@ impl Provider {
             (!low, (percent * 100.).round() as u16)
         })
     }
+}
+
+/// Longest window (> 24 h) matching `include`, its headroom at `at`, and its observation time.
+fn longest_window_in(
+    windows: &[Window],
+    include: impl Fn(&Window) -> bool,
+    seen: impl Fn(&Window) -> Option<u64>,
+    at: u64,
+) -> Option<(&Window, f64, Option<u64>)> {
+    let longest = windows
+        .iter()
+        .filter(|w| include(w) && w.is_long())
+        .filter_map(Window::duration_ms)
+        .max()?;
+    let mut worst: Option<(&Window, f64, Option<u64>)> = None;
+    for w in windows
+        .iter()
+        .filter(|w| include(w) && w.duration_ms() == Some(longest))
+    {
+        let obs = seen(w);
+        if w.renewed(obs, at) {
+            return None;
+        }
+        let n = w.headroom(at)?;
+        if worst.is_none_or(|(_, m, _)| n < m) {
+            worst = Some((w, n, obs));
+        }
+    }
+    worst
+}
+
+impl Provider {
+    /// Longest window (> 24 h) and its headroom at `at`, if valid and not renewed.
+    fn longest_window(&self, at: u64) -> Option<(&Window, f64)> {
+        longest_window_in(&self.windows, |_| true, |w| self.window_read_at(w), at)
+            .map(|(w, h, _)| (w, h))
+    }
 
     /// Headroom of the longest window (> 24 h), null when missing or unknown.
     /// Short windows never change it. Split AGY into pools first.
     /// Rounded to whole percentage points.
     pub(super) fn headroom(&self, at: u64) -> Option<i64> {
-        let longest = self
-            .windows
-            .iter()
-            .filter(|w| w.is_long())
-            .filter_map(Window::duration_ms)
-            .max()?;
-        let mut worst: Option<f64> = None;
-        for w in self
-            .windows
-            .iter()
-            .filter(|w| w.duration_ms() == Some(longest))
-        {
-            if w.renewed(self.window_read_at(w), at) {
-                return None;
-            }
-            let n = w.headroom(at)?;
-            worst = Some(worst.map_or(n, |m| m.min(n)));
+        self.longest_window(at).map(|(_, n)| n.round() as i64)
+    }
+
+    /// Whether this provider (or single AGY pool) is behind pace:
+    /// enters at headroom <= -5 on a reliable (Ok) reading and exits at >= 0
+    /// or after the longest window resets. Decided strictly from shared quota state.
+    pub fn is_behind(&self, at: u64) -> bool {
+        if self.status != Status::Ok {
+            return false;
         }
-        worst.map(|n| n.round() as i64)
+        let Some((w, h_raw)) = self.longest_window(at) else {
+            return false;
+        };
+        let h = h_raw.round() as i64;
+        if h <= BEHIND_ENTER {
+            return true;
+        }
+        if h >= BEHIND_EXIT {
+            return false;
+        }
+        let reset = w.resets_at_ms;
+        let pool_key = self.scope().unwrap_or("");
+        let latched = self
+            .behind_latch
+            .get(pool_key)
+            .is_some_and(|b| same_reset(b.resets_at_ms, reset));
+        let at_read = self
+            .window_read_at(w)
+            .filter(|&t| t <= at)
+            .and_then(|t| w.headroom(t))
+            .is_some_and(|rh| (rh.round() as i64) <= BEHIND_ENTER);
+        latched || at_read
+    }
+
+    /// For an unsplit provider (e.g. AGY in CLI/monitor), check whether the pool
+    /// owning `scope` is behind pace and return its headroom.
+    pub fn pool_behind(&self, scope: &str, at: u64) -> Option<i64> {
+        if self.scope().is_none() {
+            return self.is_behind(at).then(|| self.headroom(at)).flatten();
+        }
+        self.clone()
+            .pools()
+            .into_iter()
+            .find(|p| p.scope() == Some(scope))
+            .filter(|p| p.is_behind(at))
+            .and_then(|p| p.headroom(at))
     }
 
     /// Every window with its own headroom, for the manager.
@@ -968,6 +1175,7 @@ impl Provider {
         let status = match self.status {
             _ if self.low_window(w, at) && w.remaining_percent == Some(0.) => "exhausted",
             _ if self.low_window(w, at) => "low",
+            Status::Ok if self.is_behind(at) => "behind",
             Status::Ok if self.windows.iter().all(|v| v.remaining_percent.is_some()) => "ok",
             Status::Stale if w.remaining_percent.is_some() => "stale",
             _ => "unknown",
@@ -991,6 +1199,196 @@ impl Provider {
         }
         row
     }
+}
+
+pub(super) fn normalize_reason(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let mut out = String::new();
+    let mut space = false;
+    for ch in raw.chars() {
+        if matches!(
+            ch,
+            '\u{61c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        ) {
+            continue;
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            if !out.is_empty() {
+                space = true;
+            }
+            continue;
+        }
+        if space {
+            out.push(' ');
+            space = false;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        return None;
+    }
+    if out.chars().count() > MAX_QUOTA_REASON_CHARS {
+        let mut clipped: String = out.chars().take(MAX_QUOTA_REASON_CHARS - 1).collect();
+        clipped.push('…');
+        return Some(clipped);
+    }
+    Some(out)
+}
+
+pub(super) fn parse_reason(raw: Option<&Value>) -> Result<Option<String>> {
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(normalize_reason(Some(s))),
+        Some(_) => anyhow::bail!("quota_reason must be text"),
+    }
+}
+
+pub(super) fn behind_alert_key(p: &Provider) -> String {
+    format!("{}:{}", p.backend, p.scope().unwrap_or(""))
+}
+
+/// Eligible alternatives when a target pool is behind pace: installed,
+/// non-on_request, spare (reliable/estimated Claude and not low/exhausted),
+/// weekly headroom >= 0, and short_window ok or absent. Ordered largest headroom first.
+fn behind_alternatives<'a>(
+    pools: &'a [Provider],
+    target: &Provider,
+    at: u64,
+    installed: impl Fn(&str) -> bool,
+) -> Vec<(&'a Provider, i64)> {
+    let mut found: Vec<_> = pools
+        .iter()
+        .filter(|q| {
+            q.label() != target.label()
+                && installed(&q.backend)
+                && !q.on_request()
+                && q.spare(at).is_some()
+                && matches!(q.short_window_state(at), None | Some(ShortState::Ok))
+        })
+        .filter_map(|q| {
+            let h = q.headroom(at).filter(|&h| h >= 0)?;
+            Some((q, h))
+        })
+        .collect();
+    found.sort_by(|(a, ha), (b, hb)| {
+        let partial = |p: &Provider| p.windows.iter().any(|w| w.remaining_percent.is_none());
+        hb.cmp(ha)
+            .then_with(|| partial(a).cmp(&partial(b)))
+            .then_with(|| a.estimated(at).cmp(&b.estimated(at)))
+            .then_with(|| a.label().cmp(&b.label()))
+    });
+    found
+}
+
+pub(super) struct ChoiceTarget<'a> {
+    pub agent: &'a str,
+    pub backend: &'a str,
+    pub model: Option<&'a str>,
+    pub reason: Option<&'a str>,
+}
+
+pub(super) enum ChoiceOutcome {
+    Proceed { notes: Vec<(String, String)> },
+    Choice(Value),
+}
+
+/// Single shared check for behind-pace assignments across spawn, set_team,
+/// update (model/backend change), send, round and templates.
+/// Parley never judges a non-empty quota_reason and never counts exceptions.
+pub(super) fn evaluate_choices(
+    targets: &[ChoiceTarget<'_>],
+    providers: &[Provider],
+    registry: &config::Registry,
+    at: u64,
+) -> ChoiceOutcome {
+    let pools = split(providers);
+    let mut need_choice = Vec::new();
+    let mut notes = Vec::new();
+    for target in targets {
+        let Some(pool) = pools
+            .iter()
+            .filter(|p| p.backend == target.backend && p.serves(target.model, &pools))
+            .filter(|p| p.is_behind(at))
+            .min_by_key(|p| p.headroom(at).unwrap_or(i64::MAX))
+        else {
+            continue;
+        };
+        let alts = behind_alternatives(&pools, pool, at, |b| config::installed(b, registry));
+        let (long_w, h_raw) = pool.longest_window(at).unwrap();
+        let h = h_raw.round() as i64;
+        if alts.is_empty() {
+            let pct = long_w
+                .remaining_percent
+                .map(|n| format!("{n}%"))
+                .unwrap_or_else(|| "?".into());
+            let note = format!(
+                "{} is behind pace ({pct} left in {}, headroom {h}); no installed alternative with headroom >= 0 and ok short_window is available, proceeding normally.",
+                pool.label(),
+                long_w.period()
+            );
+            notes.push((target.agent.to_owned(), note));
+            continue;
+        }
+        if normalize_reason(target.reason).is_some() {
+            continue;
+        }
+        let reset = long_w.resets_at_ms.and_then(|t| t.checked_sub(at));
+        let mut entry = json!({
+            "agent": target.agent,
+            "backend": target.backend,
+            "model": target.model,
+            "pool": pool.label(),
+            "status": "behind",
+            "window": long_w.period(),
+            "remaining_percent": long_w.remaining_percent,
+            "reset_in_s": reset.map(|ms| ms.div_ceil(1000)),
+            "headroom": h,
+        });
+        if let Some(scope) = pool.scope() {
+            entry["scope"] = json!(scope);
+        }
+        if let Some(short) = pool.short_window_state(at) {
+            entry["short_window"] = json!(short.as_str());
+        }
+        let alt_rows: Vec<Value> = alts
+            .iter()
+            .map(|(q, qh)| {
+                let qw = q.longest_window(at).map(|(w, _)| w);
+                let mut row = json!({
+                    "provider": q.label(),
+                    "backend": q.backend,
+                    "headroom": qh,
+                    "remaining_percent": qw.and_then(|w| w.remaining_percent),
+                    "window": qw.map(Window::period),
+                });
+                if let Some(scope) = q.scope() {
+                    row["scope"] = json!(scope);
+                }
+                if let Some(short) = q.short_window_state(at) {
+                    row["short_window"] = json!(short.as_str());
+                }
+                if q.estimated(at) {
+                    row["age_s"] = json!(q.read_at_ms.map(|t| at.saturating_sub(t) / 1000));
+                }
+                row
+            })
+            .collect();
+        entry["alternatives"] = json!(alt_rows);
+        need_choice.push(entry);
+    }
+    if need_choice.is_empty() {
+        return ChoiceOutcome::Proceed { notes };
+    }
+    ChoiceOutcome::Choice(json!({
+        "code": "quota_choice",
+        "action_taken": false,
+        "entries": need_choice,
+        "message": "Nothing started or changed. See entries for quota numbers and alternatives (largest headroom first). Either assign to an alternative (create an agent with a self-contained brief), or repeat this same call with a short generic quota_reason (no private data or task contents) if this model is clearly better for the task, the user named it, or the agent is finishing its own work.",
+    }))
 }
 
 pub fn low(p: &Provider, at: u64) -> Option<&Window> {
@@ -1020,8 +1418,11 @@ pub(super) fn row<'a>(report: &'a Value, p: &Provider) -> &'a Value {
 }
 
 // Installed providers that can take new work. Low, exhausted and on_request
-// pools are excluded. Sorted by short window (ok/absent, unknown, tight),
-// then complete readings before partial, then larger headroom first, null last.
+// pools are excluded. Providers with non-negative weekly headroom come first
+// (complete: ok/absent, unknown, tight; then partial with known headroom >= 0),
+// so a behind provider never precedes a provider with known headroom >= 0.
+// Negative/unknown headroom follows, with partial readings without headroom >= 0
+// last. Within each group, larger headroom comes first.
 fn alternatives(
     pools: &[Provider],
     at: u64,
@@ -1035,9 +1436,26 @@ fn alternatives(
     found.sort_by_key(|(q, _)| {
         let tier = q.short_window_state(at).map_or(0, ShortState::order_tier);
         let partial = q.windows.iter().any(|w| w.remaining_percent.is_none());
-        (tier, partial, std::cmp::Reverse(q.headroom(at)))
+        let headroom = q.headroom(at);
+        let group = if !q.is_behind(at) && headroom.is_some_and(|h| h >= 0) {
+            if partial { 3 } else { tier } // 0: ok/absent, 1: unknown, 2: tight, 3: partial
+        } else if partial {
+            5
+        } else {
+            4
+        };
+        (group, tier, std::cmp::Reverse(headroom))
     });
     found
+}
+
+fn mention_alternatives(others: &[(&Provider, f64)], at: u64) -> Vec<String> {
+    let has_non_behind = others.iter().any(|(q, _)| !q.is_behind(at));
+    others
+        .iter()
+        .filter(|(q, _)| !has_non_behind || !q.is_behind(at))
+        .map(|(q, _)| q.mention(at))
+        .collect()
 }
 
 pub(super) fn check(team: &mut Team, providers: &[Provider], at: u64) -> Value {
@@ -1047,13 +1465,35 @@ pub(super) fn check(team: &mut Team, providers: &[Provider], at: u64) -> Value {
         report[&j.profile.backend] = json!({"status":"unknown"});
     }
     let mut changed = false;
+    let before_behind = team.events.quota_behind_alerts.len();
+    team.events
+        .quota_behind_alerts
+        .retain(|_, end| end.is_none_or(|t| t > at));
+    if team.events.quota_behind_alerts.len() != before_behind {
+        changed = true;
+    }
     for p in &pools {
         if report.get(&p.backend).is_none() && !config::installed(&p.backend, &team.registry) {
             continue;
         }
-        let mut row = p.summary(at);
+        let bkey = behind_alert_key(p);
+        if p.status == Status::Ok
+            && let Some((lw, h_raw)) = p.longest_window(at)
+        {
+            let h = h_raw.round() as i64;
+            if h >= BEHIND_EXIT {
+                changed |= team.events.quota_behind_alerts.remove(&bkey).is_some();
+            } else if let Some(&prev_reset) = team.events.quota_behind_alerts.get(&bkey)
+                && !same_reset(prev_reset, lw.resets_at_ms)
+            {
+                team.events.quota_behind_alerts.remove(&bkey);
+                changed = true;
+            }
+        }
         let is_low = low(p, at).is_some();
         let is_tight = !is_low && p.short_window_state(at) == Some(ShortState::Tight);
+        let is_behind = p.is_behind(at);
+        let mut row = p.summary(at);
         if is_low || is_tight {
             let others: Vec<_> = alternatives(&pools, at, |b| config::installed(b, &team.registry))
                 .into_iter()
@@ -1065,7 +1505,7 @@ pub(super) fn check(team: &mut Team, providers: &[Provider], at: u64) -> Value {
                     .iter()
                     .any(|j| j.profile.backend == p.backend && p.serves(j.model(), &pools))
             {
-                let names: Vec<_> = others.iter().map(|(q, _)| q.mention(at)).collect();
+                let names = mention_alternatives(&others, at);
                 for w in p.windows.iter().filter(|w| p.low_window(w, at)) {
                     changed |= alert(&mut team.events, p, w, at, &names);
                 }
@@ -1077,7 +1517,7 @@ pub(super) fn check(team: &mut Team, providers: &[Provider], at: u64) -> Value {
                         && p.serves(j.model(), &pools)
                 })
             {
-                let names: Vec<_> = others.iter().map(|(q, _)| q.mention(at)).collect();
+                let names = mention_alternatives(&others, at);
                 for w in p
                     .windows
                     .iter()
@@ -1101,6 +1541,41 @@ pub(super) fn check(team: &mut Team, providers: &[Provider], at: u64) -> Value {
                     .unwrap()
                     .push(json!(name));
             }
+        } else if is_behind {
+            let others =
+                behind_alternatives(&pools, p, at, |b| config::installed(b, &team.registry));
+            row["alternatives"] = json!([]);
+            row["alternative_headroom"] = json!({});
+            for (q, qh) in &others {
+                let name = q.label();
+                row["alternative_headroom"][&name] = json!(qh);
+                if q.estimated(at) {
+                    let age = q.read_at_ms.map(|t| at.saturating_sub(t) / 1000);
+                    let rem = q.spare(at);
+                    row["estimates"][&name] = json!({"remaining_percent":rem,"age_s":age});
+                }
+                row["alternatives"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(name));
+            }
+        }
+        if !is_low
+            && is_behind
+            && (!p.on_request()
+                || team
+                    .jobs
+                    .iter()
+                    .any(|j| j.profile.backend == p.backend && p.serves(j.model(), &pools)))
+            && let Some((lw, h_raw)) = p.longest_window(at)
+        {
+            let others =
+                behind_alternatives(&pools, p, at, |b| config::installed(b, &team.registry));
+            let names: Vec<String> = others
+                .iter()
+                .map(|(q, qh)| format!("{} (+{qh})", q.label()))
+                .collect();
+            changed |= alert_behind(&mut team.events, p, lw, h_raw.round() as i64, &names);
         }
         let entry = &mut report[&p.backend];
         if p.scope().is_none() {
@@ -1197,6 +1672,60 @@ fn alert_tight(events: &mut Events, p: &Provider, w: &Window, at: u64, others: &
     }
     event.summary = summary;
     events.quota_tight_alerts.insert(key, end);
+    true
+}
+
+// Manager-only notice emitted once per behind-pace episode (including at startup).
+// Survives ack and server restart; clears when headroom recovers to >= 0 or resets.
+fn alert_behind(
+    events: &mut Events,
+    p: &Provider,
+    w: &Window,
+    headroom: i64,
+    others: &[String],
+) -> bool {
+    let key = behind_alert_key(p);
+    let alerts = &mut events.quota_behind_alerts;
+    if let Some(&previous) = alerts.get(&key) {
+        if same_reset(previous, w.resets_at_ms) || (previous.is_none() && w.resets_at_ms.is_none())
+        {
+            let end = previous.or(w.resets_at_ms);
+            alerts.insert(key, end);
+            return end != previous;
+        }
+        alerts.remove(&key);
+    }
+    let end = w.resets_at_ms;
+    let Some(event) = events.push_with_notification(None, "quota", "quota_behind", true) else {
+        return false;
+    };
+    event.backend = Some(p.backend.clone());
+    event.hint = BEHIND_ACTION.into();
+    let left = w
+        .remaining_percent
+        .map(|n| format!("{n}%"))
+        .unwrap_or_else(|| "?".into());
+    let mut summary = format!(
+        "{} ({}): za szybko, zapas {headroom} (zostało {left})",
+        p.label(),
+        w.period()
+    );
+    if !others.is_empty() {
+        let mut suffix = String::from(". Do wyboru: ");
+        for (i, item) in others.iter().enumerate() {
+            let sep = if i == 0 { "" } else { ", " };
+            if summary.len() + suffix.len() + sep.len() + item.len() > 220 {
+                break;
+            }
+            suffix.push_str(sep);
+            suffix.push_str(item);
+        }
+        if suffix.len() > ". Do wyboru: ".len() {
+            summary.push_str(&suffix);
+        }
+    }
+    event.summary = summary;
+    events.quota_behind_alerts.insert(key, end);
     true
 }
 
@@ -1504,6 +2033,7 @@ fn update(
             record.windows = windows;
             record.read_at_ms = Some(read_at);
             record.trim_history();
+            record.update_behind(backend, read_at);
         }
         Err(error) => record.failure = Some(Reason::classify(&error)),
     }
@@ -1567,6 +2097,7 @@ impl Record {
             self.attempted_at_ms = self.read_at_ms.unwrap_or_default();
         }
         self.trim_history();
+        self.update_behind("claude", at);
     }
 }
 
@@ -2590,11 +3121,33 @@ mod tests {
         assert_eq!(agy.summary(AT)["status"], "unknown");
         assert_eq!(agy.summary(AT)["short_window"], "unknown");
         let codex = reading("codex", AT, &[("primary", WEEK, 50., None)]);
-        let claude = reading("claude", AT, &[("seven_day", WEEK, 50., Some(101))]);
-        // Weekly headroom is still known, yet unknown short window places it last.
+        let claude_behind = reading("claude", AT, &[("seven_day", WEEK, 50., Some(101))]);
+        let claude_ok = reading("claude", AT, &[("seven_day", WEEK, 80., Some(101))]);
+        // Partial reading with known weekly headroom >= 0 precedes behind and unknown-headroom
+        // providers, while still following a complete provider with headroom >= 0.
         assert_eq!(agy.headroom(AT), Some(99));
+        assert!(claude_behind.is_behind(AT));
         assert_eq!(
-            names(&[agy, codex, claude]),
+            names(&[agy.clone(), codex.clone(), claude_behind.clone()]),
+            ["agy (Gemini Models)", "claude", "codex"]
+        );
+        assert_eq!(
+            names(&[agy, codex.clone(), claude_ok]),
+            ["claude", "agy (Gemini Models)", "codex"]
+        );
+        // Without known weekly headroom >= 0, a partial AGY pool still comes last.
+        let mut agy_no_headroom = reading(
+            "agy",
+            AT,
+            &[
+                ("Gemini Models", WEEK, 50., None),
+                ("Gemini Models", "5 h", 0., Some(1)),
+            ],
+        );
+        agy_no_headroom.windows[1].remaining_percent = None;
+        assert_eq!(agy_no_headroom.headroom(AT), None);
+        assert_eq!(
+            names(&[agy_no_headroom, codex, claude_behind]),
             ["claude", "codex", "agy (Gemini Models)"]
         );
     }
@@ -3529,8 +4082,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("agy.json");
         let old_json = json!({
-            "attempted_at_ms": AT - 120_000,
-            "read_at_ms": AT - 120_000,
+            "attempted_at_ms": AT - 5 * 60_000,
+            "read_at_ms": AT - 5 * 60_000,
             "windows": [{
                 "scope": "Gemini Models",
                 "label": "5 h",
@@ -3625,33 +4178,129 @@ mod tests {
             Some(ShortState::Ok)
         );
 
-        // Gradual 63 -> 61.5 -> 60% every minute at 120 min left: picks newest reading
-        // satisfying BOTH >= 45 s and >= 2 pts (63% -> 3 pts in 2 min = 1.5/min -> 40 min -> tight).
-        let burst_reset_s = (AT + 2 * 3_600_000) / 1000;
+        // Real-world regression (Point 4): Claude at 53% with 30% time left (90 min, h=+23)
+        // after a short 2-pt drop (55 -> 53% in 1 min) MUST stay ok, never false tight.
+        let claude_30_reset_s = (AT + 90 * 60_000) / 1000;
         let mut rec = Record::default();
-        rec.merge_claude(ev(63.0, burst_reset_s), AT - 2 * 60_000);
-        rec.merge_claude(ev(61.5, burst_reset_s), AT - 60_000);
-        rec.merge_claude(ev(60.0, burst_reset_s), AT);
+        rec.merge_claude(ev(55.0, claude_30_reset_s), AT - 60_000);
+        rec.merge_claude(ev(53.0, claude_30_reset_s), AT);
+        assert_eq!(
+            rec.provider("claude", "rate_limit_event", AT)
+                .short_window_state(AT),
+            Some(ShortState::Ok)
+        );
+
+        // Short 2-3 pt drops while h >= 0 (40% time left, 60-65% remaining) also stay ok.
+        let surplus_reset_s = (AT + 2 * 3_600_000) / 1000;
+        let mut rec = Record::default();
+        rec.merge_claude(ev(65.1, surplus_reset_s), AT - 60_000);
+        rec.merge_claude(ev(63.1, surplus_reset_s), AT);
+        assert_eq!(
+            rec.provider("claude", "rate_limit_event", AT)
+                .short_window_state(AT),
+            Some(ShortState::Ok)
+        );
+
+        // Sustained burn while h >= 0 (>= 5 min, >= 10 pts) triggers tight, and clears
+        // immediately on a newer flat reading that no longer confirms the burn.
+        let mut rec = Record::default();
+        for (min_ago, rem) in [
+            (5, 78.0),
+            (4, 74.0),
+            (3, 70.0),
+            (2, 66.0),
+            (1, 63.0),
+            (0, 60.0),
+        ] {
+            rec.merge_claude(ev(rem, surplus_reset_s), AT - min_ago * 60_000);
+        }
         assert_eq!(
             rec.clone()
                 .provider("claude", "rate_limit_event", AT)
                 .short_window_state(AT),
             Some(ShortState::Tight)
         );
-        // Once steady around 60 -> 59.5% for a few minutes, rate from the older 63% reading
-        // drops below R/60 (3.5% in 4 min = 0.875/min -> 68 min > 60 min) and state returns to ok.
-        rec.merge_claude(ev(59.5, burst_reset_s), AT + 60_000);
-        rec.merge_claude(ev(59.5, burst_reset_s), AT + 2 * 60_000);
+        rec.merge_claude(ev(59.5, surplus_reset_s), AT + 60_000);
         assert_eq!(
-            rec.provider("claude", "rate_limit_event", AT + 2 * 60_000)
-                .short_window_state(AT + 2 * 60_000),
+            rec.provider("claude", "rate_limit_event", AT + 60_000)
+                .short_window_state(AT + 60_000),
             Some(ShortState::Ok)
         );
 
-        // Exact 2.0-point boundary with f64-imprecise decimals: 65.1 -> 63.1% in 1 min at 120 min left.
+        // Start of a 5 h window (h < 0): 97 -> 94% in 1 min must NOT trigger tight,
+        // so Claude remains an eligible alternative for behind Codex.
+        let fresh_reset_s = (AT + 297 * 60_000) / 1000;
         let mut rec = Record::default();
-        rec.merge_claude(ev(65.1, burst_reset_s), AT - 60_000);
-        rec.merge_claude(ev(63.1, burst_reset_s), AT);
+        rec.merge_claude(ev(97.0, fresh_reset_s), AT - 60_000);
+        rec.merge_claude(ev(94.0, fresh_reset_s), AT);
+        let claude_fresh = rec.provider("claude", "rate_limit_event", AT);
+        assert_eq!(claude_fresh.short_window_state(AT), Some(ShortState::Ok));
+        let codex_behind = reading("codex", AT, &[("primary", WEEK, 75.0, Some(146))]);
+        assert!(codex_behind.is_behind(AT));
+        assert_eq!(
+            behind_alternatives(
+                &[codex_behind, claude_fresh],
+                &reading("codex", AT, &[]),
+                AT,
+                |_| true
+            )
+            .into_iter()
+            .map(|(p, _)| p.label())
+            .collect::<Vec<_>>(),
+            ["claude"]
+        );
+
+        // Above 50% remaining, a 3-point drop even over 5 minutes stays ok (threshold is 5 pts).
+        let deficit_reset_s = (AT + 4 * 3_600_000) / 1000;
+        let mut rec = Record::default();
+        rec.merge_claude(ev(58.0, deficit_reset_s), AT - 5 * 60_000);
+        rec.merge_claude(ev(55.0, deficit_reset_s), AT);
+        assert_eq!(
+            rec.provider("claude", "rate_limit_event", AT)
+                .short_window_state(AT),
+            Some(ShortState::Ok)
+        );
+
+        // Above 50% remaining with h < 0, a 2-min drop (63 -> 61.5 -> 60%) stays ok,
+        // while sustained 5-min burn (67.5 -> ... -> 60%) triggers tight and clears once steady.
+        let mut rec = Record::default();
+        rec.merge_claude(ev(63.0, deficit_reset_s), AT - 2 * 60_000);
+        rec.merge_claude(ev(61.5, deficit_reset_s), AT - 60_000);
+        rec.merge_claude(ev(60.0, deficit_reset_s), AT);
+        assert_eq!(
+            rec.provider("claude", "rate_limit_event", AT)
+                .short_window_state(AT),
+            Some(ShortState::Ok)
+        );
+
+        let mut rec = Record::default();
+        for (min_ago, rem) in [
+            (5, 67.5),
+            (4, 66.0),
+            (3, 64.5),
+            (2, 63.0),
+            (1, 61.5),
+            (0, 60.0),
+        ] {
+            rec.merge_claude(ev(rem, deficit_reset_s), AT - min_ago * 60_000);
+        }
+        assert_eq!(
+            rec.clone()
+                .provider("claude", "rate_limit_event", AT)
+                .short_window_state(AT),
+            Some(ShortState::Tight)
+        );
+        rec.merge_claude(ev(59.5, deficit_reset_s), AT + 60_000);
+        assert_eq!(
+            rec.provider("claude", "rate_limit_event", AT + 60_000)
+                .short_window_state(AT + 60_000),
+            Some(ShortState::Ok)
+        );
+
+        // Exact 5.0-point sustained boundary with f64-imprecise decimals: 60.1 -> 55.1% in 5 min.
+        let mut rec = Record::default();
+        rec.merge_claude(ev(60.1, deficit_reset_s), AT - 5 * 60_000);
+        rec.merge_claude(ev(55.1, deficit_reset_s), AT);
         assert_eq!(
             rec.provider("claude", "rate_limit_event", AT)
                 .short_window_state(AT),
@@ -4335,5 +4984,268 @@ mod tests {
         let mut record = events(AT);
         assert!(!record.combine(Record::default()));
         assert_eq!(record.windows.len(), 1);
+    }
+
+    #[test]
+    fn behind_state_hysteresis_and_unreliable_readings() {
+        const WEEK_MS: u64 = 7 * 24 * 3_600_000;
+        let reset = AT + (WEEK_MS as f64 * 0.87).round() as u64; // 87% time left
+        let make_rec = |left: f64, at: u64, res: u64, prev: Option<&Record>| -> Record {
+            let mut r = prev.cloned().unwrap_or_default();
+            r.windows = vec![Window {
+                scope: "primary".into(),
+                label: WEEK.into(),
+                remaining_percent: Some(left),
+                resets_at_ms: Some(res),
+            }];
+            r.read_at_ms = Some(at);
+            r.update_behind("codex", at);
+            r
+        };
+        // -4 does not enter behind (83% left at 87% time left -> headroom -4).
+        let r0 = make_rec(83.0, AT, reset, None);
+        let p0 = r0.clone().provider("codex", "test", AT);
+        assert_eq!(p0.headroom(AT), Some(-4));
+        assert!(!p0.is_behind(AT));
+        assert_eq!(p0.summary(AT)["status"], "ok");
+
+        // Exact scenario: Codex 75% at 87% time left -> headroom -12 -> enters behind.
+        let r1 = make_rec(75.0, AT + 60_000, reset, Some(&r0));
+        let p1 = r1.clone().provider("codex", "test", AT + 60_000);
+        assert_eq!(p1.headroom(AT + 60_000), Some(-12));
+        assert!(p1.is_behind(AT + 60_000));
+        assert_eq!(p1.summary(AT + 60_000)["status"], "behind");
+
+        // Hysteresis: recovers to -3 in same window -> stays behind.
+        let r2 = make_rec(84.0, AT + 120_000, reset, Some(&r1));
+        let p2 = r2.clone().provider("codex", "test", AT + 120_000);
+        assert_eq!(p2.headroom(AT + 120_000), Some(-3));
+        assert!(p2.is_behind(AT + 120_000));
+        assert_eq!(p2.summary(AT + 120_000)["status"], "behind");
+
+        // Reaches 0 -> exits behind.
+        let r3 = make_rec(87.0, AT + 180_000, reset, Some(&r2));
+        let p3 = r3.clone().provider("codex", "test", AT + 180_000);
+        assert_eq!(p3.headroom(AT + 180_000), Some(0));
+        assert!(!p3.is_behind(AT + 180_000));
+        assert_eq!(p3.summary(AT + 180_000)["status"], "ok");
+
+        // Drops back to -3 after exiting -> NOT behind (must hit <= -5 again).
+        let r4 = make_rec(84.0, AT + 240_000, reset, Some(&r3));
+        let p4 = r4.clone().provider("codex", "test", AT + 240_000);
+        assert_eq!(p4.headroom(AT + 240_000), Some(-3));
+        assert!(!p4.is_behind(AT + 240_000));
+        assert_eq!(p4.summary(AT + 240_000)["status"], "ok");
+
+        // Window reset clears behind even if new window starts at -3 (97% left at ~100% time left).
+        let new_reset = reset + WEEK_MS;
+        let r5 = make_rec(97.0, reset + 60_000, new_reset, Some(&r1));
+        let p5 = r5.provider("codex", "test", reset + 60_000);
+        assert_eq!(p5.headroom(reset + 60_000), Some(-3));
+        assert!(!p5.is_behind(reset + 60_000));
+
+        // Stale reading NEVER gives behind.
+        let stale = r1
+            .clone()
+            .provider("codex", "test", AT + 60_000 + INTERVAL_MS);
+        assert!(stale.status == Status::Stale);
+        assert!(!stale.is_behind(AT + 60_000 + INTERVAL_MS));
+        assert_eq!(stale.summary(AT + 60_000 + INTERVAL_MS)["status"], "stale");
+
+        // Missing long window (headroom: null) NEVER gives behind.
+        let short_only = reading("codex", AT, &[("primary", "5 h", 40.0, Some(4))]);
+        assert_eq!(short_only.headroom(AT), None);
+        assert!(!short_only.is_behind(AT));
+    }
+
+    #[test]
+    fn evaluate_choices_orders_alternatives_respects_agy_pools_and_reason() {
+        const WEEK_MS: u64 = 7 * 24 * 3_600_000;
+        let mut reg = config::Registry::new();
+        for b in ["codex", "claude", "agy"] {
+            reg.insert(
+                b.into(),
+                serde_json::from_value(json!({"command": "/bin/sh"})).unwrap(),
+            );
+        }
+        let mk_win = |scope: &str, label: &str, left: f64, frac: f64| Window {
+            scope: scope.into(),
+            label: label.into(),
+            remaining_percent: Some(left),
+            resets_at_ms: Some(AT + (WEEK_MS as f64 * frac).round() as u64),
+        };
+        let codex = Record {
+            windows: vec![
+                mk_win("primary", WEEK, 75.0, 0.87), // headroom -12
+                Window {
+                    scope: "short".into(),
+                    label: "5 h".into(),
+                    remaining_percent: Some(90.0),
+                    resets_at_ms: Some(AT + 3 * 3_600_000),
+                },
+            ],
+            read_at_ms: Some(AT),
+            ..Default::default()
+        }
+        .provider("codex", "test", AT);
+        let claude_p = Record {
+            windows: vec![
+                mk_win("seven_day", WEEK, 70.0, 0.50), // headroom +20
+                Window {
+                    scope: "five_hour".into(),
+                    label: "5 h".into(),
+                    remaining_percent: Some(90.0),
+                    resets_at_ms: Some(AT + 3 * 3_600_000),
+                },
+            ],
+            read_at_ms: Some(AT),
+            ..Default::default()
+        }
+        .provider("claude", "test", AT);
+        let agy_p = Record {
+            windows: vec![
+                mk_win("Gemini Models", WEEK, 90.0, 0.50), // headroom +40
+                Window {
+                    scope: "Gemini Models".into(),
+                    label: "5 h".into(),
+                    remaining_percent: Some(95.0),
+                    resets_at_ms: Some(AT + 3 * 3_600_000),
+                },
+                mk_win("Claude and GPT models", WEEK, 95.0, 0.45), // headroom +50, on_request!
+            ],
+            read_at_ms: Some(AT),
+            ..Default::default()
+        }
+        .provider("agy", "test", AT);
+        let providers = vec![codex.clone(), claude_p.clone(), agy_p.clone()];
+
+        // Point 5: behind Codex (-12, 5h ok) NEVER precedes tight Claude (+20, 5h tight).
+        let tight_claude_ok_week = Record {
+            windows: vec![
+                mk_win("seven_day", WEEK, 70.0, 0.50), // +20
+                Window {
+                    scope: "five_hour".into(),
+                    label: "5 h".into(),
+                    remaining_percent: Some(40.0),
+                    resets_at_ms: Some(AT + 4 * 3_600_000), // tight!
+                },
+            ],
+            read_at_ms: Some(AT),
+            ..Default::default()
+        }
+        .provider("claude", "test", AT);
+        let alt_order: Vec<_> =
+            alternatives(&[codex.clone(), tight_claude_ok_week.clone()], AT, |_| true)
+                .into_iter()
+                .map(|(p, _)| p.label())
+                .collect();
+        assert_eq!(alt_order, ["claude", "codex"]);
+        // Event mention omits behind Codex when a non-behind alternative exists,
+        // and marks it "(zużywany za szybko)" when it is the only alternative.
+        let pool_set = [codex.clone(), tight_claude_ok_week.clone(), agy_p.clone()];
+        let both = alternatives(&pool_set, AT, |_| true);
+        let mentioned = mention_alternatives(&both, AT);
+        assert!(
+            mentioned.iter().all(|s| !s.contains("codex")),
+            "{mentioned:?}"
+        );
+        let only_behind = alternatives(std::slice::from_ref(&codex), AT, |_| true);
+        let mentioned_only = mention_alternatives(&only_behind, AT);
+        assert_eq!(mentioned_only, ["codex (zużywany za szybko)"]);
+
+        // Without quota_reason -> returns quota_choice with Gemini (+40) before Claude (+20),
+        // excluding on_request Claude and GPT models (+50).
+        let target = ChoiceTarget {
+            agent: "worker",
+            backend: "codex",
+            model: Some("gpt-6"),
+            reason: None,
+        };
+        let ChoiceOutcome::Choice(choice) = evaluate_choices(&[target], &providers, &reg, AT)
+        else {
+            panic!("expected quota_choice");
+        };
+        assert_eq!(choice["code"], "quota_choice");
+        assert_eq!(choice["action_taken"], false);
+        // Point 13: numbers appear once (in entries), not duplicated in message.
+        assert!(!choice["message"].as_str().unwrap().contains("-12"));
+        let entry = &choice["entries"][0];
+        assert_eq!(entry["headroom"], -12);
+        assert_eq!(entry["remaining_percent"], 75.0);
+        let alts = entry["alternatives"].as_array().unwrap();
+        assert_eq!(alts.len(), 2);
+        assert_eq!(alts[0]["provider"], "agy (Gemini Models)");
+        assert_eq!(alts[0]["headroom"], 40);
+        assert_eq!(alts[1]["provider"], "claude");
+        assert_eq!(alts[1]["headroom"], 20);
+
+        // Whitespace-only reason still prompts.
+        assert!(matches!(
+            evaluate_choices(
+                &[ChoiceTarget {
+                    agent: "worker",
+                    backend: "codex",
+                    model: Some("gpt-6"),
+                    reason: Some("   \n\t "),
+                }],
+                &providers,
+                &reg,
+                AT,
+            ),
+            ChoiceOutcome::Choice(_)
+        ));
+
+        // Any non-empty reason proceeds immediately with no notes.
+        let ChoiceOutcome::Proceed { notes } = evaluate_choices(
+            &[ChoiceTarget {
+                agent: "worker",
+                backend: "codex",
+                model: Some("gpt-6"),
+                reason: Some("lepiej zna ten moduł"),
+            }],
+            &providers,
+            &reg,
+            AT,
+        ) else {
+            panic!("expected proceed with reason");
+        };
+        assert!(notes.is_empty());
+
+        // When no eligible alternative exists (Claude tight, Gemini behind, AGY Claude/GPT on_request),
+        // proceeds with an informational note.
+        let behind_gemini = Record {
+            windows: vec![
+                mk_win("Gemini Models", WEEK, 70.0, 0.85), // -15 behind
+                mk_win("Claude and GPT models", WEEK, 95.0, 0.45), // on_request only
+            ],
+            read_at_ms: Some(AT),
+            ..Default::default()
+        }
+        .provider("agy", "test", AT);
+        let ChoiceOutcome::Proceed { notes } = evaluate_choices(
+            &[ChoiceTarget {
+                agent: "worker",
+                backend: "codex",
+                model: Some("gpt-6"),
+                reason: None,
+            }],
+            &[codex, tight_claude_ok_week, behind_gemini],
+            &reg,
+            AT,
+        ) else {
+            panic!("expected proceed when no alternative");
+        };
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].1.contains("headroom -12"), "{notes:?}");
+
+        // Normalization strips control/bidi chars and caps at 200 chars.
+        assert_eq!(
+            normalize_reason(Some("  hello\u{202e}\n  world\t ")),
+            Some("hello world".into())
+        );
+        let long = "ą".repeat(250);
+        let clipped = normalize_reason(Some(&long)).unwrap();
+        assert_eq!(clipped.chars().count(), MAX_QUOTA_REASON_CHARS);
+        assert!(clipped.ends_with('…'));
     }
 }

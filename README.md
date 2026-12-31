@@ -399,9 +399,11 @@ lub odczyt się nie uda, zostaje ostatni znany pomiar. Przy własnym
 `CLAUDE_CONFIG_DIR` Parley nie korzysta z pęku kluczy.
 
 Monitor i sesje tego samego użytkownika korzystają ze wspólnych pomiarów.
-`ok` oznacza aktualny odczyt, `stale` starsze dane, `unknown` brak
-wiarygodnego pomiaru, `local` pracę lokalną. Nieznany limit nie oznacza,
-że dostępne jest 100%.
+`ok` oznacza aktualny odczyt, `behind` zużycie szybsze niż upływ czasu
+(zapas najdłuższego okna `<= -5`, wyjście przy `>= 0` lub po resecie, osobno
+dla pul AGY; brak zapasu lub nieaktualny odczyt nie daje `behind`),
+`stale` starsze dane, `unknown` brak wiarygodnego pomiaru, `local` pracę lokalną.
+Nieznany limit nie oznacza, że dostępne jest 100%.
 
 **Zanim powstanie zespół**, zarządca dostaje skrót limitów zainstalowanych
 CLI. Na starcie i po wznowieniu widzi po jednym wierszu na dostawcę,
@@ -419,12 +421,13 @@ nieznany (`null`) — krótsze okno nigdy go nie zastępuje.
 Krótsze okna (do 24 h, np. 5 h) działają jako bramka (`short_window`: `ok`,
 `tight`, `low`, `exhausted` lub `unknown`), oceniana na moment pomiaru.
 Okno jest napięte (`tight`), gdy pozostało najwyżej 50% poniżej równego tempa,
-najwyżej 20% na co najmniej 15 minut przed odnowieniem albo prognoza z dotychczasowego
-tempa lub nagłego spadku (co najmniej 2 pkt między odczytami) wyczerpie je przed
-odnowieniem w ciągu 60 minut. Stan `tight` obowiązuje do nowszego odczytu z innym
-`short_window` lub do odnowienia okna (odnowione krótkie okno przy znanym długim
-ma stan `ok`). Dostawca z napiętym oknem 5 h trafia na koniec kolejności wyboru, za
-wszystkimi z oknem `ok`, brakiem krótkiego okna lub `unknown`. Gdy agent pracuje
+najwyżej 20% na co najmniej 15 minut przed odnowieniem albo prognoza wyczerpie je przed
+odnowieniem w ciągu 60 minut (przy zapasie okna względem czasu dopiero przy trwałym
+spadku co najmniej 10 pkt w co najmniej 5 min potwierdzonym najnowszym odczytem;
+poniżej równego tempa nadal wystarcza spadek co najmniej 2 pkt). Stan `tight` znika z
+nowszym odczytem, który go nie potwierdza, lub po odnowieniu okna (odnowione krótkie okno
+przy znanym długim ma stan `ok`). Dostawca w stanie `behind` nigdy nie wyprzedza w
+`alternatives` dostawcy z dodatnim zapasem tygodniowym. Gdy agent pracuje
 lub czeka w kolejce na napiętej puli, zarządca dostaje wczesne zdarzenie `quota_tight`
 (bez powiadamiania użytkownika), a podczas aktywnej pracy przy napiętym oknie,
 limicie najwyżej 60% lub co najmniej 2 działających agentach na puli z krótkim
@@ -468,8 +471,23 @@ dostawcy lub modelu, prywatnością albo ograniczeniami kosztów.
 Zarządca nie przerywa trwającej tury. Jeśli limit dostawcy już ją przerwał,
 zarządca sprawdza wyniki i zmiany w plikach, po czym przekazuje nowemu
 agentowi tylko pozostałą pracę. Zachowuje dotychczasowych agentów, chyba
-że poprosisz o ich usunięcie. To zarządca przydziela zadania. Serwer
-Parley sam nie zmienia dostawcy ani nie blokuje zlecenia.
+że poprosisz o ich usunięcie. To zarządca przydziela zadania. Gdy dostawca
+jest w stanie `behind` (zarządca dostaje raz na epizod zdarzenie
+`quota_behind`, bez powiadamiania użytkownika), a inny zainstalowany dostawca
+ma `headroom >= 0` i krótkie okno `ok` (bez pul `on_request`), nowe zlecenie
+(`spawn`, `set_team`, `round`, `send`, zmiana modelu/CLI w `update` lub szablon)
+bez parametru `quota_reason` nic nie uruchamia i zwraca
+krótkie pytanie `quota_choice` z liczbami obu stron i alternatywami. Górny
+`quota_reason` w `spawn` i `set_team` jest domyślny dla pozycji bez własnego,
+a powód z `set_team`, szablonu lub `update` obejmuje pierwsze zadanie agenta.
+Z dowolnym niepustym, ogólnym `quota_reason` (do 200 znaków, bez danych
+prywatnych ani treści zadania) zlecenie rusza od razu — Parley nie
+ocenia powodu, nie liczy wyjątków i niczego nie zakazuje. Powód zapisuje się
+w dzienniku (w `--private` tylko fakt jego podania) oraz widać go w `list`
+i w szczegółach agenta w monitorze. Trwające tury, delegacja w przyjętej turze
+(dziedziczy powód rodzica), odpowiedź użytkownika na pytanie agenta, `stop`,
+wznowienia i zadania już w kolejce przechodzą bez pytania, a przy braku
+alternatywy zlecenie rusza normalnie z informacją w wyniku.
 
 W `parley quota --json` pole `windows` zawiera okresy rozliczeniowe.
 `remaining_percent` to pozostały procent, a `resets_at_ms` to termin odnowienia w milisekundach

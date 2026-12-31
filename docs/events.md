@@ -37,7 +37,7 @@ Przy `may_have_changed_files: true` sprawdź pliki przed ponowieniem zadania.
 | `question` | `confirmation_required` | Agent czeka na decyzję użytkownika. |
 | `error` | `launch_failed`, `exit_nonzero`, `empty_result`, `stream_error`, `session_mismatch`, `invalid_action`, `permission_denied`, `worker_error` | Tura zakończyła się błędem. |
 | `limit` | `rate_limit`, `usage_limit`, `output_limit`, `budget_limit`, `turn_limit`, `timeout`, `provider_limit` | Osiągnięto limit. |
-| `quota` | `quota_tight`, `quota_low`, `quota_exhausted` | Napięte okno krótkie (`quota_tight`, bez powiadomienia użytkownika) albo mały/wyczerpany limit dostawcy wskazanego przez `backend`. Sam alarm nie kończy tury. |
+| `quota` | `quota_behind`, `quota_tight`, `quota_low`, `quota_exhausted` | Zużycie szybsze niż upływ czasu (`quota_behind`, raz na epizod, bez powiadomienia użytkownika), napięte okno krótkie (`quota_tight`, bez powiadomienia użytkownika) albo mały/wyczerpany limit dostawcy wskazanego przez `backend`. Sam alarm nie kończy tury. |
 | `permission_denied` | `permission_denied` | CLI zgłosiło odmowę. Agent może pracować dalej. Każde nowe narzędzie w turze daje osobne zdarzenie. Po ośmiu nazwach `more-refused-tools` oznacza kolejne. Od razu podaj użytkownikowi nazwę agenta i narzędzia. |
 | `silence` | `no_progress` | Brak postępu przez 5 minut lub 30 minut przy otwartej operacji. |
 | `loop` | `repeated_tool` | Możliwa pętla po co najmniej czterech takich samych wywołaniach z rzędu w ciągu minuty. |
@@ -176,6 +176,26 @@ Okno odnowione po odczycie traci dawne zużycie. Pozostałe okna zostają.
 Wybierz skład według zadania, możliwości modeli i aktualnego zapasu.
 Spośród dostawców, których krótkie okno nie jest `tight`, przy podobnie pasujących
 modelach wybierz większy `headroom`, nawet gdy `remaining_percent` jest mniejszy.
+Gdy zapas najdłuższego okna spadnie do `<= -5` przy wiarygodnym odczycie (`ok`),
+pula wchodzi w stan `behind` (osobno dla pul AGY) i wychodzi dopiero przy
+`headroom >= 0` albo po resecie okna (brak zapasu lub odczyt `stale` nie dają
+stanu `behind`). Zarządca dostaje wtedy raz na epizod zdarzenie `quota_behind`
+(bez powiadamiania użytkownika, także gdy stan istniał już przy starcie, bez
+duplikatów po restarcie). Gdy dla dostawcy w stanie `behind` istnieje inna
+zainstalowana pula z `headroom >= 0` i krótkim oknem `ok` (bez pul `on_request`),
+wywołanie `spawn`, `set_team` (atomowo dla wszystkich wpisów), `round`, `send`,
+zmiany modelu/CLI w `update` lub szablonu bez `quota_reason` nic nie
+uruchamia i zwraca odpowiedź z `code: "quota_choice"`, `action_taken: false`,
+liczbami obu stron w `entries`, alternatywami od największego zapasu oraz
+dwiema równorzędnymi drogami: zlecenie alternatywie albo powtórzenie wywołania
+z krótkim ogólnym `quota_reason` (do 200 znaków, bez danych prywatnych i treści
+zadania; górny `quota_reason` w `spawn`/`set_team` jest domyślny dla pozycji bez
+własnego, a powód z `set_team`, szablonu lub `update` obejmuje pierwsze zadanie).
+Z dowolnym niepustym powodem zlecenie rusza od razu, a powód zapisuje się w
+dzienniku (w `--private` tylko jako `true`), w `list` i w szczegółach monitora.
+Trwające tury, delegacja w przyjętej turze (dziedziczy powód rodzica), odpowiedź
+użytkownika na pytanie agenta, `stop`, wznowienia i zadania już w kolejce nie
+pytają o powód; przy braku alternatywy zlecenie rusza normalnie z `quota_note`.
 Przy brakującym lub starym pomiarze wywołaj `models` przed `set_team` lub
 `spawn`. Podczas pracy zespołu Parley odświeża limity AGY, Codexa i Claude w tle
 (dla AGY i Codexa co 60 s zamiast 5 min, gdy działa agent z krótkim oknem `tight`

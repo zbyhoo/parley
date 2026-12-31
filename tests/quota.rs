@@ -393,7 +393,8 @@ fn only_structured_claude_events_reach_other_sessions() {
     assert!(server.wait().unwrap().success());
     let all = run(d);
     let claude = provider(&all, "claude");
-    assert_eq!(claude["status"], "ok");
+    assert_eq!(claude["status"], "behind");
+    assert_eq!(claude["headroom"], -93);
     assert_eq!(claude["windows"][0]["remaining_percent"], 7.0);
     assert_eq!(claude["windows"][0]["scope"], "seven_day");
     assert_eq!(claude["windows"][0]["resets_at_ms"], 4102444800000u64);
