@@ -1,6 +1,6 @@
 # Zmiany w Parley
 
-## Niewydane
+## 2.6.0 (2026-12-31)
 
 - Domyślna zasada zarządzania agentami dla każdego zarządcy (Claude Code, Codex,
   Pi): każde osobne zadanie dostaje nowego agenta (`spawn`) z czystym kontekstem
