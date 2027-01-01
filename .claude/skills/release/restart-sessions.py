@@ -78,7 +78,8 @@ class Pane:
         rows = processes()
         if self.manager not in rows or self.foreground().get("pid") != self.manager:
             raise Gone
-        if any(ppid == self.server for ppid, _ in rows.values()):
+        # The tab name helper lives as long as the session, so it is not an agent.
+        if any(ppid == self.server and not cmd.endswith(" team rex-tab") for ppid, cmd in rows.values()):
             return "pracują agenci"
         if any("esc to interrupt" in l for l in self.screen()[-14:]):
             return "zarządca pracuje"
