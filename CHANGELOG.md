@@ -1,6 +1,6 @@
 # Zmiany w Parley
 
-## Niewydane
+## 2.7.0 (2027-01-01)
 
 - W widoku zespołu (`parley monitor ID`, `--local`, `--all`) zakładki zastąpił
   jeden ekran z kartami agentów, wykresami aktywności i limitami dostawców.
