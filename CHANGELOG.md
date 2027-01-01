@@ -1,5 +1,16 @@
 # Zmiany w Parley
 
+## 2.8.0 (2027-01-01)
+
+- W widoku zespołu kreska na pasku limitu pokazuje, ile czasu okna już minęło.
+  Dochodzi do końca paska w chwili odnowy. Wypełnienie za kreską oznacza, że
+  limit zużywa się szybciej, niż płynie czas. Kreska zastępuje tekst
+  „odnowa za…”. Tekst zostaje, gdy znany jest czas odnowy, ale kreski nie da się
+  narysować.
+- W Rex liczba pracujących agentów pojawia się po nazwie karty, np. `nazwa (⅄ 3)`.
+  Przy zmianie nazwy możesz zostawić licznik w polu edycji. Po zakończeniu
+  pracy zostanie sama nowa nazwa.
+
 ## 2.7.0 (2027-01-01)
 
 - W widoku zespołu (`parley monitor ID`, `--local`, `--all`) zakładki zastąpił

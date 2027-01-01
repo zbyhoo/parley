@@ -2,6 +2,8 @@
 use super::{super::width, Pair};
 
 const BACKGROUND: u32 = 0x0A0E1C;
+/// Ink::Mark of Pair::Ice, whose high tones are as pale as the usual mark.
+const ICE_MARK: u32 = 0x00C8FF;
 const STILL: [u32; 11] = [
     0x9DA4B8, 0xA0A7BB, 0xA3AABE, 0xA6ADC0, 0xA9B0C3, 0xACB3C6, 0xB0B7C9, 0xB4BACC, 0xB7BED0,
     0xBBC1D3, 0xBFC5D6,
@@ -65,6 +67,8 @@ pub(in crate::team::monitor) enum Ink {
     Glow,
     Spinner,
     Step,
+    /// The time mark on a bar.
+    Mark,
     /// 0–10
     Still(u8),
     /// 0–40
@@ -420,7 +424,7 @@ impl Theme {
                 };
                 let weight = match ink {
                     _ if bold => ";1",
-                    Ink::White => ";1",
+                    Ink::White | Ink::Mark => ";1",
                     Ink::AskFrame | Ink::FaultFrame => ";2",
                     Ink::Frame | Ink::Muted | Ink::Dim | Ink::Empty | Ink::Still(_) => ";2",
                     _ => "",
@@ -429,7 +433,7 @@ impl Theme {
             }
             Depth::Mono => match ink {
                 _ if bold => "\x1b[0;1m",
-                Ink::White | Ink::Ask | Ink::Fault => "\x1b[0;1m",
+                Ink::White | Ink::Mark | Ink::Ask | Ink::Fault => "\x1b[0;1m",
                 Ink::Frame | Ink::Muted | Ink::Dim | Ink::Empty | Ink::Still(_) => "\x1b[0;2m",
                 _ => "\x1b[0m",
             }
@@ -454,6 +458,7 @@ impl Theme {
             Ink::Glow => 0x41ACCB,
             Ink::Spinner => 0x99E3FB,
             Ink::Step => 0xB0BBDE,
+            Ink::Mark => 0xB4EEFF,
             Ink::Still(_) | Ink::Tone(_) | Ink::Alert(_) => 0,
         }
     }
@@ -464,6 +469,7 @@ impl Theme {
             Ink::Still(i) => at(&STILL, i),
             Ink::Tone(i) => at(&TONES[self.pair as usize], i),
             Ink::Alert(i) => at(&ALERTS[self.pair as usize], i),
+            Ink::Mark if self.pair == Pair::Ice => ICE_MARK,
             fixed => Self::fixed_color(fixed),
         }
     }
@@ -486,6 +492,8 @@ impl Theme {
             Ink::Glow => const { indexed(Self::fixed_color(Ink::Glow)) },
             Ink::Spinner => const { indexed(Self::fixed_color(Ink::Spinner)) },
             Ink::Step => const { indexed(Self::fixed_color(Ink::Step)) },
+            Ink::Mark if self.pair == Pair::Ice => const { indexed(ICE_MARK) },
+            Ink::Mark => const { indexed(Self::fixed_color(Ink::Mark)) },
             Ink::Still(i) => at(&STILL_INDEXED, i),
             Ink::Tone(i) => at(&TONES_INDEXED[self.pair as usize], i),
             Ink::Alert(i) => at(&ALERTS_INDEXED[self.pair as usize], i),
@@ -696,6 +704,7 @@ mod tests {
             Ink::Glow,
             Ink::Spinner,
             Ink::Step,
+            Ink::Mark,
         ];
         for pair in [Pair::Mint, Pair::Ice, Pair::Heather] {
             let theme = Theme {

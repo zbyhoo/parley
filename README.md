@@ -71,7 +71,14 @@ otworzyć monitor sesji obok czatu. Zamknięcie panelu klawiszem `q` nie
 przerywa pracy. Opcja `--no-monitor` wyłącza automatyczny panel.
 W innym terminalu otwórz `parley monitor` osobno.
 
-W Rex podczas pracy nazwa karty pokazuje liczbę zajętych agentów (np. `⟳ 3`).
+W Rex Parley dopisuje do nazwy karty liczbę pracujących agentów, np. `nazwa (⅄ 3)`.
+Końcowy dopisek w formacie `(⅄ 3)` Parley zawsze traktuje jako swój licznik.
+Zwykły nawias, np. w `projekt (2)`, pozostaje częścią nazwy.
+Podczas zmiany nazwy możesz zostawić licznik w polu edycji. Po zakończeniu
+pracy z `nowa (⅄ 3)` zostanie `nowa`. Jeśli usuniesz licznik, wróci przy
+następnej aktualizacji. Jeśli zatwierdzisz nazwę z licznikiem już po zakończeniu
+pracy, Parley poprawi ją przy następnej pracy agentów, zamknięciu lub starcie
+sesji. W bezczynności nie odpytuje Rex.
 Gdy kilka sesji pracuje na tej samej karcie, licznik dotyczy jednej z nich.
 Parley pobiera tytuł terminala przy zmianie liczby agentów. Po pracy
 przywraca ręczną nazwę lub tryb automatyczny.
@@ -577,6 +584,12 @@ a zużycie w `parley stats`. Historię przeszukasz przez `parley memory search T
 W widoku globalnym widać, ile limitu zostało (`↻` oznacza czas do odnowienia),
 a w widoku zespołu, ile zużyto. Monitor korzysta z ostatnich odczytów
 i sam nie odpytuje dostawców.
+
+Jasna kreska na pasku limitu w widoku zespołu pokazuje, ile czasu okna już minęło.
+Gdy dojdzie do końca paska, limit się odnowi. Jeśli wypełnienie kończy się przed
+kreską, zużywasz limit wolniej, niż płynie czas. Jeśli sięga za kreskę, zużywasz go
+szybciej. Gdy długość okna lub czas odnowy są nieznane albo pasek jest bardzo krótki,
+kreski nie ma. Jeśli czas odnowy jest znany, zastępuje ją wtedy tekst `odnowa za…`.
 
 ```bash
 parley logs

@@ -1,5 +1,7 @@
 //! One helper per Rex coordinator. Its stdin closes even on MCP SIGKILL.
 //! Only the helper runs rex, and only the lock holder changes the window.
+mod counter;
+
 use super::{quota, session};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -101,12 +103,32 @@ fn inspect(args: &[&str]) -> Result<Value> {
     Ok(serde_json::from_slice(&rex(args)?)?)
 }
 
+// The three required fields also recover 2.7.0 prefixes.
 #[derive(Serialize, Deserialize)]
 struct Change {
     original: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automatic_title: Option<String>,
     // Both sides of an interrupted rename must be recoverable.
     previous: String,
     next: String,
+}
+
+impl Change {
+    fn matches(&self, label: &str) -> bool {
+        if label == self.next || label == self.previous {
+            return true;
+        }
+        // Rex can submit the unchanged title with an earlier count. Its
+        // digit width may also have changed how much of the name fit.
+        let Some((base, count)) = counter::parse(label) else {
+            return false;
+        };
+        let source = self.automatic_title.as_deref().unwrap_or(&self.original);
+        counter::strip(&self.next) == Some(base)
+            || counter::strip(&self.previous) == Some(base)
+            || display(count, source).as_deref() == Some(label.trim_end())
+    }
 }
 
 struct Window {
@@ -196,59 +218,63 @@ impl Window {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        if saved.is_none() && count == 0 {
-            return Ok(());
-        }
         let current = self.label(count != 0)?;
-        let original = match saved {
-            Some(c) if c.next == current || c.previous == current => c.original,
-            Some(_) => {
-                // User edit. Never restore our old base over it.
-                fs::remove_file(&self.path)?;
-                if count == 0 {
-                    return Ok(());
-                }
-                current.clone()
-            }
-            None => current.clone(),
+        let original = match &saved {
+            Some(c) if c.matches(&current) => c.original.clone(),
+            // A late edit can outlive our recovery record.
+            _ => counter::strip(&current).unwrap_or(&current).to_owned(),
         };
-        let automatic = original == format!("Window {}", &self.id[self.id.len() - 8..]);
-        let next = if count == 0 {
-            original.clone()
+        let automatic =
+            original.is_empty() || original == format!("Window {}", &self.id[self.id.len() - 8..]);
+        let automatic_title = if automatic && count != 0 {
+            let v = inspect(&["block", "call", "-b", &self.block, "title"])?;
+            let title = v["title"].as_str().unwrap_or_default();
+            Some(clean_title(title, 128))
         } else {
-            let base = if automatic {
-                let v = inspect(&["block", "call", "-b", &self.block, "title"])?;
-                v["title"].as_str().unwrap_or_default().to_owned()
-            } else {
-                original.clone()
-            };
-            // A user label resembling ours isn't evidence of ownership.
-            if base.starts_with("⟳ ") {
-                return Ok(());
-            }
-            display(count, &base)
+            None
         };
-        if current != next {
+        let decorated = if count == 0 {
+            None
+        } else {
+            display(count, automatic_title.as_deref().unwrap_or(&original))
+        };
+        let restoring = decorated.is_none();
+        let next = decorated.unwrap_or_else(|| original.clone());
+        let cleanup = restoring && (saved.is_some() || current != next);
+        if current == next && !restoring {
+            // The edit already includes the right count. Remember the new base.
+            self.save(&Change {
+                original,
+                automatic_title,
+                previous: current,
+                next,
+            })?;
+        } else if current != next {
             let mut change = Change {
                 original,
+                automatic_title,
                 previous: current.clone(),
                 next: next.clone(),
             };
             self.save(&change)?;
             // Rex has no conditional rename. Keep the final check adjacent to it.
-            if self.label(count != 0)? != current {
+            let checked = self.label(count != 0)?;
+            if checked != current {
+                if counter::strip(&checked).is_some() {
+                    anyhow::bail!("edited Rex label");
+                }
                 fs::remove_file(&self.path)?;
                 return Ok(());
             }
-            let label = if automatic && count == 0 { "" } else { &next };
+            let label = if automatic && restoring { "" } else { &next };
             rex(&["window", "rename", "--", &self.id, label])?;
-            if count != 0 {
+            if !restoring {
                 // A later manual return to an earlier label is also a user edit.
                 change.previous = next;
                 self.save(&change)?;
             }
         }
-        if count == 0 {
+        if cleanup {
             fs::remove_file(&self.path)?;
         }
         Ok(())
@@ -266,14 +292,28 @@ fn check_file(file: &File) -> Result<()> {
     Ok(())
 }
 
-fn display(count: usize, base: &str) -> String {
-    format!("⟳ {count} {base}")
+fn clean_title(base: &str, limit: usize) -> String {
+    base.trim()
         .chars()
         .filter(|c| !c.is_control())
-        .take(128)
-        .collect::<String>()
-        .trim_end()
-        .to_owned()
+        .take(limit)
+        .collect()
+}
+
+fn display(count: usize, base: &str) -> Option<String> {
+    // Rex allows 128 characters, including the separator and the icon.
+    let counter = counter::text(count);
+    let title = clean_title(base, 128 - 1 - counter.chars().count());
+    let title = title.trim();
+    // The 2.7.0 prefix is independent of the current icon.
+    if title.starts_with("⟳ ") || counter::strip(title).is_some() {
+        return None;
+    }
+    Some(if title.is_empty() {
+        counter
+    } else {
+        format!("{title} {counter}")
+    })
 }
 
 fn direct(test: bool) -> bool {
@@ -365,10 +405,7 @@ fn sync(
     }
     if owner.is_none() {
         let path = session::private_dir("rex-tabs")?.join(&id[7..]);
-        // An idle start only needs a lock for an interrupted rename.
-        if n == 0 && !path.try_exists()? {
-            return Ok(());
-        }
+        // Check once even at idle startup for edits submitted after cleanup.
         let window = match acquired {
             Some(w) if w.id == id => w,
             _ => {
@@ -493,10 +530,41 @@ mod tests {
     use super::*;
     #[test]
     fn sanitized_title() {
-        let s = display(12, &format!("ż\r\n{}", "😸".repeat(150)));
+        let s = display(12, &format!("ż\r\n{}", "😸".repeat(150))).unwrap();
         assert_eq!(s.chars().count(), 128);
-        assert!(s.starts_with("⟳ 12 ż😸"));
-        assert_eq!(display(3, ""), "⟳ 3");
+        assert!(s.starts_with("ż😸"));
+        assert!(s.ends_with(&format!(" {}", counter::text(12))));
+        assert_eq!(display(3, "").unwrap(), counter::text(3));
+        assert_eq!(display(1, "⟳ 1 project"), None);
+        assert_eq!(display(3, "\u{1b}⟳ 2 project"), None);
+        assert_eq!(display(1, &counter::text(3)), None);
+    }
+    #[test]
+    fn counter_is_reserved_even_after_whitespace() {
+        assert_eq!(counter::text(3), "(⅄ 3)");
+        assert_eq!(counter::strip("projekt (2)"), None);
+        assert_eq!(counter::strip("nowa (⅄ 3) \t"), Some("nowa"));
+    }
+    #[test]
+    fn filtering_cannot_expose_another_counter() {
+        assert_eq!(display(3, "project (⅄\r 2)"), None);
+    }
+    #[test]
+    fn truncation_cannot_expose_another_counter() {
+        let title = format!("{} (⅄ 2) rest", "x".repeat(116));
+        assert_eq!(display(3, &title), None);
+    }
+    #[test]
+    fn only_a_complete_counter_matches() {
+        let icon = counter::icon().map_or(String::new(), |i| format!("{i} "));
+        let label = format!("project (2) ({icon}12)");
+        assert_eq!(counter::strip(&label), Some("project (2)"));
+        assert_eq!(counter::text(12), format!("({icon}12)"));
+        for invalid in ["", "0", "03", "+3", "-3", " 3", "3 ", "three"] {
+            assert_eq!(counter::strip(&format!("name ({icon}{invalid})")), None);
+        }
+        assert_eq!(counter::strip(&format!("{label} rest")), None);
+        assert_eq!(counter::strip(&format!("name({icon}3)")), None);
     }
     #[test]
     fn only_full_ids() {

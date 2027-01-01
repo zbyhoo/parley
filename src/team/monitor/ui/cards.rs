@@ -84,12 +84,17 @@ pub(in crate::team::monitor) struct Card {
 pub(in crate::team::monitor) struct Gauge {
     pub(in crate::team::monitor) label: String,
     pub(in crate::team::monitor) used: Option<f64>,
+    /// The part of the window that has passed, 0 to 1.
+    pub(in crate::team::monitor) passed: Option<f64>,
+    /// The same in words, for a bar without the mark. May be empty.
+    pub(in crate::team::monitor) renewal: String,
 }
 
 #[derive(Clone, Debug)]
 pub(in crate::team::monitor) struct Meter {
     pub(in crate::team::monitor) name: String,
     pub(in crate::team::monitor) gauges: Vec<Gauge>,
+    /// When empty, the drawing describes the bars that it shows.
     pub(in crate::team::monitor) note: String,
     pub(in crate::team::monitor) spent: bool,
 }
@@ -218,6 +223,13 @@ fn percent(used: Option<f64>) -> String {
         Some(k) if k >= 1.0 => "100%".into(),
         Some(k) => format!("{}%", ((k * 100.0 + 0.5) as usize).min(99)),
     }
+}
+
+/// The cell of the time mark. It takes the place of a cell of the bar, so a very
+/// short bar has none.
+fn mark_cell(passed: Option<f64>, bar: usize) -> Option<usize> {
+    let passed = passed.filter(|_| bar >= 5)?;
+    Some(((passed * bar as f64) as usize).min(bar - 1))
 }
 
 fn meter_ink(k: f64) -> Ink {
@@ -607,7 +619,9 @@ impl<'a> Sheet<'a> {
             } else {
                 0
             };
-            for (r, gauge) in meter.gauges[first..].iter().take(h - 2).enumerate() {
+            let shown = meter.gauges[first..].iter().take(h - 2);
+            let mut note = meter.note.as_str();
+            for (r, gauge) in shown.clone().enumerate() {
                 let y = y + 1 + r;
                 self.put(a + 2, y, &gauge.label, Ink::Muted);
                 let pct = percent(gauge.used);
@@ -626,8 +640,15 @@ impl<'a> Sheet<'a> {
                     };
                     self.put(a + start + k, y, "■", ink);
                 }
+                if let Some(k) = mark_cell(gauge.passed, bar) {
+                    self.put(a + start + k, y, "┃", Ink::Mark);
+                } else if note.is_empty() {
+                    note = &gauge.renewal;
+                }
             }
-            let mut note = meter.note.as_str();
+            if note.is_empty() && shown.clone().all(|g| g.used.is_none()) {
+                note = "brak pomiaru";
+            }
             if cells(note) > b - a - 5 {
                 note = match note {
                     "brak pomiaru" => "brak pom.",
@@ -988,18 +1009,26 @@ pub(in crate::team::monitor) fn fixture(count: usize) -> Scene {
         })
         .collect();
     let meters = [
-        ("claude", 0.62, 0.31, "odnowa za 2h 10m", false),
-        ("codex", 0.38, 0.74, "odnowa za 3h 41m", false),
-        ("agy", 1.0, 0.57, "wraca za 1h 52m", true),
+        ("claude", [0.62, 0.31], [0.57, 0.5], "2h 10m", "", false),
+        ("codex", [0.38, 0.74], [0.9, 0.4], "30m", "", false),
+        (
+            "agy",
+            [1.0, 0.57],
+            [0.63, 0.0],
+            "1h 52m",
+            "wraca za 1h 52m",
+            true,
+        ),
     ]
     .into_iter()
-    .map(|(name, short, long, note, spent)| Meter {
+    .map(|(name, used, passed, renewal, note, spent)| Meter {
         name: name.into(),
-        gauges: [("5h", short), ("7d", long)]
-            .into_iter()
-            .map(|(label, used)| Gauge {
-                label: label.into(),
-                used: Some(used),
+        gauges: (0..2)
+            .map(|i| Gauge {
+                label: ["5h", "7d"][i].into(),
+                used: Some(used[i]),
+                passed: Some(passed[i]),
+                renewal: format!("odnowa za {renewal}"),
             })
             .collect(),
         note: note.into(),
@@ -1056,9 +1085,9 @@ mod tests {
 │ limit agy                                                                    │
 ╰─ wraca za 1h 52m ───── aktywność 1 min  5 min  30 min  całość [t] mięta [k] ─╯
 ╭─ limit claude ──────────┬─ limit codex ────────────┬─ limit agy ─────────────╮
-│ 5h ■■■■■■■■■■■■■■■  62% │ 5h ■■■■■■■■■■■■■■■■  38% │ 5h ■■■■■■■■■■■■■■■ 100% │
-│ 7d ■■■■■■■■■■■■■■■  31% │ 7d ■■■■■■■■■■■■■■■■  74% │ 7d ■■■■■■■■■■■■■■■  57% │
-╰─ odnowa za 2h 10m ──────┴─ odnowa za 3h 41m ───────┴─ wraca za 1h 52m ───────╯
+│ 5h ■■■■■■■■┃■■■■■■  62% │ 5h ■■■■■■■■■■■■■■┃■  38% │ 5h ■■■■■■■■■┃■■■■■ 100% │
+│ 7d ■■■■■■■┃■■■■■■■  31% │ 7d ■■■■■■┃■■■■■■■■■  74% │ 7d ┃■■■■■■■■■■■■■■  57% │
+╰─────────────────────────┴──────────────────────────┴─ wraca za 1h 52m ───────╯
 "),
         (80, 24, 8, "
 ╭─   api-fix ────────────────────────────────────── gpt-6.3-astra high ▁▂▃▄▅ ──╮
@@ -1079,9 +1108,9 @@ mod tests {
 │ pisze   CHANGELOG.md      1m                                                 │
 ╰─────────────────────── aktywność 1 min  5 min  30 min  całość [t] mięta [k] ─╯
 ╭─ limit claude ──────────┬─ limit codex ────────────┬─ limit agy ─────────────╮
-│ 5h ■■■■■■■■■■■■■■■  62% │ 5h ■■■■■■■■■■■■■■■■  38% │ 5h ■■■■■■■■■■■■■■■ 100% │
-│ 7d ■■■■■■■■■■■■■■■  31% │ 7d ■■■■■■■■■■■■■■■■  74% │ 7d ■■■■■■■■■■■■■■■  57% │
-╰─ odnowa za 2h 10m ──────┴─ odnowa za 3h 41m ───────┴─ wraca za 1h 52m ───────╯
+│ 5h ■■■■■■■■┃■■■■■■  62% │ 5h ■■■■■■■■■■■■■■┃■  38% │ 5h ■■■■■■■■■┃■■■■■ 100% │
+│ 7d ■■■■■■■┃■■■■■■■  31% │ 7d ■■■■■■┃■■■■■■■■■  74% │ 7d ┃■■■■■■■■■■■■■■  57% │
+╰─────────────────────────┴──────────────────────────┴─ wraca za 1h 52m ───────╯
 "),
         (60, 20, 8, "
 ╭─   api-fix ─────────────────────── gpt-6.3-astra ▁▂▃▄▅ ──╮
@@ -1102,8 +1131,8 @@ mod tests {
 │ CHANGELOG.md      1m                                     │
 ╰─────────────────────── 1 min  5 min  30 min  całość [t] ─╯
 ╭─ limit claude ────┬─ limit codex ────┬─ limit agy ───────╮
-│ 5h ■■■■■■■■■  62% │ 5h ■■■■■■■■  38% │ 5h ■■■■■■■■■ 100% │
-╰─ za 2h 10m ───────┴─ za 3h 41m ──────┴─ wraca za 1h 52m ─╯
+│ 5h ■■■■■┃■■■  62% │ 5h ■■■■■■■┃  38% │ 5h ■■■■■┃■■■ 100% │
+╰───────────────────┴──────────────────┴─ wraca za 1h 52m ─╯
 "),
         (50, 14, 8, "
 ╭────────────────────────────────────────────────╮
@@ -1117,9 +1146,9 @@ mod tests {
 │   wydanie    CHANGE…    1m      sonnet-… ▁▂▃▄▅ │
 ╰─────────────────────────────────── 1 min  [t] ─╯
 ╭─ claude ──────┬─ limit codex ──┬─ limit agy ───╮
-│ 5h ■■■■■  62% │ 5h ■■■■■■  38% │ 5h ■■■■■ 100% │
-│ 7d ■■■■■  31% │ 7d ■■■■■■  74% │ 7d ■■■■■  57% │
-╰─ za 2h 10m ───┴─ za 3h 41m ────┴─ za 1h 52m ───╯
+│ 5h ■■┃■■  62% │ 5h ■■■■■┃  38% │ 5h ■■■┃■ 100% │
+│ 7d ■■┃■■  31% │ 7d ■■┃■■■  74% │ 7d ┃■■■■  57% │
+╰───────────────┴────────────────┴─ za 1h 52m ───╯
 "),
         (44, 8, 5, "
 ╭──────────────────────────────────────────╮
@@ -1129,7 +1158,7 @@ mod tests {
 ╰─ +2 ↑↓ ───────────────────── 1 min  [t] ─╯
 ╭─ claude ────┬─ codex ──────┬─ limit agy ─╮
 │ 5h ■■■  62% │ 5h ■■■■  38% │ 5h ■■■ 100% │
-╰─ za 2h 10m ─┴─ za 3h 41m ──┴─ za 1h 52m ─╯
+╰─ za 2h 10m ─┴─ za 30m ─────┴─ za 1h 52m ─╯
 "),
     ];
 
@@ -1204,6 +1233,132 @@ mod tests {
         }
         let lines = rows(&picture(&scene, 57, 8).canvas);
         assert!(lines[5].contains("codex") && !lines[5].contains("+1"));
+    }
+
+    /// Rows of one meter of this width and the picture.
+    fn one_meter(w: usize, used: f64, passed: Option<f64>) -> (Picture, Vec<String>) {
+        let mut scene = fixture(0);
+        let gauge = Gauge {
+            label: "5h".into(),
+            used: Some(used),
+            passed,
+            renewal: "odnowa za 2h 10m".into(),
+        };
+        scene.meters.truncate(1);
+        scene.meters[0].gauges = vec![gauge];
+        let picture = picture(&scene, w, 8);
+        let rows = rows(&picture.canvas);
+        (picture, rows)
+    }
+
+    #[test]
+    fn time_mark_moves_from_the_start_to_the_end_of_the_window() {
+        // The bar has 35 cells from column 5.
+        let place = |passed| {
+            let (picture, rows) = one_meter(47, 0.5, Some(passed));
+            assert!(rows.iter().all(|row| !row.contains("odnowa")), "{rows:?}");
+            let row = picture.canvas.row(4);
+            assert!((5..40).all(|x| matches!(row[x].ch, '■' | '┃')));
+            let marks: Vec<_> = (0..47).filter(|&x| row[x].ink == Ink::Mark).collect();
+            assert_eq!(marks.len(), 1);
+            assert_eq!(row[marks[0]].ch, '┃');
+            marks[0] - 5
+        };
+        for (passed, cell) in [
+            (0.0, 0),
+            (0.02, 0),
+            (0.5, 17),
+            (0.97, 33),
+            (0.98, 34),
+            (1.0, 34),
+        ] {
+            assert_eq!(place(passed), cell, "{passed}");
+        }
+        // The fill and the percentage stay where they were.
+        let (marked, text) = one_meter(47, 0.5, Some(0.9));
+        let (plain, _) = one_meter(47, 0.5, None);
+        for x in (0..47).filter(|&x| x != 36) {
+            assert_eq!(marked.canvas.row(4)[x], plain.canvas.row(4)[x], "{x}");
+        }
+        assert!(text[4].contains(" 50%"));
+    }
+
+    #[test]
+    fn bar_without_a_time_mark_keeps_the_text_in_the_same_layout() {
+        let (marked, a) = one_meter(47, 0.5, Some(0.5));
+        let (plain, b) = one_meter(47, 0.5, None);
+        assert!(!b[4].contains('┃') && b[6].contains("odnowa za 2h 10m"));
+        assert_eq!(a.len(), b.len());
+        for y in [0, 1, 2, 3, 5, 7] {
+            assert_eq!(marked.canvas.row(y), plain.canvas.row(y));
+        }
+        for bar in 0..5 {
+            assert_eq!(mark_cell(Some(0.5), bar), None);
+        }
+        assert_eq!(mark_cell(Some(0.5), 5), Some(2));
+        assert_eq!(mark_cell(None, 20), None);
+    }
+
+    #[test]
+    fn missing_measurement_is_judged_by_the_visible_bars() {
+        let gauge = |label: &str, used, passed, renewal: &str| Gauge {
+            label: label.into(),
+            used,
+            passed,
+            renewal: renewal.into(),
+        };
+        let unknown = gauge("5h", None, None, "");
+        let timed = gauge("7d", None, Some(0.5), "odnowa za 3d 12h");
+        let untimed = gauge("7d", None, None, "odnowa za 3d 12h");
+        let measured = gauge("7d", Some(0.5), None, "");
+        // The last row of the meters in the lowest and in the usual frame.
+        let notes = |gauges: [&Gauge; 2]| {
+            let mut scene = fixture(5);
+            scene.meters.truncate(1);
+            scene.meters[0].gauges = gauges.map(Gauge::clone).into();
+            [(8, 7), (24, 23)].map(|(h, y)| {
+                let rows = rows(&picture(&scene, 80, h).canvas);
+                // The lowest frame has only one bar.
+                assert_eq!(rows[y - 2].contains('■'), h == 24, "{rows:?}");
+                rows[y].trim_matches(['╰', '─', '╯', ' ']).to_owned()
+            })
+        };
+        let missing = "brak pomiaru";
+        assert_eq!(notes([&unknown, &timed]), [missing, missing]);
+        assert_eq!(notes([&unknown, &untimed]), [missing, "odnowa za 3d 12h"]);
+        assert_eq!(notes([&unknown, &unknown]), [missing, missing]);
+        assert_eq!(notes([&unknown, &measured]), [missing, ""]);
+        assert_eq!(notes([&measured, &unknown]), ["", ""]);
+    }
+
+    #[test]
+    fn time_mark_differs_from_both_parts_of_a_bar_in_every_palette() {
+        let mut canvas = Canvas::new(3, 1);
+        canvas.put(0, 0, "■", Ink::Tone(20));
+        canvas.put(1, 0, "┃", Ink::Mark);
+        canvas.put(2, 0, "■", Ink::Empty);
+        for (depth, style) in [
+            (Depth::True, "\x1b[0;48;2;10;14;28;38;2;180;238;255m┃"),
+            (Depth::Indexed, "\x1b[0;48;5;233;38;5;159m┃"),
+            (Depth::Basic, "\x1b[0;1m┃"),
+            (Depth::Mono, "\x1b[0;1m┃"),
+        ] {
+            let theme = Theme {
+                pair: Pair::Mint,
+                depth,
+            };
+            let out = theme.paint(None, &canvas);
+            assert!(out.contains(style), "{out:?}");
+        }
+        // The high tones of this pair are as pale as the usual mark.
+        for (depth, style) in [
+            (Depth::True, "38;2;0;200;255m┃"),
+            (Depth::Indexed, "38;5;45m┃"),
+        ] {
+            let pair = Pair::Ice;
+            let out = Theme { pair, depth }.paint(None, &canvas);
+            assert!(out.contains(style), "{out:?}");
+        }
     }
 
     #[test]

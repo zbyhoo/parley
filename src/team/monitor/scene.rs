@@ -537,18 +537,22 @@ fn meter(p: &Provider, pools: &[Provider], now: u64) -> Meter {
         if used.is_some_and(|n| n >= 1.0) {
             reset = if spent { reset.max(end) } else { end };
             spent = true;
-        } else if !spent && reset.is_none() {
-            reset = end;
         }
         gauges.push(Gauge {
             label: label.into(),
             used,
+            passed: w.passed(now),
+            renewal: end
+                .map(|t| format!("odnowa za {}", interval((t - now).div_ceil(60_000))))
+                .unwrap_or_default(),
         });
     }
     if gauges.is_empty() {
         gauges.push(Gauge {
             label: "5h".into(),
             used: None,
+            passed: None,
+            renewal: String::new(),
         });
     }
     let note = match (spent, p.status, reset) {
@@ -559,8 +563,6 @@ fn meter(p: &Provider, pools: &[Provider], now: u64) -> Meter {
             .read_at_ms
             .map(|t| format!("pomiar sprzed {}", interval(now.saturating_sub(t) / 60_000)))
             .unwrap_or_else(|| "brak pomiaru".into()),
-        (_, _, Some(t)) => format!("odnowa za {}", interval((t - now).div_ceil(60_000))),
-        _ if gauges.iter().all(|g| g.used.is_none()) => "brak pomiaru".into(),
         _ => String::new(),
     };
     Meter {
@@ -1089,13 +1091,46 @@ mod tests {
         assert_eq!(m.gauges[0].label, "5h");
         assert_eq!(m.gauges[0].used, Some(0.996));
         assert_eq!(m.gauges[1].used, Some(0.8));
-        assert_eq!(m.note, "odnowa za 1h 52m");
+        assert!(m.note.is_empty());
+        assert_eq!(m.gauges[0].renewal, "odnowa za 1h 52m");
+        assert!((m.gauges[0].passed.unwrap() - 188. / 300.).abs() < 1e-9);
+        assert!((m.gauges[1].passed.unwrap() - 9968. / 10080.).abs() < 1e-9);
+        // It renewed at this very moment.
+        assert_eq!(meters[1].gauges[0].passed, None);
+        assert!(meters[1].gauges[0].renewal.is_empty());
         assert!(!meters[1].spent);
         assert_eq!(meters[1].gauges[0].used, None);
         assert_eq!(meters[1].note, "pomiar sprzed 3d 4h");
         assert_eq!(meters[2].gauges[0].used, None);
         assert_eq!(meters[2].note, "brak pomiaru");
         assert_eq!(meters[3].gauges[0].label, "60m");
+        // The reset is further than the length allows: keep the text only.
+        assert_eq!(meters[3].gauges[0].passed, None);
+        assert_eq!(meters[3].gauges[0].renewal, "odnowa za 1h 52m");
+    }
+
+    #[test]
+    fn time_mark_repaints_only_when_it_changes_cells() {
+        const HOUR: u64 = 3_600_000;
+        let window = |label, reset| window("", label, 60., NOW + reset);
+        let limits = [provider(
+            "claude",
+            vec![window("5 h", 5 * HOUR), window("7 dni", 168 * HOUR)],
+        )];
+        let canvas = |ms: u64| {
+            let scene = build(&[], None, &limits, NOW + ms);
+            ui::cards::draw(&scene, &ui::cards::Look::default(), 80, 24).canvas
+        };
+        // One hour of readings twice a second.
+        let mut old = canvas(0);
+        let mut painted = 0;
+        for i in 1..=7200 {
+            let next = canvas(i * 500);
+            painted += usize::from(next != old);
+            old = next;
+        }
+        // 69 cells in 5 hours.
+        assert!((13..=14).contains(&painted), "{painted}");
     }
 
     #[test]
