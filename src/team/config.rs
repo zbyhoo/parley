@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 const PI_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 pub const AGY_LEVELS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
-const BUILTINS: [&str; 4] = ["agy", "claude", "codex", "pi"];
+pub(super) const BUILTINS: [&str; 4] = ["agy", "claude", "codex", "pi"];
 pub type Registry = BTreeMap<String, Adapter>;
 
 #[derive(Clone, Deserialize)]
@@ -533,6 +533,70 @@ pub(super) fn agent_tools(
 
 fn dir() -> Result<PathBuf> {
     Ok(home()?.join(".config/parley"))
+}
+
+fn monitor_settings(dir: &Path) -> Result<serde_json::Map<String, Value>> {
+    let file = match File::open(dir.join("monitor.json")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => return Err(e.into()),
+    };
+    let settings: serde_json::Map<String, Value> =
+        serde_json::from_reader(file).context("invalid monitor.json")?;
+    ensure!(
+        settings.get("colors").is_none_or(Value::is_string),
+        "invalid monitor colors"
+    );
+    Ok(settings)
+}
+
+pub(super) fn monitor_colors() -> Option<String> {
+    monitor_settings(&dir().ok()?)
+        .ok()?
+        .get("colors")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+pub(super) fn save_monitor_colors(colors: &str) -> Result<()> {
+    write_monitor_colors(&dir()?, colors)
+}
+
+fn write_monitor_colors(dir: &Path, colors: &str) -> Result<()> {
+    let mut settings = monitor_settings(dir)?;
+    settings.insert("colors".into(), colors.into());
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer_pretty(tmp.as_file_mut(), &settings)?;
+    tmp.persist(dir.join("monitor.json"))?;
+    Ok(())
+}
+
+#[test]
+fn monitor_colors_round_trip_preserves_unknown_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("parley");
+    assert!(monitor_settings(&dir).unwrap().is_empty());
+    assert!(!dir.exists());
+    write_monitor_colors(&dir, "ice").unwrap();
+    assert_eq!(monitor_settings(&dir).unwrap()["colors"], "ice");
+    let path = dir.join("monitor.json");
+    fs::write(&path, r#"{"colors":"ice","other":{"n":3}}"#).unwrap();
+    write_monitor_colors(&dir, "heather").unwrap();
+    let saved = monitor_settings(&dir).unwrap();
+    assert_eq!(saved["colors"], "heather");
+    assert_eq!(saved["other"], json!({"n":3}));
+}
+
+#[test]
+fn monitor_colors_never_overwrite_invalid_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("monitor.json");
+    for contents in ["{", "[]", "null", r#"{"colors":42}"#] {
+        fs::write(&path, contents).unwrap();
+        assert!(write_monitor_colors(temp.path(), "mint").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+    }
 }
 
 pub fn adapters() -> Result<Registry> {

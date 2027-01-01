@@ -71,6 +71,13 @@ otworzyć monitor sesji obok czatu. Zamknięcie panelu klawiszem `q` nie
 przerywa pracy. Opcja `--no-monitor` wyłącza automatyczny panel.
 W innym terminalu otwórz `parley monitor` osobno.
 
+W Rex podczas pracy nazwa karty pokazuje liczbę zajętych agentów (np. `⟳ 3`).
+Gdy kilka sesji pracuje na tej samej karcie, licznik dotyczy jednej z nich.
+Parley pobiera tytuł terminala przy zmianie liczby agentów. Po pracy
+przywraca ręczną nazwę lub tryb automatyczny.
+Ręczna zmiana nazwy dokładnie w chwili zapisu może zostać nadpisana.
+Aby wyłączyć oznaczenie, uruchom np. `PARLEY_REX_TAB=0 parley claude`.
+
 ```bash
 parley codex --no-monitor
 parley sessions
@@ -505,9 +512,9 @@ a powód z `set_team`, szablonu lub `update` obejmuje pierwsze zadanie agenta.
 Z dowolnym niepustym, ogólnym `quota_reason` (do 200 znaków, bez danych
 prywatnych ani treści zadania) zlecenie rusza od razu — Parley nie
 ocenia powodu, nie liczy wyjątków i niczego nie zakazuje. Powód zapisuje się
-w dzienniku (w `--private` tylko fakt jego podania) oraz widać go w `list`
-i w szczegółach agenta w monitorze. Trwające tury, delegacja w przyjętej turze
-(dziedziczy powód rodzica), odpowiedź użytkownika na pytanie agenta, `stop`,
+w dzienniku (w `--private` tylko fakt jego podania) i widać go w `list`.
+Trwające tury, delegacja w przyjętej turze (dziedziczy powód rodzica),
+odpowiedź użytkownika na pytanie agenta, `stop`,
 wznowienia i zadania już w kolejce przechodzą bez pytania, a przy braku
 alternatywy zlecenie rusza normalnie z informacją w wyniku.
 
@@ -533,15 +540,43 @@ Enter otwiera sesję. Strzałkami wybierz agenta i naciśnij Enter,
 Liczniki pytań i błędów zostają widoczne. Esc cofa o poziom, `q` zamyka
 monitor. Monitor tylko pokazuje stan. Możesz go zamknąć i otworzyć ponownie.
 
-W lokalnym widoku klawisze `1`–`5` przełączają zespół, projekt,
-zdarzenia, zużycie i historię projektu. Na karcie `5` naciśnij `/`,
-wpisz szukany tekst i zatwierdź Enterem. Strzałkami wybierz wynik,
-Enterem otwórz zapisaną turę.
+Widok zespołu (`ID`, `--local`, `--all`) pokazuje na jednym ekranie karty
+agentów. Karta pokazuje nazwę, model, poziom wysiłku (`effort`), bieżącą
+czynność, łączny czas pracy i wykres aktywności. Łącznik świeci, gdy agent
+czeka na wynik podagenta. W małym oknie monitor skraca karty nawet do
+jednego wiersza na agenta.
 
-W obu monitorach widać limity dostawców. Przy małej ilości miejsca
-pierwszeństwo ma najmniejszy pozostały procent. Symbol `↻` pokazuje
-czas do odnowienia. Więcej szczegółów znajdziesz na karcie `4`.
-Monitor korzysta z ostatnich odczytów, sam nie odpytuje dostawców.
+Żółta ramka oznacza pytanie do Ciebie, a czerwona oznacza błąd lub limit.
+Na wysokiej karcie obok pytania jest miejsce na czas pracy i wykres. Na skróconej
+karcie pytanie zajmuje ich miejsce. Treść pytania widać tylko w Twoim
+interaktywnym terminalu. Odpowiedz w czacie zarządcy.
+
+Im częściej agent używa narzędzi i im więcej tekstu pisze, tym wyższy wykres.
+Skala jest wspólna dla wszystkich agentów. Prawa krawędź pokazuje chwilę obecną.
+Przerwy w pracy zostawiają puste miejsce, a długie polecenie widać jako
+niski, równy pas. Codex nie zgłasza postępu w trakcie takiego polecenia,
+a tekst przekazuje całymi wiadomościami.
+Własne adaptery nie przekazują danych o aktywności.
+
+Klawisz `t` zmienia okres wykresu (1 min, 5 min, 30 min, całość), a `k`
+zmienia kolory. Monitor zapisuje wybór kolorów w `~/.config/parley/monitor.json`.
+Strzałki ↑/↓ przewijają widok, a `q` zamyka monitor.
+
+Gdy brakuje miejsca, monitor może zwinąć całą grupę (agenta wraz
+z podagentami), jeśli nikt w niej nie pracuje od co najmniej 5 minut.
+Grupy z pytaniem lub błędem pozostają rozwinięte. Klawisz `a` pokazuje
+zwinięte grupy lub ponownie je ukrywa.
+
+Wykresy i treść pytań są dostępne, gdy sesję i monitor uruchomisz z tego
+samego pliku programu. Po aktualizacji uruchom sesję ponownie. Po każdym
+restarcie sesji wykresy zaczynają się od nowa.
+
+Zapisane sesje znajdziesz w `parley sessions`, zdarzenia w `parley logs`,
+a zużycie w `parley stats`. Historię przeszukasz przez `parley memory search TEKST`.
+
+W widoku globalnym widać, ile limitu zostało (`↻` oznacza czas do odnowienia),
+a w widoku zespołu, ile zużyto. Monitor korzysta z ostatnich odczytów
+i sam nie odpytuje dostawców.
 
 ```bash
 parley logs
@@ -717,7 +752,7 @@ Twoje ograniczenia dotyczące kosztów i udostępniania.
 
 W interaktywnym monitorze w swoim terminalu nadal widzisz sesje prywatne.
 Przy `--once` lub przekierowaniu wyjścia monitor pomija je zarówno
-na liście globalnej, jak i w widoku lokalnym.
+na liście globalnej, jak i w widoku zespołu.
 
 **Prywatna sesja nadal pozostawia dane na komputerze.** Działają zapis
 zespołu, dziennik diagnostyczny, wspólne pomiary limitów i historie

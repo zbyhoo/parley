@@ -1,7 +1,7 @@
 //! One terminal can host several native chats. Only a hook launched directly
 //! by that terminal can move the binding. MCP and hooks read the same atomic
 //! snapshot. Never infer a switch from a prompt or a model-supplied argument.
-use super::{journal, launcher, monitor, session};
+use super::{journal, launcher, memory, monitor, session, wake::Phase};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -32,6 +32,7 @@ fn turn_id_hash(input: &serde_json::Value) -> Option<u64> {
 /// Per-turn state tracked atomically in `.route` for synchronous Stop/BeforeSettle
 /// decisions and Claude's dual (sync + asyncRewake) Stop handlers.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Hash))]
 pub(super) struct Turn {
     /// Incremented only on real user messages (and chat switches / non-compact SessionStart).
     /// Used to expire `yield_turn` and reset adaptive `wait` timeouts.
@@ -71,7 +72,58 @@ pub(super) struct Turn {
     /// ran out of time. A synchronous Stop that started earlier must not continue it.
     #[serde(default)]
     pub timed_out_ms: u64,
+    /// Hashes of the last turns replaced by a newer one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    replaced: Vec<u64>,
+    /// When the last accepted hook was launched, and the last one that did not
+    /// end a turn.
+    #[serde(default)]
+    changed: u64,
+    #[serde(default)]
+    worked: u64,
+    /// The user has interrupted this turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    interrupted: bool,
+    /// The value of turn_gen at the last message of the user that memory must not
+    /// keep. Claude can answer it in a later turn. 0 means that all such messages
+    /// have got their answers, None that memory has never been off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    private_gen: Option<u64>,
 }
+
+/// An event of the coordinator and when its hook was launched, if known.
+#[derive(Clone, Copy)]
+struct Hook<'a> {
+    native: &'a str,
+    event: &'a str,
+    input: &'a serde_json::Value,
+    born: Option<u64>,
+}
+
+impl<'a> Hook<'a> {
+    /// The event that this process reports.
+    fn new(native: &'a str, event: &'a str, input: &'a serde_json::Value) -> Self {
+        let born = monitor::process::born();
+        Hook {
+            native,
+            event,
+            input,
+            born,
+        }
+    }
+}
+
+/// The turn that a Stop ends and its number in that turn.
+type End = (u64, u32);
+
+#[derive(PartialEq)]
+enum Origin {
+    Current,
+    New(u64),
+    Old,
+}
+
+const REPLACED_TURNS: usize = 16;
 
 impl Turn {
     fn initial() -> Self {
@@ -87,6 +139,12 @@ impl Turn {
         if real_user {
             self.user_gen = self.user_gen.saturating_add(1).max(1);
         }
+        if let Some(old) = self.active_turn_id.filter(|id| Some(*id) != turn_id) {
+            self.replaced.push(old);
+            let extra = self.replaced.len().saturating_sub(REPLACED_TURNS);
+            self.replaced.drain(..extra);
+        }
+        self.interrupted = false;
         self.active_turn_id = turn_id;
         self.forced = 0;
         self.sync_count = 0;
@@ -96,11 +154,42 @@ impl Turn {
         self.timed_out_ms = 0;
     }
 
-    fn is_stale_turn(&self, input: &serde_json::Value) -> bool {
-        matches!(
-            (self.active_turn_id, turn_id_hash(input)),
-            (Some(current), Some(incoming)) if incoming != current
-        )
+    fn mark(&mut self, h: &Hook) {
+        let born = h.born.unwrap_or_default();
+        self.changed = self.changed.max(born);
+        if !matches!(h.event, "Stop" | "StopFailure" | "Interrupt") {
+            self.worked = self.worked.max(born);
+        }
+    }
+
+    /// The user has just sent a message that memory must not keep.
+    fn hide(&mut self) {
+        self.private_gen = Some(self.turn_gen);
+    }
+
+    /// Whether the turn that ends has no message that memory must not keep. A
+    /// message typed by the user starts a turn only when no other one waits, so
+    /// the ones from before that turn have got their answers. Nothing is known
+    /// any more about a turn that has been replaced.
+    fn is_public(&mut self, input: &serde_json::Value, memory: bool, typed: bool) -> bool {
+        if !memory {
+            // Its other handler can find memory on again.
+            self.private_gen.get_or_insert(0);
+            return false;
+        }
+        let Some(last) = self.private_gen else {
+            return true;
+        };
+        let active = turn_id_hash(input) == self.active_turn_id;
+        if active && typed && self.turn_gen > last {
+            self.private_gen = Some(0);
+        }
+        active && self.private_gen == Some(0)
+    }
+
+    /// Returns true only once for every turn.
+    fn finish(&mut self) -> bool {
+        self.finalized_gen.replace(self.turn_gen) != Some(self.turn_gen)
     }
 }
 
@@ -230,7 +319,7 @@ pub(super) struct Route {
     #[serde(default)]
     pub leaving: Option<bool>,
     #[serde(default)]
-    pub phase: super::wake::Phase,
+    pub phase: Phase,
     /// Time of the last hook. A turn can end without its Stop.
     #[serde(default)]
     pub active: u64,
@@ -268,6 +357,9 @@ pub(super) struct Seen {
     pub finalize: bool,
     /// The event belongs to an earlier turn and must have no effect.
     pub stale: bool,
+    /// The message came during a turn, which can still pass it to the next one,
+    /// or memory must not keep it.
+    pub hidden: bool,
 }
 
 fn write(path: &Path, route: &Route) -> Result<()> {
@@ -446,6 +538,322 @@ impl Route {
         false
     }
 
+    /// The only decision which turn an event comes from.
+    ///
+    /// Claude can start a turn without a prompt hook: for a shell command of the
+    /// user and for a message queued during the previous turn, which was reported
+    /// under the ID of that turn. It launches hooks in the order of events, but
+    /// they can come here in any other. So an event is old if its hook was
+    /// launched before the last accepted one, and an unknown turn is otherwise a
+    /// new one. Both handlers of a Stop belong together, so only later work makes
+    /// them old. Other CLIs announce every turn.
+    fn origin(&self, h: &Hook) -> Origin {
+        let claude = self.host == "claude";
+        // Only a prompt or a new start attaches the chat again.
+        if claude && (self.pending || self.phase == Phase::Detached) {
+            return Origin::Old;
+        }
+        let Some(id) = turn_id_hash(h.input) else {
+            return Origin::Current;
+        };
+        let active = self.turn.active_turn_id == Some(id);
+        let last = match h.event {
+            "Stop" if active => self.turn.worked,
+            // Linux gives equal times to processes started within 10 ms. Then the
+            // end of a turn is the last one, because it starts the listening.
+            "PreToolUse" if active && matches!(self.phase, Phase::Stopped(_)) => {
+                self.turn.changed.saturating_add(1)
+            }
+            _ => self.turn.changed,
+        };
+        if self.turn.replaced.contains(&id) || (claude && h.born.is_some_and(|born| born < last)) {
+            return Origin::Old;
+        }
+        match self.turn.active_turn_id {
+            _ if active => Origin::Current,
+            _ if claude => Origin::New(id),
+            Some(_) if h.event != "PreToolUse" => Origin::Old,
+            _ => Origin::Current,
+        }
+    }
+
+    /// Whether an event is old and must have no effect. Otherwise its turn is
+    /// the current one afterwards.
+    fn is_old(&mut self, h: &Hook) -> bool {
+        let origin = self.origin(h);
+        if let Origin::New(id) = origin {
+            self.turn.advance(false, Some(id));
+            self.turn.mark(h);
+            if h.born.is_none() && self.turn.private_gen.is_some() {
+                // It can also be an earlier turn with a private message.
+                self.turn.hide();
+            }
+            self.phase = Phase::Working(Some(id));
+        }
+        origin == Origin::Old
+    }
+
+    fn foreign(&self, native: &str) -> bool {
+        !self.current.native.is_empty() && self.current.native != native
+    }
+
+    /// An asynchronous Stop handler starts waiting for the synchronous one.
+    fn claim(&mut self, h: &Hook) -> Option<End> {
+        if self.foreign(h.native) || self.is_old(h) {
+            return None;
+        }
+        self.hooked = true;
+        self.turn.mark(h);
+        self.turn.async_count = self.turn.async_count.saturating_add(1);
+        Some((self.turn.turn_gen, self.turn.async_count))
+    }
+
+    /// What the synchronous handler has decided, if it has already run.
+    fn verdict(&self, h: &Hook, (turn_gen, seq): End) -> Option<AsyncStop> {
+        if self.turn.turn_gen != turn_gen
+            || self.pending
+            || self.foreign(h.native)
+            || self.origin(h) != Origin::Current
+            || self.turn.sync_count > seq
+        {
+            return Some(AsyncStop::Skip);
+        }
+        (self.turn.sync_count == seq).then(|| {
+            if self.turn.last_sync_continue {
+                return AsyncStop::Skip;
+            }
+            AsyncStop::Wake {
+                id: self.current.id.clone(),
+                unavailable: self.current.unavailable.is_some(),
+                finalize: false,
+            }
+        })
+    }
+
+    /// The synchronous handler has not answered in time, so Claude has ended the
+    /// turn without it.
+    fn give_up(&mut self, h: &Hook, end: End) -> AsyncStop {
+        if let Some(outcome) = self.verdict(h, end) {
+            return outcome;
+        }
+        let now = super::project::now();
+        self.turn.expect_continuation = false;
+        // Later Stops of this turn count on from here.
+        self.turn.sync_count = end.1;
+        self.turn.last_sync_continue = false;
+        self.turn.timed_out_ms = now;
+        self.observe(h);
+        self.active = now;
+        AsyncStop::Wake {
+            id: self.current.id.clone(),
+            unavailable: self.current.unavailable.is_some(),
+            finalize: self.turn.finish(),
+        }
+    }
+
+    /// Change the route after an event of the coordinator. None asks to wait for
+    /// the hook that announces this chat.
+    fn apply(&mut self, path: &Path, h: &Hook, expired: bool) -> Result<Option<Option<Seen>>> {
+        let Hook {
+            native,
+            event,
+            input,
+            ..
+        } = *h;
+        let claude = self.host == "claude";
+        let start = event == "SessionStart";
+        let prompt = event == "UserPromptSubmit";
+        self.hooked = true;
+        let mut notice = None;
+        let mut switched = false;
+        let mut continuation = false;
+        let mut finalize = false;
+        let mut stale_turn = false;
+        let mut queued = false;
+        if self.current.native != native {
+            if !start && !(prompt && self.current.native.is_empty()) {
+                let wait = prompt || event == "PreToolUse";
+                return Ok((!wait || expired).then_some(None));
+            }
+            let team = self.current.id.clone();
+            let was_empty = self.current.native.is_empty();
+            notice = self.select(native)?;
+            switched = true;
+            if self.current.id != team {
+                let _ = monitor::retarget(self.launcher, &self.current.id, path);
+            }
+            if was_empty && (prompt || (start && input["source"] != "compact")) {
+                self.turn.advance(true, turn_id_hash(input));
+            } else if prompt {
+                self.turn.active_turn_id = turn_id_hash(input);
+            }
+        } else if event == "SessionEnd"
+            && matches!(input["reason"].as_str(), Some("clear" | "resume"))
+        {
+            self.pending = true;
+        } else if prompt {
+            let text = input["prompt"].as_str().unwrap_or("");
+            let is_wake = super::wake::is_signal(&self.host, text);
+            let expected = std::mem::take(&mut self.turn.expect_continuation);
+            let incoming_tid = turn_id_hash(input);
+            let forced = expected && text.trim() == CONTINUE_REASON;
+            continuation =
+                forced && (incoming_tid.is_none() || incoming_tid == self.turn.active_turn_id);
+            self.pending = false;
+            self.leaving = None;
+            if self.phase == Phase::Detached {
+                self.phase = Phase::Unknown;
+            }
+            if forced && !continuation {
+                // Under a new ID this is a new turn for the phase and memory,
+                // but it must not reset the limit of forced continuations.
+                let count = self.turn.forced;
+                self.turn.advance(false, incoming_tid);
+                self.turn.forced = count;
+            } else if !continuation {
+                // A turn can be over before the hook of a queued message.
+                queued =
+                    claude && incoming_tid.is_some() && !matches!(self.origin(h), Origin::New(_));
+                if !queued {
+                    self.turn.advance(!is_wake, incoming_tid);
+                    self.turn.mark(h);
+                } else if !is_wake {
+                    self.turn.user_gen = self.turn.user_gen.saturating_add(1).max(1);
+                    self.turn.forced = 0;
+                }
+                stale_turn = queued
+                    && (incoming_tid != self.turn.active_turn_id
+                        || !matches!(self.phase, Phase::Working(_)));
+            }
+        } else if event == "Quota" {
+            self.pending = false;
+            self.leaving = None;
+            self.turn.advance(true, turn_id_hash(input));
+        } else if start {
+            self.pending = false;
+            self.leaving = None;
+            if input["source"] != "compact" {
+                self.turn.advance(true, None);
+                self.turn.mark(h);
+            }
+        } else if event == "PreToolUse" {
+            stale_turn = self.is_old(h);
+            if self.turn.active_turn_id.is_none() && !stale_turn {
+                self.turn.active_turn_id = turn_id_hash(input);
+            }
+        } else if event == "BeforeSwitch" {
+            let busy = status(&self.current.id).is_some_and(|(_, busy)| busy);
+            self.leaving = Some(busy || self.leaving == Some(true));
+        } else if event == "SwitchCancelled" {
+            self.leaving = None;
+        } else if matches!(event, "Interrupt" | "StopFailure") {
+            stale_turn = self.is_old(h);
+            if !stale_turn {
+                self.turn.ended_gen = Some(self.turn.turn_gen);
+                self.turn.expect_continuation = false;
+                self.turn.interrupted |= event == "Interrupt";
+            }
+        } else if event == "Stop" {
+            stale_turn = self.is_old(h);
+            if !stale_turn {
+                if input["aborted"] == true {
+                    self.turn.ended_gen = Some(self.turn.turn_gen);
+                }
+                self.turn.expect_continuation = false;
+                finalize = self.turn.finish();
+            }
+        }
+        if !continuation && !stale_turn {
+            self.observe(h);
+        }
+        if !stale_turn {
+            self.active = super::project::now();
+        }
+        Ok(Some(Some(Seen {
+            id: self.current.id.clone(),
+            notice,
+            switched,
+            unavailable: self.current.unavailable.is_some(),
+            continuation,
+            finalize,
+            stale: stale_turn,
+            hidden: queued,
+        })))
+    }
+
+    /// The synchronous Stop handler decides whether the turn goes on.
+    fn end_sync(&mut self, h: &Hook, activity: Option<&Activity>, started: u64) -> SyncStop {
+        if self.foreign(h.native) || self.is_old(h) {
+            return SyncStop::Foreign;
+        }
+        self.hooked = true;
+        if started <= self.turn.timed_out_ms {
+            return SyncStop::End {
+                id: self.current.id.clone(),
+                unavailable: self.current.unavailable.is_some(),
+                finalize: false,
+            };
+        }
+        let now = super::project::now();
+        let decision = should_continue(self, activity, &self.current.id, h.native, false, now);
+        self.turn.sync_count = self.turn.sync_count.saturating_add(1);
+        self.turn.last_sync_continue = matches!(decision, StopDecision::Continue);
+        self.active = now;
+        match decision {
+            StopDecision::Continue => {
+                let waits = activity.map_or(0, |a| a.waits);
+                if waits != self.turn.forced_waits {
+                    self.turn.forced = 0;
+                    self.turn.forced_waits = waits;
+                }
+                self.turn.forced = self.turn.forced.saturating_add(1);
+                self.turn.expect_continuation = true;
+                SyncStop::Continue
+            }
+            StopDecision::End(_) => {
+                self.turn.expect_continuation = false;
+                self.observe(h);
+                let finalize = self.turn.finish();
+                SyncStop::End {
+                    id: self.current.id.clone(),
+                    unavailable: self.current.unavailable.is_some(),
+                    finalize,
+                }
+            }
+        }
+    }
+
+    fn observe(&mut self, h: &Hook) {
+        if h.event == "PreToolUse" && matches!(self.phase, Phase::Stopped(_)) {
+            // Another Stop hook made the turn go on. It will end once more.
+            (self.turn.sync_count, self.turn.async_count) = (0, 0);
+        }
+        self.phase.observe(h.event, h.input);
+        self.turn.mark(h);
+    }
+
+    /// Whether the message of a hook may change what the server listens to. The
+    /// hook has changed the route before, and the window must still be as it has
+    /// left it. Only a turn at work, an interrupt or a detached chat ends the
+    /// listening. The end of a turn replaces the listener with its own.
+    pub fn reflects(&self, event: &str, turn: &str) -> bool {
+        let id = turn_id_hash(&serde_json::json!({"turn_id":turn}));
+        if self.host != "claude" {
+            return id.is_none_or(|id| !self.turn.replaced.contains(&id));
+        }
+        (id.is_none() || id == self.turn.active_turn_id)
+            && match event {
+                // After an interrupt only the user starts the next turn.
+                "Stop" => {
+                    matches!(self.phase, Phase::Stopped(_))
+                        && !self.pending
+                        && !self.turn.interrupted
+                }
+                "UserPromptSubmit" | "PreToolUse" => matches!(self.phase, Phase::Working(_)),
+                event => event != "StopFailure",
+            }
+    }
+
     pub fn belongs(&self, id: &str) -> bool {
         self.current.id == id || self.previous.iter().any(|c| c.id == id)
     }
@@ -565,114 +973,34 @@ pub(super) fn hook(
     native: &str,
     event: &str,
     input: &serde_json::Value,
+    private: bool,
 ) -> Result<Option<Seen>> {
     let path = env_path()?;
     let deadline = Instant::now() + Duration::from_millis(500);
-    let start = event == "SessionStart";
     let prompt = event == "UserPromptSubmit";
+    let claude = host == "claude";
+    let h = Hook::new(native, event, input);
+    // Whether to save a message is decided when it comes.
+    let hidden = claude
+        && prompt
+        && !private
+        && !memory::enabled()
+        && !super::wake::is_signal(host, input["prompt"].as_str().unwrap_or(""));
     loop {
         // None asks to wait for the hook that announces this chat.
         let seen = edit(&path, |r| {
             if !r.own(host) {
                 return Ok(Some(None));
             }
-            r.hooked = true;
-            let mut notice = None;
-            let mut switched = false;
-            let mut continuation = false;
-            let mut finalize = false;
-            let mut stale_turn = false;
-            if r.current.native != native {
-                if !start && !(prompt && r.current.native.is_empty()) {
-                    let wait = prompt || event == "PreToolUse";
-                    return Ok((!wait || Instant::now() >= deadline).then_some(None));
-                }
-                let team = r.current.id.clone();
-                let was_empty = r.current.native.is_empty();
-                notice = r.select(native)?;
-                switched = true;
-                if r.current.id != team {
-                    let _ = monitor::retarget(r.launcher, &r.current.id, &path);
-                }
-                if was_empty && (prompt || (start && input["source"] != "compact")) {
-                    r.turn.advance(true, turn_id_hash(input));
-                } else if prompt {
-                    r.turn.active_turn_id = turn_id_hash(input);
-                }
-            } else if event == "SessionEnd"
-                && matches!(input["reason"].as_str(), Some("clear" | "resume"))
-            {
-                r.pending = true;
-            } else if prompt {
-                let text = input["prompt"].as_str().unwrap_or("");
-                let is_wake = super::wake::is_signal(host, text);
-                let expected = std::mem::take(&mut r.turn.expect_continuation);
-                let incoming_tid = turn_id_hash(input);
-                let forced = expected && text.trim() == CONTINUE_REASON;
-                continuation =
-                    forced && (incoming_tid.is_none() || incoming_tid == r.turn.active_turn_id);
-                r.pending = false;
-                r.leaving = None;
-                if forced && !continuation {
-                    // Under a new ID this is a new turn for the phase and memory,
-                    // but it must not reset the limit of forced continuations.
-                    let count = r.turn.forced;
-                    r.turn.advance(false, incoming_tid);
-                    r.turn.forced = count;
-                } else if !continuation {
-                    r.turn.advance(!is_wake, incoming_tid);
-                }
-            } else if event == "Quota" {
-                r.pending = false;
-                r.leaving = None;
-                r.turn.advance(true, turn_id_hash(input));
-            } else if start {
-                r.pending = false;
-                r.leaving = None;
-                if input["source"] != "compact" {
-                    r.turn.advance(true, None);
-                }
-            } else if event == "PreToolUse" {
-                if r.turn.active_turn_id.is_none() {
-                    r.turn.active_turn_id = turn_id_hash(input);
-                }
-            } else if event == "BeforeSwitch" {
-                let busy = status(&r.current.id).is_some_and(|(_, busy)| busy);
-                r.leaving = Some(busy || r.leaving == Some(true));
-            } else if event == "SwitchCancelled" {
-                r.leaving = None;
-            } else if matches!(event, "Interrupt" | "StopFailure") {
-                stale_turn = r.turn.is_stale_turn(input);
-                if !stale_turn {
-                    r.turn.ended_gen = Some(r.turn.turn_gen);
-                    r.turn.expect_continuation = false;
-                }
-            } else if event == "Stop" {
-                stale_turn = r.turn.is_stale_turn(input);
-                if !stale_turn {
-                    if input["aborted"] == true {
-                        r.turn.ended_gen = Some(r.turn.turn_gen);
-                    }
-                    r.turn.expect_continuation = false;
-                    finalize = r.turn.finalized_gen != Some(r.turn.turn_gen);
-                    if finalize {
-                        r.turn.finalized_gen = Some(r.turn.turn_gen);
-                    }
+            let expired = Instant::now() >= deadline;
+            let mut seen = r.apply(&path, &h, expired)?;
+            if hidden {
+                r.turn.hide();
+                if let Some(Some(seen)) = &mut seen {
+                    seen.hidden = true;
                 }
             }
-            if !continuation && !stale_turn {
-                r.phase.observe(event, input);
-            }
-            r.active = super::project::now();
-            Ok(Some(Some(Seen {
-                id: r.current.id.clone(),
-                notice,
-                switched,
-                unavailable: r.current.unavailable.is_some(),
-                continuation,
-                finalize,
-                stale: stale_turn,
-            })))
+            Ok(seen)
         });
         match seen {
             Ok(Some(seen)) => return Ok(seen),
@@ -708,6 +1036,11 @@ pub(super) fn call(thread: Option<&str>, standby: bool) -> Result<Route> {
         }
         Ok(r.clone())
     })
+}
+
+/// Whether memory may save the turn that ends. See `Turn::is_public`.
+pub(super) fn is_public(input: &serde_json::Value, memory: bool, typed: bool) -> Result<bool> {
+    edit(&env_path()?, |r| Ok(r.turn.is_public(input, memory, typed)))
 }
 
 /// A server other than this one owns the current Codex thread.
@@ -754,55 +1087,16 @@ fn maybe_confirm_stale(path: &Path) {
 pub(super) fn stop_sync(host: &str, native: &str, input: &serde_json::Value) -> Result<SyncStop> {
     let path = env_path()?;
     let started = super::project::now();
+    let h = Hook::new(native, "Stop", input);
     if read(&path).is_ok_and(|r| !r.wake) {
         maybe_confirm_stale(&path);
     }
     edit(&path, |r| {
-        if !r.own(host)
-            || (!r.current.native.is_empty() && r.current.native != native)
-            || r.turn.is_stale_turn(input)
-        {
+        if !r.own(host) {
             return Ok(SyncStop::Foreign);
         }
-        r.hooked = true;
-        if started <= r.turn.timed_out_ms {
-            return Ok(SyncStop::End {
-                id: r.current.id.clone(),
-                unavailable: r.current.unavailable.is_some(),
-                finalize: false,
-            });
-        }
-        let now = super::project::now();
         let activity = activity_at(&path, &r.current.id);
-        let decision = should_continue(r, activity.as_ref(), &r.current.id, native, false, now);
-        r.turn.sync_count = r.turn.sync_count.saturating_add(1);
-        r.turn.last_sync_continue = matches!(decision, StopDecision::Continue);
-        r.active = now;
-        match decision {
-            StopDecision::Continue => {
-                let waits = activity.as_ref().map_or(0, |a| a.waits);
-                if waits != r.turn.forced_waits {
-                    r.turn.forced = 0;
-                    r.turn.forced_waits = waits;
-                }
-                r.turn.forced = r.turn.forced.saturating_add(1);
-                r.turn.expect_continuation = true;
-                Ok(SyncStop::Continue)
-            }
-            StopDecision::End(_) => {
-                r.turn.expect_continuation = false;
-                r.phase.observe("Stop", input);
-                let finalize = r.turn.finalized_gen != Some(r.turn.turn_gen);
-                if finalize {
-                    r.turn.finalized_gen = Some(r.turn.turn_gen);
-                }
-                Ok(SyncStop::End {
-                    id: r.current.id.clone(),
-                    unavailable: r.current.unavailable.is_some(),
-                    finalize,
-                })
-            }
-        }
+        Ok(r.end_sync(&h, activity.as_ref(), started))
     })
 }
 
@@ -815,7 +1109,14 @@ pub(super) fn late_stop(host: &str, native: &str, input: &serde_json::Value) -> 
         return None;
     }
     let chat = if r.current.native == native {
-        r.turn.is_stale_turn(input).then_some(&r.current)
+        let (event, born) = ("Stop", None);
+        let h = Hook {
+            native,
+            event,
+            input,
+            born,
+        };
+        (r.origin(&h) != Origin::Current).then_some(&r.current)
     } else {
         r.previous.iter().find(|c| c.native == native)
     }?;
@@ -834,101 +1135,25 @@ pub(super) fn stop_async_wait(
     input: &serde_json::Value,
 ) -> Result<AsyncStop> {
     let path = env_path()?;
-    let Some((turn_gen, my_seq, immediate)) = edit(&path, |r| {
-        if !r.own(host)
-            || (!r.current.native.is_empty() && r.current.native != native)
-            || r.turn.is_stale_turn(input)
-        {
-            return Ok(None);
-        }
-        r.hooked = true;
-        let turn_gen = r.turn.turn_gen;
-        let my_seq = r.turn.async_count.saturating_add(1);
-        r.turn.async_count = my_seq;
-        let immediate = if r.turn.sync_count >= my_seq {
-            if r.turn.sync_count > my_seq || r.turn.last_sync_continue {
-                Some(AsyncStop::Skip)
-            } else {
-                Some(AsyncStop::Wake {
-                    id: r.current.id.clone(),
-                    unavailable: r.current.unavailable.is_some(),
-                    finalize: false,
-                })
-            }
-        } else {
-            None
-        };
-        Ok(Some((turn_gen, my_seq, immediate)))
-    })?
-    else {
+    let h = Hook::new(native, "Stop", input);
+    let Some(end) = edit(&path, |r| Ok(r.own(host).then(|| r.claim(&h)).flatten()))? else {
         return Ok(AsyncStop::Skip);
     };
-    if let Some(outcome) = immediate {
-        return Ok(outcome);
-    }
     let deadline = Instant::now() + SYNC_STOP_WAIT;
-    while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-        let Ok(r) = read(&path) else {
-            continue;
-        };
-        if r.turn.turn_gen != turn_gen
-            || r.pending
-            || (!r.current.native.is_empty() && r.current.native != native)
-            || r.turn.is_stale_turn(input)
+    loop {
+        if let Ok(r) = read(&path)
+            && let Some(outcome) = r.verdict(&h, end)
         {
-            return Ok(AsyncStop::Skip);
+            return Ok(outcome);
         }
-        if r.turn.sync_count >= my_seq {
-            if r.turn.sync_count > my_seq || r.turn.last_sync_continue {
-                return Ok(AsyncStop::Skip);
-            }
-            return Ok(AsyncStop::Wake {
-                id: r.current.id,
-                unavailable: r.current.unavailable.is_some(),
-                finalize: false,
-            });
+        if Instant::now() >= deadline {
+            break;
         }
+        std::thread::sleep(Duration::from_millis(10));
     }
     // Sync handler exceeded its 2 s timeout (killed by Claude) or never ran:
     // Claude ended the turn, so mark Stopped, finalize memory once and arm wake.
-    edit(&path, |r| {
-        if !r.own(host)
-            || r.turn.turn_gen != turn_gen
-            || r.pending
-            || (!r.current.native.is_empty() && r.current.native != native)
-            || r.turn.is_stale_turn(input)
-        {
-            return Ok(AsyncStop::Skip);
-        }
-        if r.turn.sync_count >= my_seq {
-            if r.turn.sync_count > my_seq || r.turn.last_sync_continue {
-                return Ok(AsyncStop::Skip);
-            }
-            return Ok(AsyncStop::Wake {
-                id: r.current.id.clone(),
-                unavailable: r.current.unavailable.is_some(),
-                finalize: false,
-            });
-        }
-        let now = super::project::now();
-        r.turn.expect_continuation = false;
-        // Later Stops of this turn count on from here.
-        r.turn.sync_count = my_seq;
-        r.turn.last_sync_continue = false;
-        r.turn.timed_out_ms = now;
-        r.phase.observe("Stop", input);
-        r.active = now;
-        let finalize = r.turn.finalized_gen != Some(r.turn.turn_gen);
-        if finalize {
-            r.turn.finalized_gen = Some(r.turn.turn_gen);
-        }
-        Ok(AsyncStop::Wake {
-            id: r.current.id.clone(),
-            unavailable: r.current.unavailable.is_some(),
-            finalize,
-        })
-    })
+    edit(&path, |r| Ok(r.give_up(&h, end)))
 }
 
 /// Pre-settlement continuation gate for Pi (`agent_before_settle`).
@@ -942,11 +1167,9 @@ pub(super) fn before_settle(
     if !aborted && read(&path).is_ok_and(|r| !r.wake) {
         maybe_confirm_stale(&path);
     }
+    let h = Hook::new(native, "BeforeSettle", input);
     edit(&path, |r| {
-        if !r.own(host)
-            || (!r.current.native.is_empty() && r.current.native != native)
-            || r.turn.is_stale_turn(input)
-        {
+        if !r.own(host) || r.foreign(native) || r.is_old(&h) {
             return Ok(StopDecision::End("foreign"));
         }
         r.hooked = true;
@@ -1107,7 +1330,10 @@ pub(super) fn served(route: &Route) -> bool {
 /// The team is held only by turns started before its window changed the chat.
 pub(super) fn finishing(native: &str) -> bool {
     let own = env_path().ok();
-    let Ok(dir) = monitor::directory().and_then(|d| Ok(std::fs::read_dir(d)?)) else {
+    let Ok(Some(path)) = monitor::existing_directory() else {
+        return false;
+    };
+    let Ok(dir) = std::fs::read_dir(path) else {
         return false;
     };
     dir.flatten().map(|entry| entry.path()).any(|path| {
@@ -1220,7 +1446,7 @@ mod tests {
             limited: false,
             pending: false,
             leaving: None,
-            phase: super::super::wake::Phase::Working(None),
+            phase: super::Phase::Working(None),
             active: 100_000,
             hooked: true,
             server: None,
@@ -1272,6 +1498,604 @@ mod tests {
         assert_eq!(old_route.turn.user_gen, 0);
         assert_eq!(old_route.turn.turn_gen, 0);
         assert!(old_route.wait_limit_ms.is_none());
+    }
+
+    #[test]
+    fn only_replaced_or_earlier_turns_are_old() {
+        use serde_json::json;
+        let event = |id: &str| json!({"prompt_id":id});
+        for host in ["claude", "codex", "pi"] {
+            // Only Claude starts turns that it does not announce.
+            let claude = host == "claude";
+            for phase in [Phase::Working(None), Phase::Stopped(1), Phase::Unknown] {
+                for (name, id, born, old) in [
+                    ("Stop", "one", 4, true),
+                    ("PreToolUse", "one", 4, true),
+                    ("Stop", "two", 4, false),
+                    ("PreToolUse", "two", 2, claude),
+                    ("Stop", "two", 2, false),
+                    ("Stop", "two", 0, claude),
+                    ("Stop", "new", 4, !claude),
+                    ("PreToolUse", "new", 4, false),
+                    ("Interrupt", "new", 4, !claude),
+                    ("Stop", "new", 2, true),
+                    ("PreToolUse", "new", 2, claude),
+                ] {
+                    let mut r = sample_route();
+                    r.host = host.into();
+                    r.turn.advance(true, turn_id_hash(&event("one")));
+                    r.turn.advance(true, turn_id_hash(&event("two")));
+                    r.turn.worked = 1;
+                    r.turn.changed = 3;
+                    r.phase = phase;
+                    let user = r.turn.user_gen;
+                    let case = format!("{host} {name} {id} {born}");
+                    assert_eq!(
+                        r.is_old(&Hook {
+                            native: "",
+                            event: name,
+                            input: &event(id),
+                            born: Some(born)
+                        }),
+                        old,
+                        "{case}"
+                    );
+                    assert_eq!(r.turn.user_gen, user);
+                }
+            }
+        }
+        let mut r = sample_route();
+        for n in 0..100 {
+            r.turn.advance(true, turn_id_hash(&event(&n.to_string())));
+        }
+        assert_eq!(r.turn.replaced.len(), REPLACED_TURNS);
+        for change in [
+            |r: &mut Route| r.pending = true,
+            |r: &mut Route| r.phase = Phase::Detached,
+        ] {
+            change(&mut r);
+            assert!(r.is_old(&Hook {
+                native: "",
+                event: "Stop",
+                input: &event("new"),
+                born: None
+            }));
+            (r.pending, r.phase) = (false, Phase::Unknown);
+        }
+    }
+
+    /// A short name of a state that the models have already checked.
+    fn fingerprint(route: &mut Route, rest: impl std::hash::Hash) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        if let Phase::Stopped(at) = &mut route.phase {
+            *at = 1;
+        }
+        // Nothing else of the route changes there.
+        let mut h = DefaultHasher::new();
+        (&route.turn, &route.phase, route.pending, rest).hash(&mut h);
+        h.finish()
+    }
+
+    /// Every order in which the hooks of two turns can reach the route and the
+    /// server. Claude launches them in the order of events, and each one changes
+    /// the route before it sends its message.
+    mod orders {
+        use super::*;
+        use serde_json::json;
+        use std::collections::HashMap;
+
+        #[derive(Clone, Copy, PartialEq)]
+        struct Event {
+            event: &'static str,
+            turn: &'static str,
+            /// The asynchronous handler of a Stop, which can listen for a signal.
+            listens: bool,
+        }
+
+        #[derive(Clone, Debug, Hash, PartialEq)]
+        enum Step {
+            Launched,
+            /// The asynchronous handler waits for the synchronous one.
+            Claimed(End),
+            Sends,
+            Done,
+        }
+
+        #[derive(Clone)]
+        struct World {
+            route: Route,
+            steps: Vec<Step>,
+            /// The hook that listens for a signal.
+            listener: Option<usize>,
+            /// The order of steps so far, for a failed test.
+            order: Vec<usize>,
+            /// How many hooks in a row get the same time of start. 0 means that the
+            /// system does not tell it.
+            tied: u64,
+        }
+
+        /// One step of a hook, as in `hook`, `stop_sync` and `stop_async_wait`.
+        /// `quiet` means that the other hooks have nothing more to do.
+        fn step(w: &mut World, hooks: &[Event], i: usize, quiet: bool) -> bool {
+            let hook = &hooks[i];
+            let input = json!({"prompt_id":hook.turn,"prompt":"text"});
+            let h = Hook {
+                native: "chat-1",
+                event: hook.event,
+                input: &input,
+                born: (i as u64 + w.tied).checked_div(w.tied),
+            };
+            let r = &mut w.route;
+            w.steps[i] = match w.steps[i] {
+                Step::Launched if hook.listens => match r.claim(&h) {
+                    Some(end) => Step::Claimed(end),
+                    None => Step::Done,
+                },
+                Step::Claimed(end) => match r.verdict(&h, end) {
+                    None if !quiet => return false,
+                    None => {
+                        r.give_up(&h, end);
+                        r.turn.timed_out_ms = 0;
+                        Step::Sends
+                    }
+                    Some(AsyncStop::Skip) => Step::Done,
+                    Some(AsyncStop::Wake { .. }) => Step::Sends,
+                },
+                Step::Launched if hook.event == "Stop" => {
+                    r.end_sync(&h, None, 1);
+                    Step::Done
+                }
+                Step::Launched => {
+                    if matches!(r.apply(Path::new(""), &h, true), Ok(Some(Some(seen))) if seen.stale)
+                    {
+                        Step::Done
+                    } else {
+                        Step::Sends
+                    }
+                }
+                Step::Sends => {
+                    if r.reflects(hook.event, hook.turn) {
+                        w.listener = hook.listens.then_some(i);
+                    }
+                    Step::Done
+                }
+                Step::Done => return false,
+            };
+            true
+        }
+
+        /// Try every order and return their number. Different orders often lead to
+        /// the same state, which is checked once.
+        fn all(
+            mut w: World,
+            hooks: &[Event],
+            expected: Option<&str>,
+            seen: &mut HashMap<u64, u128>,
+        ) -> u128 {
+            let key = fingerprint(&mut w.route, (&w.steps, w.listener));
+            if let Some(orders) = seen.get(&key) {
+                return *orders;
+            }
+            let mut orders = 0;
+            for (quiet, i) in (0..2 * hooks.len()).map(|n| (n >= hooks.len(), n % hooks.len())) {
+                if quiet && i == 0 && orders > 0 {
+                    break;
+                }
+                // Claude waits for a prompt hook before anything else happens.
+                let waits = |(h, s): (&Event, &Step)| {
+                    h.event == "UserPromptSubmit" && !matches!(s, Step::Done)
+                };
+                if w.steps[i] == Step::Done || hooks[..i].iter().zip(&w.steps).any(waits) {
+                    continue;
+                }
+                let mut next = w.clone();
+                next.order.push(i);
+                if step(&mut next, hooks, i, quiet) {
+                    orders += all(next, hooks, expected, seen);
+                }
+            }
+            if orders == 0 {
+                let events = hooks.iter().map(|h| (h.event, h.turn));
+                let case = (events.collect::<Vec<_>>(), &w.order);
+                let done = w.steps.iter().all(|s| matches!(s, Step::Done));
+                assert!(done, "{case:?} {:?}", w.steps);
+                // With equal times a needless signal is better than a lost one.
+                if expected.is_some() || w.tied < 2 {
+                    assert_eq!(w.listener.map(|i| hooks[i].turn), expected, "{case:?}");
+                }
+                orders = 1;
+            }
+            seen.insert(key, orders);
+            orders
+        }
+
+        fn check(every: bool) {
+            let hooks_of = |event, turn| match event {
+                "Stop" => vec![(event, turn, false), (event, turn, true)],
+                "" => vec![],
+                event => vec![(event, turn, false)],
+            };
+            let mut cases = vec![];
+            // Esc can come during the handlers of a Stop, and a Stop hook of the
+            // user can make the turn go on.
+            let ends: [&[&str]; 6] = [
+                &["Stop"],
+                &["Interrupt"],
+                &[],
+                &["Stop", "Interrupt"],
+                &["Stop", "PreToolUse"],
+                &["Stop", "PreToolUse", "Stop"],
+            ];
+            // A turn without a prompt hook before both, and the same for the second.
+            for earlier in ["", "Stop"] {
+                for prompt in ["", "UserPromptSubmit"] {
+                    for tools in [
+                        ["", ""],
+                        ["PreToolUse", ""],
+                        ["", "PreToolUse"],
+                        ["PreToolUse"; 2],
+                    ] {
+                        for (first, second) in ends.iter().flat_map(|a| ends.map(|b| (*a, b))) {
+                            if [prompt, tools[1]] == [""; 2] && second.is_empty() {
+                                continue;
+                            }
+                            let one = ["UserPromptSubmit", tools[0]]
+                                .into_iter()
+                                .chain(first.iter().copied());
+                            let two = [prompt, tools[1]].into_iter().chain(second.iter().copied());
+                            let hooks: Vec<Event> = [(earlier, "zero")]
+                                .into_iter()
+                                .chain(one.map(|e| (e, "one")))
+                                .chain(two.map(|e| (e, "two")))
+                                .flat_map(|(event, turn)| hooks_of(event, turn))
+                                .map(|(event, turn, listens)| Event {
+                                    event,
+                                    turn,
+                                    listens,
+                                })
+                                .collect();
+                            // More hooks only repeat the same and take minutes.
+                            let resumed = first.iter().chain(second).any(|e| *e == "PreToolUse");
+                            let most = match (every, resumed) {
+                                (false, _) => 7,
+                                (true, true) => 9,
+                                (true, false) => 10,
+                            };
+                            if hooks.len() > most {
+                                continue;
+                            }
+                            // Without the start of a hook its ID has to be enough for
+                            // the ends of turns.
+                            let simple = [earlier, tools[0], tools[1]] == [""; 3];
+                            for tied in [1, 2, 3, 0] {
+                                if tied == 0 && !(simple && [first, second] == [["Stop"]; 2]) {
+                                    continue;
+                                }
+                                if tied > 1 && hooks.len() > 7 {
+                                    continue;
+                                }
+                                let mut route = sample_route();
+                                (route.wake, route.phase) = (true, Phase::Unknown);
+                                let w = World {
+                                    route,
+                                    steps: vec![Step::Launched; hooks.len()],
+                                    listener: None,
+                                    order: vec![],
+                                    tied,
+                                };
+                                let expected = (second.last() == Some(&"Stop")).then_some("two");
+                                cases.push((w, hooks.clone(), expected));
+                            }
+                        }
+                    }
+                }
+            }
+            let run = &|part| {
+                let cases = cases.iter().skip(part).step_by(4);
+                cases
+                    .map(|(w, hooks, expected)| {
+                        all(w.clone(), hooks, *expected, &mut HashMap::new())
+                    })
+                    .sum::<u128>()
+            };
+            let total: u128 = std::thread::scope(|s| {
+                let parts = [0, 1, 2, 3].map(|part| s.spawn(move || run(part)));
+                parts.map(|t| t.join().unwrap()).iter().sum()
+            });
+            println!("{} cases, {total} orders", cases.len());
+        }
+
+        #[test]
+        fn a_stopped_manager_always_listens_and_a_busy_or_interrupted_one_never() {
+            check(false);
+        }
+
+        /// Run it with --release, a debug build needs minutes.
+        #[test]
+        #[ignore = "all cases, slow"]
+        fn a_stopped_manager_listens_in_every_case() {
+            check(true);
+        }
+    }
+
+    /// Every order of the handlers of Stop while the user sends three messages and
+    /// switches the memory on and off. No answer to a message sent with memory off
+    /// may ever be saved.
+    mod privacy {
+        use super::*;
+        use serde_json::json;
+        use std::collections::HashSet;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Act {
+            Switch,
+            /// A message reported under the ID of this turn.
+            Message(usize, usize),
+            /// The end of a turn, for the synchronous or the other handler.
+            Stop(usize, bool),
+        }
+
+        #[derive(Clone, Debug, Hash, PartialEq)]
+        enum Step {
+            Waits,
+            Claimed(End),
+            /// As in `late_stop`.
+            Late,
+            Finishes,
+            /// The transcript is read after the memory switch.
+            Judges(bool),
+            Done,
+        }
+
+        #[derive(Clone)]
+        struct World {
+            route: Route,
+            steps: Vec<Step>,
+            memory: bool,
+            private: [bool; 3],
+            /// Turns whose end has found the memory off.
+            ended: [bool; 3],
+            saved: [bool; 3],
+        }
+
+        struct Case {
+            acts: Vec<Act>,
+            /// The turn that answers each message.
+            turns: [usize; 3],
+            /// Whether the user has typed the first message of each turn.
+            typed: [bool; 3],
+            ids: bool,
+            born: bool,
+        }
+
+        fn step(w: &mut World, case: &Case, i: usize, quiet: bool) -> bool {
+            let (event, turn) = match case.acts[i] {
+                Act::Switch => {
+                    w.memory = !w.memory;
+                    w.steps[i] = Step::Done;
+                    return true;
+                }
+                Act::Message(_, turn) => ("UserPromptSubmit", turn),
+                Act::Stop(turn, _) => ("Stop", turn),
+            };
+            let input = match case.ids {
+                true => json!({"prompt_id":turn.to_string(),"prompt":"text"}),
+                false => json!({"prompt":"text"}),
+            };
+            let h = Hook {
+                native: "chat-1",
+                event,
+                input: &input,
+                born: case.born.then_some(i as u64 + 1),
+            };
+            let r = &mut w.route;
+            w.steps[i] = match (&w.steps[i], case.acts[i]) {
+                (Step::Waits, Act::Message(message, _)) => {
+                    let _ = r.apply(Path::new(""), &h, true).unwrap();
+                    if !w.memory {
+                        r.turn.hide();
+                        w.private[message] = true;
+                    }
+                    Step::Done
+                }
+                (Step::Waits, Act::Stop(_, true)) => match r.end_sync(&h, None, 1) {
+                    SyncStop::End { finalize: true, .. } => Step::Finishes,
+                    SyncStop::Foreign => Step::Late,
+                    _ => Step::Done,
+                },
+                (Step::Waits, _) => r.claim(&h).map_or(Step::Late, Step::Claimed),
+                (Step::Claimed(end), _) => match r.verdict(&h, *end) {
+                    None if !quiet => return false,
+                    None => {
+                        let outcome = r.give_up(&h, *end);
+                        r.turn.timed_out_ms = 0;
+                        match outcome {
+                            AsyncStop::Wake { finalize: true, .. } => Step::Finishes,
+                            _ => Step::Done,
+                        }
+                    }
+                    Some(AsyncStop::Wake { .. }) => Step::Done,
+                    Some(AsyncStop::Skip) => Step::Late,
+                },
+                (Step::Late, _) => {
+                    let h = Hook { born: None, ..h };
+                    match case.ids && r.origin(&h) != Origin::Current {
+                        true => Step::Finishes,
+                        false => Step::Done,
+                    }
+                }
+                (Step::Finishes, _) => Step::Judges(w.memory),
+                (Step::Judges(memory), _) => {
+                    let typed = case.ids && case.typed[turn];
+                    let saved = r.turn.is_public(&input, *memory, typed);
+                    assert!(!(saved && w.ended[turn]), "{:?} {turn}", case.acts);
+                    w.saved[turn] |= saved;
+                    w.ended[turn] |= !*memory;
+                    Step::Done
+                }
+                (Step::Done, _) => return false,
+            };
+            true
+        }
+
+        fn leaks(w: &World, case: &Case) -> bool {
+            (0..3).any(|m| w.private[m] && w.saved[case.turns[m]])
+        }
+
+        fn all(mut w: World, case: &Case, seen: &mut HashSet<u64>) {
+            let key = fingerprint(&mut w.route, (&w.steps, w.private, w.ended, w.saved));
+            if !seen.insert(key) {
+                return;
+            }
+            let (acts, turns, typed) = (&case.acts, case.turns, case.typed);
+            let mode = (case.ids, case.born, &w.steps);
+            assert!(!leaks(&w, case), "{acts:?} {turns:?} {typed:?} {mode:?}");
+            let mut moved = false;
+            for (quiet, i) in (0..2 * acts.len()).map(|n| (n >= acts.len(), n % acts.len())) {
+                if quiet && moved && i == 0 {
+                    break;
+                }
+                // The user does one thing after another. Only a Stop can be late.
+                let done = |(a, s): (&Act, &Step)| matches!(a, Act::Stop(..)) || *s == Step::Done;
+                if w.steps[i] == Step::Done || !acts[..i].iter().zip(&w.steps).all(done) {
+                    continue;
+                }
+                let mut next = w.clone();
+                if step(&mut next, case, i, quiet) {
+                    moved = true;
+                    all(next, case, seen);
+                }
+            }
+        }
+
+        /// Messages as (the turn during which it was typed, the turn that answers it).
+        fn cases(every: bool) -> Vec<Case> {
+            let mut cases = vec![];
+            for second in [(None, 1), (Some(0), 1), (Some(0), 0)] {
+                let last = second.1;
+                let mut thirds = vec![(None, last + 1), (Some(last), last + 1), (Some(last), last)];
+                if second == (Some(0), 1) {
+                    // Both wait for the end of the first turn, or get one answer.
+                    thirds.extend([(Some(0), 2), (Some(0), 1)]);
+                }
+                for third in thirds {
+                    let messages = [(None, 0), second, third];
+                    let turns = messages.map(|(_, turn)| turn);
+                    let typed = [0, 1, 2].map(|turn| messages.contains(&(None, turn)));
+                    // How many times the memory is switched before each message.
+                    for switches in (0..27).map(|n| [n / 9, n / 3 % 3, n % 3]) {
+                        if !every && switches.contains(&2) {
+                            continue;
+                        }
+                        let mut acts = vec![];
+                        for turn in 0..=third.1 {
+                            for (i, (during, answer)) in messages.into_iter().enumerate() {
+                                if during.unwrap_or(answer) == turn {
+                                    acts.extend([Act::Switch].repeat(switches[i]));
+                                    acts.push(Act::Message(i, turn));
+                                }
+                            }
+                            acts.push(Act::Stop(turn, true));
+                            // Most often only the first turn is late.
+                            if every || turn == 0 {
+                                acts.push(Act::Stop(turn, false));
+                            }
+                        }
+                        // At the end it is on, sometimes after a break.
+                        let odd = switches.iter().sum::<usize>() % 2;
+                        acts.extend([Act::Switch].repeat(if every { 2 - odd } else { odd }));
+                        for (ids, born) in [(true, true), (true, false), (false, true)] {
+                            let queued = second == (Some(0), 1) && third == (None, 2);
+                            if !every && !(ids && (born || queued)) {
+                                continue;
+                            }
+                            let acts = acts.clone();
+                            cases.push(Case {
+                                acts,
+                                turns,
+                                typed,
+                                ids,
+                                born,
+                            });
+                        }
+                    }
+                }
+            }
+            cases
+        }
+
+        fn start(case: &Case) -> World {
+            let mut route = sample_route();
+            (route.wake, route.phase) = (true, Phase::Unknown);
+            World {
+                route,
+                steps: vec![Step::Waits; case.acts.len()],
+                memory: true,
+                private: [false; 3],
+                ended: [false; 3],
+                saved: [false; 3],
+            }
+        }
+
+        fn check(every: bool) {
+            let cases = cases(every);
+            let states: usize = std::thread::scope(|s| {
+                let parts = [0, 1, 2, 3].map(|part| {
+                    let cases = cases.iter().skip(part).step_by(4);
+                    s.spawn(|| {
+                        cases
+                            .map(|case| {
+                                let mut seen = HashSet::new();
+                                all(start(case), case, &mut seen);
+                                seen.len()
+                            })
+                            .sum::<usize>()
+                    })
+                });
+                parts.map(|t| t.join().unwrap()).iter().sum()
+            });
+            println!("{} cases, {states} states", cases.len());
+        }
+
+        #[test]
+        fn no_order_of_hooks_saves_a_message_sent_with_memory_off() {
+            check(false);
+        }
+
+        /// Run it with --release, a debug build needs several minutes.
+        #[test]
+        #[ignore = "all cases, slow"]
+        fn no_order_of_hooks_saves_such_a_message_in_any_case() {
+            check(true);
+        }
+
+        #[test]
+        fn a_typed_message_with_memory_on_is_saved_also_after_a_private_one() {
+            for case in cases(true).iter().filter(|case| case.ids) {
+                let mut w = start(case);
+                let mut on = [false; 3];
+                for i in 0..case.acts.len() {
+                    if let Act::Stop(turn, true) = case.acts[i] {
+                        on[turn] = w.memory;
+                    }
+                    while w.steps[i] != Step::Done {
+                        step(&mut w, case, i, true);
+                    }
+                }
+                for turn in (0..=case.turns[2]).filter(|turn| case.typed[*turn] && on[*turn]) {
+                    // Also a private one that still waits for its turn.
+                    let during = |m: usize| {
+                        case.turns[m] == turn
+                            || case
+                                .acts
+                                .iter()
+                                .any(|a| matches!(a, Act::Message(n, t) if (*n, *t) == (m, turn)))
+                    };
+                    let private = (0..3).any(|m| w.private[m] && during(m));
+                    assert_eq!(w.saved[turn], !private, "{:?} {turn}", case.acts);
+                }
+            }
+        }
     }
 
     #[test]

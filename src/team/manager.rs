@@ -745,6 +745,29 @@ impl Job {
         self.info["status"] == "done" && self.info["question"] == true
     }
 
+    /// When the open question was asked, in milliseconds.
+    pub fn asked_at(&self) -> Option<u64> {
+        Some(self.question.id).filter(|id| *id > 0 && self.asked())
+    }
+
+    /// The agent that will pass the open question on. The user does not have it yet.
+    pub fn relay<'a>(&self, jobs: &'a [Job]) -> Option<&'a str> {
+        let id = self.asked_at()?;
+        let has = |t: &Turn| {
+            let mut asked = t.asked_children.iter();
+            asked.any(|(name, question)| *name == self.profile.name && *question == id)
+        };
+        let parent = jobs
+            .iter()
+            .find(|p| p.current.iter().chain(&p.inbox).any(has));
+        parent.map(|p| p.profile.name.as_str())
+    }
+
+    /// The children this agent still waits for.
+    pub fn waiting(&self) -> &[String] {
+        &self.waiting
+    }
+
     fn ensure_question_event(&self, events: &mut Events) {
         if self.asked()
             && !events
@@ -2622,6 +2645,7 @@ impl Team {
                             j.waiting.push(name);
                         } else {
                             j.reports.push(json!({"name":name,"status":"failed","result":"child task was not saved"}).to_string());
+                            j.activity.note(&format!("wynik od {name}"));
                         }
                     }
                     if !j.waiting.is_empty() {
@@ -2990,6 +3014,7 @@ fn journal_and_attention_notify_once_per_outcome() -> Result<()> {
                 ])
                 .current_dir(tmp.path())
                 .env_clear()
+                .envs(monitor::test_env())
                 .env("HOME", tmp.path())
                 .env("PATH", tmp.path())
                 .env("PARLEY_RUN", "host")
@@ -3006,6 +3031,132 @@ fn journal_and_attention_notify_once_per_outcome() -> Result<()> {
             assert_eq!(notices.contains("wróć do sesji"), mode != "off");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn live_report_shows_work_and_a_question_that_stays_out_of_the_snapshot() -> Result<()> {
+    use std::io::{Read, Write};
+    use std::os::unix::{fs::PermissionsExt, net::UnixStream};
+    use std::{fs, process::Command, thread::sleep};
+
+    if std::env::var_os("TEST_PARLEY_LIVE").is_some() {
+        let mut team = Team::new("test")?;
+        team.id = "host".into();
+        let mut job = Job::new(Task {
+            name: "worker".into(),
+            backend: "claude".into(),
+            model: Some("test".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        });
+        job.enqueue(Turn::new("check".into(), None), &mut team.events);
+        team.jobs.push(job);
+        team.schedule();
+        team.poll()?;
+        let dir = monitor::directory()?;
+        let find = |end: &str| -> Result<std::path::PathBuf> {
+            fs::read_dir(&dir)?
+                .flatten()
+                .map(|f| f.path())
+                .find(|p| p.to_string_lossy().ends_with(end))
+                .context(end.to_owned())
+        };
+        let socket = find(".sock")?;
+        let start: u64 = socket
+            .to_string_lossy()
+            .rsplit('.')
+            .nth(1)
+            .unwrap()
+            .parse()?;
+        let request =
+            json!({"watch":"Minute","key":monitor::project_key()?,"id":"host","start":start});
+        let ask = |team: &mut Team| -> Result<Value> {
+            let mut client = UnixStream::connect(&socket)?;
+            client.write_all(request.to_string().as_bytes())?;
+            client.shutdown(std::net::Shutdown::Write)?;
+            let reply = std::thread::spawn(move || {
+                let mut data = vec![];
+                client.read_to_end(&mut data).map(|_| data)
+            });
+            team.poll()?;
+            let report: Value = serde_json::from_slice(&reply.join().unwrap()?)?;
+            Ok(report["agents"][0].clone())
+        };
+
+        let begun = Instant::now();
+        let busy = loop {
+            let agent = ask(&mut team)?;
+            if agent["doing"] == "terminal · cargo" && agent["now"][2].as_u64() >= Some(69) {
+                break agent;
+            }
+            ensure!(begun.elapsed() < Duration::from_secs(5), "no work: {agent}");
+            sleep(Duration::from_millis(20));
+        };
+        assert!(busy["question"].is_null() && busy["measured"] == true);
+
+        // The text and the exit wait together for the next poll.
+        fs::write("go", "")?;
+        sleep(Duration::from_millis(600));
+        assert!(team.jobs[0].running.is_some());
+        team.poll()?;
+        assert!(team.jobs[0].running.is_none());
+        let ended = Instant::now();
+        while ended.elapsed() < Duration::from_secs(3) {
+            team.poll()?;
+            sleep(Duration::from_millis(50));
+        }
+        let agent = ask(&mut team)?;
+        assert_eq!(agent["now"], json!([0, 0, 0]));
+        let levels = agent["trail"]["levels"].as_array().unwrap();
+        let peaks: Vec<_> = levels.iter().map(|l| l[1].as_u64().unwrap()).collect();
+        // 1500 characters count for more than the command before them.
+        let bumps = peaks.split(|l| *l < 190).filter(|part| !part.is_empty());
+        assert_eq!(bumps.count(), 1, "{peaks:?}");
+        assert_eq!(agent["question"], "Kanarek?");
+        assert!(agent["asked_ms"].as_u64().is_some() && agent["doing"].is_null());
+        assert!(!fs::read_to_string(find(".json")?)?.contains("Kanarek"));
+        crate::team::monitor::run(&["--local".into(), "--once".into()])?;
+        drop(team);
+        fs::remove_dir_all(dir)?;
+        return Ok(());
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let text = json!({"type":"stream_event","event":{"type":"content_block_delta",
+        "delta":{"type":"text_delta","text":"x".repeat(1500)}}});
+    let call = json!({"type":"assistant","message":{"content":[
+        {"type":"tool_use","id":"1","name":"Bash","input":{"command":"cargo test"}}]}});
+    let result = json!({"type":"result","is_error":false,
+        "result":r#"{"parley":1,"confirm":"Kanarek?"}"#});
+    let path = tmp.path().join("claude");
+    fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\n/bin/cat >/dev/null\nprintf '%s\\n' '{call}'\nwhile [ ! -f go ]; do /bin/sleep 0.05; done\nprintf '%s\\n' '{text}' '{result}'\n"
+        ),
+    )?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    let output = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "--nocapture",
+            "team::manager::live_report_shows_work_and_a_question_that_stays_out_of_the_snapshot",
+        ])
+        .current_dir(tmp.path())
+        .env_clear()
+        .envs(monitor::test_env())
+        .env("HOME", tmp.path())
+        .env("PATH", tmp.path())
+        .env("PARLEY_RUN", "host")
+        .env("TEST_PARLEY_LIVE", "1")
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        shown.contains("worker") && !shown.contains("Kanarek"),
+        "{shown}"
+    );
     Ok(())
 }
 
@@ -3087,6 +3238,14 @@ fn parent_without_confirmation_returns_each_unresolved_child_question_once() {
             child.question.id = 9;
             team.jobs.push(child);
         }
+        let relay = |team: &Team, i: usize| team.jobs[i].relay(&team.jobs).map(str::to_owned);
+        assert_eq!(relay(&team, 1).as_deref(), Some("parent"));
+        assert_eq!(relay(&team, 2), None, "another question");
+        // The summary can also wait for its start.
+        let summary = team.jobs[0].current.take().unwrap();
+        team.jobs[0].inbox.push_front(summary);
+        assert_eq!(relay(&team, 1).as_deref(), Some("parent"));
+        team.jobs[0].current = team.jobs[0].inbox.pop_front();
         if status == "stopped" {
             team.stop("parent", false, false).unwrap();
         } else {
@@ -3103,6 +3262,7 @@ fn parent_without_confirmation_returns_each_unresolved_child_question_once() {
         assert_eq!(questions[0]["agent"], "kid");
         assert_eq!(questions[0]["turn"], 1);
         assert!(team.jobs[1].asked() && !team.jobs[1].question.seen);
+        assert_eq!(relay(&team, 1), None);
     }
 }
 

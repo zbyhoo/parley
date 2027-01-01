@@ -43,7 +43,7 @@ fn parley(root: &Path) -> Command {
         .env_clear()
         .env("PATH", format!("{}:/bin:/usr/bin", root.display()))
         .env("PI_CODING_AGENT_DIR", root)
-        .env("HOME", common::home(root));
+        .envs(common::env(root));
     cmd
 }
 

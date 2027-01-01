@@ -82,7 +82,7 @@ pub fn clean(text: &str) -> Option<String> {
 
 /// Lines from the end of a file, the newest first, until `each` returns false.
 /// It also gets the number of bytes read so far.
-fn backwards(file: &fs::File, mut each: impl FnMut(&[u8], u64) -> bool) {
+fn backwards(file: &fs::File, limit: u64, mut each: impl FnMut(&[u8], u64) -> bool) {
     let Some(len) = file
         .metadata()
         .ok()
@@ -94,7 +94,7 @@ fn backwards(file: &fs::File, mut each: impl FnMut(&[u8], u64) -> bool) {
     let mut end = len;
     // The beginning of the last chunk, whose line starts in an earlier one.
     let mut rest: Vec<u8> = vec![];
-    while end > 0 && len - end < DEEP {
+    while end > 0 && len - end < limit {
         let start = end.saturating_sub(CHUNK);
         let mut data = vec![0; (end - start) as usize];
         if file.read_exact_at(&mut data, start).is_err() {
@@ -128,6 +128,99 @@ fn open(path: &Path) -> Option<fs::File> {
         .ok()
 }
 
+/// How a turn of Claude has started.
+#[derive(Debug, PartialEq)]
+pub(super) enum Start {
+    /// The user typed a message while nothing else was waiting.
+    Typed,
+    /// With messages from the queue. Claude reported them under an earlier ID.
+    Queued(Vec<String>),
+    /// With something else, e.g. a shell command.
+    Other,
+    /// The transcript does not tell.
+    Unknown,
+}
+
+/// How a turn has started and the messages passed to it while it was running,
+/// from the end of the transcript. Its format is not documented. Without the
+/// start of this very turn it gives no text, because the text could come from
+/// another one.
+pub(super) fn asked(path: &Path, turn: &str) -> (Start, Vec<String>) {
+    let text = |v: &Value| match v {
+        Value::Array(parts) => {
+            let texts: Vec<_> = parts.iter().filter_map(|p| p["text"].as_str()).collect();
+            texts.join("\n")
+        }
+        v => v.as_str().unwrap_or_default().to_owned(),
+    };
+    let mut start = Start::Unknown;
+    let mut joined = vec![];
+    let mut found = false;
+    let own = format!("\"{turn}\"");
+    let Some(file) = open(path) else {
+        return (start, joined);
+    };
+    backwards(&file, NEAR, |line, _| {
+        // Most of a transcript are answers and results of tools.
+        let Ok(line) = std::str::from_utf8(line) else {
+            return !found;
+        };
+        let numbered = line.contains("\"promptId\"");
+        if !found && numbered && !line.contains(&own) {
+            // This is a turn that started later.
+            joined.clear();
+        }
+        let mut marks = ["\"promptSource\"", "\"queued_command\"", "<bash-input>"].iter();
+        if !marks.any(|mark| line.contains(mark)) {
+            // Nothing of a turn comes between messages queued one after another.
+            return !(found && (numbered || line.contains("\"assistant\"")));
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return !found;
+        };
+        if v["isMeta"] == true {
+            return true;
+        }
+        let content = &v["message"]["content"];
+        let source = v["promptSource"].as_str();
+        let added = &v["attachment"];
+        if let Start::Queued(texts) = &mut start {
+            // Claude answers them at once. Only the last one has the right ID.
+            if source == Some("queued") {
+                texts.push(text(content));
+            }
+            return source == Some("queued");
+        }
+        if added["type"] == "queued_command" {
+            if added["commandMode"] == "prompt" && added["origin"]["kind"] == "human" {
+                joined.push(text(&added["prompt"]));
+            }
+        } else if v["type"] == "user" && (source.is_some() || content.is_string()) {
+            if v["promptId"] == turn {
+                found = true;
+                start = match source {
+                    Some("typed" | "suggestion_accepted") => Start::Typed,
+                    // Claude gave the turn a message of its own, e.g. a signal.
+                    Some("system" | "sdk") => Start::Unknown,
+                    Some("queued") => Start::Queued(vec![text(content)]),
+                    _ => Start::Other,
+                };
+                return matches!(start, Start::Queued(_));
+            }
+            joined.clear();
+        }
+        true
+    });
+    if !found {
+        joined.clear();
+    }
+    if let Start::Queued(texts) = &mut start {
+        texts.reverse();
+    }
+    joined.reverse();
+    (start, joined)
+}
+
 fn transcript(path: &Path) -> Talk {
     let mut talk = Talk::default();
     let Some(file) = open(path) else {
@@ -135,7 +228,7 @@ fn transcript(path: &Path) -> Talk {
     };
     let mut named = false;
     let mut untitled = false;
-    backwards(&file, |line, read| {
+    backwards(&file, DEEP, |line, read| {
         // Titles are short. Other lines matter only until the last answer.
         let title = line.len() < 8192
             && std::str::from_utf8(line)
@@ -278,7 +371,7 @@ fn index(path: &Path) -> HashMap<String, String> {
     let Some(file) = open(path) else {
         return names;
     };
-    backwards(&file, |line, _| {
+    backwards(&file, DEEP, |line, _| {
         // The last entry of a conversation is its current name.
         if let Ok(row) = serde_json::from_slice::<Name>(line)
             && !names.contains_key(&row.id)
@@ -305,7 +398,7 @@ pub fn worked(team: &str, native: &str) -> Option<u64> {
     }
     let path = monitor::existing_project_dir("logs")?.join(format!("{team}.jsonl"));
     let mut last = None;
-    backwards(&journal::open(&path, false).ok()?, |line, _| {
+    backwards(&journal::open(&path, false).ok()?, DEEP, |line, _| {
         if let Ok(row) = serde_json::from_slice::<Row>(line)
             && row.agent.is_some()
             // Written for every agent when a team is only opened.
@@ -339,7 +432,7 @@ pub fn remembered(id: &str) -> Talk {
         "SELECT json_object('question',substr(json_extract(data,'$.question'),1,2000)) FROM turns WHERE agent='coordinator' AND json_extract(data,'$.session')=? AND json_extract(data,'$.question')<>'' ORDER BY id LIMIT 1",
     )
     // The first answer can still be on its way.
-    .or_else(|| turn("SELECT json_object('question',substr(json_extract(data,'$.question'),1,2000)) FROM pending WHERE native=? LIMIT 1"));
+    .or_else(|| turn("SELECT json_object('question',substr(json_extract(data,'$.question'),1,2000)) FROM pending WHERE native=? AND json_extract(data,'$.question')<>'' LIMIT 1"));
     let last = turn(
         "SELECT json_object('ms',json_extract(data,'$.ts_ms')+ifnull(json_extract(data,'$.duration_ms'),0)) FROM turns WHERE agent='coordinator' AND json_extract(data,'$.session')=? ORDER BY id DESC LIMIT 1",
     );
@@ -393,6 +486,74 @@ pub fn when(ms: u64, now: u64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_transcript_tells_how_a_turn_has_started() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("transcript");
+        let user = |id: &str, source: Option<&str>, text: Value| {
+            let mut v = json!({"type":"user","promptId":id,"message":{"content":text}});
+            if let Some(source) = source {
+                v["promptSource"] = json!(source);
+            }
+            v.to_string()
+        };
+        let result = user("t", None, json!([{"type":"tool_result"}]));
+        let joined = json!({"type":"attachment","attachment":{"type":"queued_command",
+            "commandMode":"prompt","prompt":"more","origin":{"kind":"human"}}})
+        .to_string();
+        let answer = json!({"type":"assistant","text":"x".repeat(1000)}).to_string();
+        let asked = |lines: &[&str]| {
+            fs::write(&path, lines.join("\n")).unwrap();
+            let (start, joined) = asked(&path, "t");
+            (start, joined.len())
+        };
+        let queued = |texts: &[&str]| Start::Queued(texts.iter().map(|t| t.to_string()).collect());
+        let old = user("old", Some("queued"), json!("no"));
+        let next = user("next", Some("typed"), json!("no"));
+        for (source, text, expected) in [
+            (Some("queued"), "text", queued(&["text"])),
+            (Some("typed"), "text", Start::Typed),
+            (Some("system"), "text", Start::Unknown),
+            (Some("teleported"), "text", Start::Other),
+            (None, "<bash-input>ls</bash-input>", Start::Other),
+        ] {
+            let line = user("t", source, json!(text));
+            let lines = [&old, &answer, &line, &joined, &result, &answer];
+            let lines = lines.map(String::as_str);
+            let found = asked(&lines);
+            assert_eq!(found, (expected, 1));
+            // The end of a turn can come when the next one is already running.
+            assert_eq!(asked(&[&lines[..], &[&next, &joined]].concat()), found);
+        }
+        assert_eq!(asked(&[&old]), (Start::Unknown, 0));
+        assert_eq!(asked(&[]), (Start::Unknown, 0));
+        // Messages queued one after another get one answer.
+        let last = user("t", Some("queued"), json!("text"));
+        assert_eq!(asked(&[&answer, &old, &last]), (queued(&["no", "text"]), 0));
+        // A damaged line can be the start of a turn between them.
+        let damaged = "{\"promptSource\":";
+        assert_eq!(asked(&[&old, damaged, &last]), (queued(&["text"]), 0));
+        // A message belongs to a turn only after its start, in any condition of
+        // the starts of this turn and the next one.
+        let (broken, bare) = (&last[..last.len() - 9], user("t", None, json!(["text"])));
+        for start in [damaged, broken, &bare] {
+            assert_eq!(asked(&[&old, &joined, start]), (Start::Unknown, 0));
+            assert_eq!(asked(&[start, &joined, &answer]), (Start::Unknown, 0));
+        }
+        let (broken, bare) = (&next[..next.len() - 9], user("next", None, json!("no")));
+        for start in [broken, &bare] {
+            assert_eq!(asked(&[&last, start, &joined]), (queued(&["text"]), 0));
+        }
+        // Only the end is read, and a damaged file tells nothing.
+        let lines = |n: usize| [&[last.as_str()][..], &vec![answer.as_str(); n]].concat();
+        assert_eq!(asked(&lines(900)).0, queued(&["text"]));
+        assert_eq!(asked(&lines(2000)).0, Start::Unknown);
+        fs::write(&path, b"\xff\"promptSource\"\n{\"promptSource\"").unwrap();
+        assert_eq!(super::asked(&path, "").0, Start::Unknown);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(super::asked(&path, "t").0, Start::Unknown);
+    }
 
     fn file(dir: &Path, lines: &[Value]) -> PathBuf {
         let path = dir.join("talk.jsonl");
@@ -479,7 +640,7 @@ mod tests {
         let long = "x".repeat(CHUNK as usize * 2 + 7);
         fs::write(&path, format!("first\n{long}\nlast")).unwrap();
         let mut seen = vec![];
-        backwards(&open(&path).unwrap(), |line, _| {
+        backwards(&open(&path).unwrap(), DEEP, |line, _| {
             seen.push(line.len());
             true
         });

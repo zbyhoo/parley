@@ -361,7 +361,7 @@ pub(in crate::team) fn public_session_active(key: &str) -> bool {
         shared: Option<bool>,
         root: String,
     }
-    let dir = runtime(key);
+    let Ok(dir) = runtime(key) else { return false };
     if !private_dir(&dir).unwrap_or(false) {
         return false;
     }
@@ -451,7 +451,7 @@ fn live_keys() -> Result<Vec<String>> {
             .filter_map(|p| super::key_for(&p).ok())
             .collect());
     }
-    runtime_keys(Path::new("/tmp"))
+    runtime_keys(&super::runtime_root()?)
 }
 
 fn runtime_keys(root: &Path) -> Result<Vec<String>> {
@@ -650,7 +650,10 @@ impl Catalog {
         match live_keys() {
             Ok(keys) => {
                 for key in keys.into_iter().collect::<std::collections::BTreeSet<_>>() {
-                    if index.live(&key, &runtime(&key)).is_err() {
+                    if runtime(&key)
+                        .and_then(|dir| index.live(&key, &dir))
+                        .is_err()
+                    {
                         index.incomplete = true;
                     }
                 }

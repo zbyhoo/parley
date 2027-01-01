@@ -420,6 +420,7 @@ fn describe(name: &str, args: &Value) -> String {
         "target_file",
         "TargetFile",
         "AbsolutePath",
+        "Path",
         "CommandLine",
         "pattern",
         "query",
@@ -456,6 +457,65 @@ fn describe(name: &str, args: &Value) -> String {
     clean(&fields.join(" "))
 }
 
+fn program_name(token: &str) -> Option<&str> {
+    let plain = |c: u8| c.is_ascii_alphanumeric() || b"-_.+".contains(&c);
+    let dir_ok = |c: u8| plain(c) || b"/@~".contains(&c);
+    let name = match token.rsplit_once('/') {
+        Some((dir, name)) if dir.bytes().all(dir_ok) && name.bytes().all(plain) => name,
+        None if token.bytes().all(plain) => token,
+        _ => return None,
+    };
+    (!name.is_empty()).then_some(name)
+}
+
+pub(in crate::team) fn terminal_brief(cmd: &str) -> String {
+    let trimmed = cmd.trim();
+    let body = trimmed
+        .split_once(char::is_whitespace)
+        .and_then(|(head, rest)| {
+            let shell = program_name(head)?;
+            if !matches!(
+                shell,
+                "sh" | "bash"
+                    | "zsh"
+                    | "dash"
+                    | "fish"
+                    | "ksh"
+                    | "ash"
+                    | "csh"
+                    | "tcsh"
+                    | "mksh"
+                    | "rbash"
+            ) {
+                return None;
+            }
+            let (flag, after) = rest.trim_start().split_once(char::is_whitespace)?;
+            let script = if matches!(flag, "-c" | "-lc" | "-cl" | "-ic" | "-lic") {
+                after
+            } else if flag == "-l" {
+                let (next, script) = after.trim_start().split_once(char::is_whitespace)?;
+                if next == "-c" { script } else { return None }
+            } else {
+                return None;
+            };
+            let s = script.trim();
+            Some(
+                s.strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+                    .or_else(|| s.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+                    .or_else(|| s.strip_prefix(['\'', '"']))
+                    .unwrap_or(s),
+            )
+        })
+        .unwrap_or(trimmed);
+    let token = body.split_whitespace().next().unwrap_or_default();
+    if let Some(program) = program_name(token) {
+        format!("terminal · {program}")
+    } else {
+        "terminal".into()
+    }
+}
+
 fn brief(name: &str, args: &Value) -> String {
     let first = |keys: &[&str]| keys.iter().find_map(|k| args[*k].as_str());
     let path = first(&[
@@ -465,6 +525,7 @@ fn brief(name: &str, args: &Value) -> String {
         "target_file",
         "TargetFile",
         "AbsolutePath",
+        "Path",
     ])
     .or(args["changes"][0]["path"].as_str())
     .unwrap_or_default();
@@ -483,22 +544,7 @@ fn brief(name: &str, args: &Value) -> String {
         }
         "szukanie" | "websearch" | "web_search" | "webfetch" => "korzysta z sieci".into(),
         "terminal" | "bash" | "run_command" => {
-            let cmd = first(&["command", "cmd", "CommandLine"]).unwrap_or_default();
-            let program = cmd
-                .split_once(" -lc ")
-                .map_or(cmd, |(_, s)| s)
-                .trim_start_matches(['\'', '"'])
-                .split_whitespace()
-                .next()
-                .and_then(|s| s.rsplit('/').next())
-                .unwrap_or_default();
-            // A variable set before the program may hold a secret.
-            let plain = |c: u8| c.is_ascii_alphanumeric() || b"-_.+".contains(&c);
-            if !program.is_empty() && program.bytes().all(plain) {
-                format!("terminal · {program}")
-            } else {
-                "terminal".into()
-            }
+            terminal_brief(first(&["command", "cmd", "CommandLine"]).unwrap_or_default())
         }
         "mcp" => format!("MCP · {}", args["tool"].as_str().unwrap_or("narzędzie")),
         "?" => "wywołuje narzędzie".into(),
@@ -543,6 +589,18 @@ impl Trace {
     /// Whether an operation has started and not reported its end.
     pub(in crate::team) fn open(&self) -> bool {
         self.ops.iter().any(|op| op.end.is_none())
+    }
+
+    /// The newest open operation, or the last one that ended within 3 s.
+    pub(super) fn doing(&self, now: u64) -> Option<&str> {
+        let calls = || self.ops.iter().filter(|op| op.call);
+        let age = |op: &Operation| now.checked_sub(op.end?);
+        let recent = |op: &&Operation| age(op).is_some_and(|ms| ms <= 3000);
+        calls()
+            .rfind(|op| op.end.is_none())
+            .or_else(|| calls().filter(recent).max_by_key(|op| op.end))
+            .map(|op| op.brief.as_str())
+            .filter(|brief| !brief.is_empty())
     }
 
     pub(in crate::team) fn repeated_at(&self) -> Vec<u64> {
@@ -875,6 +933,17 @@ mod tests {
         for (name, args, expected) in [
             ("Read", json!({"file_path":inside}), "czyta src/lib.rs"),
             (
+                "read_file",
+                json!({"Path":inside,"Query":"CANARY"}),
+                "czyta src/lib.rs",
+            ),
+            (
+                "write_file",
+                json!({"Path":"a.rs","Content":"CANARY"}),
+                "zapisuje a.rs",
+            ),
+            ("other", json!({"Path":"CANARY"}), "wywołuje other"),
+            (
                 "edycja",
                 json!({"changes":[{"path":"a.rs"}]}),
                 "edytuje a.rs",
@@ -905,6 +974,23 @@ mod tests {
             assert_eq!(brief(name, &args), expected);
         }
         assert!(!brief("read", &json!({"path":"a\npassword=CANARY"})).contains("CANARY"));
+    }
+
+    #[test]
+    fn a_finished_operation_is_named_for_3_s_and_not_after_a_clock_rewind() {
+        let op = Operation {
+            brief: "terminal · cargo".into(),
+            call: true,
+            end: Some(10_000),
+            ..Default::default()
+        };
+        let mut t = Trace::default();
+        t.ops.extend([op]);
+        assert_eq!(t.doing(13_000), Some("terminal · cargo"));
+        assert_eq!(t.doing(13_001), None);
+        assert_eq!(t.doing(9_999), None);
+        t.ops[0].end = None;
+        assert_eq!(t.doing(9_999), Some("terminal · cargo"));
     }
 
     #[test]

@@ -1225,21 +1225,24 @@ pub(super) fn serve(
     // The manager was told to end its turn, but nothing would wake it.
     let blind = std::cell::Cell::new(false);
     let mut terminal_status = super::status::Reporter::default();
-    let update_status = |reporter: &mut super::status::Reporter,
-                         standby: bool,
-                         team: &Team,
-                         parked: &[Parked],
-                         route: Option<&super::route::Route>| {
+    let mut tab = super::rex_tab::Tab::start();
+    let mut update_status = |reporter: &mut super::status::Reporter,
+                             standby: bool,
+                             team: &Team,
+                             parked: &[Parked],
+                             route: Option<&super::route::Route>| {
         if standby && parked.is_empty() {
+            tab.set(0);
             reporter.clear();
             return;
         }
-        let state = super::status::team_state(
+        let (state, working) = super::status::team_state(
             parked
                 .iter()
                 .map(|(t, _)| t)
                 .chain((!standby && !team.id.is_empty()).then_some(team)),
         );
+        tab.set(working);
         let phase = route.map_or(wake::Phase::Unknown, |r| r.phase);
         let tty = route.and_then(|r| r.tty.as_deref());
         let pid = route.map(|r| r.coordinator_pid());

@@ -21,7 +21,7 @@ fn parley(d: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_parley"));
     c.current_dir(d)
         .env_clear()
-        .env("HOME", common::home(d))
+        .envs(common::env(d))
         .env("PATH", d);
     c
 }
@@ -963,7 +963,7 @@ fn successive_claude_feedback_turns_wake_without_becoming_user_questions() {
         .path();
     let out = Command::new("sqlite3")
         .arg(dir.join("memory.sqlite"))
-        .arg("SELECT json_extract(data,'$.turn') FROM turns UNION ALL SELECT turn FROM pending")
+        .arg("SELECT json_extract(data,'$.turn') FROM turns WHERE json_extract(data,'$.question') IS NOT NULL OR json_extract(data,'$.kind') IS NOT 'wake' UNION ALL SELECT turn FROM pending")
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");

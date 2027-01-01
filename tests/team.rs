@@ -93,7 +93,7 @@ esac
     let mut cmd = parley_command();
     cmd.arg("team")
         .current_dir(dir)
-        .env("HOME", common::home(dir))
+        .envs(common::env(dir))
         .env("PI_CODING_AGENT_DIR", dir)
         .env_remove("PARLEY_WORKER")
         .env_remove("CODEX_HOME")
@@ -364,7 +364,7 @@ fn claude_uses_the_requested_settings_and_demo_runs_without_codex() {
 fn snapshot(dir: &Path) -> String {
     let output = parley_command()
         .args(["monitor", "--local", "--once"])
-        .env("HOME", common::home(dir))
+        .envs(common::env(dir))
         .current_dir(dir)
         .output()
         .unwrap();
@@ -810,7 +810,7 @@ fn validates_batch_before_launch_and_rejects_stale_presets() {
         assert!(
             !parley_command()
                 .current_dir(d)
-                .env("HOME", common::home(d))
+                .envs(common::env(d))
                 .args(args)
                 .output()
                 .unwrap()
@@ -1621,7 +1621,7 @@ fn team_resume_launches_the_exact_saved_coordinator_only_in_its_project() {
     assert!(!args.contains("--last"));
     let from_short = parley_command()
         .current_dir(d)
-        .env("HOME", common::home(d))
+        .envs(common::env(d))
         .env("PATH", d)
         .args(["resume", short])
         .output()
@@ -1732,7 +1732,7 @@ fn codex_usage_counts_deltas_across_resume_and_resets() {
     let stats = parley_command()
         .args(["stats", "--json"])
         .current_dir(d)
-        .env("HOME", common::home(d))
+        .envs(common::env(d))
         .output()
         .unwrap();
     let stats: Value = serde_json::from_slice(&stats.stdout).unwrap();
@@ -1897,7 +1897,7 @@ fn same_directory_and_role_have_distinct_monitors_that_survive_resume() {
     let one = |id: &str| {
         let out = parley_command()
             .current_dir(d)
-            .env("HOME", common::home(d))
+            .envs(common::env(d))
             .args(["monitor", id, "--once"])
             .output()
             .unwrap();
@@ -1925,7 +1925,7 @@ fn same_directory_and_role_have_distinct_monitors_that_survive_resume() {
 fn logs(d: &Path, args: &[&str]) -> String {
     let output = parley_command()
         .current_dir(d)
-        .env("HOME", common::home(d))
+        .envs(common::env(d))
         .arg("logs")
         .args(args)
         .output()
@@ -2066,7 +2066,7 @@ fn journal_is_scoped_append_only_and_contains_metadata_without_task_contents() {
         assert!(
             !parley_command()
                 .current_dir(cwd)
-                .env("HOME", common::home(d))
+                .envs(common::env(d))
                 .args(["logs", key])
                 .output()
                 .unwrap()
@@ -3318,6 +3318,36 @@ fn legacy_pending_persistence_keeps_the_saved_child_attached_until_resumed() {
     drop(c);
     let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert!(!saved["jobs"][2].to_string().contains("child-slow"));
+}
+
+#[test]
+fn restored_parent_stops_waiting_for_a_lost_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = fixture(d);
+    c.bind("partial");
+    fs::write(d.join("hold-question"), "").unwrap();
+    let mut parent = profile("parent");
+    parent["delegate"] = json!(true);
+    parent["task"] = json!("two-children");
+    c.call("spawn", json!({"agents":[parent]}));
+    until(|| d.join("slow.flags").exists() && d.join("kid.flags").exists());
+    drop(c);
+
+    let path = d.join(".local/state/parley/teams/partial.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(data["jobs"][0]["waiting"], json!(["kid", "slow"]));
+    let child = &mut data["jobs"][1];
+    child["profile"]["persistent"] = json!(false);
+    child["current"] = Value::Null;
+    child["info"]["status"] = json!("idle");
+    fs::write(&path, data.to_string()).unwrap();
+
+    let mut c = fixture(d);
+    let state = c.bind("partial");
+    assert_eq!(state["agents"][0]["status"], "waiting");
+    assert_eq!(state["agents"][0]["activity"], "wynik od kid");
+    assert_eq!(state["agents"][2]["status"], "paused");
 }
 
 #[test]

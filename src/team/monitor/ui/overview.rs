@@ -109,7 +109,7 @@ fn details(r: &Row, roster: &Roster, width: usize, selected: usize) -> (Vec<Line
         );
         let style = if i == selected { SELECT } else { BOLD };
         if len(&id) > width {
-            for line in super::details::wrap(&id, width, 2) {
+            for line in line::wrap(&id, width, 2) {
                 rows.push(Line::new(style, line));
             }
         } else {
@@ -135,7 +135,7 @@ fn details(r: &Row, roster: &Roster, width: usize, selected: usize) -> (Vec<Line
             None => NORMAL,
         };
         if len(&summary) > width {
-            for line in super::details::wrap(&summary, width - 2, 3) {
+            for line in line::wrap(&summary, width - 2, 3) {
                 rows.push(Line::new(style, format!("  {line}")));
             }
         } else {
@@ -148,7 +148,7 @@ fn details(r: &Row, roster: &Roster, width: usize, selected: usize) -> (Vec<Line
             rows.push(Line::new(NORMAL, line));
             continue;
         }
-        for s in super::details::wrap(&line, width, usize::MAX) {
+        for s in line::wrap(&line, width, usize::MAX) {
             rows.push(Line::new(NORMAL, s));
         }
     }

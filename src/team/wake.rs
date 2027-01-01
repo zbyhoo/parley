@@ -49,7 +49,8 @@ fn matches_signal(host: &str, prompt: &str, signal: &str) -> bool {
         "<task-notification>",
         "<summary>Stop hook feedback</summary>",
         "</task-notification>",
-        r#"<system-reminder>Stop hook blocking error from command "Stop":"#,
+        "<system-reminder>",
+        r#"Stop hook blocking error from command "Stop":"#,
         signal,
         "</system-reminder>",
     ] {
@@ -88,13 +89,14 @@ fn path() -> Option<PathBuf> {
     (pid > 0
         && unsafe { libc::kill(pid, 0) } == 0
         && session::valid_id(nonce)
-        && path.parent()? == monitor::directory().ok()?)
+        && path.parent()? == monitor::existing_directory().ok()??)
     .then_some(path)
 }
 
 // The route is shared with hooks even without a wake socket (including
 // --private). No prompt, response, path or tool arguments go into this flag.
 #[derive(Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(Hash))]
 pub(super) enum Phase {
     #[default]
     Unknown,
@@ -119,10 +121,8 @@ impl Phase {
             "SessionStart" if input["source"] != "compact" => *self = Self::Unknown,
             "UserPromptSubmit" | "Quota" => *self = Self::Working(turn),
             "PreToolUse" if !matches!(self, Self::Working(_)) => *self = Self::Working(turn),
+            // The route has already rejected the end of an earlier turn.
             "Stop" | "StopFailure" | "Interrupt" => {
-                if matches!(*self, Self::Working(Some(id)) if turn.is_some_and(|t| t != id)) {
-                    return;
-                }
                 *self = if event == "Stop" && input["pending"] == true {
                     Self::Working(turn)
                 } else {
@@ -205,7 +205,7 @@ struct State {
     /// The events of the last signal, and whether it never got through.
     sent: Option<Reserved>,
     missed: bool,
-    /// Signals since the given message of the user.
+    /// Signals since the given message of the user or the last progress.
     signals: (u64, u32),
 }
 
@@ -218,8 +218,14 @@ struct Reserved {
     requests: Option<u64>,
 }
 
-// Claude stops waking after 8 signals in a row without the user. Leave some
-// for alarms and the end of all work. Then only the user can be called.
+// Measured with an interactive Claude Code 2.1.358 and an asyncRewake Stop hook:
+// signals 1 s apart stop after 8 in a row if no turn uses a tool. With one tool
+// in every turn, or 7 s apart without any, all 14 came through. Its changelog
+// (2.1.333) documents the limit of 8 for a hook that keeps exiting quickly, but
+// not what resets it. This is our own guard against a manager that is woken and achieves
+// nothing, e.g. with agents that only fail. A new result, a question or a step
+// of a request is progress. Leave some signals for alarms. After the last one
+// only the user can be called.
 const CLAUDE_SIGNALS: u32 = 8;
 const RESULT_SIGNALS: u32 = 6;
 
@@ -349,20 +355,33 @@ fn receive(socket: UnixStream, host: &str, team: &str) -> Result<()> {
     ensure!(line.ends_with('\n'), "invalid wake message");
     let (sender, id, native, event, turn): (String, String, String, String, String) =
         serde_json::from_str(&line)?;
+    let route = super::route::current()?;
     ensure!(
         sender == host
             && session::valid_id(&native)
-            && super::route::current()?.map_or(id == team, |r| r.current.id == id
+            && route.as_ref().map_or(id == team, |r| r.current.id == id
                 && r.current.native == native),
         "wrong wake session"
     );
     socket.set_nonblocking(true)?;
     active(project::now());
+    // Hooks run side by side, so their messages can come in another order.
+    let turn_event = matches!(
+        event.as_str(),
+        "Stop" | "StopFailure" | "Interrupt" | "UserPromptSubmit" | "PreToolUse"
+    );
+    if turn_event && host != "pi" && route.as_ref().is_some_and(|r| !r.reflects(&event, &turn)) {
+        return Ok(());
+    }
+    // Claude does not announce every turn with a prompt, so only the route
+    // knows the current one.
+    let known = host == "claude" && route.is_some();
     let mut state = STATE.lock().unwrap();
     match event.as_str() {
         "Stop"
-            if !state.detached
-                && (state.turn.is_empty() || turn.is_empty() || state.turn == turn) =>
+            if known
+                || !state.detached
+                    && (state.turn.is_empty() || turn.is_empty() || state.turn == turn) =>
         {
             state.phase = Phase::Stopped(project::now());
             // Pi reports a lost signal before its next Stop.
@@ -509,6 +528,12 @@ fn release(team: &mut Team, reserved: Reserved) {
     {
         eprintln!("parley wake: {e}");
     }
+}
+
+/// The manager has received a new result or question, or has handled a request.
+/// Delegating again is not enough: it ends with either a result or an error.
+pub(super) fn progress() {
+    STATE.lock().unwrap().signals.1 = 0;
 }
 
 /// The manager has seen this event, so a lost signal does not matter for it.
@@ -1218,6 +1243,7 @@ fn busy_delivery_keeps_question_pending_until_admitted() -> Result<()> {
         ])
         .current_dir(tmp.path())
         .env_clear()
+        .envs(monitor::test_env())
         .env("PATH", tmp.path())
         .env("HOME", tmp.path())
         .env("PARLEY_RUN", "host")
@@ -1335,6 +1361,7 @@ fn notifications_after_sixty_seconds_without_a_thread_or_a_writable_snapshot() -
         ])
         .current_dir(tmp.path())
         .env_clear()
+        .envs(monitor::test_env())
         .env("PATH", tmp.path())
         .env("HOME", tmp.path())
         .env("PARLEY_RUN", "host")
@@ -1352,14 +1379,41 @@ fn notifications_after_sixty_seconds_without_a_thread_or_a_writable_snapshot() -
 }
 
 #[test]
-fn phase_follows_the_current_turn_only() {
+fn only_a_whole_signal_is_not_a_message_of_the_user() {
+    // The exact prompt sent by Claude Code 2.1.358, and the earlier one.
+    for gap in ["\n", ""] {
+        let sent = |signal: &str| {
+            format!(
+                "<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n\
+                 <system-reminder>{gap}Stop hook blocking error from command \"Stop\": {signal}\n\n\
+                 </system-reminder>\n"
+            )
+        };
+        for signal in [SIGNAL, SIGNAL_101] {
+            let text = sent(signal);
+            assert!(is_signal("claude", &text), "{text}");
+            assert!(!is_signal("codex", &text) && !is_signal("pi", &text));
+            for quote in [
+                format!("Co to jest? {text}"),
+                format!("{text}Co to jest?"),
+                text.replace("</system-reminder>", "Co to? </system-reminder>"),
+                format!("> {signal}"),
+            ] {
+                assert!(!is_signal("claude", &quote), "{quote}");
+            }
+        }
+        assert!(!is_signal("claude", &sent("another hook")));
+    }
+}
+
+#[test]
+fn phase_follows_the_hooks_of_a_turn() {
     let mut phase = Phase::Unknown;
     phase.observe(
         "UserPromptSubmit",
         &json!({"turn_id":"new","prompt":"CANARY"}),
     );
     phase.observe("PreToolUse", &json!({}));
-    phase.observe("Stop", &json!({"turn_id":"old"}));
     assert!(matches!(phase, Phase::Working(_)));
     phase.observe("Stop", &json!({"turn_id":"new","pending":true}));
     assert!(matches!(phase, Phase::Working(_)));
@@ -1431,6 +1485,40 @@ fn coordinator_turn_controls_attention() -> Result<()> {
                 tick(team, &[], false, stopped)?;
                 Ok(client.read(&mut [0]).is_ok_and(|n| n == 1))
             };
+            // Every received result is progress, also while others still work.
+            for n in 1..=20 {
+                push(&mut team, "result");
+                assert!(signal(&mut team)?, "{n}");
+                let id = team.events.pending.back().unwrap().event.id;
+                team.ack_events(&[id])?;
+            }
+            // Errors are not, even if the manager reads them and tries again.
+            for n in 1..=CLAUDE_SIGNALS {
+                push(&mut team, "error");
+                assert!(signal(&mut team)?, "{n}");
+                let id = team.events.pending.back().unwrap().event.id;
+                team.ack_events(&[id])?;
+            }
+            assert_eq!(STATE.lock().unwrap().signals.1, CLAUDE_SIGNALS);
+            // Handling a request is progress, and repeating the call is not.
+            requests::receive_question()?;
+            for (op, args, useful) in [
+                ("request_list", json!({}), false),
+                ("request_list", json!({"ack":[1]}), true),
+                ("request_list", json!({"ack":[1]}), false),
+                ("request_update", json!({"id":1,"status":"accepted"}), true),
+                ("request_update", json!({"id":1,"status":"accepted"}), false),
+                (
+                    "request_update",
+                    json!({"id":1,"status":"in_progress"}),
+                    true,
+                ),
+            ] {
+                STATE.lock().unwrap().signals.1 = CLAUDE_SIGNALS;
+                requests::tools("host", true, op, &args)?;
+                let left = if useful { 0 } else { CLAUDE_SIGNALS };
+                assert_eq!(STATE.lock().unwrap().signals.1, left, "{op} {args}");
+            }
             for n in 1..=8 {
                 push(&mut team, "result");
                 assert_eq!(signal(&mut team)?, n <= RESULT_SIGNALS, "{n}");
@@ -1630,20 +1718,17 @@ fn coordinator_turn_controls_attention() -> Result<()> {
             .args(["--exact", "team::wake::coordinator_turn_controls_attention"])
             .current_dir(d.path())
             .env_clear()
+            .envs(monitor::test_env())
             .env("HOME", d.path())
             .env("PATH", d.path())
             .env("PARLEY_RUN", "host")
             .env("TEST_PARLEY_NOTIFIER", "on")
             .env("TEST_PARLEY_TURN_ALERT", case);
         if matches!(case, "wake" | "expired" | "read" | "cap" | "lost") {
+            let dir = monitor::directory_for(&monitor::key_for(d.path())?)?;
             child.env(
                 "PARLEY_WAKE",
-                format!(
-                    "/tmp/parley-team-{}-{}/wake-{}-fixture",
-                    unsafe { libc::geteuid() },
-                    monitor::key_for(d.path())?,
-                    std::process::id()
-                ),
+                dir.join(format!("wake-{}-fixture", std::process::id())),
             );
         }
         if case == "private" {
@@ -2035,6 +2120,7 @@ fn attention_never_loses_or_repeats_a_call() -> Result<()> {
             ])
             .current_dir(d.path())
             .env_clear()
+            .envs(monitor::test_env())
             .env("HOME", d.path())
             .env("PATH", d.path())
             .env("PARLEY_RUN", "host")

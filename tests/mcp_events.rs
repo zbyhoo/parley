@@ -70,7 +70,7 @@ echo '{"type":"turn.completed"}'
     }
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_parley"));
     cmd.env_clear()
-        .env("HOME", common::home(dir))
+        .envs(common::env(dir))
         .env("PATH", format!("{}:/bin:/usr/bin", dir.display()))
         .current_dir(dir)
         .args(["team", "serve", "--id", id]);
@@ -514,7 +514,7 @@ fn managers_route_new_work_automatically_within_user_constraints() {
             let dir = tempfile::tempdir().unwrap();
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_parley"));
             cmd.env_clear()
-                .env("HOME", common::home(dir.path()))
+                .envs(common::env(dir.path()))
                 .env("PATH", dir.path())
                 .current_dir(dir.path())
                 .args(["team", "serve"]);
@@ -982,7 +982,7 @@ fn linked_projects() -> (tempfile::TempDir, Client, Client) {
     // The CLI initializes the schema. MCP request_list without ack is read-only.
     let init = Command::new(env!("CARGO_BIN_EXE_parley"))
         .env_clear()
-        .env("HOME", common::home(home.path()))
+        .envs(common::env(home.path()))
         .current_dir(home.path())
         .args(["requests", "list"])
         .output()
@@ -1146,7 +1146,7 @@ fn wait_and_inbox_return_only_the_first_page_of_untrusted_mail() {
     let mut peer = Client::new(
         Command::new(env!("CARGO_BIN_EXE_parley"))
             .env_clear()
-            .env("HOME", common::home(dir.path()))
+            .envs(common::env(dir.path()))
             .env("PATH", format!("{}:/bin:/usr/bin", dir.path().display()))
             .current_dir(dir.path())
             .env("PARLEY_RUN", "peer")
@@ -1425,7 +1425,7 @@ fn interactive_launch(home: &Path, host: &str, script: &str, env: &[(&str, &str)
     let slave = unsafe { fs::File::from_raw_fd(slave) };
     let out = Command::new(env!("CARGO_BIN_EXE_parley"))
         .env_clear()
-        .env("HOME", common::home(home))
+        .envs(common::env(home))
         .env("PATH", home)
         .envs(env.iter().copied())
         .current_dir(home)
@@ -1525,7 +1525,7 @@ fn linked_request_rules_survive_compaction_and_wake_on_each_cli() {
             for event in ["SessionStart", "UserPromptSubmit"] {
                 let mut cmd = Command::new(env!("CARGO_BIN_EXE_parley"));
                 cmd.env_clear()
-                    .env("HOME", common::home(dir.path()))
+                    .envs(common::env(dir.path()))
                     .current_dir(dir.path())
                     .args(["team", "hook", host]);
                 if private {
@@ -1974,7 +1974,7 @@ fn flushed_page_marks_only_delivered_events_woken_and_preserves_notifications() 
     // Exercise the 60 s reservation without displaying a desktop notification.
     let off = Command::new(env!("CARGO_BIN_EXE_parley"))
         .env_clear()
-        .env("HOME", common::home(d))
+        .envs(common::env(d))
         .current_dir(d)
         .args(["notify", "off"])
         .output()
@@ -2053,7 +2053,7 @@ fn integration_binary_suppresses_alerts_even_with_notify_on() {
     let setting = |op| {
         let out = Command::new(env!("CARGO_BIN_EXE_parley"))
             .env_clear()
-            .env("HOME", common::home(d))
+            .envs(common::env(d))
             .current_dir(d)
             .args(["notify", op])
             .output()
@@ -2116,7 +2116,7 @@ fn wait_respects_shorter_user_timeout_and_returns_immediately_on_event() {
         let _ = server(dir.path());
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_parley"));
         cmd.env_clear()
-            .env("HOME", common::home(dir.path()))
+            .envs(common::env(dir.path()))
             .env("PATH", format!("{}:/bin:/usr/bin", dir.path().display()))
             .env(env_key, "1600")
             .current_dir(dir.path())
@@ -2387,7 +2387,7 @@ echo '{"type":"turn.completed"}'
     // Journal contains quota_reason.
     let logs = Command::new(env!("CARGO_BIN_EXE_parley"))
         .env_clear()
-        .env("HOME", common::home(home))
+        .envs(common::env(home))
         .env("PATH", home)
         .current_dir(home)
         .args(["logs", "--json"])
@@ -2565,7 +2565,7 @@ echo '{"type":"turn.completed"}'
     }
     let logs2 = Command::new(env!("CARGO_BIN_EXE_parley"))
         .env_clear()
-        .env("HOME", common::home(home))
+        .envs(common::env(home))
         .env("PATH", home)
         .current_dir(home)
         .args(["logs", "--json"])
@@ -2756,7 +2756,7 @@ echo '{"type":"turn.completed"}'
     // 14. parley quota and parley quota --json show "behind" / "za szybko".
     let q_json_out = Command::new(env!("CARGO_BIN_EXE_parley"))
         .env_clear()
-        .env("HOME", common::home(home))
+        .envs(common::env(home))
         .env("PATH", home)
         .current_dir(home)
         .args(["quota", "--json"])
@@ -2774,7 +2774,7 @@ echo '{"type":"turn.completed"}'
     assert_eq!(q_codex["headroom"], -12);
     let q_text_out = Command::new(env!("CARGO_BIN_EXE_parley"))
         .env_clear()
-        .env("HOME", common::home(home))
+        .envs(common::env(home))
         .env("PATH", home)
         .current_dir(home)
         .arg("quota")
@@ -2805,7 +2805,7 @@ echo '{"type":"turn.completed"}'
     drop(pc);
     let priv_logs = Command::new(env!("CARGO_BIN_EXE_parley"))
         .env_clear()
-        .env("HOME", common::home(home))
+        .envs(common::env(home))
         .env("PATH", home)
         .current_dir(home)
         .args(["logs", "privteam", "--json"])

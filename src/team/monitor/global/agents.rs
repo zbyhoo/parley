@@ -228,9 +228,13 @@ impl From<String> for Action {
             _ if verb == "czyta" => "odczyt pliku",
             _ if verb == "edytuje" || s.starts_with("edycja · ") => "edycja pliku",
             _ if verb == "zapisuje" => "zapis pliku",
-            _ if matches!(verb, "szuka" | "przegląda") => "przeszukiwanie projektu",
+            _ if matches!(verb, "szuka" | "przeszukuje" | "przegląda") => {
+                "przeszukiwanie projektu"
+            }
             _ if s.starts_with("MCP · ") => "narzędzie MCP",
-            _ if s.starts_with("terminal · ") || s.starts_with("wywołuje ") => "użycie narzędzia",
+            _ if s == "terminal" || s.starts_with("terminal · ") || s.starts_with("wywołuje ") => {
+                "użycie narzędzia"
+            }
             _ if s.starts_with("zakończył ") => "koniec pracy narzędzia",
             _ if s.starts_with("wysłano do ") => "wysłanie wiadomości",
             _ => return Self(None),
@@ -554,8 +558,11 @@ impl Catalog {
         }
         let mut entries = Vec::new();
         let mut verified = 0;
+        let dir = runtime(&row.key);
         for &source in &row.boards {
-            if let Some(mut board) = row.read_board::<Entry>(&runtime(&row.key), source) {
+            if let Ok(dir) = &dir
+                && let Some(mut board) = row.read_board::<Entry>(dir, source)
+            {
                 for e in &mut board {
                     e.board = Some(source);
                 }
@@ -804,7 +811,10 @@ fn from_log(reader: impl BufRead, id: &str) -> History {
 }
 
 pub(super) fn known(note: &str) -> bool {
-    Action::from(note.to_owned()).0.is_some() && note != "analizuje"
+    let s = note.strip_prefix("zakończył · ").unwrap_or(note);
+    Action::from(note.to_owned()).0.is_some()
+        && note != "analizuje"
+        && s.split_whitespace().next() != Some("szuka")
 }
 
 #[cfg(test)]
@@ -916,11 +926,20 @@ mod tests {
     fn only_known_actions_and_labels_reach_the_screen() {
         for (status, raw, expected) in [
             ("running", "terminal · CANARY", "użycie narzędzia"),
+            ("running", "terminal", "użycie narzędzia"),
+            ("running", "zakończył · terminal", "użycie narzędzia"),
             (
                 "running",
                 "szuka „CANARY” /CANARY",
                 "przeszukiwanie projektu",
             ),
+            (
+                "running",
+                "szuka plików CANARY /CANARY",
+                "przeszukiwanie projektu",
+            ),
+            ("running", "przeszukuje /CANARY", "przeszukiwanie projektu"),
+            ("running", "przeszukuje projekt", "przeszukiwanie projektu"),
             ("running", "MCP · CANARY", "narzędzie MCP"),
             ("running", "CANARY", "brak szczegółów"),
             ("running", "przegląda", "przeszukiwanie projektu"),
@@ -956,6 +975,8 @@ mod tests {
         ] {
             assert!(!model_id(value) && !role_label(value));
         }
+        assert!(known("przeszukuje src/") && known("przeszukuje projekt") && known("terminal"));
+        assert!(!known("szuka „CANARY” /CANARY") && !known("szuka plików CANARY /CANARY"));
     }
 
     #[test]

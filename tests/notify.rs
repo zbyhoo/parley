@@ -7,7 +7,7 @@ fn parley(root: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_parley"));
     cmd.current_dir(root)
         .env_clear()
-        .env("HOME", common::home(root))
+        .envs(common::env(root))
         .env("PATH", format!("{}:/bin:/usr/bin", root.display()));
     cmd
 }

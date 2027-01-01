@@ -203,6 +203,10 @@ fn quota(args: &[String]) -> Result<()> {
 }
 
 pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
+    if alias && args == ["rex-tab"] {
+        let _ = super::rex_tab::run();
+        return Ok(());
+    }
     if super::help::handle(args, alias)? {
         return Ok(());
     }
@@ -487,7 +491,7 @@ fn host_command(host: &str, private: bool) -> Command {
 }
 
 // Codex gives an MCP server only basic variables and the ones listed by name.
-const CODEX_ENV: [&str; 22] = [
+const CODEX_ENV: [&str; 25] = [
     super::route::KEY,
     "PARLEY_HOOK_ACCESS",
     "PARLEY_WORKER",
@@ -502,6 +506,9 @@ const CODEX_ENV: [&str; 22] = [
     "CLAUDE_CONFIG_DIR",
     "TERM_PROGRAM",
     "REX_BLOCK",
+    "REX_SERVER",
+    "STY",
+    "PARLEY_REX_TAB",
     "TMUX",
     "TMUX_PANE",
     "TERM",
@@ -1107,7 +1114,7 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 }
                 start_session();
                 let result = pi::run(cmd.args(&cli));
-                if let Ok(dir) = monitor::directory() {
+                if let Ok(Some(dir)) = monitor::existing_directory() {
                     let _ = std::fs::remove_file(dir.join(format!("{}.host", std::process::id())));
                 }
                 result

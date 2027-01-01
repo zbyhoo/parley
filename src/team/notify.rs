@@ -161,20 +161,18 @@ extern "C" fn finish_notification() {
 }
 
 fn display(body: &str) -> bool {
-    // Integration binaries are not built with cfg(test). Their disposable
-    // HOME also reaches grandchildren which discard the caller's environment.
     if (cfg!(test) && std::env::var_os("TEST_PARLEY_NOTIFIER").is_none())
         || std::env::var_os("HOME").is_none_or(|home| {
             let home = std::path::Path::new(&home);
-            let silent = home.join(".parley-test-no-notifications");
+            let marker = super::test_marker(home);
             // Tests of whole sessions create this file to count the calls.
-            if silent.is_dir()
-                && let Ok(mut log) = fs::OpenOptions::new().append(true).open(silent.join("log"))
+            if let Some(dir) = &marker
+                && let Ok(mut log) = fs::OpenOptions::new().append(true).open(dir.join("log"))
             {
                 use std::io::Write;
                 let _ = writeln!(log, "{body}");
             }
-            !home.is_absolute() || !home.is_dir() || silent.is_dir()
+            !home.is_absolute() || !home.is_dir() || marker.is_some()
         })
     {
         return true;
@@ -1160,6 +1158,7 @@ mod notification_tests {
             ])
             .current_dir(home)
             .env_clear()
+            .envs(monitor::test_env())
             .env("HOME", home)
             .env("PATH", home)
             .env("PARLEY_RUN", role)
@@ -1362,6 +1361,7 @@ wait
             ])
             .current_dir(tmp.path())
             .env_clear()
+            .envs(monitor::test_env())
             .env("TEST_PARLEY_NOTIFIER", "async")
             .env("HOME", tmp.path())
             .env("PATH", tmp.path())

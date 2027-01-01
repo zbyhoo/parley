@@ -43,7 +43,7 @@ impl Fixture {
         let mut c = Command::new(env!("CARGO_BIN_EXE_parley"));
         c.current_dir(dir)
             .env_clear()
-            .env("HOME", common::home(self.0.path()))
+            .envs(common::env(self.0.path()))
             .env("PATH", format!("{}:/usr/bin:/bin", self.0.path().display()));
         c
     }
@@ -674,11 +674,7 @@ fn ownership_survives_board_loss_pid_reuse_and_resume() {
     let mut next = f.team("dest", "next", true, false);
     let sent = a.send("dest", "one");
     owner.update(&sent["id"], "accepted").unwrap();
-    let runtime = format!(
-        "/tmp/parley-team-{}-{}",
-        unsafe { libc::geteuid() },
-        sent["to"].as_str().unwrap()
-    );
+    let runtime = common::monitor_dir(sent["to"].as_str().unwrap());
     let board = Path::new(&runtime).join(format!("{}.json", owner.0.id()));
     let mut stale: Value = serde_json::from_slice(&fs::read(&board).unwrap()).unwrap();
     fs::remove_file(&board).unwrap();
@@ -1373,11 +1369,7 @@ fn unusable_host_markers_do_not_hide_a_stopped_owner() {
     let sent = a.send("dest", "one");
     owner.update(&sent["id"], "accepted").unwrap();
     drop(owner);
-    let runtime = PathBuf::from(format!(
-        "/tmp/parley-team-{}-{}",
-        unsafe { libc::geteuid() },
-        sent["to"].as_str().unwrap()
-    ));
+    let runtime = common::monitor_dir(sent["to"].as_str().unwrap());
     let pid = std::process::id();
     let start = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1451,9 +1443,7 @@ fn presence_requires_a_shared_public_interactive_coordinator() {
     drop(f.team("dest", "beta", true, false));
     let page = a.list(json!({}));
     let key = page["available"][0]["key"].as_str().unwrap();
-    let dir = PathBuf::from(format!("/tmp/parley-team-{}-{key}", unsafe {
-        libc::geteuid()
-    }));
+    let dir = common::monitor_dir(key);
     let pid = std::process::id();
     let start = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

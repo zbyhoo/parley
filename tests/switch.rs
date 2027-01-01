@@ -43,13 +43,26 @@ else:
 launch=args[args.index("--id")+1]
 first=os.getenv("PARLEY_HOOK_SESSION","first")
 fresh="clear" if claude else "startup"
-def hook(native,event="SessionStart",source=None,code=0,prompt="after",**extra):
+transcript=pathlib.Path("transcript.jsonl").resolve()
+chat=dict(transcript_path=str(transcript)) if claude else {}
+def write(**line):
+    with transcript.open("a") as f: f.write(json.dumps(line)+"\n")
+# What Claude saves at the start of a turn. A shell command has no source.
+def started(id,text,source="queued",**extra):
+    write(type="user",promptId=id,message=dict(content=text),**(dict(promptSource=source) if source else {}),**extra)
+    write(type="user",promptId=id,message=dict(content=[dict(type="tool_result",content="x")]))
+    write(type="assistant",message=dict(content=[]))
+def hook(native,event="SessionStart",source=None,code=0,prompt="after",saved=True,**extra):
     payload=dict(session_id=native,hook_event_name=event,source=source or fresh,
-        reason=source or fresh,prompt=prompt)
+        reason=source or fresh,prompt=prompt,**chat)
     payload.update(extra)
     p=subprocess.run([exe,"team","hook",host]+(["--role-only"] if private else []),text=True,
         input=json.dumps(payload),capture_output=True)
     assert p.returncode==code,(native,event,p)
+    # Claude saves a message only after its hook.
+    id=extra.get("turn_id") or extra.get("prompt_id")
+    if claude and id and saved and event=="UserPromptSubmit" and not (transcript.exists() and f'"{id}"' in transcript.read_text(errors="replace")):
+        started(id,prompt,"system" if prompt.startswith("<task-notification>") else "typed")
     return p.stdout+p.stderr
 def server():
     return subprocess.Popen([exe]+args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
@@ -183,7 +196,7 @@ fn parley(d: &Path) -> Command {
     cmd.current_dir(d)
         .env_clear()
         .env("PATH", d)
-        .env("HOME", common::home(d))
+        .envs(common::env(d))
         .env("EXE", env!("CARGO_BIN_EXE_parley"));
     cmd
 }
@@ -267,11 +280,15 @@ def alive(group):
 def worker(): return int(pathlib.Path("worker").read_text())
 def stops(group):
     end=time.monotonic()+3
-    while left:=alive(group):
-        if time.monotonic()>end:
-            os.killpg(group,signal.SIGKILL)
-            raise AssertionError(("orphaned agent",left))
+    while time.monotonic()<end:
+        if not alive(group): return
         time.sleep(.05)
+    if left:=alive(group):
+        try:
+            os.killpg(group,signal.SIGKILL)
+        except ProcessLookupError:
+            pass  # Gone during cleanup, but alive after the deadline.
+        raise AssertionError(("orphaned agent",left))
 "#;
 
 #[test]
@@ -1660,7 +1677,7 @@ def run_stop(sync_flag, turn_id="t1"):
     cmd=[exe,"team","hook","claude"]+(["--sync"] if sync_flag else [])
     return subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
 def feed(proc, msg="final answer", turn_id="t1"):
-    proc.stdin.write(json.dumps(dict(session_id=first,hook_event_name="Stop",prompt_id=turn_id,last_assistant_message=msg))+"\n")
+    proc.stdin.write(json.dumps(dict(session_id=first,hook_event_name="Stop",prompt_id=turn_id,last_assistant_message=msg,**chat))+"\n")
     proc.stdin.close()
 def finish_proc(proc):
     out=proc.stdout.read()
@@ -1755,7 +1772,7 @@ else:
 /// Claude runs both Stop handlers at once: a short one that ends the turn and
 /// one that waits in the background to wake it.
 const WAKE: &str = r#"
-import sqlite3
+import socket, sqlite3
 def rpc(s,method):
     s.stdin.write(json.dumps(dict(jsonrpc="2.0",method=method,id=8,params={}))+"\n")
     s.stdin.flush()
@@ -1768,18 +1785,63 @@ def enable():
     new=path.with_name(path.name+".new")
     new.write_text(json.dumps(r)); new.chmod(0o600); new.replace(path)
 def route(): return json.loads(pathlib.Path(os.environ["PARLEY_HOOK_ROUTE"]).read_text())
-def start_stop(sync,native,turn,text):
+# A message that Claude passed to the running turn instead.
+def joined(text,kind="human"):
+    write(type="attachment",attachment=dict(type="queued_command",commandMode="prompt",prompt=text,origin=dict(kind=kind)))
+def start_stop(sync,native,turn,text,**extra):
     p=subprocess.Popen([exe,"team","hook","claude"]+(["--sync"] if sync else []),
         stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
-    p.stdin.write(json.dumps(dict(session_id=native,hook_event_name="Stop",prompt_id=turn,last_assistant_message=text)))
+    p.stdin.write(json.dumps(dict(session_id=native,hook_event_name="Stop",prompt_id=turn,last_assistant_message=text,**chat,**extra)))
     p.stdin.close()
     return p
-def end_turn(native,turn,text,late=False):
-    a=None if late else start_stop(False,native,turn,text)
-    p=start_stop(True,native,turn,text)
+def end_turn(native,turn,text,late=False,**extra):
+    a=None if late else start_stop(False,native,turn,text,**extra)
+    p=start_stop(True,native,turn,text,**extra)
     out=p.stdout.read()
     assert p.wait(5)==0 and json.loads(out)=={},(out,p.stderr.read())
-    return a or start_stop(False,native,turn,text)
+    return a or start_stop(False,native,turn,text,**extra)
+# Claude reports a message typed during a turn at once, under the ID of that
+# turn. The message can then start its own turn, which no prompt hook reports.
+def prompt(text,turn,**extra): return hook(first,"UserPromptSubmit",prompt=text,prompt_id=turn,**extra)
+def tool(turn): return hook(first,"PreToolUse",prompt_id=turn,tool_name="Bash",tool_input={})
+def ignored(turn):
+    before=route()
+    for sync in [False,True]:
+        p=start_stop(sync,first,turn,"late answer")
+        assert p.wait(5)==0 and p.stdout.read()=="",p.stderr.read()
+    assert route()["turn"]==before["turn"] and route()["phase"]==before["phase"],(before,route())
+SIGNAL="""<task-notification>
+<summary>Stop hook feedback</summary>
+</task-notification>
+<system-reminder>
+Stop hook blocking error from command "Stop": %s
+
+</system-reminder>
+"""
+def woken_text(p):
+    assert p.wait(10)==2
+    return SIGNAL%p.stderr.read().strip()
+def wakes_once(a,*closed):
+    parked(a)
+    pathlib.Path("release").touch()
+    woken(a)
+    for p in closed: assert p.wait(5)==0,p.stderr.read()
+# The message of a hook that reaches the server long after passing the route.
+def late(turn,event="Stop"):
+    c=socket.socket(socket.AF_UNIX); c.settimeout(5)
+    c.connect(os.environ["PARLEY_WAKE"])
+    c.sendall((json.dumps(["claude",route()["current"]["id"],first,event,turn])+"\n").encode())
+    assert c.recv(1)==b""
+# Claude launches hooks in the order of events, but they can be slower than the
+# ones launched later. A hook does nothing before it gets its input.
+def held(event,turn,sync=True):
+    p=subprocess.Popen([exe,"team","hook","claude"]+(["--sync"] if event=="Stop" and sync else []),
+        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+    p.input=json.dumps(dict(session_id=first,hook_event_name=event,prompt_id=turn,tool_name="Bash",
+        tool_input={},prompt="text",last_assistant_message="answer "+turn,**chat))
+    return p
+def arrive(p):
+    p.stdin.write(p.input); p.stdin.close()
 def parked(p):
     time.sleep(.4)
     assert p.poll() is None,(p.returncode,p.stdout.read(),p.stderr.read())
@@ -1791,7 +1853,7 @@ def answers():
     con=sqlite3.connect(dbs[0])
     rows=con.execute("SELECT data FROM turns WHERE agent='coordinator'").fetchall()
     con.close()
-    return [(d["team"],d["question"],d["answer"]) for d in (json.loads(r[0]) for r in rows) if d.get("answer")]
+    return [(d["team"],d.get("question"),d["answer"]) for d in (json.loads(r[0]) for r in rows) if d.get("answer")]
 "#;
 
 #[test]
@@ -1863,6 +1925,698 @@ assert route()["turn"]==before["turn"] and route()["phase"]==before["phase"],(be
 end_turn("second","n1","answer new")
 assert second!=launch
 assert answers()[2:]==[(launch,"three","answer three"),(second,"new","answer new")],answers()
+finish(s)
+"#;
+    scenario("claude", false, &[], &format!("{WAKE}{body}"));
+}
+
+#[test]
+fn a_message_queued_during_a_turn_wakes_the_manager_after_its_own_turn() {
+    for (ended, tool, late) in [
+        (false, true, false),
+        (false, false, true),
+        (true, true, true),
+        (true, false, false),
+    ] {
+        let body = r#"
+enable()
+s=server()
+hook(first,source="startup")
+prompt("one","t1")
+prompt("two","t1")
+# The first turn either ends normally or is interrupted without any hook.
+old=[end_turn(first,"t1","answer one")] if ENDED else []
+started("t2","two")
+if TOOL: tool("t2")
+spawn(s,first)
+a=end_turn(first,"t2","answer two",LATE)
+parked(a)
+# Events of the first turn that come now must not close or repeat anything,
+# also if their hooks have passed the route before the second turn started.
+before=route()
+assert tool("t1")=="" and hook(first,"Interrupt",prompt_id="t1")=="" and prompt("late hook","t1")==""
+for event in ["PreToolUse","UserPromptSubmit","Interrupt","StopFailure","Stop"]: late("t1",event)
+assert route()["turn"]["active_turn_id"]==before["turn"]["active_turn_id"] and route()["phase"]==before["phase"],(before,route())
+parked(a)
+ignored("t1")
+wakes_once(a,*old)
+got=sorted(x[1:] for x in answers())
+assert got==[("one","answer one" if ENDED else "late answer"),("two","answer two")],got
+finish(s)
+"#
+        .replace("ENDED", if ended { "True" } else { "False" })
+        .replace("TOOL", if tool { "True" } else { "False" })
+        .replace("LATE", if late { "True" } else { "False" });
+        scenario("claude", false, &[], &format!("{WAKE}{body}"));
+    }
+}
+
+#[test]
+fn the_wake_does_not_depend_on_the_transcript() {
+    for mode in ["late", "far", "broken", "missing"] {
+        let body = r#"
+enable()
+s=server()
+hook(first,source="startup")
+def save(id,text):
+    if MODE=="late": return
+    if MODE=="broken": return transcript.write_bytes(b'{"promptId":"'+id.encode()+b'","promptSource":\n"\xff')
+    if MODE=="missing": return transcript.unlink(missing_ok=True)
+    started(id,text)
+    with transcript.open("a") as f: f.write((json.dumps(dict(type="assistant",text="x"*9999))+"\n")*900)
+prompt("one","t1")
+prompt("two","t1")
+# The second turn is interrupted without any hook, and so is the next one.
+save("t2","two")
+prompt("three","t2",saved=False)
+save("t3","three")
+spawn(s,first)
+a=end_turn(first,"t3","answer three")
+wakes_once(a)
+# Only the turns without a readable start are left out of the memory.
+transcript.unlink(missing_ok=True)
+prompt("four","t4")
+end_turn(first,"t4","answer four")
+got=[x[1:] for x in answers()]
+assert got==[("four","answer four")],got
+finish(s)
+"#
+        .replace("MODE", &format!("{mode:?}"));
+        scenario("claude", false, &[], &format!("{WAKE}{body}"));
+    }
+}
+
+#[test]
+fn a_hook_slower_than_its_own_turn_never_cancels_the_wake() {
+    let body = r#"
+enable()
+s=server()
+hook(first,source="startup")
+prompt("one","t1")
+tool("t1")
+spawn(s,first)
+a=end_turn(first,"t1","answer one")
+parked(a)
+for event in ["PreToolUse","UserPromptSubmit"]: late("t1",event)
+# This message has either joined the finished turn or starts the next one.
+prompt("two","t1")
+parked(a)
+# A turn for it does not stop the listener before its first tool or end.
+started("t2","two")
+tool("t2")
+assert a.wait(5)==0
+b=end_turn(first,"t2","answer two")
+# The user interrupts that turn and its queue starts another one at once, so
+# the two hooks can come in the wrong order.
+started("t3","three")
+prompt("three","t2")
+parked(b)
+tool("t3")
+c=end_turn(first,"t3","answer three")
+hook(first,"Interrupt",prompt_id="t2")
+wakes_once(c,b)
+finish(s)
+"#;
+    scenario("claude", false, &[], &format!("{WAKE}{body}"));
+}
+
+#[test]
+fn a_private_message_stops_the_memory_until_the_next_ordinary_turn() {
+    for command in [true, false] {
+        let body = r#"
+enable()
+s=server()
+hook(first,source="startup")
+prompt("zero","t0")
+end_turn(first,"t0","zero")
+policy=next(pathlib.Path(".local/state/parley").rglob("memory.sqlite")).with_name("memory.json")
+def remember(on):
+    if COMMAND:
+        p=subprocess.run([exe,"memory"]+(["enable","--no-semantic"] if on else ["disable"]),capture_output=True,text=True)
+        assert p.returncode==0,p
+    else:
+        policy.write_text(json.dumps(dict(enabled=on,share=True,local=False,semantic=False)))
+        policy.chmod(0o600)
+want=["zero"]
+def check(*more):
+    global want
+    want+=more
+    got=[x[2] for x in answers()]
+    assert got==want,(got,want)
+def secret(text,turn,**extra):
+    remember(False)
+    prompt(text,turn,**extra)
+    remember(True)
+# With its own turn, also when both handlers of that turn come late.
+secret("SECRET","t1")
+late=[held("Stop","t1"),held("Stop","t1",False)]
+prompt("open","t2")
+end_turn(first,"t2","open 2")
+for p in late:
+    arrive(p)
+    assert p.wait(5)==0
+check("open 2")
+# Passed to a running turn, in which the next message is public again.
+prompt("open","t3")
+secret("SECRET","t3")
+joined("SECRET")
+prompt("open too","t3")
+joined("open too")
+end_turn(first,"t3","SECRET 3")
+check()
+# The same words, once private and once not, in separate turns from the queue.
+prompt("open","t4")
+end_turn(first,"t4","open 4")
+secret("yes","t4")
+prompt("yes","t4")
+started("t5","yes")
+end_turn(first,"t5","SECRET 5")
+write(type="assistant")
+started("t6","yes")
+# This message comes before Parley knows the turn, so it looks like a new one.
+prompt("open","t6")
+end_turn(first,"t6","SECRET 6")
+check("open 4")
+# A signal proves nothing about the queue, and a typed message does.
+prompt(SIGNAL%"wake","w")
+end_turn(first,"w","SECRET w")
+prompt("open","t7")
+end_turn(first,"t7","open 7")
+check("open 7")
+# The transcript cannot tell whether the private message has got its answer.
+secret("SECRET","t8")
+end_turn(first,"t8","SECRET 8")
+transcript.rename("hidden")
+prompt("open","t9",saved=False)
+end_turn(first,"t9","SECRET 9")
+pathlib.Path("hidden").rename(transcript)
+check()
+prompt("open","t10")
+end_turn(first,"t10","open 10")
+check("open 10")
+# Memory is off only at the end of the turn. A late handler finds it on again.
+prompt("open","t11")
+prompt("queued","t11")
+end_turn(first,"t11","open 11")
+check("open 11")
+started("t12","queued")
+late=held("Stop","t12",False)
+remember(False)
+end_turn(first,"t12","SECRET 12",True)
+remember(True)
+arrive(late)
+time.sleep(.3)
+check()
+prompt("open","t13")
+end_turn(first,"t13","open 13")
+check("open 13")
+# The end of an earlier turn that comes late says nothing about later messages.
+late=[held("Stop","t13"),held("Stop","t13",False)]
+remember(False)
+prompt("SECRET","t14")
+prompt("SECRET too","t14")
+for p in late:
+    arrive(p)
+    assert p.wait(5)==0
+remember(True)
+end_turn(first,"t14","SECRET 14")
+started("t15","SECRET too")
+end_turn(first,"t15","SECRET 15")
+check()
+prompt("open","t16")
+end_turn(first,"t16","open 16")
+check("open 16")
+# A message without an ID stops the memory as well.
+for n,id in enumerate(["",None]):
+    remember(False)
+    hook(first,"UserPromptSubmit",prompt="SECRET",saved=False,**({} if id is None else dict(prompt_id=id)))
+    remember(True)
+    started(f"q{n}","SECRET")
+    end_turn(first,f"q{n}","SECRET q")
+    check()
+    prompt("open",f"u{n}")
+    end_turn(first,f"u{n}",f"open u{n}")
+    check(f"open u{n}")
+finish(s)
+"#
+        .replace("COMMAND", if command { "True" } else { "False" });
+        scenario("claude", false, &[], &format!("{WAKE}{body}"));
+    }
+}
+
+#[test]
+fn nothing_from_the_transcript_is_saved_without_the_start_of_the_turn() {
+    for variant in ["late", "damaged", "without a source"] {
+        let body = r#"
+enable()
+s=server()
+hook(first,source="startup")
+prompt("zero","t0")
+end_turn(first,"t0","zero")
+policy=next(pathlib.Path(".local/state/parley").rglob("memory.sqlite")).with_name("memory.json")
+def remember(on):
+    policy.write_text(json.dumps(dict(enabled=on,share=True,local=False,semantic=False)))
+    policy.chmod(0o600)
+# The start of this turn is too far from the end of the transcript to be read.
+prompt("one","t1")
+for _ in range(20): write(type="user",message=dict(content=[dict(type="tool_result",content="x"*65536)]))
+remember(False)
+prompt("SECRET","t1")
+remember(True)
+joined("SECRET")
+end_turn(first,"t1","SECRET one")
+prompt("two","t2")
+end_turn(first,"t2","open two")
+prompt("three","t3",saved=False)
+if VARIANT=="damaged":
+    with transcript.open("a") as f: f.write('{"type":"user","promptId":"t3","promptSource":"typed","mess\n')
+if VARIANT=="without a source": started("t3","three",None)
+end_turn(first,"t3","open three")
+# A message passed to a turn with a known start is still a part of it.
+prompt("four","t4")
+prompt("more","t4")
+joined("more")
+end_turn(first,"t4","open four")
+got=[x[1:] for x in answers()]
+want=[("zero","zero"),("two","open two"),("three","open three"),("four\n\nmore","open four")]
+assert got==want,got
+finish(s)
+"#
+        .replace("VARIANT", &format!("{variant:?}"));
+        scenario("claude", false, &[], &format!("{WAKE}{body}"));
+    }
+}
+
+#[test]
+fn a_detached_window_ignores_late_events_until_a_new_turn() {
+    for event in ["clear", "resume"] {
+        let body = r#"
+enable()
+s=server()
+hook(first,source="startup")
+prompt("one","t1")
+spawn(s,first)
+def silent():
+    before=route()
+    for turn in ["t1","unknown"]:
+        for name in ["PreToolUse","Stop"]: late(turn,name)
+        assert tool(turn)==""
+        ignored(turn)
+    assert route()["phase"]==before["phase"] and route()["pending"]==before["pending"],(before,route())
+# Claude gives the command itself an ID that no other event has.
+hook(first,"SessionEnd",source="EVENT",prompt_id="command")
+silent()
+hook(first,source="EVENT")
+for turn in ["t1","unknown"]: late(turn)
+ignored("t1")
+prompt("two","t2")
+wakes_once(end_turn(first,"t2","answer two"))
+hook(first,"SessionEnd",source="other",prompt_id="exit")
+silent()
+finish(s)
+"#
+        .replace("EVENT", event);
+        scenario("claude", false, &[], &format!("{WAKE}{body}"));
+    }
+}
+
+#[test]
+fn messages_queued_one_after_another_still_wake_the_manager() {
+    for ended in [true, false] {
+        let body = r#"
+enable()
+s=server()
+hook(first,source="startup")
+prompt("one","t1")
+prompt("two","t1")
+if ENDED: end_turn(first,"t1","answer one")
+# The next message comes before the first tool of a turn that no hook has
+# announced. Then that turn is interrupted, too.
+started("t2","two")
+prompt("three","t2")
+started("t3","three")
+spawn(s,first)
+wakes_once(end_turn(first,"t3","answer three"))
+got=[x[1:] for x in answers()]
+assert got==[("one","answer one")]*ENDED+[("three","answer three")],got
+finish(s)
+"#
+        .replace("ENDED", if ended { "True" } else { "False" });
+        scenario("claude", false, &[], &format!("{WAKE}{body}"));
+    }
+}
+
+#[test]
+fn a_stop_from_before_a_resume_stays_old() {
+    let body = r#"
+enable()
+s=server()
+hook(first,source="startup")
+prompt("one","t1")
+prompt("two","t2")
+hook(first,source="resume")
+ignored("t1")
+ignored("t2")
+late("t2")
+spawn(s,first)
+prompt("three","t3")
+wakes_once(end_turn(first,"t3","answer three"))
+finish(s)
+"#;
+    scenario("claude", false, &[], &format!("{WAKE}{body}"));
+}
+
+#[test]
+fn useful_work_never_runs_out_of_wake_signals() {
+    let body = r#"
+enable()
+s=server()
+hook(first,source="startup")
+pathlib.Path("release").touch()
+prompt("work until it is done","t0")
+for n in range(10):
+    job=call(s,first,"spawn",agents=[dict(name=f"step-{n}",backend="codex",model="fixture",effort="high",persistent=True,task="fixture")])
+    assert isinstance(job,list),job
+    signal=woken_text(end_turn(first,f"t{n}",f"step {n}"))
+    prompt(signal,f"t{n+1}")
+    assert call(s,first,"wait",name=f"step-{n}")["status"]=="done"
+assert route()["turn"]["user_gen"]==3,route()
+finish(s)
+"#;
+    scenario("claude", false, &[], &format!("{WAKE}{body}"));
+}
+
+#[test]
+fn a_shell_command_turn_without_a_prompt_hook_wakes_the_manager() {
+    for tool in [true, false] {
+        let body = r#"
+enable()
+s=server()
+hook(first,source="startup")
+prompt("one","t1")
+old=end_turn(first,"t1","answer one")
+parked(old)
+if TOOL: tool("bash")
+spawn(s,first)
+a=end_turn(first,"bash","the command worked")
+ignored("t1")
+wakes_once(a,old)
+assert answers()==[(launch,"one","answer one")],answers()
+finish(s)
+"#
+        .replace("TOOL", if tool { "True" } else { "False" });
+        scenario("claude", false, &[], &format!("{WAKE}{body}"));
+    }
+}
+
+#[test]
+fn an_earlier_unknown_turn_never_costs_the_running_one_its_wake() {
+    let body = r#"
+enable()
+s=server()
+hook(first,source="startup")
+# A shell command that Parley has not heard of ends just before the next turn.
+old=[held("PreToolUse","bash"),held("Stop","bash"),held("Stop","bash",False)]
+prompt("one","t1")
+spawn(s,first)
+before=route()
+for p in old:
+    arrive(p)
+    assert p.wait(5)==0 and p.stdout.read()=="",p.stderr.read()
+assert route()["turn"]==before["turn"] and route()["phase"]==before["phase"],(before,route())
+tool("t1")
+wakes_once(end_turn(first,"t1","answer one"))
+assert answers()==[(launch,"one","answer one")],answers()
+finish(s)
+"#;
+    scenario("claude", false, &[], &format!("{WAKE}{body}"));
+}
+
+/// The same orders as in the unit test of the route, with real processes.
+#[test]
+fn every_order_of_two_ends_wakes_the_manager_once() {
+    std::thread::scope(|scope| {
+        for part in 0..6 {
+            scope.spawn(move || {
+                let body = r#"
+import itertools
+enable()
+s=server()
+hook(first,source="startup")
+prompt("one","t0")
+spawn(s,first)
+pathlib.Path("release").touch()
+call(s,first,"wait",name="old-agent")
+orders=list(itertools.permutations(range(4)))[PART::6]
+for n,(order,extra) in enumerate(itertools.product(orders,["","PreToolUse","Interrupt"])):
+    pathlib.Path("release").unlink()
+    a,b=f"a{n}",f"b{n}"
+    prompt("one",a)
+    job=call(s,first,"spawn",agents=[dict(name=f"n{n}",backend="codex",model="fixture",effort="high",persistent=True,task="fixture")])
+    assert isinstance(job,list),job
+    # The first turn ends, and the next one comes from the queue.
+    late=[held("Stop",a),held("Stop",a,False)] if extra!="Interrupt" else [held("Interrupt",a)]
+    tools=[held("PreToolUse",b)] if extra=="PreToolUse" else []
+    hooks=late+[held("Stop",b),held("Stop",b,False)]
+    for i in order:
+        # The tool hook is always the last one.
+        if i<len(hooks): arrive(hooks[i])
+        time.sleep(.02)
+    for p in tools: arrive(p)
+    wake=hooks.pop()
+    for p in hooks+tools: assert p.wait(10)==0,(order,extra,p.stderr.read(),route())
+    time.sleep(.3)
+    assert wake.poll() is None,(order,extra,wake.poll(),route())
+    pathlib.Path("release").touch()
+    assert wake.wait(10)==2 and "Sygnał budzenia" in wake.stderr.read(),(order,extra)
+    assert call(s,first,"wait",name=f"n{n}")["status"]=="done"
+finish(s)
+"#
+                .replace("PART", &part.to_string());
+                scenario("claude", false, &[], &format!("{WAKE}{body}"));
+            });
+        }
+    });
+}
+
+#[test]
+fn queued_messages_are_saved_with_the_answer_of_the_right_turn() {
+    let body = r#"
+enable()
+s=server()
+hook(first,source="startup")
+def got(): return [x[1:] for x in answers()]
+# Claude can pass the message to the running turn. Its answer covers both.
+prompt("one","t1")
+prompt("two","t1")
+joined("two")
+joined("from another session","peer")
+end_turn(first,"t1","both")
+want=[("one\n\ntwo","both")]
+assert got()==want,got()
+# A command does not answer any message of the user.
+started("bash","<bash-input>ls</bash-input>",None)
+end_turn(first,"bash","the command worked")
+assert got()==want,got()
+# Interrupted for a queued message. The next one is queued before any tool.
+prompt("three","t2")
+prompt("four","t2")
+started("t3","four")
+prompt("five","t3")
+end_turn(first,"t3","answer four")
+started("t4","five")
+started("t4","a local note","queued",isMeta=True)
+end_turn(first,"t4","answer five")
+want+=[("four","answer four"),("five","answer five")]
+assert got()==want,got()
+# Claude answers two messages queued one after another at once.
+prompt("first of two","t4")
+prompt("second of two","t4")
+end_turn(first,"t4","again")
+write(type="user",promptId="t4b",promptSource="queued",message=dict(content="first of two"))
+started("t4c","second of two")
+for _ in range(2): end_turn(first,"t4c","answer both")
+want+=[("first of two\n\nsecond of two","answer both")]
+assert got()==want,got()
+# A new message after all that, already in the transcript or not.
+prompt("six","t5")
+end_turn(first,"t5","answer six")
+started("t6","seven","typed")
+prompt("seven","t6")
+end_turn(first,"t6","answer seven")
+want+=[("six","answer six"),("seven","answer seven")]
+assert got()==want,got()
+finish(s)
+"#;
+    scenario("claude", false, &[], &format!("{WAKE}{body}"));
+}
+
+#[test]
+fn a_shell_command_never_answers_a_message_of_the_user() {
+    // The message comes before or after the route has learned of the command.
+    for (queued, tool) in [(false, false), (true, false), (false, true), (true, true)] {
+        let body = r#"
+enable()
+s=server()
+hook(first,source="startup")
+prompt("one","t1")
+if QUEUED:
+    prompt("two","t1")
+    joined("two")
+end_turn(first,"t1","answer one")
+started("bash","<bash-input>ls</bash-input>",None)
+if TOOL: tool("bash")
+prompt("three","bash")
+# Interrupted without any hook, so only the queue explains the next turn.
+started("t2","three")
+spawn(s,first)
+a=end_turn(first,"t2","answer three")
+parked(a)
+started("bash2","<bash-input>ls</bash-input>",None)
+prompt("four","bash2")
+end_turn(first,"bash2","shell output")
+started("t3","four")
+wakes_once(end_turn(first,"t3","answer four"))
+got=[x[1:] for x in answers()]
+assert got==[("one\n\ntwo" if QUEUED else "one","answer one"),("three","answer three"),("four","answer four")],got
+finish(s)
+"#
+        .replace("QUEUED", if queued { "True" } else { "False" })
+        .replace("TOOL", if tool { "True" } else { "False" });
+        scenario("claude", false, &[], &format!("{WAKE}{body}"));
+    }
+}
+
+#[test]
+fn a_turn_after_clear_with_the_same_chat_id_wakes_the_manager() {
+    for tool in [true, false] {
+        let body = r#"
+enable()
+s=server()
+hook(first,source="startup")
+prompt("one","t1")
+spawn(s,first)
+hook(first,source="clear")
+# The end of the turn from before must not attach the manager again.
+ignored("t1")
+late("t1")
+if TOOL: tool("bash")
+wakes_once(end_turn(first,"bash","the command worked"))
+finish(s)
+"#
+        .replace("TOOL", if tool { "True" } else { "False" });
+        scenario("claude", false, &[], &format!("{WAKE}{body}"));
+    }
+}
+
+#[test]
+fn an_interrupted_manager_never_resumes_alone_but_keeps_the_results() {
+    for late in [true, false] {
+        let body = r#"
+enable()
+s=server()
+hook(first,source="startup")
+prompt("one","t1")
+spawn(s,first)
+hook(first,"Interrupt",prompt_id="t1")
+a=end_turn(first,"t1","partial answer",LATE)
+pathlib.Path("release").touch()
+until(lambda: pathlib.Path("finished").exists())
+until(lambda: '"kind":"result"' in (folder/(first+".json")).read_text())
+assert a.wait(5)==0,a.stderr.read()
+# The next message shows the result, and the end of its turn can wake again.
+out=prompt("two","t2")
+assert "Pending events" in out and "old-agent" in out,out
+woken(end_turn(first,"t2","answer two"))
+finish(s)
+"#
+        .replace("LATE", if late { "True" } else { "False" });
+        scenario("claude", false, &[], &format!("{WAKE}{body}"));
+    }
+}
+
+#[test]
+fn a_transcript_can_only_correct_what_the_hooks_say() {
+    let body = r#"
+enable()
+s=server()
+hook(first,source="startup")
+n=0
+def turn(question,source=None,entry=None,extra=lambda: None):
+    global n
+    n+=1
+    id=f"t{n}"
+    if source: started(id,entry,source if source!="shell" else None)
+    prompt(question,id,saved=False)
+    extra()
+    for _ in range(2): end_turn(first,id,f"answer {n}")
+    return question,f"answer {n}"
+def damage():
+    with transcript.open("ab") as f: f.write(b'{"type":"attachment"\xff\n')
+# It shows that the turn has started with something else than this message.
+turn("added",source="teleported",entry="odd")
+turn("added",source="shell",entry="<bash-input>ls</bash-input>")
+assert answers()==[],answers()
+# It does not tell, e.g. because it is damaged, late or not there at all.
+want=[turn("fine")]
+want.append(turn("with another",extra=lambda: prompt("one",f"t{n}",saved=False)))
+want.append(turn("damaged",extra=damage))
+transcript.unlink()
+want.append(turn("nowhere"))
+kept=dict(chat); chat.clear()
+want.append(turn("unnamed"))
+chat.update(kept)
+# It tells that the answer belongs to a message from the queue.
+prompt("first",f"t{n}")
+n+=1
+started(f"t{n}","first")
+prompt("second",f"t{n}")
+for _ in range(2): end_turn(first,f"t{n}","answer first")
+want.append(("first","answer first"))
+got=[x[1:] for x in answers()]
+assert got==want,got
+finish(s)
+"#;
+    scenario("claude", false, &[], &format!("{WAKE}{body}"));
+}
+
+#[test]
+fn a_wake_signal_is_not_a_message_of_the_user() {
+    let body = r#"
+enable()
+s=server()
+hook(first,source="startup")
+prompt("delegate","t1")
+spawn(s,first)
+a=end_turn(first,"t1","delegated")
+parked(a)
+pathlib.Path("release").touch()
+signal=woken_text(a)
+before=route()["turn"]
+prompt(signal,"w1")
+after=route()["turn"]
+assert (after["user_gen"],after["turn_gen"])==(before["user_gen"],before["turn_gen"]+1),(before,after)
+# The answer is saved once, without the signal, also when the user writes.
+started("w1",signal,"system")
+prompt("and now?","w1")
+end_turn(first,"w1","the result")
+end_turn(first,"w1","the result")
+started("t2","and now?")
+end_turn(first,"t2","the next step")
+want=[("delegate","delegated"),(None,"the result"),("and now?","the next step")]
+assert [x[1:] for x in answers()]==want,answers()
+con=sqlite3.connect(next(pathlib.Path(".local/state/parley").rglob("memory.sqlite")))
+kinds=[json.loads(r[0]).get("kind") for r in con.execute("SELECT data FROM turns WHERE agent='coordinator'")]
+assert kinds==[None,"wake",None],kinds
+assert not con.execute("SELECT 1 FROM turns WHERE data LIKE '%Sygnał budzenia%'").fetchall()
+con.close()
+# The user can quote the signal.
+quote="Co to jest?\n"+signal
+gen=route()["turn"]["user_gen"]
+prompt(quote,"t3")
+assert route()["turn"]["user_gen"]==gen+1
+end_turn(first,"t3","a signal")
+assert answers()[-1]==(launch,quote,"a signal"),answers()
 finish(s)
 "#;
     scenario("claude", false, &[], &format!("{WAKE}{body}"));

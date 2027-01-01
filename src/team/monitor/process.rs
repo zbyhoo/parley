@@ -105,6 +105,50 @@ fn alive(pid: i32, start: u64) -> bool {
         <= start.saturating_add(1)
 }
 
+/// When this process was started, on a clock that never goes back. Only good for
+/// comparing processes. The value survives exec.
+#[cfg(target_os = "macos")]
+pub(in crate::team) fn born() -> Option<u64> {
+    unsafe {
+        let mut info: libc::rusage_info_v0 = std::mem::zeroed();
+        let pid = libc::getpid();
+        let n = libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V0, (&raw mut info).cast());
+        (n == 0).then_some(info.ri_proc_start_abstime)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::team) fn born() -> Option<u64> {
+    let stat = String::from_utf8_lossy(&std::fs::read("/proc/self/stat").ok()?).into_owned();
+    let (_, tail) = stat.rsplit_once(')')?;
+    tail.split_ascii_whitespace().nth(19)?.parse().ok()
+}
+
+#[test]
+fn processes_are_ordered_by_their_start() {
+    if std::env::var_os("TEST_PARLEY_BORN").is_some() {
+        println!("born={}", born().unwrap());
+        return;
+    }
+    // Claude starts a hook with a shell that is replaced by the program.
+    let started: Vec<u64> = (0..3)
+        .map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", "exec \"$0\" --nocapture processes_are_ordered"])
+                .arg(std::env::current_exe().unwrap())
+                .env("TEST_PARLEY_BORN", "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let born = text.split_once("born=").unwrap().1;
+            born.split_whitespace().next().unwrap().parse().unwrap()
+        })
+        .collect();
+    assert!(born().unwrap() < started[0] && started.is_sorted());
+    assert!(started[0] < started[1] && started[1] < started[2]);
+}
+
 #[test]
 fn parent_of_a_live_process_is_known() {
     let (ppid, name) = parent(std::process::id()).unwrap();

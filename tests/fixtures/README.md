@@ -37,3 +37,23 @@ writable_schema i tworzenie automatycznej tabeli sqlite_sequence. Dla FTS5
 zamiast wewnętrznych stron indeksu wyeksportowano oryginalny CREATE VIRTUAL
 TABLE i rekordy parts z rowid przez SQLite quote(). Wzorce nie wymagają WAL.
 Testy tworzą bazy od nowa i podstawiają własne cwd tylko w kopii migawki.
+
+## pulse
+
+Po jednej turze z 2027-01-01, w pustym katalogu tymczasowym: trzy odczyty,
+`sleep 30`, plik na 300 słów, odpowiedź na 200 słów. Każdy wiersz to zdarzenie
+ze standardowego wyjścia i czas od startu w ms.
+
+| Plik | CLI | Model |
+|---|---|---|
+| claude.jsonl | 2.1.358 | haiku, low |
+| codex.jsonl | 0.180.0 | gpt-6-luna, low |
+| agy.jsonl | 1.6.7 | gemini-4-hydrogen-low |
+| pi.jsonl | 1.10.0 | brak: atrapa serwera |
+
+W pi.jsonl zdarzenia pochodzą z prawdziwego CLI, ale treść i tempo (220 znaków
+na sekundę) nadał skrypt udający serwer. Nie służy do oceny tempa modelu.
+
+Zostały typy, stany, nazwy narzędzi i liczby. ID ponumerowano, inne teksty
+zastąpiono taką samą liczbą znaków „x”. Usunięto zdarzenia o limitach konta,
+treść zdarzeń `system`, koszty oraz listy zainstalowanych dodatków.

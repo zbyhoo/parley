@@ -23,7 +23,7 @@ fn command(home: &Path) -> Command {
 fn program(home: &Path, binary: &Path) -> Command {
     let mut cmd = Command::new(binary);
     cmd.env_clear()
-        .env("HOME", common::home(home))
+        .envs(common::env(home))
         .env("PATH", home)
         .current_dir(home);
     cmd

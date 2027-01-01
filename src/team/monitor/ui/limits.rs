@@ -39,7 +39,7 @@ fn age(p: &Provider, now: u64) -> Option<String> {
 }
 
 // AGY pools are separate limits. Name them when there is more than one.
-fn name(p: &Provider, all: &[Provider]) -> String {
+pub(in crate::team::monitor) fn name(p: &Provider, all: &[Provider]) -> String {
     let backend = label(&p.backend, 20);
     let Some(scope) = p.scope() else {
         return backend;
@@ -208,7 +208,7 @@ pub(super) fn provider(p: &Provider, now: u64, w: usize) -> Lines {
     lines
 }
 
-pub(in crate::team::monitor) fn rows(limits: &[Provider], now: u64, w: usize) -> Lines {
+fn rows(limits: &[Provider], now: u64, w: usize) -> Lines {
     limits
         .iter()
         .flat_map(|p| provider(p, now, w))

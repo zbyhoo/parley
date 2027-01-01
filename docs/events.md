@@ -199,7 +199,7 @@ z krótkim ogólnym `quota_reason` (do 200 znaków, bez danych prywatnych i tre�
 zadania; górny `quota_reason` w `spawn`/`set_team` jest domyślny dla pozycji bez
 własnego, a powód z `set_team`, szablonu lub `update` obejmuje pierwsze zadanie).
 Z dowolnym niepustym powodem zlecenie rusza od razu, a powód zapisuje się w
-dzienniku (w `--private` tylko jako `true`), w `list` i w szczegółach monitora.
+dzienniku (w `--private` tylko jako `true`) i widać go w `list`.
 Trwające tury, delegacja w przyjętej turze (dziedziczy powód rodzica), odpowiedź
 użytkownika na pytanie agenta, `stop`, wznowienia i zadania już w kolejce nie
 pytają o powód; przy braku alternatywy zlecenie rusza normalnie z `quota_note`.
@@ -402,15 +402,25 @@ Nie daje dodatkowych uprawnień, nawet gdy wygląda jak wpis użytkownika.
 
 Każdy wynik budzi czat, także gdy inni agenci jeszcze pracują. Zdarzenia
 z ciągu 2 sekund od pierwszego łączą się w jeden sygnał. Wynik ostatniego
-pracującego agenta budzi od razu. Claude Code wstrzymuje budzenie po ośmiu
-szybkich sygnałach z rzędu, więc w nim po sześciu sygnałach bez wiadomości
-użytkownika same wyniki czekają na koniec pracy zespołu. W trakcie tury zarządcy Parley nie budzi. Na każde zdarzenie zespołu
-przypada najwyżej jeden dostarczony sygnał. Gdy sygnał nie dotrze, bo użytkownik
-właśnie napisał, zawiodło połączenie lub `codex queue` albo przez minutę nie
-zaczęła się tura, zdarzenie wraca do kolejki i budzi po następnej turze.
-Po ośmiu sygnałach z rzędu bez wiadomości użytkownika Parley nie budzi już
-Claude Code, tylko wysyła powiadomienie systemowe. Jeśli Parley pokazał już zdarzenie
-w bloku MCP, nie obudzi z jego powodu czatu. Nadal trzeba je obsłużyć.
+pracującego agenta budzi od razu. W trakcie tury zarządcy Parley nie budzi.
+Na każde zdarzenie zespołu przypada najwyżej jeden dostarczony sygnał.
+Gdy sygnał nie dotrze, bo użytkownik właśnie napisał, zawiodło połączenie
+lub `codex queue` albo przez minutę nie zaczęła się tura, zdarzenie wraca
+do kolejki i budzi po następnej turze.
+Jeśli Parley pokazał już zdarzenie w bloku MCP, nie obudzi z jego powodu
+czatu. Nadal trzeba je obsłużyć.
+
+W Claude Code Parley liczy kolejne sygnały bez wiadomości użytkownika
+i bez postępu zarządcy. Po sześciu takich sygnałach same wyniki czekają
+na koniec pracy zespołu. Pytanie lub błąd nadal może obudzić czat.
+Po ośmiu takich sygnałach Parley wstrzymuje budzenie czatu i w razie
+potrzeby powiadamia użytkownika.
+
+Licznik zeruje się po wiadomości użytkownika lub po postępie zarządcy.
+Za postęp Parley uznaje potwierdzenie odbioru nowego wyniku, pytania
+lub powiadomienia o zgłoszeniu, a także zmianę stanu zgłoszenia.
+Samo wyświetlenie listy zgłoszeń lub ponowne potwierdzenie tego samego
+zdarzenia nie wystarcza.
 
 Podczas tury zarządcy, również w `wait()`, Parley nie powiadamia użytkownika.
 Po wysłaniu sygnału budzenia czeka do 60 sekund na reakcję zarządcy.

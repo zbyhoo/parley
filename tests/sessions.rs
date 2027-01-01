@@ -17,7 +17,7 @@ fn parley(d: &Path) -> Command {
         .env_clear()
         .env("PATH", d)
         .env("NO_COLOR", "1")
-        .env("HOME", common::home(d));
+        .envs(common::env(d));
     cmd
 }
 

@@ -312,8 +312,11 @@ impl Store {
         data["cwd"] = json!(self.cwd);
         data["custom_limits"] = json!(true);
         data["jobs"] = json!(records);
-        serde_json::to_writer(&mut file, &data)?;
-        file.flush()?;
+        {
+            let mut writer = std::io::BufWriter::new(&mut file);
+            serde_json::to_writer(&mut writer, &data)?;
+            writer.flush()?;
+        }
         // An old team may have no other time of its last work. Opening it must
         // not replace that one.
         if data["updated_ms"].is_null()

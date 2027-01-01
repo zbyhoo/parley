@@ -146,39 +146,67 @@ pub fn begin(team: &str, data: &Value) -> Result<()> {
     }
     Ok(())
 }
-pub fn finish(team: &str, session: &str, turn: &str, answer: &str, model: &Value) -> Result<()> {
+/// Save the answer of a turn once. `messages` are the first one, if it is not
+/// the one from the hook, and the ones added to the running turn. Without them
+/// only forget the turn.
+pub fn finish(
+    team: &str,
+    session: &str,
+    turn: &str,
+    answer: &str,
+    model: &Value,
+    messages: Option<(Option<String>, Vec<String>)>,
+) -> Result<()> {
     if !enabled() {
         return Ok(());
     }
     let db = open(100)?;
     db.transaction(|| {
-        let Some(row) = db
+        let key = [team, session, turn];
+        let row = db
             .rows(
                 "SELECT data FROM pending WHERE team=? AND native=? AND turn=?",
-                &[team, session, turn],
+                &key,
             )?
-            .pop()
-        else {
+            .pop();
+        if row.is_some() {
+            db.run(
+                "DELETE FROM pending WHERE team=? AND native=? AND turn=?",
+                &key,
+            )?;
+        }
+        let Some((first, joined)) = messages.filter(|_| !answer.is_empty()) else {
             return Ok(());
         };
-        let mut v: Value = serde_json::from_str(&row)?;
-        if v["session"] != session {
-            return Ok(());
-        }
-        db.run(
-            "DELETE FROM pending WHERE team=? AND native=? AND turn=?",
-            &[team, session, turn],
-        )?;
-        if !answer.is_empty() {
-            v["answer"] = json!(answer);
-            if !model.is_null() {
-                v["model"] = model.clone()
+        let mut v = match (&first, row) {
+            (None, Some(row)) => serde_json::from_str::<Value>(&row)?,
+            (None, None) => return Ok(()),
+            (Some(first), _) => {
+                // Without a hook no row tells that this turn is still open.
+                let saved = "SELECT 1 FROM turns WHERE id>(SELECT max(id)-100 FROM turns)
+                    AND team=? AND agent='coordinator' AND json_extract(data,'$.session')=?
+                    AND json_extract(data,'$.turn')=?";
+                if !db.rows(saved, &key)?.is_empty() {
+                    return Ok(());
+                }
+                json!({"team":team,"session":session,"turn":turn,"question":first,
+                    "agent":"coordinator","backend":"claude","ts_ms":project::now()})
             }
+        };
+        if !joined.is_empty() {
+            let first = v["question"].as_str();
+            let all = first.into_iter().chain(joined.iter().map(String::as_str));
+            v["question"] = json!(all.collect::<Vec<_>>().join("\n\n"));
+        }
+        v["answer"] = json!(answer);
+        if !model.is_null() {
+            v["model"] = model.clone()
+        }
+        if first.is_none() {
             v["duration_ms"] =
                 json!(project::now().saturating_sub(v["ts_ms"].as_u64().unwrap_or_default()));
-            store(&db, &v)?;
         }
-        Ok(())
+        store(&db, &v)
     })?;
     index_later();
     Ok(())

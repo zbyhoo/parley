@@ -405,7 +405,10 @@ fn active_hosts() -> Result<BTreeSet<String>> {
         root: Option<String>,
     }
     let mut hosts = BTreeSet::new();
-    for entry in std::fs::read_dir(monitor::directory()?)? {
+    let Some(dir) = monitor::existing_directory()? else {
+        return Ok(hosts);
+    };
+    for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
         if path.extension().is_none_or(|ext| ext != "host") {
             continue;
@@ -728,6 +731,18 @@ pub(super) fn has_work(team: &str) -> Result<bool> {
     Ok(!pending.is_empty() || !stopped_owners(&db, &me, team)?.is_empty())
 }
 
+/// A dismissed notice or a request moved forward is progress of the manager. A
+/// repeated call that changes nothing is not.
+fn with_progress<T>(db: &Db, change: impl FnOnce() -> Result<T>) -> Result<T> {
+    let changes = || db.rows("SELECT total_changes()", &[]);
+    let before = changes()?;
+    let out = db.transaction(change)?;
+    if changes()? != before {
+        super::wake::progress();
+    }
+    Ok(out)
+}
+
 pub(super) fn tools(team: &str, writable: bool, name: &str, a: &Value) -> Result<Value> {
     check_team(team)?;
     let me = monitor::project_key()?;
@@ -758,7 +773,7 @@ pub(super) fn tools(team: &str, writable: bool, name: &str, a: &Value) -> Result
                 list(Some(db), &me, team, a, &stopped)
             };
             if ack {
-                db.transaction(read)?
+                with_progress(db, read)?
             } else {
                 db.snapshot(read)?
             }
@@ -776,7 +791,9 @@ pub(super) fn tools(team: &str, writable: bool, name: &str, a: &Value) -> Result
         "request_send" => send(&db, &me, team, a),
         "request_update" => {
             let mut previous_owner = None;
-            db.transaction(|| update(&db, &me, team, writable, a, &mut previous_owner))
+            with_progress(&db, || {
+                update(&db, &me, team, writable, a, &mut previous_owner)
+            })
         }
         _ => bail!("unknown request tool"),
     }
@@ -951,6 +968,15 @@ fn reserve_batch(
         }
         Ok(true)
     })
+}
+
+/// One question from another project, with its notice.
+#[cfg(test)]
+pub(super) fn receive_question() -> Result<()> {
+    let (db, me) = (database()?, monitor::project_key()?);
+    db.run("INSERT INTO links VALUES(1,?1,'f','B','A')", &[&me])?;
+    db.run("INSERT INTO requests(id,link,src,dst,retry,kind,body,chain) VALUES(1,1,'f',?1,'key','question','{}','[]')",&[&me])?;
+    notice(&db, "1", &me, "incoming", "queued")
 }
 
 #[cfg(test)]

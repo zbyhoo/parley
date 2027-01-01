@@ -50,7 +50,7 @@ impl Row {
     fn fields(&self, agent: &Agent) -> Option<JobFields> {
         let entries = match &agent.origin {
             Origin::Board(source, _) if self.boards.contains(source) => {
-                self.read_board::<JobFields>(&runtime(&self.key), *source)?
+                self.read_board::<JobFields>(&runtime(&self.key).ok()?, *source)?
             }
             Origin::Saved(native, signature) => {
                 if !self.saved.is_empty() && self.saved.as_slice() != [(native.clone(), *signature)]

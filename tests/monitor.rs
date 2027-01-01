@@ -22,7 +22,7 @@ fn parley(dir: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_parley"));
     c.current_dir(dir)
         .env_clear()
-        .env("HOME", common::home(dir))
+        .envs(common::env(dir))
         .env("PATH", format!("{}:/bin:/usr/bin", dir.display()));
     c
 }
@@ -81,8 +81,43 @@ fn monitor_dir(d: &Path) -> std::path::PathBuf {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
     d.canonicalize().unwrap().hash(&mut hash);
-    let uid = unsafe { libc::geteuid() };
-    format!("/tmp/parley-team-{uid}-{:016x}", hash.finish()).into()
+    common::monitor_dir(&format!("{:016x}", hash.finish()))
+}
+
+#[test]
+fn runtime_requires_an_absolute_private_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(common::runtime_root(), &link).unwrap();
+    let shared = dir.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    for root in [Path::new("."), &shared, &link] {
+        let out = parley(dir)
+            .env("TEST_PARLEY_RUNTIME", root)
+            .args(["monitor", "--local", "--once"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{root:?}: {out:?}");
+    }
+}
+
+#[test]
+fn the_test_thread_cleans_up_a_killed_server() {
+    let root = std::thread::spawn(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut server = Client::new(tmp.path(), "killed", ("PARLEY_RUN", "killed"));
+        let dir = monitor_dir(tmp.path());
+        assert!(dir.is_dir());
+        server.0.kill().unwrap();
+        drop(server);
+        common::runtime_root()
+    })
+    .join()
+    .unwrap();
+    assert!(!root.exists());
 }
 
 #[test]
@@ -636,35 +671,7 @@ fn a_damaged_old_journal_is_listed_without_its_content() {
 }
 
 #[test]
-fn delete_and_page_up_in_pieces_do_not_switch_local_views() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut view = Screen::open(tmp.path(), &["--local"]);
-    view.until("Czekam na zespół");
-    // The digit of each sequence is also a shortcut of the unwanted view.
-    for (start, unwanted, next, expected) in [
-        (&b"\x1b[3"[..], "Ostatnie operacje", b"2", "Sesje projektu"),
-        (
-            &b"\x1b[5"[..],
-            "historia projektu",
-            b"3",
-            "Ostatnie operacje",
-        ),
-    ] {
-        view.send(start);
-        // Longer than the monitor waits for more input.
-        std::thread::sleep(Duration::from_millis(400));
-        view.send(b"~");
-        std::thread::sleep(Duration::from_millis(400));
-        view.send(next);
-        let text = view.until(expected);
-        assert!(!text.contains(unwanted), "{text:?}");
-    }
-    view.send(b"q");
-    assert!(view.0.wait().unwrap().success());
-}
-
-#[test]
-fn working_agent_animates_in_tree_while_done_stays_static_and_keys_stay_responsive() {
+fn cards_animate_and_distinguish_color_keys_from_navigation() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
     script(
@@ -674,9 +681,9 @@ fn working_agent_animates_in_tree_while_done_stays_static_and_keys_stay_responsi
 if grep -q "STAY_RUNNING" /dev/stdin 2>/dev/null; then
     exec sleep 30
 fi
-echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"ok"}],"usage":{"input":40,"output":10}}}'"#,
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"ok"}]}}'"#,
     );
-    let mut client = Client::new(d, "anim", ("PARLEY_RUN", "anim"));
+    let mut client = Client::new(d, "cards", ("PARLEY_RUN", "cards"));
     client.call(
         "spawn",
         json!({"agents":[
@@ -689,47 +696,253 @@ echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","c
         "done"
     );
 
+    let settings = d.join(".config/parley/monitor.json");
     let mut view = Screen::open(d, &["--local"]);
-    let initial = view.until("ready");
-    assert!(
-        initial.contains("busy") && initial.contains('✓'),
-        "{initial:?}"
-    );
-
-    // Collect animation output for ~650 ms; expect multiple distinct braille frames
-    // and zero ANSI color codes because Screen::open sets NO_COLOR=1.
-    let mut fd = libc::pollfd {
-        fd: view.1.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let mut stream = initial;
-    let until = Instant::now() + Duration::from_millis(650);
-    while Instant::now() < until {
-        if unsafe { libc::poll(&mut fd, 1, 50) } > 0 {
-            let mut buf = [0; 4096];
-            let n = view.1.read(&mut buf).unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            stream.push_str(&String::from_utf8_lossy(&buf[..n]));
-        }
+    let frames = view.until("⠹");
+    for text in ["busy", "ready", "✓", "mięta", "⠋", "⠙", "⠹"] {
+        assert!(frames.contains(text), "{frames:?}");
     }
-    let braille = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-    let distinct = braille.iter().filter(|&&c| stream.contains(c)).count();
-    assert!(
-        distinct >= 3,
-        "expected >=3 spinner frames in PTY output, saw {distinct}: {stream:?}"
-    );
-    assert!(
-        !stream.contains("\x1b[0;3"),
-        "NO_COLOR must suppress ANSI colors during animation: {stream:?}"
-    );
+    assert_eq!(frames.matches("\x1b[2J").count(), 1);
+    assert!(!frames.contains("\x1b[0;3"));
+    view.send(b"\x1b[");
+    std::thread::sleep(Duration::from_millis(220));
+    view.send(b"A");
+    view.until("⠏");
+    assert!(!settings.exists());
+    view.send(b"k");
+    let changed = view.until("lód");
+    assert!(changed.contains("\x1b[2J"));
+    let saved: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(saved["colors"], "ice");
+    view.send(b"q");
+    assert!(view.0.wait().unwrap().success());
 
-    // Keys respond immediately while animating: move selection and open/close details, then quit.
-    view.send(b"j\r");
-    let expanded = view.until("drzewo");
-    assert!(expanded.contains("ready"), "{expanded:?}");
+    let mut again = Screen::open(d, &["cards"]);
+    again.until("lód");
+    again.send(b"\x03");
+    assert!(again.0.wait().unwrap().success());
+}
+
+#[test]
+fn cards_keep_the_selected_team_after_its_server_disappears() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    script(d, "pi", "exec sleep 30");
+    let servers = ["first", "second"].map(|id| {
+        let mut client = Client::new(d, id, ("PARLEY_RUN", id));
+        client.call(
+            "spawn",
+            json!({"agents":[{"name":id,"backend":"pi","model":"test","effort":"high","task":"work"}]}),
+        );
+        client
+    });
+    let mut view = Screen::open(d, &["--local"]);
+    let chooser = view.until("Wybierz sesję");
+    let last = if chooser.find("first").unwrap() < chooser.find("second").unwrap() {
+        "second"
+    } else {
+        "first"
+    };
+    // The color key after Enter belongs to the team, even in the same read.
+    view.send(b"\x1b[B\rk");
+    let cards = view.until("lód");
+    assert!(cards.contains(last) && cards.contains("\x1b[2J"));
+    drop(servers);
+    let change = view.until("połączenia");
+    assert!(!change.contains("\x1b[2J"));
+    view.send(b"k");
+    let closed = view.until("wrzos");
+    assert!(closed.contains(last) && closed.contains("brak połączenia"));
+    view.send(b"\x04");
+    assert!(view.0.wait().unwrap().success());
+}
+
+#[test]
+fn chooser_enter_race_does_not_panic_or_freeze_and_esc_exits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let ids = ["first", "second", "third"];
+    let mut clients: Vec<(String, Client)> = ids
+        .into_iter()
+        .map(|id| (id.to_owned(), Client::new(d, id, ("PARLEY_RUN", id))))
+        .collect();
+    let dir = monitor_dir(d);
+    let wait_count = |want: usize| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let n = fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|f| f.path().extension().is_some_and(|e| e == "json"))
+                .count();
+            if n == want {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("expected {want} snapshots in {}", dir.display());
+    };
+    wait_count(3);
+
+    // 1. Pressing Enter right after the 3rd session disappears must redraw immediately,
+    // not freeze the chooser until the 5 s limits tick.
+    let mut view = Screen::open(d, &["--local"]);
+    let chooser = view.until("1/3");
+    assert!(chooser.contains("q/Esc wyjście"), "{chooser:?}");
+    let last_idx = clients
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, (id, _))| chooser.find(id.as_str()).unwrap())
+        .unwrap()
+        .0;
+    view.send(b"\x1b[B\x1b[B");
+    view.until("3/3");
+    let (vanished_id, vanished_client) = clients.remove(last_idx);
+    drop(vanished_client);
+    wait_count(2);
+    let pressed = Instant::now();
+    view.send(b"\r");
+    view.until(&format!("Czekam na sesję {vanished_id}"));
+    assert!(
+        pressed.elapsed() < Duration::from_secs(2),
+        "chooser stayed frozen for {:?}",
+        pressed.elapsed()
+    );
+    view.send(b"q");
+    assert!(view.0.wait().unwrap().success());
+
+    // 2. When the 3rd session vanishes while selected before any key, the chooser shrinks
+    // to 2/2 without panicking, and Esc exits cleanly.
+    clients.push((
+        "fourth".into(),
+        Client::new(d, "fourth", ("PARLEY_RUN", "fourth")),
+    ));
+    wait_count(3);
+    let mut view = Screen::open(d, &["--local"]);
+    let chooser = view.until("1/3");
+    let last_idx = clients
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, (id, _))| chooser.find(id.as_str()).unwrap())
+        .unwrap()
+        .0;
+    view.send(b"\x1b[B\x1b[B");
+    view.until("3/3");
+    let (_, vanished_client) = clients.remove(last_idx);
+    drop(vanished_client);
+    view.until("2/2");
+    view.send(b"\x1b");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut status = None;
+    while status.is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        status = view.0.try_wait().unwrap();
+    }
+    assert!(status.is_some_and(|s| s.success()), "{status:?}");
+}
+
+#[test]
+fn old_finished_cards_fold_and_a_shows_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    script(
+        d,
+        "pi",
+        r#"echo '{"type":"session","id":"fixture"}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"ok"}]}}'"#,
+    );
+    let mut client = Client::new(d, "crowd", ("PARLEY_RUN", "crowd"));
+    let names: Vec<_> = (1..=12).map(|i| format!("agent{i:02}")).collect();
+    let agents = names.iter().map(
+        |name| json!({"name":name,"backend":"pi","model":"test","effort":"high","task":"work"}),
+    );
+    client.call("spawn", json!({"agents":agents.collect::<Vec<_>>()}));
+    for name in &names {
+        assert_eq!(client.call("wait", json!({"name":name}))["status"], "done");
+    }
+    let snapshot = || {
+        let files = fs::read_dir(monitor_dir(d)).unwrap().flatten();
+        let mut files = files.map(|f| f.path());
+        files.find(|f| f.extension().is_some_and(|e| e == "json"))
+    };
+    let file = snapshot().unwrap();
+    let mut board: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    for (i, agent) in board["agents"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        let end = agent["activity"]["end"].as_u64().unwrap();
+        agent["activity"]["end"] = json!(end - 1000 + 10 * i as u64);
+    }
+    fs::write(&file, board.to_string()).unwrap();
+
+    // 12 rows: two cards, a hint and the limits.
+    let mut view = Screen::open(d, &["--local"]);
+    let folded = view.until("+10 gotowe");
+    assert!(folded.contains("agent12") && !folded.contains("agent10"));
+    view.send(b"a");
+    let all = view.until("ukryj gotowe");
+    assert!(all.contains("agent01") && all.contains("↑↓"), "{all:?}");
+    // New colors repaint the whole screen.
+    view.send(&[&b"\x1b[B".repeat(8)[..], b"k"].concat());
+    let end = view.until("lód");
+    assert!(
+        end.contains("agent12") && !end.contains("agent01"),
+        "{end:?}"
+    );
+    view.send(b"a");
+    view.until("+10 gotowe");
+    view.send(b"q");
+    assert!(view.0.wait().unwrap().success());
+}
+
+#[test]
+fn cards_show_live_charts_and_a_question_that_no_file_or_pipe_gets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    script(
+        d,
+        "pi",
+        r#"echo '{"type":"session","id":"fixture"}'
+if grep -q "STAY_RUNNING" /dev/stdin 2>/dev/null; then
+    echo '{"type":"tool_execution_start","toolCallId":"1","toolName":"bash","args":{"command":"cargo test"}}'
+    exec sleep 30
+fi
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"parley\":1,\"confirm\":\"Kanarek?\"}"}]}}'"#,
+    );
+    let mut client = Client::new(d, "live", ("PARLEY_RUN", "live"));
+    client.call(
+        "spawn",
+        json!({"agents":[
+            {"name":"busy","backend":"pi","model":"test","effort":"high","task":"STAY_RUNNING work"},
+            {"name":"asks","backend":"pi","model":"test","effort":"high","task":"quick work"}
+        ]}),
+    );
+    client.call("wait", json!({"name":"asks"}));
+
+    let mut view = Screen::open(d, &["--local"]);
+    let first = view.until("Kanarek?");
+    assert!(first.contains("czeka na Ciebie"), "{first:?}");
+    // An open command is a band three dots high in this window.
+    view.until("⣶");
+    view.send(b"t");
+    let changed = view.until("5 min");
+    assert!(!changed.contains("30 min"), "{changed:?}");
+    if !changed.contains('⣶') {
+        view.until("⣶");
+    }
+
+    let board = monitor_dir(d).join(format!("{}.json", client.0.id()));
+    assert!(!fs::read_to_string(board).unwrap().contains("Kanarek"));
+    let once = parley(d)
+        .args(["monitor", "--local", "--once"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(once.stdout).unwrap();
+    assert!(text.contains("asks") && !text.contains("Kanarek"), "{text}");
     view.send(b"q");
     assert!(view.0.wait().unwrap().success());
 }

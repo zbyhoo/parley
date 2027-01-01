@@ -3,7 +3,7 @@
 use super::{Job, Task, monitor, session};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -34,21 +34,12 @@ pub(super) fn open(path: &Path, append: bool) -> Result<File> {
     Ok(file)
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct TurnStats {
-    pub ms: u64,
-    pub total: Option<u64>,
-    pub output: Option<u64>,
-    pub tools: Option<u64>,
-}
-
 #[derive(Default)]
 pub(super) struct Work {
     pub ms: u64,
-    pub turns: VecDeque<TurnStats>,
 }
 
-// Keep cumulative runtime for legacy sessions and recent points for the charts.
+// Keep cumulative runtime for legacy sessions.
 // Keep an offset so refreshes only parse newly appended complete events.
 #[derive(Default)]
 pub(super) struct WorkLog {
@@ -99,15 +90,6 @@ fn read_times(reader: impl BufRead, offset: &mut u64, times: &mut HashMap<String
                     let work = times.entry(name.into()).or_default();
                     let ms = row["duration_ms"].as_u64().unwrap_or_default();
                     work.ms = work.ms.saturating_add(ms);
-                    if work.turns.len() == 120 {
-                        work.turns.pop_front();
-                    }
-                    work.turns.push_back(TurnStats {
-                        ms,
-                        total: row["usage"]["total"].as_u64(),
-                        output: row["usage"]["output"].as_u64(),
-                        tools: row["tools"].as_u64(),
-                    });
                 }
                 _ => {}
             }
@@ -518,6 +500,7 @@ fn consent_covers_every_session_but_a_private_one_names_nobody() {
             ])
             .current_dir(dir.path())
             .env_clear()
+            .envs(monitor::test_env())
             .env("HOME", dir.path())
             .env("PATH", dir.path())
             .env("TEST_PARLEY_NOTIFIER", "on")
@@ -555,13 +538,6 @@ fn legacy_times_accumulate_completed_turns_until_the_role_is_recreated() {
 "#;
     read_times(&data[..data.len() - 2], &mut pos, &mut times);
     assert_eq!(times["a"].ms, 5500);
-    let turns = &times["a"].turns;
-    assert_eq!(turns.len(), 2);
-    assert_eq!(turns[0].total, None);
-    assert_eq!(
-        (turns[1].total, turns[1].output, turns[1].tools),
-        (Some(720), Some(35), Some(4))
-    );
     assert!(!times.contains_key("b"));
     read_times(&data[pos as usize..], &mut pos, &mut times);
     assert_eq!(times["b"].ms, 900);
@@ -572,5 +548,4 @@ fn legacy_times_accumulate_completed_turns_until_the_role_is_recreated() {
         &mut times,
     );
     assert_eq!(times["a"].ms, 0);
-    assert!(times["a"].turns.is_empty());
 }

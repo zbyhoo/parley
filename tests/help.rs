@@ -1,7 +1,7 @@
 //! Help must teach the CLI to an agent without the source, and never act.
 use serde_json::Value;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -23,6 +23,19 @@ const PROGRAMS: [&str; 14] = [
 ];
 
 struct Fixture(tempfile::TempDir);
+
+struct RuntimeGuard(PathBuf);
+
+impl Drop for RuntimeGuard {
+    fn drop(&mut self) {
+        if let Ok(meta) = fs::symlink_metadata(&self.0)
+            && meta.is_dir()
+            && meta.uid() == unsafe { libc::geteuid() }
+        {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
 
 impl Fixture {
     fn new() -> Self {
@@ -83,6 +96,15 @@ impl Fixture {
         let uid = unsafe { libc::geteuid() };
         let key = std::hash::Hasher::finish(&hash);
         format!("/tmp/parley-team-{uid}-{key:016x}").into()
+    }
+
+    fn guard_runtime(&self) -> RuntimeGuard {
+        let path = self.runtime();
+        assert_eq!(
+            fs::symlink_metadata(&path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        RuntimeGuard(path)
     }
 
     #[track_caller]
@@ -333,12 +355,16 @@ fn only_a_leading_flag_of_a_coordinator_belongs_to_parley() {
             assert!(text.contains("--private") && text.contains(&format!("{host} --help")));
         }
         assert!(!f.path("started").exists());
+        let runtime = f.guard_runtime();
         for args in [
             vec![host, "--", "--help"],
             vec![host, "--model", "--help"],
             vec![host, "exec", "--help"],
         ] {
             f.run(&args);
+            let meta = fs::symlink_metadata(&runtime.0).unwrap();
+            assert!(meta.is_dir());
+            assert_eq!(meta.mode() & 0o7777, 0o700);
             let started = fs::read_to_string(f.path("started")).unwrap_or_default();
             assert!(
                 started
@@ -348,8 +374,34 @@ fn only_a_leading_flag_of_a_coordinator_belongs_to_parley() {
             );
             fs::remove_file(f.path("started")).unwrap();
         }
-        assert!(f.runtime().exists());
-        fs::remove_dir_all(f.runtime()).unwrap();
+        assert!(
+            fs::read_dir(&runtime.0)
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.path().extension().is_some_and(|ext| ext == "route"))
+        );
+        drop(runtime);
+        assert!(!f.runtime().exists());
+    }
+}
+
+#[test]
+fn ordinary_home_ignores_test_runtime() {
+    let f = Fixture::new();
+    fs::remove_file(f.path("bin").join("agy")).unwrap();
+    let alternate = f.path("alternate");
+    fs::create_dir(&alternate).unwrap();
+    fs::set_permissions(&alternate, fs::Permissions::from_mode(0o700)).unwrap();
+    for root in [Path::new(""), &alternate] {
+        let runtime = f.guard_runtime();
+        let out = f
+            .command(&["codex", "--no-monitor"])
+            .env("TEST_PARLEY_RUNTIME", root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(runtime.0.is_dir());
+        assert!(fs::read_dir(&alternate).unwrap().next().is_none());
     }
 }
 

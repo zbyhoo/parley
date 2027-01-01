@@ -275,11 +275,17 @@ impl Team {
                 removed.push((index, pending.remove(index).unwrap()));
             }
         }
+        let useful = removed
+            .iter()
+            .any(|(_, p)| matches!(p.event.kind.as_str(), "result" | "question"));
         if !removed.is_empty() && !self.checkpoint() {
             for (index, p) in removed.into_iter().rev() {
                 self.events.pending.insert(index, p);
             }
             bail!("cannot save acknowledgement, retry wait with the same ack")
+        }
+        if useful {
+            super::wake::progress();
         }
         Ok(())
     }

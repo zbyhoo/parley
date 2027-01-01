@@ -24,6 +24,8 @@ pub(super) struct Stream {
     pub terminal_denial: bool,
     /// Headless AGY aborted a turn cleanly with empty response due to an Ask refusal.
     pub agy_ask_abort: bool,
+    /// Written characters of this AGY turn that are already counted.
+    agy_written: usize,
     rejected_window: bool,
     claude_limit_id: Option<String>,
     pi_running: bool,
@@ -128,16 +130,22 @@ fn tool(activity: &mut Activity, name: &str, args: &Value) {
     let path = args["file_path"]
         .as_str()
         .or(args["path"].as_str())
+        .or(args["Path"].as_str())
         .unwrap_or("");
     activity.file = (!path.is_empty()).then(|| path.chars().take(512).collect());
-    let pattern = args["pattern"].as_str().unwrap_or("");
     let what = match name.to_lowercase().as_str() {
-        "read" => format!("czyta {path}"),
+        "read" | "read_file" => format!("czyta {path}"),
         "write" | "write_file" => format!("zapisuje {path}"),
         "edit" | "replace_file_content" => format!("edytuje {path}"),
         "ls" => format!("przegląda {path}"),
-        "find" | "glob" => format!("szuka plików {pattern} {path}"),
-        "grep" => format!("szuka „{pattern}” {path}"),
+        "find" | "glob" | "grep" => {
+            let target = path.trim();
+            if target.is_empty() {
+                "przeszukuje projekt".into()
+            } else {
+                format!("przeszukuje {target}")
+            }
+        }
         _ => format!("wywołuje {name}"),
     };
     activity.note(&what);
@@ -285,9 +293,46 @@ impl Stream {
             if usage != a.usage || tools != a.tools {
                 a.sample(usage != a.usage);
             }
+            let chars = self.written(&v);
+            a.worked(a.tools.saturating_sub(tools), chars);
         }
         self.partial.clear();
         self.partial.shrink_to(16384);
+    }
+
+    /// Characters the model has written since the last event, each once.
+    /// Reasoning does not count: not every CLI reports it.
+    fn written(&mut self, v: &Value) -> usize {
+        let count = |v: &Value| v.as_str().map_or(0, |s| s.chars().count());
+        match v["type"].as_str() {
+            // The full message that follows repeats the same text.
+            Some("stream_event") => {
+                let delta = &v["event"]["delta"];
+                count(&delta["text"]) + count(&delta["partial_json"])
+            }
+            Some("item.completed") if v["item"]["type"] == "agent_message" => {
+                count(&v["item"]["text"])
+            }
+            Some("message_update") => {
+                let update = &v["assistantMessageEvent"];
+                match update["type"].as_str() {
+                    Some("text_delta" | "toolcall_delta") => count(&update["delta"]),
+                    _ => 0,
+                }
+            }
+            Some(_) => 0,
+            None => match v["event"].as_str() {
+                Some("step_update") if v["step_update"]["step_type"] == "agent_response" => {
+                    let chars = count(&v["step_update"]["text_delta"]);
+                    self.agy_written += chars;
+                    chars
+                }
+                // The result repeats the whole text of the turn.
+                Some("result") => count(&v["result"]["response"])
+                    .saturating_sub(std::mem::take(&mut self.agy_written)),
+                _ => 0,
+            },
+        }
     }
 
     fn refusal(&mut self, a: &mut Activity, name: String) {
@@ -635,24 +680,18 @@ impl Stream {
                         if done && let Some(text) = item["text"].as_str() {
                             self.answer = text.to_owned();
                         }
-                        a.note("pisze odpowiedź");
+                        a.note(if done {
+                            "czeka na model"
+                        } else {
+                            "pisze odpowiedź"
+                        });
                     }
                     Some("reasoning") => a.note("analizuje"),
                     Some("command_execution" | "mcp_tool_call" | "web_search" | "file_change") => {
                         let what = match item["type"].as_str() {
-                            Some("command_execution") => {
-                                let cmd = item["command"].as_str().unwrap_or_default();
-                                // Keep arguments and stdout out of the monitor.
-                                let name = cmd
-                                    .split_once(" -lc ")
-                                    .map_or(cmd, |(_, s)| s)
-                                    .trim_start_matches(['\'', '"'])
-                                    .split_whitespace()
-                                    .next()
-                                    .filter(|s| !s.contains('='))
-                                    .unwrap_or("polecenie");
-                                format!("terminal · {name}")
-                            }
+                            Some("command_execution") => super::monitor::trace::terminal_brief(
+                                item["command"].as_str().unwrap_or_default(),
+                            ),
                             Some("mcp_tool_call") => {
                                 format!("MCP · {}", item["tool"].as_str().unwrap_or("narzędzie"))
                             }
@@ -817,6 +856,68 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn codex_waits_for_the_model_between_messages_and_keeps_the_last_answer() {
+        use serde_json::json;
+        let mut stream = Stream::default();
+        let mut activity = Activity::new("review");
+        for text in ["Postęp", "Wynik"] {
+            for kind in ["item.started", "item.updated", "item.completed"] {
+                let event = json!({"type":kind,"item":{"type":"agent_message","text":text}});
+                stream.event(&event, &mut activity);
+                if kind == "item.completed" {
+                    assert_eq!(activity.current(), "czeka na model");
+                    assert_eq!(stream.answer, text);
+                    assert!(!stream.completed);
+                } else {
+                    assert_eq!(activity.current(), "pisze odpowiedź");
+                }
+            }
+        }
+        stream.event(&json!({"type":"turn.completed"}), &mut activity);
+        assert!(stream.completed);
+        assert_eq!(stream.answer, "Wynik");
+    }
+
+    #[test]
+    fn written_text_counts_once_and_without_reasoning() {
+        use serde_json::json;
+        let mut s = Stream::default();
+        let mut count = |v: Value| s.written(&v);
+        let delta = |d: Value| json!({"type":"stream_event","event":{"type":"content_block_delta","delta":d}});
+        assert_eq!(count(delta(json!({"type":"text_delta","text":"żółw"}))), 4);
+        assert_eq!(
+            count(delta(
+                json!({"type":"input_json_delta","partial_json":"{\"a\""})
+            )),
+            4
+        );
+        assert_eq!(
+            count(delta(json!({"type":"thinking_delta","thinking":"secret"}))),
+            0
+        );
+        let full =
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"żółw"}]}});
+        assert_eq!(count(full), 0);
+        let item = |kind: &str, item: &str| json!({"type":kind,"item":{"type":item,"text":"abc"}});
+        assert_eq!(count(item("item.updated", "agent_message")), 0);
+        assert_eq!(count(item("item.completed", "agent_message")), 3);
+        assert_eq!(count(item("item.completed", "reasoning")), 0);
+        let update = |kind: &str| json!({"type":"message_update","assistantMessageEvent":{"type":kind,"delta":"abcde"}});
+        assert_eq!(count(update("text_delta")), 5);
+        assert_eq!(count(update("toolcall_delta")), 5);
+        assert_eq!(count(update("thinking_delta")), 0);
+
+        let step = |text: &str| json!({"event":"step_update","step_update":{"step_type":"agent_response","text_delta":text}});
+        let result = |text: &str| json!({"event":"result","result":{"response":text}});
+        assert_eq!(count(step("abc")), 3);
+        assert_eq!(count(result("abcdef")), 3);
+        // A new turn starts from zero. A shorter result adds nothing.
+        assert_eq!(count(result("abcd")), 4);
+        assert_eq!(count(step("abcdef")), 6);
+        assert_eq!(count(result("ef")), 0);
+    }
+
+    #[test]
     fn codex_limit_survives_generic_failure_only_for_this_attempt() {
         let mut stream = Stream::default();
         let mut activity = Activity::new("review");
@@ -866,6 +967,28 @@ mod tests {
     }
 
     #[test]
+    fn agy_names_the_file_it_works_on() {
+        for (name, note) in [
+            ("read_file", "czyta src/a.rs"),
+            ("write_file", "zapisuje src/a.rs"),
+        ] {
+            let mut a = Activity::new("private");
+            Stream::default().event(
+                &serde_json::json!({"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool",
+                    "tool_name":name,"tool_info":{"parameters":{"Path":"src/a.rs","Content":"CANARY"}}}}),
+                &mut a,
+            );
+            assert_eq!(a.file.as_deref(), Some("src/a.rs"));
+            assert_eq!(a.current(), note);
+            assert!(
+                !serde_json::json!(a)["events"]
+                    .to_string()
+                    .contains("CANARY")
+            );
+        }
+    }
+
+    #[test]
     fn agy_model_changes_only_from_envelope_metadata() {
         let mut s = Stream::default();
         let mut a = Activity::idle();
@@ -897,11 +1020,142 @@ mod tests {
         );
         assert_eq!(s.answer, "found");
         assert_eq!(a.model.as_deref(), Some("sonnet"));
-        assert!(
-            serde_json::to_string(&a)
-                .unwrap()
-                .contains("szuka „TODO” src/")
-        );
+        let snapshot = serde_json::to_string(&a).unwrap();
+        assert!(snapshot.contains("przeszukuje src/"));
+        assert!(!snapshot.contains("TODO"));
+    }
+
+    #[test]
+    fn search_tools_omit_patterns_from_events_and_snapshots() {
+        use serde_json::json;
+        let cases = [
+            (
+                "claude Grep with path",
+                json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Grep","input":{"pattern":"CANARY_GREP","path":"src/"}}]}}),
+                "przeszukuje src/",
+            ),
+            (
+                "claude Grep without path",
+                json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Grep","input":{"pattern":"CANARY_GREP"}}]}}),
+                "przeszukuje projekt",
+            ),
+            (
+                "claude Glob with path",
+                json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Glob","input":{"pattern":"*CANARY_GLOB*","path":"src/"}}]}}),
+                "przeszukuje src/",
+            ),
+            (
+                "claude Glob without path",
+                json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Glob","input":{"pattern":"*CANARY_GLOB*"}}]}}),
+                "przeszukuje projekt",
+            ),
+            (
+                "claude find with path",
+                json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"find","input":{"pattern":"*CANARY_FIND*","path":"src/"}}]}}),
+                "przeszukuje src/",
+            ),
+            (
+                "claude find without path",
+                json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"find","input":{"pattern":"*CANARY_FIND*","path":"   "}}]}}),
+                "przeszukuje projekt",
+            ),
+            (
+                "pi grep with path",
+                json!({"type":"tool_execution_start","toolName":"grep","args":{"pattern":"CANARY_PI_GREP","path":"src/"}}),
+                "przeszukuje src/",
+            ),
+            (
+                "pi grep without path",
+                json!({"type":"tool_execution_start","toolName":"grep","args":{"pattern":"CANARY_PI_GREP"}}),
+                "przeszukuje projekt",
+            ),
+            (
+                "pi glob with path",
+                json!({"type":"tool_execution_start","toolName":"glob","args":{"pattern":"*CANARY_PI_GLOB*","path":"src/"}}),
+                "przeszukuje src/",
+            ),
+            (
+                "pi glob without path",
+                json!({"type":"tool_execution_start","toolName":"glob","args":{"pattern":"*CANARY_PI_GLOB*"}}),
+                "przeszukuje projekt",
+            ),
+            (
+                "pi find with path",
+                json!({"type":"tool_execution_start","toolName":"find","args":{"pattern":"*CANARY_PI_FIND*","path":"src/"}}),
+                "przeszukuje src/",
+            ),
+            (
+                "pi find without path",
+                json!({"type":"tool_execution_start","toolName":"find","args":{"pattern":"*CANARY_PI_FIND*"}}),
+                "przeszukuje projekt",
+            ),
+        ];
+        for (label, event, expected) in cases {
+            let mut s = Stream::default();
+            let mut a = Activity::new("review");
+            s.event(&event, &mut a);
+            assert_eq!(a.current(), expected, "{label}");
+            let snapshot = serde_json::to_string(&a).unwrap();
+            assert!(!snapshot.contains("CANARY"), "{label}: {snapshot}");
+            let events = serde_json::to_value(&a).unwrap()["events"].to_string();
+            assert!(events.contains(expected), "{label}: {events}");
+            assert!(!events.contains("CANARY"), "{label}: {events}");
+            for op in &a.trace.ops {
+                assert!(!op.brief.contains("CANARY"), "{label}: {}", op.brief);
+            }
+        }
+    }
+
+    #[test]
+    fn codex_command_execution_omits_unsafe_shell_tokens_from_events_and_snapshots() {
+        use serde_json::json;
+        let cases = [
+            ("/bin/zsh -lc 'cmd;CANARY'", "terminal"),
+            ("/bin/zsh -lc '$(CANARY)'", "terminal"),
+            ("/bin/zsh -lc 'cmd|CANARY'", "terminal"),
+            ("/bin/zsh -lc 'cmd;/tmp/CANARY'", "terminal"),
+            ("/bin/zsh -lc 'FOO=a/CANARY make'", "terminal"),
+            ("/bin/sh -c 'cmd;CANARY'", "terminal"),
+            ("KEY_FILE=CANARY make", "terminal"),
+            ("user@CANARY arg", "terminal"),
+            ("/tmp/foo@CANARY arg", "terminal"),
+            ("~CANARY arg", "terminal"),
+            (r#"git log --grep "bash -lc CANARY""#, "terminal · git"),
+            (r#"rg "sh -c CANARY" src/"#, "terminal · rg"),
+            ("ssh -c CANARY host", "terminal · ssh"),
+            ("/bin/zsh -lc 'cargo test CANARY'", "terminal · cargo"),
+            ("/bin/sh -c 'git status CANARY'", "terminal · git"),
+            ("/bin/bash -l -c 'cargo check CANARY'", "terminal · cargo"),
+            ("/bin/zsh -lc 'rg'", "terminal · rg"),
+            ("/usr/bin/git status CANARY", "terminal · git"),
+            ("/opt/homebrew/opt/node@22/bin/node x.js", "terminal · node"),
+            ("~/.cargo/bin/cargo test CANARY", "terminal · cargo"),
+            (
+                "/bin/zsh -lc '~/.cargo/bin/cargo test CANARY'",
+                "terminal · cargo",
+            ),
+            ("rg CANARY src/", "terminal · rg"),
+        ];
+        for (command, expected) in cases {
+            let mut s = Stream::default();
+            let mut a = Activity::new("review");
+            s.event(
+                &json!({"type":"item.started","item":{"id":"1","type":"command_execution","command":command}}),
+                &mut a,
+            );
+            assert_eq!(a.current(), expected, "{command}");
+            s.event(
+                &json!({"type":"item.completed","item":{"id":"1","type":"command_execution","command":command,"status":"completed","exit_code":0}}),
+                &mut a,
+            );
+            assert_eq!(a.current(), format!("zakończył · {expected}"), "{command}");
+            let snapshot = serde_json::to_string(&a).unwrap();
+            assert!(!snapshot.contains("CANARY"), "{command}: {snapshot}");
+            for op in &a.trace.ops {
+                assert_eq!(op.brief, expected, "{command}");
+                assert!(!op.brief.contains("CANARY"), "{command}: {}", op.brief);
+            }
+        }
     }
 }
 

@@ -1,5 +1,37 @@
 # Zmiany w Parley
 
+## Niewydane
+
+- W widoku zespołu (`parley monitor ID`, `--local`, `--all`) zakładki zastąpił
+  jeden ekran z kartami agentów, wykresami aktywności i limitami dostawców.
+  Po aktualizacji uruchom sesje ponownie, żeby zobaczyć wykresy.
+  Szczegóły agenta i liczbę tokenów znajdziesz w `parley monitor` bez opcji.
+  Otwórz sesję Enterem, wybierz agenta i ponownie naciśnij Enter.
+  Zapisane sesje pokaże `parley sessions`, zdarzenia `parley logs`, a zużycie
+  `parley stats`. Historię przeszukasz przez `parley memory search TEKST`.
+  Widok globalny i format `--once` pozostały bez zmian.
+- Sesja zużywa mniej czasu procesora podczas zapisu stanu agentów.
+- W Claude Code zarządca może dalej pracować samodzielnie po odebraniu wielu
+  wyników. Parley liczy sygnały budzenia od ostatniej wiadomości użytkownika
+  lub ostatniego postępu zarządcy, np. odebrania wyniku lub obsłużenia
+  zgłoszenia. Budzenie działa też po wiadomości wpisanej w trakcie pracy,
+  po `!komendzie` i gdy hooki dotrą w innej kolejności. Po Esc zarządca
+  nie budzi się sam.
+- W Claude Code pamięć projektu zapisuje też wiadomości dopisane w trakcie
+  pracy zarządcy razem z właściwą odpowiedzią. Pomija sesje prywatne oraz
+  wiadomości wysłane przy wyłączonej pamięci i odpowiedzi na nie, nawet
+  gdy wiadomości czekały w kolejce do ponownego włączenia pamięci.
+  Zapis wraca od następnej zwykłej wiadomości.
+- W opisach wyszukiwania monitor, migawki i `parley monitor --once` pokazują
+  już tylko ścieżkę lub słowo „projekt”. Nie zapisują szukanych fraz.
+  Gdy nie da się bezpiecznie rozpoznać programu w poleceniu Codeksa,
+  widać samo `terminal`.
+- W Rex nazwa karty pokazuje teraz liczbę pracujących agentów (np. `⟳ 3`),
+  także obok niebieskiej kropki nowej odpowiedzi. Wyłączysz to przez
+  `PARLEY_REX_TAB=0`.
+- Na obciążonym komputerze Parley ponawia zapis stanu w terminalu, żeby
+  nie zostawić uciętej sekwencji sterującej.
+
 ## 2.6.0 (2026-12-31)
 
 - Domyślna zasada zarządzania agentami dla każdego zarządcy (Claude Code, Codex,

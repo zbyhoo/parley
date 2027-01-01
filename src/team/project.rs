@@ -70,6 +70,7 @@ pub fn send(id: &str, dst: &str, body: &str) -> Result<Value> {
     Ok(json!({"queued":true,"to":dst}))
 }
 
+#[cfg(test)]
 pub fn inbox_count(id: &str) -> Result<usize> {
     let Some(dir) = monitor::existing_project_dir("projects") else {
         return Ok(0);
@@ -77,6 +78,7 @@ pub fn inbox_count(id: &str) -> Result<usize> {
     count_mail_at(&dir.join("mail.sqlite"), id)
 }
 
+#[cfg(test)]
 fn count_mail_at(path: &std::path::Path, id: &str) -> Result<usize> {
     if !path.try_exists()? {
         return Ok(0);

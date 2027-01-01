@@ -19,6 +19,7 @@ mod pane;
 mod project;
 pub(crate) mod quota;
 mod requests;
+mod rex_tab;
 mod route;
 mod session;
 mod stats;
@@ -44,6 +45,12 @@ pub(super) use launcher::run;
 
 pub(super) const STABLE_EXE_ENV: &str = "PARLEY_STABLE_EXE";
 pub(super) const CANONICAL_EXE_ENV: &str = "PARLEY_CANONICAL_EXE";
+
+// Integration tests run the normal binary, including children with a cleared environment.
+fn test_marker(home: &Path) -> Option<PathBuf> {
+    let marker = home.join(".parley-test-no-notifications");
+    (home.is_absolute() && marker.is_dir()).then_some(marker)
+}
 
 /// Stable path (e.g. `/opt/homebrew/bin/parley`) and, when it is a symlink,
 /// its canonical target captured before an upgrade can unlink the symlink.

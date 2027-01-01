@@ -136,12 +136,27 @@ fn without_ttou<T>(run: impl FnOnce() -> T) -> T {
 /// Another program can write after a part of it, so finish it at once, but
 /// the MCP server must never wait for a stopped terminal.
 fn send(out: &mut impl Write, text: &str, cut: &mut bool, close: &str) -> bool {
+    send_with(out, text, cut, close, std::thread::sleep)
+}
+
+fn send_with(
+    out: &mut impl Write,
+    text: &str,
+    cut: &mut bool,
+    close: &str,
+    mut sleep: impl FnMut(Duration),
+) -> bool {
+    const RETRY_WINDOW: Duration = Duration::from_millis(50);
+    // Timer coalescing or preemption can exhaust the time window in one pause;
+    // still retry a few times without sleeping again once the window has passed.
+    const MIN_RETRIES: u8 = 3;
     let mut bytes = text.as_bytes().to_vec();
     if *cut {
         bytes.splice(0..0, close.bytes());
     }
     let mut left = &bytes[..];
-    let deadline = Instant::now() + Duration::from_millis(50);
+    let mut deadline = None;
+    let mut retries = 0u8;
     while !left.is_empty() {
         match out.write(left) {
             Ok(n) if n > 0 => {
@@ -149,12 +164,18 @@ fn send(out: &mut impl Write, text: &str, cut: &mut bool, close: &str) -> bool {
                 *cut = !left.is_empty();
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    && left.len() < bytes.len()
-                    && Instant::now() < deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(2));
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && left.len() < bytes.len() => {
+                let now = Instant::now();
+                let until = *deadline.get_or_insert_with(|| now + RETRY_WINDOW);
+                if retries >= MIN_RETRIES && now >= until {
+                    return false;
+                }
+                retries = retries.saturating_add(1);
+                if let Some(remaining) = until.checked_duration_since(now)
+                    && !remaining.is_zero()
+                {
+                    sleep(Duration::from_millis(2).min(remaining));
+                }
             }
             _ => return false,
         }
@@ -206,9 +227,34 @@ impl Reporter {
         open_tty(self.last_tty.as_deref(), self.last_pid)
     }
 
-    fn send(&mut self, file: &mut File, state: State, transport: Transport) -> bool {
+    fn send(&mut self, out: &mut impl Write, state: State, transport: Transport) -> bool {
         let text = wrap(&osc7501(state), transport);
-        without_ttou(|| send(file, &text, &mut self.cut, &close(transport)))
+        without_ttou(|| send(out, &text, &mut self.cut, &close(transport)))
+    }
+
+    fn update_active<W: Write>(
+        &mut self,
+        state: State,
+        transport: impl FnOnce(&mut Option<Transport>) -> Transport,
+        open: impl FnOnce(Transport) -> Option<W>,
+    ) {
+        if !self.cut && state == self.state && self.repeat.is_none_or(|at| Instant::now() < at) {
+            return;
+        }
+        let transport = transport(&mut self.transport);
+        if transport == Transport::Off {
+            self.state = state;
+            self.repeat = None;
+            return;
+        }
+        let Some(mut out) = open(transport) else {
+            return;
+        };
+        if self.send(&mut out, state, transport) {
+            self.state = state;
+            // Keep a repeat that is still ahead: the CLI may not be done yet.
+            self.repeat = self.repeat.filter(|at| Instant::now() < *at);
+        }
     }
 
     pub(super) fn update(
@@ -232,33 +278,31 @@ impl Reporter {
             self.clear();
             return;
         }
-        if state == self.state && self.repeat.is_none_or(|at| Instant::now() < at) {
-            return;
-        }
-        let transport = if suppressed() {
-            Transport::Off
-        } else {
-            *self.transport.get_or_insert_with(detect_live_transport)
-        };
-        if transport == Transport::Off {
-            self.state = state;
-            self.repeat = None;
-            return;
-        }
-        let Some(mut file) = self.open() else {
-            return;
-        };
-        if self.guard.is_none() {
-            // Its own open(), because a duplicate would share O_NONBLOCK. The
-            // server can die in the middle of a sequence, so end that first.
-            let text = close(transport) + &wrap(&osc7501(State::Clear), transport);
-            self.guard = self.open().and_then(|tty| ClearGuard::spawn(tty, &text));
-        }
-        if self.send(&mut file, state, transport) {
-            self.state = state;
-            // Keep a repeat that is still ahead: the CLI may not be done yet.
-            self.repeat = self.repeat.filter(|at| Instant::now() < *at);
-        }
+        let mut guard = self.guard.take();
+        let last_tty = self.last_tty.clone();
+        let last_pid = self.last_pid;
+        self.update_active(
+            state,
+            |cached| {
+                if suppressed() {
+                    Transport::Off
+                } else {
+                    *cached.get_or_insert_with(detect_live_transport)
+                }
+            },
+            |transport| {
+                let file = open_tty(last_tty.as_deref(), last_pid)?;
+                if guard.is_none() {
+                    // Its own open(), because a duplicate would share O_NONBLOCK. The
+                    // server can die in the middle of a sequence, so end that first.
+                    let text = close(transport) + &wrap(&osc7501(State::Clear), transport);
+                    guard = open_tty(last_tty.as_deref(), last_pid)
+                        .and_then(|tty| ClearGuard::spawn(tty, &text));
+                }
+                Some(file)
+            },
+        );
+        self.guard = guard;
     }
 
     pub(super) fn clear(&mut self) {
@@ -291,7 +335,7 @@ impl Reporter {
 
 /// Summarize active work and open questions across the current team and any
 /// parked teams still finishing in this window.
-pub(super) fn team_state<'a>(teams: impl IntoIterator<Item = &'a Team>) -> State {
+pub(super) fn team_state<'a>(teams: impl IntoIterator<Item = &'a Team>) -> (State, usize) {
     let mut asked = 0usize;
     let mut working = 0usize;
     for team in teams {
@@ -303,13 +347,14 @@ pub(super) fn team_state<'a>(teams: impl IntoIterator<Item = &'a Team>) -> State
             }
         }
     }
-    if asked > 0 {
+    let state = if asked > 0 {
         State::Blocked(asked)
     } else if working > 0 {
         State::Working(working)
     } else {
         State::Clear
-    }
+    };
+    (state, working)
 }
 
 /// Capture the controlling terminal path at launcher startup so detached MCP
@@ -338,9 +383,7 @@ fn suppressed() -> bool {
     cfg!(test)
         || std::env::var_os("HOME").is_some_and(|home| {
             let home = Path::new(&home);
-            !home.is_absolute()
-                || !home.is_dir()
-                || home.join(".parley-test-no-notifications").is_dir()
+            !home.is_absolute() || !home.is_dir() || super::test_marker(home).is_some()
         })
 }
 
@@ -375,7 +418,7 @@ fn open_verified_tty(path: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
-fn lineage() -> Vec<(u32, String)> {
+pub(super) fn lineage() -> Vec<(u32, String)> {
     let mut pid = std::process::id();
     let mut chain = Vec::new();
     for _ in 0..48 {
@@ -585,6 +628,91 @@ mod tests {
         assert!(send(&mut tty, text, &mut cut, CLOSE));
         assert!(!cut);
         assert_eq!(tty.0, format!("\x1b]ab{CLOSE}{text}").as_bytes());
+    }
+
+    #[test]
+    fn a_delayed_retry_still_finishes_a_cut_sequence() {
+        struct Delayed(Tty, u8);
+        impl Write for Delayed {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let res = self.0.write(buf);
+                if res.is_err() {
+                    self.1 += 1;
+                    // Simulate a coalesced sleep overrunning the 50 ms window
+                    // between the first and second WouldBlock.
+                    if self.1 == 2 {
+                        std::thread::sleep(Duration::from_millis(60));
+                    }
+                }
+                res
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let text = "\x1b]abc\x1b\\";
+        let mut cut = false;
+        let mut tty = Delayed(Tty(vec![], vec![3, 0, 0, 2]), 0);
+        assert!(send(&mut tty, text, &mut cut, CLOSE));
+        assert!(!cut);
+        assert_eq!(tty.0.0, text.as_bytes());
+    }
+
+    #[test]
+    fn permanent_block_after_window_retries_without_extra_sleeps() {
+        struct Counting(Tty, usize);
+        impl Write for Counting {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.1 += 1;
+                self.0.write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let text = "\x1b]abc\x1b\\";
+        let mut cut = false;
+        let mut tty = Counting(Tty(vec![], vec![3, 0, 0, 0, 0, 0, 0]), 0);
+        let mut sleeps = 0usize;
+        assert!(!send_with(&mut tty, text, &mut cut, CLOSE, |_| {
+            sleeps += 1;
+            if sleeps == 1 {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        }));
+        assert!(cut);
+        assert_eq!(sleeps, 1);
+        // 1 partial write + 1 initial WouldBlock + 3 retries.
+        assert_eq!(tty.1, 5);
+    }
+
+    #[test]
+    fn returning_to_previous_state_still_closes_a_cut_sequence() {
+        let mut reporter = Reporter::default();
+        let mut tty = Tty(vec![], vec![]);
+        reporter.update_active(State::Working(1), |_| Transport::Direct, |_| Some(&mut tty));
+        assert_eq!(reporter.state, State::Working(1));
+        assert!(!reporter.cut);
+
+        // Partial write of Working(2) leaves an unclosed OSC while state stays Working(1).
+        let mut blocked = vec![0; 100];
+        blocked[0] = 4;
+        tty.0.clear();
+        tty.1 = blocked;
+        reporter.update_active(State::Working(2), |_| Transport::Direct, |_| Some(&mut tty));
+        assert_eq!(reporter.state, State::Working(1));
+        assert!(reporter.cut);
+
+        // Returning to Working(1) must not be skipped: it closes the cut OSC and writes Working(1).
+        tty.1.clear();
+        reporter.update_active(State::Working(1), |_| Transport::Direct, |_| Some(&mut tty));
+        assert!(!reporter.cut);
+        let want = format!(
+            "{}{CLOSE}{}",
+            &osc7501(State::Working(2))[..4],
+            osc7501(State::Working(1))
+        );
+        assert_eq!(tty.0, want.as_bytes());
     }
 
     #[test]

@@ -18,7 +18,7 @@ fn cmd(path: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_parley"));
     c.current_dir(path)
         .env_clear()
-        .env("HOME", common::home(path))
+        .envs(common::env(path))
         .env("PATH", format!("{}:/bin:/usr/bin", path.display()));
     c
 }
@@ -1023,8 +1023,7 @@ fn private_host_without_mcp_disappears_on_exit() {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
     d.canonicalize().unwrap().hash(&mut hash);
-    let uid = unsafe { libc::geteuid() };
-    let runtime = format!("/tmp/parley-team-{uid}-{:016x}", hash.finish());
+    let runtime = common::monitor_dir(&format!("{:016x}", hash.finish()));
     let marker = Path::new(&runtime).join(format!("{}.host", p.id()));
     let host: Value = serde_json::from_slice(&fs::read(marker).unwrap()).unwrap();
     assert_eq!(host["pid"], p.id());

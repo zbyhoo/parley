@@ -13,7 +13,7 @@ fn parley(root: &Path) -> Command {
     cmd.current_dir(root)
         .env_clear()
         .env("PATH", root)
-        .env("HOME", common::home(root));
+        .envs(common::env(root));
     cmd
 }
 
@@ -169,6 +169,9 @@ fn direct_coordinators_get_process_local_mcp_and_preserve_arguments() {
                 for key in [
                     "TERM_PROGRAM",
                     "REX_BLOCK",
+                    "REX_SERVER",
+                    "PARLEY_WORKER",
+                    "PARLEY_REX_TAB",
                     "TMUX",
                     "TERM",
                     "KITTY_WINDOW_ID",
@@ -2674,7 +2677,7 @@ finally:
             .current_dir(d)
             .env_clear()
             .env("PATH", format!("{}:/bin:/usr/bin", d.display()))
-            .env("HOME", common::home(d))
+            .envs(common::env(d))
             .env("HOST", host)
             .env("PYTHON", &python)
             .env("HOST_PY", d.join("host_upgrade.py"))
@@ -2858,7 +2861,7 @@ try {
             .current_dir(d)
             .env_clear()
             .env("PATH", format!("{}:/bin:/usr/bin", d.display()))
-            .env("HOME", common::home(d))
+            .envs(common::env(d))
             .env("LINK", &link)
             .env("V1", fs::canonicalize(&v1_bin).unwrap())
             .env("V2", &v2_bin)

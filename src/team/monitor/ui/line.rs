@@ -2,16 +2,56 @@
 use super::{BOLD, DIM, NORMAL, fit, width};
 
 pub(super) const ERROR: u8 = 31;
-pub(super) const OK: u8 = 32;
 pub(super) const WARN: u8 = 33;
 pub(super) const ACCENT: u8 = 36;
 
-pub(super) fn style(attr: u8, color: bool) -> u8 {
+fn style(attr: u8, color: bool) -> u8 {
     if !color && attr >= 30 { BOLD } else { attr }
 }
 
 pub(super) fn len(s: &str) -> usize {
     s.chars().map(width).sum()
+}
+
+pub(super) fn wrap(text: &str, w: usize, n: usize) -> Vec<String> {
+    let mut rows = vec![];
+    if n == 0 {
+        return rows;
+    }
+    let mut line = String::new();
+    let mut used = 0;
+    for word in text.split_whitespace() {
+        let len = word.chars().map(width).sum::<usize>();
+        if used > 0 && used + 1 + len > w {
+            if rows.len() + 1 == n {
+                line.push('…');
+                break;
+            }
+            rows.push(std::mem::take(&mut line));
+            used = 0;
+        }
+        if used > 0 {
+            line.push(' ');
+            used += 1;
+        }
+        for c in word.chars() {
+            if used + width(c) > w {
+                if rows.len() + 1 == n {
+                    line.push('…');
+                    rows.push(fit(&line, w));
+                    return rows;
+                }
+                rows.push(std::mem::take(&mut line));
+                used = 0;
+            }
+            line.push(c);
+            used += width(c);
+        }
+    }
+    if !line.is_empty() {
+        rows.push(fit(&line, w).trim_end().to_owned());
+    }
+    rows
 }
 
 #[derive(Default, PartialEq)]
@@ -73,42 +113,6 @@ impl Line {
             self.cells = w;
         }
         self.pad(w);
-    }
-
-    pub fn cell_at(&self, col: usize) -> Option<&str> {
-        let mut x = 0;
-        for (_, text) in &self.parts {
-            let w = len(text);
-            if x == col && w == 1 {
-                return Some(text.as_str());
-            }
-            if x + w > col {
-                return None;
-            }
-            x += w;
-        }
-        None
-    }
-
-    pub fn replace_cell(&mut self, col: usize, glyph: &str) -> bool {
-        debug_assert_eq!(len(glyph), 1);
-        let mut x = 0;
-        for (_, text) in &mut self.parts {
-            let w = len(text);
-            if x == col && w == 1 {
-                if text == glyph {
-                    return false;
-                }
-                text.clear();
-                text.push_str(glyph);
-                return true;
-            }
-            if x + w > col {
-                return false;
-            }
-            x += w;
-        }
-        false
     }
 
     pub fn render(&self, color: bool) -> String {

@@ -89,7 +89,7 @@ fn collect(dir: &Path, shared_only: bool) -> Result<Value> {
     }
     Ok(json!(rows))
 }
-pub fn lines(width: usize) -> Result<Vec<String>> {
+fn lines(width: usize) -> Result<Vec<String>> {
     let mut lines = vec![];
     let values = collect(&journal::directory()?, false)?;
     let rows = values.as_array().unwrap();
