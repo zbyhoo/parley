@@ -859,8 +859,10 @@ fn owner_lock_outlives_the_worker_on_eof_and_write_error() {
         assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
         let lock = manager_lock(dir.path()).unwrap();
         if broken_pipe {
+            // A concurrent fork can keep the read end open until exec. Make
+            // the echoed id larger than the pipe so the reply cannot fit.
             drop(c.1.take());
-            c.send(json!({"id":2,"method":"ping"}));
+            c.send(json!({"id":"x".repeat(2 * 1024 * 1024),"method":"ping"}));
         }
         drop(c.0.stdin.take());
 
