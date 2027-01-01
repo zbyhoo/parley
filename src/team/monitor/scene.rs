@@ -508,19 +508,21 @@ fn interval(minutes: u64) -> String {
     }
 }
 
-fn used(w: &Window, now: u64) -> Option<f64> {
+fn left(w: &Window, now: u64) -> Option<f64> {
     w.remaining_percent
         .filter(|n| n.is_finite() && w.resets_at_ms.is_none_or(|t| t > now))
-        .map(|n| 1.0 - n.clamp(0.0, 100.0) / 100.0)
+        .map(|n| n.clamp(0.0, 100.0) / 100.0)
 }
 
 fn meter(p: &Provider, pools: &[Provider], now: u64) -> Meter {
     let short = p.windows.iter().find(|w| !w.is_long());
+    // The tightest one. Unknown windows come last.
+    let need = |w: &Window| left(w, now).map(|n| -n);
     let long = p
         .windows
         .iter()
         .filter(|w| w.is_long())
-        .max_by(|a, b| used(a, now).partial_cmp(&used(b, now)).unwrap());
+        .max_by(|a, b| need(a).partial_cmp(&need(b)).unwrap());
     let mut gauges = Vec::new();
     let mut spent = false;
     let mut reset = None;
@@ -532,16 +534,16 @@ fn meter(p: &Provider, pools: &[Provider], now: u64) -> Meter {
             "7 dni" => "7d",
             _ => "lim",
         };
-        let used = used(w, now);
+        let left = left(w, now);
         let end = w.resets_at_ms.filter(|&t| t > now);
-        if used.is_some_and(|n| n >= 1.0) {
+        if left.is_some_and(|n| n <= 0.0) {
             reset = if spent { reset.max(end) } else { end };
             spent = true;
         }
         gauges.push(Gauge {
             label: label.into(),
-            used,
-            passed: w.passed(now),
+            left,
+            time_left: w.time_left(now),
             renewal: end
                 .map(|t| format!("odnowa za {}", interval((t - now).div_ceil(60_000))))
                 .unwrap_or_default(),
@@ -550,8 +552,8 @@ fn meter(p: &Provider, pools: &[Provider], now: u64) -> Meter {
     if gauges.is_empty() {
         gauges.push(Gauge {
             label: "5h".into(),
-            used: None,
-            passed: None,
+            left: None,
+            time_left: None,
             renewal: String::new(),
         });
     }
@@ -1089,23 +1091,23 @@ mod tests {
         let m = &meters[0];
         assert!(!m.spent);
         assert_eq!(m.gauges[0].label, "5h");
-        assert_eq!(m.gauges[0].used, Some(0.996));
-        assert_eq!(m.gauges[1].used, Some(0.8));
+        assert_eq!(m.gauges[0].left, Some(0.004));
+        assert_eq!(m.gauges[1].left, Some(0.2));
         assert!(m.note.is_empty());
         assert_eq!(m.gauges[0].renewal, "odnowa za 1h 52m");
-        assert!((m.gauges[0].passed.unwrap() - 188. / 300.).abs() < 1e-9);
-        assert!((m.gauges[1].passed.unwrap() - 9968. / 10080.).abs() < 1e-9);
+        assert!((m.gauges[0].time_left.unwrap() - 112. / 300.).abs() < 1e-9);
+        assert!((m.gauges[1].time_left.unwrap() - 112. / 10080.).abs() < 1e-9);
         // It renewed at this very moment.
-        assert_eq!(meters[1].gauges[0].passed, None);
+        assert_eq!(meters[1].gauges[0].time_left, None);
         assert!(meters[1].gauges[0].renewal.is_empty());
         assert!(!meters[1].spent);
-        assert_eq!(meters[1].gauges[0].used, None);
+        assert_eq!(meters[1].gauges[0].left, None);
         assert_eq!(meters[1].note, "pomiar sprzed 3d 4h");
-        assert_eq!(meters[2].gauges[0].used, None);
+        assert_eq!(meters[2].gauges[0].left, None);
         assert_eq!(meters[2].note, "brak pomiaru");
         assert_eq!(meters[3].gauges[0].label, "60m");
         // The reset is further than the length allows: keep the text only.
-        assert_eq!(meters[3].gauges[0].passed, None);
+        assert_eq!(meters[3].gauges[0].time_left, None);
         assert_eq!(meters[3].gauges[0].renewal, "odnowa za 1h 52m");
     }
 
@@ -1129,8 +1131,8 @@ mod tests {
             painted += usize::from(next != old);
             old = next;
         }
-        // 69 cells in 5 hours.
-        assert!((13..=14).contains(&painted), "{painted}");
+        // 69 cells in 5 hours, without the last one, which the mark never takes.
+        assert!((12..=13).contains(&painted), "{painted}");
     }
 
     #[test]

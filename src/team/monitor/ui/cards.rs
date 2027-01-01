@@ -83,9 +83,10 @@ pub(in crate::team::monitor) struct Card {
 #[derive(Clone, Debug)]
 pub(in crate::team::monitor) struct Gauge {
     pub(in crate::team::monitor) label: String,
-    pub(in crate::team::monitor) used: Option<f64>,
-    /// The part of the window that has passed, 0 to 1.
-    pub(in crate::team::monitor) passed: Option<f64>,
+    /// The part of the limit that is left, 0 to 1.
+    pub(in crate::team::monitor) left: Option<f64>,
+    /// The part of the window left until the reset, 0 to 1.
+    pub(in crate::team::monitor) time_left: Option<f64>,
     /// The same in words, for a bar without the mark. May be empty.
     pub(in crate::team::monitor) renewal: String,
 }
@@ -216,28 +217,85 @@ fn fit_name(name: &str, room: usize) -> String {
     cut(name, room)
 }
 
-/// 100% only when really spent.
-fn percent(used: Option<f64>) -> String {
-    match used {
-        None => "—".into(),
-        Some(k) if k >= 1.0 => "100%".into(),
-        Some(k) => format!("{}%", ((k * 100.0 + 0.5) as usize).min(99)),
+/// 0% only when really spent, 100% only when untouched. Without the time the color
+/// depends on LOW and SPARE, so rounding must not reach them before the limit does.
+fn percent(left: Option<f64>, time_left: Option<f64>) -> String {
+    let Some(left) = left else {
+        return "—".into();
+    };
+    let whole = match left {
+        k if k <= 0.0 => 0,
+        k if k >= 1.0 => 100,
+        k => ((k * 100.0 + 0.5) as usize).clamp(1, 99),
+    };
+    let early = time_left.is_none()
+        && [LOW, SPARE]
+            .iter()
+            .any(|&k| left < k && whole as f64 >= k * 100.0);
+    format!("{}%", whole - usize::from(early))
+}
+
+/// Without the time a bar is red below LOW and orange below SPARE.
+const LOW: f64 = 0.2;
+const SPARE: f64 = 0.5;
+
+/// The limit and the time are as good as even up to one percentage point apart.
+const EVEN: f64 = 0.01 + 1e-9;
+
+/// The number of filled cells of a bar and the cell of the time mark.
+///
+/// The fill depends only on the limit, the mark only on the time, and both are
+/// rounded down on the same cells. So neither ever moves back, and the fill is never
+/// on the wrong side of the mark. A difference within a cell looks even; then the
+/// color tells the pace.
+///
+/// The mark never takes the first cell, where a small rest must stay visible, nor
+/// the last one, which is filled only when the limit is untouched.
+fn bar_parts(left: Option<f64>, time_left: Option<f64>, bar: usize) -> (usize, Option<usize>) {
+    // The margin is for products like 0.58 × 50.
+    let cell = |k: f64| (k * bar as f64 + 1e-9) as usize;
+    let fill = match left {
+        Some(k) if k >= 1.0 => bar,
+        Some(k) if k > 0.0 => cell(k).min(bar.saturating_sub(1)).max(1).min(bar),
+        _ => 0,
+    };
+    // A very short bar has no room for the mark.
+    let time = time_left.filter(|_| bar >= 5);
+    (fill, time.map(|k| cell(k).clamp(1, bar - 2)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+enum Alarm {
+    Calm,
+    Warn,
+    High,
+}
+
+/// Until the reset only the pace counts: a small rest is fine when it lasts. High is
+/// less than half of what even use would need. Without the time the rest decides.
+fn alarm(left: f64, time_left: Option<f64>) -> Alarm {
+    let (warn, high) = match time_left {
+        _ if left <= 0.0 => (true, true),
+        Some(time) => {
+            let warn = time - left > EVEN;
+            (warn, warn && left < time / 2.0 - 1e-9)
+        }
+        None => (left < SPARE, left < LOW),
+    };
+    match (warn, high) {
+        (_, true) => Alarm::High,
+        (true, _) => Alarm::Warn,
+        _ => Alarm::Calm,
     }
 }
 
-/// The cell of the time mark. It takes the place of a cell of the bar, so a very
-/// short bar has none.
-fn mark_cell(passed: Option<f64>, bar: usize) -> Option<usize> {
-    let passed = passed.filter(|_| bar >= 5)?;
-    Some(((passed * bar as f64) as usize).min(bar - 1))
-}
-
-fn meter_ink(k: f64) -> Ink {
-    const ALERT: f64 = 0.84;
-    if k < ALERT {
-        Ink::Tone((k / ALERT * 40.0).round() as u8)
-    } else {
-        Ink::Alert(((k - ALERT) / (1.0 - ALERT) * 20.0).round() as u8)
+/// The ink of a filled cell, `k` of the way along the whole bar.
+fn bar_ink(alarm: Alarm, k: f64) -> Ink {
+    let step = |from: f64, to: f64| (from + (to - from) * k).round() as u8;
+    match alarm {
+        Alarm::Calm => Ink::Tone(step(0.0, 40.0)),
+        Alarm::Warn => Ink::Alert(step(10.0, 14.0)),
+        Alarm::High => Ink::Alert(20),
     }
 }
 
@@ -614,7 +672,7 @@ impl<'a> Sheet<'a> {
                 meter
                     .gauges
                     .iter()
-                    .position(|g| g.used.is_some_and(|u| u >= 1.0))
+                    .position(|g| g.left.is_some_and(|k| k <= 0.0))
                     .unwrap_or(0)
             } else {
                 0
@@ -624,29 +682,33 @@ impl<'a> Sheet<'a> {
             for (r, gauge) in shown.clone().enumerate() {
                 let y = y + 1 + r;
                 self.put(a + 2, y, &gauge.label, Ink::Muted);
-                let pct = percent(gauge.used);
-                let ink = match gauge.used {
+                let pct = percent(gauge.left, gauge.time_left);
+                let alarm = gauge.left.map(|k| alarm(k, gauge.time_left));
+                let ink = match alarm {
                     None => Ink::Muted,
-                    Some(k) if k >= 1.0 => Ink::Fault,
-                    Some(_) => Ink::White,
+                    Some(_) if gauge.left == Some(0.0) => Ink::Fault,
+                    Some(Alarm::Calm) => Ink::White,
+                    Some(alarm) => bar_ink(alarm, 0.0),
                 };
                 self.bold(b - 1 - cells(&pct), y, &pct, ink);
-                let full = (gauge.used.unwrap_or(0.0) * bar as f64 + 0.5) as usize;
+                let (fill, mark) = bar_parts(gauge.left, gauge.time_left, bar);
                 for k in 0..bar {
-                    let ink = if k < full {
-                        meter_ink(k as f64 / (bar - 1).max(1) as f64)
-                    } else {
-                        Ink::Empty
+                    let ink = match alarm {
+                        Some(alarm) if k < fill => {
+                            bar_ink(alarm, k as f64 / (bar - 1).max(1) as f64)
+                        }
+                        _ => Ink::Empty,
                     };
-                    self.put(a + start + k, y, "■", ink);
+                    self.put(a + start + k, y, "▬", ink);
                 }
-                if let Some(k) = mark_cell(gauge.passed, bar) {
+                if let Some(k) = mark {
                     self.put(a + start + k, y, "┃", Ink::Mark);
-                } else if note.is_empty() {
+                }
+                if mark.is_none() && note.is_empty() {
                     note = &gauge.renewal;
                 }
             }
-            if note.is_empty() && shown.clone().all(|g| g.used.is_none()) {
+            if note.is_empty() && shown.clone().all(|g| g.left.is_none()) {
                 note = "brak pomiaru";
             }
             if cells(note) > b - a - 5 {
@@ -1009,25 +1071,25 @@ pub(in crate::team::monitor) fn fixture(count: usize) -> Scene {
         })
         .collect();
     let meters = [
-        ("claude", [0.62, 0.31], [0.57, 0.5], "2h 10m", "", false),
-        ("codex", [0.38, 0.74], [0.9, 0.4], "30m", "", false),
+        ("claude", [0.38, 0.69], [0.43, 0.5], "2h 10m", "", false),
+        ("codex", [0.62, 0.26], [0.1, 0.6], "30m", "", false),
         (
             "agy",
-            [1.0, 0.57],
-            [0.63, 0.0],
+            [0.0, 0.43],
+            [0.37, 1.0],
             "1h 52m",
             "wraca za 1h 52m",
             true,
         ),
     ]
     .into_iter()
-    .map(|(name, used, passed, renewal, note, spent)| Meter {
+    .map(|(name, left, time_left, renewal, note, spent)| Meter {
         name: name.into(),
         gauges: (0..2)
             .map(|i| Gauge {
                 label: ["5h", "7d"][i].into(),
-                used: Some(used[i]),
-                passed: Some(passed[i]),
+                left: Some(left[i]),
+                time_left: Some(time_left[i]),
                 renewal: format!("odnowa za {renewal}"),
             })
             .collect(),
@@ -1085,8 +1147,8 @@ mod tests {
 │ limit agy                                                                    │
 ╰─ wraca za 1h 52m ───── aktywność 1 min  5 min  30 min  całość [t] mięta [k] ─╯
 ╭─ limit claude ──────────┬─ limit codex ────────────┬─ limit agy ─────────────╮
-│ 5h ■■■■■■■■┃■■■■■■  62% │ 5h ■■■■■■■■■■■■■■┃■  38% │ 5h ■■■■■■■■■┃■■■■■ 100% │
-│ 7d ■■■■■■■┃■■■■■■■  31% │ 7d ■■■■■■┃■■■■■■■■■  74% │ 7d ┃■■■■■■■■■■■■■■  57% │
+│ 5h ▬▬▬▬▬▬┃▬▬▬▬▬▬▬▬  38% │ 5h ▬┃▬▬▬▬▬▬▬▬▬▬▬▬▬▬  62% │ 5h ▬▬▬▬▬┃▬▬▬▬▬▬▬▬▬   0% │
+│ 7d ▬▬▬▬▬▬▬┃▬▬▬▬▬▬▬  69% │ 7d ▬▬▬▬▬▬▬▬▬┃▬▬▬▬▬▬  26% │ 7d ▬▬▬▬▬▬▬▬▬▬▬▬▬┃▬  43% │
 ╰─────────────────────────┴──────────────────────────┴─ wraca za 1h 52m ───────╯
 "),
         (80, 24, 8, "
@@ -1108,8 +1170,8 @@ mod tests {
 │ pisze   CHANGELOG.md      1m                                                 │
 ╰─────────────────────── aktywność 1 min  5 min  30 min  całość [t] mięta [k] ─╯
 ╭─ limit claude ──────────┬─ limit codex ────────────┬─ limit agy ─────────────╮
-│ 5h ■■■■■■■■┃■■■■■■  62% │ 5h ■■■■■■■■■■■■■■┃■  38% │ 5h ■■■■■■■■■┃■■■■■ 100% │
-│ 7d ■■■■■■■┃■■■■■■■  31% │ 7d ■■■■■■┃■■■■■■■■■  74% │ 7d ┃■■■■■■■■■■■■■■  57% │
+│ 5h ▬▬▬▬▬▬┃▬▬▬▬▬▬▬▬  38% │ 5h ▬┃▬▬▬▬▬▬▬▬▬▬▬▬▬▬  62% │ 5h ▬▬▬▬▬┃▬▬▬▬▬▬▬▬▬   0% │
+│ 7d ▬▬▬▬▬▬▬┃▬▬▬▬▬▬▬  69% │ 7d ▬▬▬▬▬▬▬▬▬┃▬▬▬▬▬▬  26% │ 7d ▬▬▬▬▬▬▬▬▬▬▬▬▬┃▬  43% │
 ╰─────────────────────────┴──────────────────────────┴─ wraca za 1h 52m ───────╯
 "),
         (60, 20, 8, "
@@ -1131,7 +1193,7 @@ mod tests {
 │ CHANGELOG.md      1m                                     │
 ╰─────────────────────── 1 min  5 min  30 min  całość [t] ─╯
 ╭─ limit claude ────┬─ limit codex ────┬─ limit agy ───────╮
-│ 5h ■■■■■┃■■■  62% │ 5h ■■■■■■■┃  38% │ 5h ■■■■■┃■■■ 100% │
+│ 5h ▬▬▬┃▬▬▬▬▬  38% │ 5h ▬┃▬▬▬▬▬▬  62% │ 5h ▬▬▬┃▬▬▬▬▬   0% │
 ╰───────────────────┴──────────────────┴─ wraca za 1h 52m ─╯
 "),
         (50, 14, 8, "
@@ -1146,8 +1208,8 @@ mod tests {
 │   wydanie    CHANGE…    1m      sonnet-… ▁▂▃▄▅ │
 ╰─────────────────────────────────── 1 min  [t] ─╯
 ╭─ claude ──────┬─ limit codex ──┬─ limit agy ───╮
-│ 5h ■■┃■■  62% │ 5h ■■■■■┃  38% │ 5h ■■■┃■ 100% │
-│ 7d ■■┃■■  31% │ 7d ■■┃■■■  74% │ 7d ┃■■■■  57% │
+│ 5h ▬▬┃▬▬  38% │ 5h ▬┃▬▬▬▬  62% │ 5h ▬┃▬▬▬   0% │
+│ 7d ▬▬┃▬▬  69% │ 7d ▬▬▬┃▬▬  26% │ 7d ▬▬▬┃▬  43% │
 ╰───────────────┴────────────────┴─ za 1h 52m ───╯
 "),
         (44, 8, 5, "
@@ -1157,7 +1219,7 @@ mod tests {
 │ × docs-api   limi…   34m      gemini-… ▅ │
 ╰─ +2 ↑↓ ───────────────────── 1 min  [t] ─╯
 ╭─ claude ────┬─ codex ──────┬─ limit agy ─╮
-│ 5h ■■■  62% │ 5h ■■■■  38% │ 5h ■■■ 100% │
+│ 5h ▬▬▬  38% │ 5h ▬▬▬▬  62% │ 5h ▬▬▬   0% │
 ╰─ za 2h 10m ─┴─ za 30m ─────┴─ za 1h 52m ─╯
 "),
     ];
@@ -1220,7 +1282,7 @@ mod tests {
         unknown.name = "agy".into();
         unknown.note = "brak pomiaru".into();
         for g in &mut unknown.gauges {
-            g.used = None;
+            g.left = None;
         }
         scene.meters.insert(0, unknown);
         scene.meters.push(spent);
@@ -1228,7 +1290,7 @@ mod tests {
             let lines = rows(&picture(&scene, w, 8).canvas);
             assert!(lines[5].find("agy max").unwrap() < lines[5].find("claude").unwrap());
             assert!(lines[5].contains("+1"));
-            assert!(lines[6].contains("100%"));
+            assert!(lines[6].contains(" 0%"));
             assert!(lines[7].contains("brak pom"));
         }
         let lines = rows(&picture(&scene, 57, 8).canvas);
@@ -1236,12 +1298,12 @@ mod tests {
     }
 
     /// Rows of one meter of this width and the picture.
-    fn one_meter(w: usize, used: f64, passed: Option<f64>) -> (Picture, Vec<String>) {
+    fn one_meter(w: usize, left: f64, time_left: Option<f64>) -> (Picture, Vec<String>) {
         let mut scene = fixture(0);
         let gauge = Gauge {
             label: "5h".into(),
-            used: Some(used),
-            passed,
+            left: Some(left),
+            time_left,
             renewal: "odnowa za 2h 10m".into(),
         };
         scene.meters.truncate(1);
@@ -1252,34 +1314,190 @@ mod tests {
     }
 
     #[test]
-    fn time_mark_moves_from_the_start_to_the_end_of_the_window() {
-        // The bar has 35 cells from column 5.
-        let place = |passed| {
-            let (picture, rows) = one_meter(47, 0.5, Some(passed));
-            assert!(rows.iter().all(|row| !row.contains("odnowa")), "{rows:?}");
-            let row = picture.canvas.row(4);
-            assert!((5..40).all(|x| matches!(row[x].ch, '■' | '┃')));
-            let marks: Vec<_> = (0..47).filter(|&x| row[x].ink == Ink::Mark).collect();
-            assert_eq!(marks.len(), 1);
-            assert_eq!(row[marks[0]].ch, '┃');
-            marks[0] - 5
-        };
-        for (passed, cell) in [
-            (0.0, 0),
-            (0.02, 0),
-            (0.5, 17),
-            (0.97, 33),
-            (0.98, 34),
-            (1.0, 34),
+    fn bars_show_what_is_left_of_the_limit_and_of_the_time() {
+        const WEEK: f64 = 7.0 * 24.0;
+        for (left, time, bar, want) in [
+            // 4h 24m of 5 h, 6d 22h and 2d 3h of 7 days.
+            (0.96, 264.0 / 300.0, 15, (14, 13)),
+            (0.96, 264.0 / 300.0, 35, (33, 30)),
+            (0.98, 166.0 / WEEK, 15, (14, 13)),
+            (0.98, 166.0 / WEEK, 35, (34, 33)),
+            (0.46, 51.0 / WEEK, 15, (6, 4)),
+            (0.46, 51.0 / WEEK, 35, (16, 10)),
+            // The start and the end of the window.
+            (1.0, 1.0, 15, (15, 13)),
+            (0.99, 1.0, 15, (14, 13)),
+            (0.5, 1.0, 15, (7, 13)),
+            (0.5, 1e-9, 15, (7, 1)),
+            (0.0, 1.0, 15, (0, 13)),
+            (0.0, 1e-9, 15, (0, 1)),
+            (1.0, 1e-9, 15, (15, 1)),
+            // Within a cell it looks even, further the side is visible.
+            (0.57, 0.6, 15, (8, 9)),
+            (0.63, 0.6, 15, (9, 9)),
+            (0.74, 0.6, 15, (11, 9)),
+            (0.46, 0.6, 15, (6, 9)),
+            // A small rest is visible and never looks like enough.
+            (0.001, 0.5, 15, (1, 7)),
+            (0.01, 0.018, 15, (1, 1)),
+            (0.01, 0.06, 15, (1, 1)),
+            (0.02, 0.001, 15, (1, 1)),
+            (0.97, 0.999, 5, (4, 3)),
         ] {
-            assert_eq!(place(passed), cell, "{passed}");
+            let (fill, mark) = bar_parts(Some(left), Some(time), bar);
+            assert_eq!((fill, mark.unwrap()), want, "{left} {time} {bar}");
         }
+        assert_eq!(bar_parts(None, Some(0.5), 15), (0, Some(7)));
+        assert_eq!(bar_parts(Some(0.999), None, 15), (14, None));
+        for (bar, want) in [(0, 0), (1, 1), (2, 1), (4, 2)] {
+            assert_eq!(bar_parts(Some(0.5), Some(0.5), bar), (want, None));
+        }
+    }
+
+    #[test]
+    fn fill_knows_only_the_limit_and_the_mark_only_the_time() {
+        for bar in 5..=70 {
+            for l in 0..=200 {
+                let left = l as f64 / 200.0;
+                let (own, _) = bar_parts(Some(left), None, bar);
+                for t in 0..=200 {
+                    let time = t as f64 / 200.0;
+                    let (fill, mark) = bar_parts(Some(left), Some(time), bar);
+                    let at = mark.unwrap();
+                    let case = format!("{left} {time} {bar}: {fill} {at}");
+                    assert_eq!(fill, own, "{case}");
+                    assert_eq!(at, (t * bar / 200).clamp(1, bar - 2), "{case}");
+                    // Both ends are free of the mark and tell nothing and everything.
+                    assert_eq!(fill == 0, l == 0, "{case}");
+                    assert_eq!(fill == bar, l == 200, "{case}");
+                    // Never on the wrong side of the mark.
+                    assert!(l >= t || fill <= at + 1, "{case}");
+                    assert!(l <= t || fill >= at, "{case}");
+                    // Three cells of difference always show.
+                    if l > 0 && t * bar >= l * bar + 3 * 200 {
+                        assert!(fill < at, "{case}");
+                    }
+                    if l * bar >= t * bar + 3 * 200 {
+                        assert!(fill >= at + 2, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bars_only_shrink_while_the_limit_and_the_time_run_out() {
+        const N: i32 = 1000;
+        // The cells that show the fill and the place of the mark.
+        let look = |left: f64, time: f64, bar| {
+            let (fill, mark) = bar_parts(Some(left), Some(time), bar);
+            let at = mark.unwrap();
+            (fill - usize::from(at < fill), at)
+        };
+        let shrinks = |all: &[(usize, usize)]| {
+            all.is_sorted_by(|a, b| a.0 >= b.0 && a.1 >= b.1 && a.1 - b.1 <= 1)
+        };
+        // The readings of the review.
+        let all = [(50.2, 52.0), (50.0, 50.0), (49.8, 48.0), (49.6, 46.0)]
+            .map(|(left, time)| look(left / 100.0, time / 100.0, 15));
+        assert!(shrinks(&all), "{all:?}");
+        for bar in 5..=70 {
+            let of = |l: i32, t: i32| {
+                let part = |n: i32| n.clamp(0, N) as f64 / N as f64;
+                look(part(l), part(t), bar)
+            };
+            for fixed in (0..=N).step_by(50) {
+                let all: Vec<_> = (0..=N).rev().map(|t| of(fixed, t)).collect();
+                assert!(shrinks(&all), "time, {fixed} {bar}");
+                assert_eq!((all[0].1, all[N as usize].1), (bar - 2, 1));
+                let all: Vec<_> = (0..=N).rev().map(|l| of(l, fixed)).collect();
+                assert!(shrinks(&all), "limit, {fixed} {bar}");
+            }
+            // Both, at the same and at different speeds.
+            for (limit, time) in [(1, 1), (1, 2), (2, 1), (3, 2), (2, 3), (1, 10)] {
+                for ahead in (-300..=300).step_by(20) {
+                    let both = |n: i32| of(N + ahead - n * limit, N - n * time);
+                    let all: Vec<_> = (0..=N).map(both).collect();
+                    assert!(shrinks(&all), "both, {limit}:{time} {ahead} {bar}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn alarm_follows_the_pace_and_without_it_the_rest() {
+        use Alarm::{Calm, High, Warn};
+        for (left, time, want) in [
+            (96, 88, Calm),
+            (46, 30, Calm),
+            (12, 5, Calm),
+            (1, 0, Calm),
+            (88, 95, Warn),
+            (57, 62, Warn),
+            (15, 20, Warn),
+            (3, 5, Warn),
+            (12, 40, High),
+            (40, 95, High),
+            // One point, then half of the time.
+            (59, 60, Calm),
+            (58, 60, Warn),
+            (30, 60, Warn),
+            (29, 60, High),
+            (1, 2, Calm),
+            (1, 3, High),
+            (0, 0, High),
+            (0, 1, High),
+            (0, 50, High),
+        ] {
+            let (left, time) = (left as f64 / 100.0, time as f64 / 100.0);
+            assert_eq!(alarm(left, Some(time)), want, "{left} {time}");
+        }
+        assert_eq!(alarm(0.5899, Some(0.6)), Warn);
+        assert_eq!(alarm(0.2999, Some(0.6)), High);
+        // Exactly half is not less than half.
+        for n in 1..=500 {
+            // A measured percentage and a part of the window, as they are computed.
+            let (left, time) = (n as f64 / 10.0 / 100.0, (2 * n) as f64 / 1000.0);
+            assert_ne!(alarm(left, Some(time)), High, "{left} {time}");
+        }
+        // Without the time the number never reaches a limit before the rest does.
+        for (left, number, want) in [
+            (1.0, "100%", Calm),
+            (0.999, "99%", Calm),
+            (0.956, "96%", Calm),
+            (0.5, "50%", Calm),
+            (0.499, "49%", Warn),
+            (0.206, "21%", Warn),
+            (0.2, "20%", Warn),
+            (0.199, "19%", High),
+            (0.004, "1%", High),
+            (0.0, "0%", High),
+        ] {
+            assert_eq!(alarm(left, None), want, "{left}");
+            let (_, rows) = one_meter(47, left, None);
+            assert!(rows[4].contains(&format!(" {number} │")), "{rows:?}");
+        }
+        // With it the number is only rounded.
+        let (_, rows) = one_meter(47, 0.499, Some(0.3));
+        assert!(rows[4].contains(" 50% │"), "{rows:?}");
+        // With an unchanged limit time only calms it down.
+        for l in 0..=200 {
+            let all = (0..=2000).rev().map(|t| t as f64 / 2000.0);
+            let all: Vec<_> = all.map(|t| alarm(l as f64 / 200.0, Some(t))).collect();
+            assert!(all.is_sorted_by(|a, b| a >= b), "{l}");
+        }
+    }
+
+    #[test]
+    fn time_mark_leaves_the_rest_of_the_meter_alone() {
         // The fill and the percentage stay where they were.
-        let (marked, text) = one_meter(47, 0.5, Some(0.9));
+        let (marked, text) = one_meter(47, 0.5, Some(0.2));
         let (plain, _) = one_meter(47, 0.5, None);
-        for x in (0..47).filter(|&x| x != 36) {
+        assert!(text.iter().all(|row| !row.contains("odnowa")), "{text:?}");
+        for x in (0..47).filter(|&x| x != 12) {
             assert_eq!(marked.canvas.row(4)[x], plain.canvas.row(4)[x], "{x}");
         }
+        assert_eq!(marked.canvas.row(4)[12].ink, Ink::Mark);
         assert!(text[4].contains(" 50%"));
     }
 
@@ -1292,19 +1510,14 @@ mod tests {
         for y in [0, 1, 2, 3, 5, 7] {
             assert_eq!(marked.canvas.row(y), plain.canvas.row(y));
         }
-        for bar in 0..5 {
-            assert_eq!(mark_cell(Some(0.5), bar), None);
-        }
-        assert_eq!(mark_cell(Some(0.5), 5), Some(2));
-        assert_eq!(mark_cell(None, 20), None);
     }
 
     #[test]
     fn missing_measurement_is_judged_by_the_visible_bars() {
-        let gauge = |label: &str, used, passed, renewal: &str| Gauge {
+        let gauge = |label: &str, left, time_left, renewal: &str| Gauge {
             label: label.into(),
-            used,
-            passed,
+            left,
+            time_left,
             renewal: renewal.into(),
         };
         let unknown = gauge("5h", None, None, "");
@@ -1319,7 +1532,7 @@ mod tests {
             [(8, 7), (24, 23)].map(|(h, y)| {
                 let rows = rows(&picture(&scene, 80, h).canvas);
                 // The lowest frame has only one bar.
-                assert_eq!(rows[y - 2].contains('■'), h == 24, "{rows:?}");
+                assert_eq!(rows[y - 2].contains('▬'), h == 24, "{rows:?}");
                 rows[y].trim_matches(['╰', '─', '╯', ' ']).to_owned()
             })
         };
@@ -1334,14 +1547,14 @@ mod tests {
     #[test]
     fn time_mark_differs_from_both_parts_of_a_bar_in_every_palette() {
         let mut canvas = Canvas::new(3, 1);
-        canvas.put(0, 0, "■", Ink::Tone(20));
+        canvas.put(0, 0, "▬", Ink::Tone(20));
         canvas.put(1, 0, "┃", Ink::Mark);
-        canvas.put(2, 0, "■", Ink::Empty);
-        for (depth, style) in [
-            (Depth::True, "\x1b[0;48;2;10;14;28;38;2;180;238;255m┃"),
-            (Depth::Indexed, "\x1b[0;48;5;233;38;5;159m┃"),
-            (Depth::Basic, "\x1b[0;1m┃"),
-            (Depth::Mono, "\x1b[0;1m┃"),
+        canvas.put(2, 0, "▬", Ink::Empty);
+        for (depth, style, rail) in [
+            (Depth::True, "\x1b[0;48;2;10;14;28;38;2;180;238;255m┃", '▬'),
+            (Depth::Indexed, "\x1b[0;48;5;233;38;5;159m┃", '▬'),
+            (Depth::Basic, "\x1b[0;1m┃", '─'),
+            (Depth::Mono, "\x1b[0;1m┃", '─'),
         ] {
             let theme = Theme {
                 pair: Pair::Mint,
@@ -1349,6 +1562,8 @@ mod tests {
             };
             let out = theme.paint(None, &canvas);
             assert!(out.contains(style), "{out:?}");
+            // Without colors the shape alone tells the fill from the rest.
+            assert!(out.contains(&format!("m{rail}\x1b[0m")), "{out:?}");
         }
         // The high tones of this pair are as pale as the usual mark.
         for (depth, style) in [
@@ -1362,20 +1577,60 @@ mod tests {
     }
 
     #[test]
-    fn meters_warn_only_near_the_end() {
-        let picture = picture(&fixture(5), 80, 24);
-        let ink = |x: usize, y: usize| picture.canvas.row(y)[x].ink;
-        // claude 7d 31%: 5 of 15 cells.
-        assert_eq!(ink(5, 22), Ink::Tone(0));
-        assert_eq!(ink(9, 22), Ink::Tone(14));
-        assert_eq!(ink(10, 22), Ink::Empty);
-        // agy 5h 100%.
-        assert_eq!(ink(58, 21), Ink::Tone(0));
-        assert_eq!(ink(72, 21), Ink::Alert(20));
-        assert_eq!(ink(76, 21), Ink::Fault);
-        assert_eq!(ink(76, 22), Ink::White);
-        assert_eq!(percent(Some(0.996)), "99%");
-        assert_eq!(percent(None), "—");
+    fn bar_and_number_show_the_alarm_in_every_palette() {
+        let inks = |left: f64, time: Option<f64>| {
+            let (picture, _) = one_meter(47, left, time);
+            let row = picture.canvas.row(4);
+            let bar: Vec<_> = (5..40).map(|x| row[x].ink).collect();
+            (bar, row[44].ink)
+        };
+        let (full, number) = inks(1.0, None);
+        assert_eq!((full[0], full[34]), (Ink::Tone(0), Ink::Tone(40)));
+        assert_eq!(number, Ink::White);
+        for (left, time, alarm) in [
+            (0.46, 0.3, Alarm::Calm),
+            (0.12, 0.05, Alarm::Calm),
+            (0.01, 0.001, Alarm::Calm),
+            (0.88, 0.95, Alarm::Warn),
+            (0.15, 0.2, Alarm::Warn),
+            (0.12, 0.4, Alarm::High),
+        ] {
+            let (bar, number) = inks(left, Some(time));
+            let fill = bar
+                .iter()
+                .filter(|ink| !matches!(ink, Ink::Empty | Ink::Mark));
+            assert!(fill.clone().count() > 0);
+            let same = |ink: &Ink| match alarm {
+                Alarm::Calm => matches!(ink, Ink::Tone(_)),
+                Alarm::Warn => matches!(ink, Ink::Alert(10..=14)),
+                Alarm::High => *ink == Ink::Alert(20),
+            };
+            assert!(fill.clone().all(same), "{left} {time}");
+            assert!(same(&number) || (alarm, number) == (Alarm::Calm, Ink::White));
+        }
+        let (bar, number) = inks(0.0, None);
+        assert!(bar.iter().all(|ink| *ink == Ink::Empty));
+        assert_eq!(number, Ink::Fault);
+
+        // The three colors differ from each other and from an empty cell.
+        for pair in [Pair::Mint, Pair::Ice, Pair::Heather] {
+            for depth in [Depth::True, Depth::Indexed, Depth::Basic] {
+                let styles = [
+                    bar_ink(Alarm::Calm, 0.0),
+                    bar_ink(Alarm::Warn, 0.0),
+                    bar_ink(Alarm::High, 0.0),
+                    Ink::Empty,
+                ]
+                .map(|ink| {
+                    let mut canvas = Canvas::new(1, 1);
+                    canvas.put(0, 0, "▬", ink);
+                    Theme { pair, depth }.paint(None, &canvas)
+                });
+                for (i, a) in styles.iter().enumerate() {
+                    assert!(!styles[..i].contains(a), "{pair:?} {depth:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1925,7 +2180,7 @@ mod tests {
                 scene.meters = known.iter().cycle().take(meters).cloned().collect();
                 if let Some(meter) = scene.meters.last_mut() {
                     meter.name = names[2].into();
-                    meter.gauges[0].used = None;
+                    meter.gauges[0].left = None;
                     meter.gauges.truncate(1);
                 }
                 let widths = [59, 60, 65, 66, 71, 72, 79, 80, 120, 149, 150, 203];

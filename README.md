@@ -581,15 +581,27 @@ restarcie sesji wykresy zaczynają się od nowa.
 Zapisane sesje znajdziesz w `parley sessions`, zdarzenia w `parley logs`,
 a zużycie w `parley stats`. Historię przeszukasz przez `parley memory search TEKST`.
 
-W widoku globalnym widać, ile limitu zostało (`↻` oznacza czas do odnowienia),
-a w widoku zespołu, ile zużyto. Monitor korzysta z ostatnich odczytów
-i sam nie odpytuje dostawców.
+Limity pokazują w obu widokach, ile zostało. W widoku globalnym `↻` oznacza
+czas do odnowienia. Monitor korzysta z ostatnich odczytów i sam nie odpytuje
+dostawców.
 
-Jasna kreska na pasku limitu w widoku zespołu pokazuje, ile czasu okna już minęło.
-Gdy dojdzie do końca paska, limit się odnowi. Jeśli wypełnienie kończy się przed
-kreską, zużywasz limit wolniej, niż płynie czas. Jeśli sięga za kreskę, zużywasz go
-szybciej. Gdy długość okna lub czas odnowy są nieznane albo pasek jest bardzo krótki,
-kreski nie ma. Jeśli czas odnowy jest znany, zastępuje ją wtedy tekst `odnowa za…`.
+W widoku zespołu procent i wypełnienie paska to pozostały limit, a jasna kreska
+to czas, który został do odnowy. Kreska przesuwa się w lewo i jest przy początku
+paska w chwili odnowy. Jeśli wypełnienie sięga za kreskę, przy tym tempie limitu
+wystarczy do odnowy. Jeśli kończy się przed kreską, zużywasz go za szybko.
+Małej różnicy może nie być widać, wtedy o tempie mówi kolor.
+
+Kolor paska i liczby zależy od tempa, a nie od tego, ile limitu zostało:
+
+- **spokojny**: limitu wystarczy do odnowy (z tolerancją 1 punktu procentowego),
+  nawet gdy zostało go mało,
+- **pomarańczowy**: zużywasz go za szybko,
+- **czerwony**: zostało mniej niż połowa tego, co potrzeba do odnowy przy równym
+  zużyciu, albo limit się skończył.
+
+Gdy długość okna lub czas odnowy są nieznane, nie ma kreski, a pasek jest
+pomarańczowy poniżej 50% limitu i czerwony poniżej 20%. Kreski nie ma też na
+bardzo krótkim pasku. Jeśli czas odnowy jest znany, zastępuje ją tekst `odnowa za…`.
 
 ```bash
 parley logs

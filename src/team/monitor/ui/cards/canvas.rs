@@ -392,7 +392,7 @@ impl Theme {
                 last = Some(style);
             }
             out.push(match cell.ch {
-                '■' if plain && cell.ink == Ink::Empty => '·',
+                '▬' if plain && cell.ink == Ink::Empty => '─',
                 '▁'..='▅' if plain && cell.ink == Ink::Empty => ' ',
                 ch => ch,
             });
@@ -416,7 +416,7 @@ impl Theme {
             ),
             Depth::Basic => {
                 let color = match ink {
-                    Ink::Ask | Ink::AskFrame | Ink::Alert(0..=10) => ";33",
+                    Ink::Ask | Ink::AskFrame | Ink::Alert(0..=16) => ";33",
                     Ink::Fault | Ink::FaultFrame | Ink::Alert(_) => ";31",
                     Ink::Done => ";32",
                     Ink::Work | Ink::Glow | Ink::Spinner | Ink::Tone(_) => ";36",
@@ -630,11 +630,11 @@ mod tests {
             ..THEME
         };
         let mut canvas = Canvas::new(8, 1);
-        canvas.put(0, 0, "■▅", Ink::Empty);
-        canvas.put(2, 0, "■", Ink::Tone(3));
+        canvas.put(0, 0, "▬▅", Ink::Empty);
+        canvas.put(2, 0, "▬", Ink::Tone(3));
         canvas.put(3, 0, "▅", Ink::Step);
         let out = mono.paint(None, &canvas);
-        assert!(out.contains("\x1b[0;2m· \x1b[0m■\x1b[0m▅"), "{out:?}");
+        assert!(out.contains("\x1b[0;2m─ \x1b[0m▬\x1b[0m▅"), "{out:?}");
         assert!(!out.contains("38;") && !out.contains("48;"));
 
         for (rgb, want) in [
@@ -654,7 +654,7 @@ mod tests {
             palette.style(Ink::White, true),
             "\x1b[0;1;48;5;233;38;5;231m"
         );
-        assert!(palette.paint(None, &canvas).contains("■"));
+        assert!(palette.paint(None, &canvas).contains("▬"));
 
         let basic = Theme {
             depth: Depth::Basic,
@@ -675,7 +675,7 @@ mod tests {
             assert_eq!(basic.style(ink, false), want);
         }
         assert_eq!(basic.style(Ink::Fault, true), "\x1b[0;1;31m");
-        assert!(basic.paint(None, &canvas).contains("\x1b[0;2m· "));
+        assert!(basic.paint(None, &canvas).contains("\x1b[0;2m─ "));
 
         for (pair, top) in [
             (Pair::Mint, "163;233;205"),

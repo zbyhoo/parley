@@ -680,26 +680,27 @@ pub fn cached() -> Vec<Provider> {
 }
 
 #[test]
-fn passed_part_needs_a_known_length_and_a_coming_reset() {
+fn time_left_needs_a_known_length_and_a_coming_reset() {
     const AT: u64 = 1_800_000_000_000;
     const H: u64 = 3_600_000;
-    let passed = |label: &str, reset: Option<u64>| {
+    let time_left = |label: &str, reset: Option<u64>| {
         let w = Window {
             scope: String::new(),
             label: label.into(),
             remaining_percent: None,
             resets_at_ms: reset,
         };
-        w.passed(AT)
+        w.time_left(AT)
     };
-    assert_eq!(passed("5 h", Some(AT + 5 * H)), Some(0.0));
-    assert_eq!(passed("5 h · 20 jedn.", Some(AT + 5 * H / 2)), Some(0.5));
-    assert_eq!(passed("7 dni", Some(AT + 42 * H)), Some(0.75));
-    assert!(passed("5 h", Some(AT + 1)).is_some_and(|n| n > 0.999 && n < 1.0));
+    assert_eq!(time_left("5 h", Some(AT + 5 * H)), Some(1.0));
+    assert_eq!(time_left("5 h · 20 jedn.", Some(AT + 5 * H / 2)), Some(0.5));
+    assert_eq!(time_left("5 h", Some(AT + 264 * H / 60)), Some(0.88));
+    assert_eq!(time_left("7 dni", Some(AT + 42 * H)), Some(0.25));
+    assert!(time_left("5 h", Some(AT + 1)).is_some_and(|n| n > 0.0 && n < 0.001));
     // Clocks may differ a little.
-    assert_eq!(passed("5 h", Some(AT + 5 * H + 30_000)), Some(0.0));
+    assert_eq!(time_left("5 h", Some(AT + 5 * H + 30_000)), Some(1.0));
     // The longest window that fits in milliseconds.
-    let huge = passed("307445734561825 min", Some(AT + H));
+    let huge = time_left("307445734561825 min", Some(AT + H));
     assert!(huge.is_some_and(|n| (0.0..=1.0).contains(&n)), "{huge:?}");
     for (label, reset) in [
         ("5 h", None),
@@ -710,7 +711,7 @@ fn passed_part_needs_a_known_length_and_a_coming_reset() {
         ("limit 1.1", Some(AT + H)),
         ("bieżący limit", Some(AT + H)),
     ] {
-        assert_eq!(passed(label, reset), None, "{label} {reset:?}");
+        assert_eq!(time_left(label, reset), None, "{label} {reset:?}");
     }
 }
 
@@ -759,13 +760,13 @@ impl Window {
             .is_some_and(|ms| ms > SHORT_WINDOW_MAX_MS)
     }
 
-    /// The part of the window that has passed, 0 to 1. None when its length or
+    /// The part of the window left until the reset, 0 to 1. None when its length or
     /// reset time is unknown, already over, or does not fit the length.
-    pub(super) fn passed(&self, at: u64) -> Option<f64> {
+    pub(super) fn time_left(&self, at: u64) -> Option<f64> {
         let length = self.duration_ms()?;
         let time = self.resets_at_ms?.checked_sub(at).filter(|&t| t > 0)?;
         (time <= length.saturating_add(RESET_JITTER_MS))
-            .then(|| 1.0 - time.min(length) as f64 / length as f64)
+            .then(|| time.min(length) as f64 / length as f64)
     }
 
     // Without a known deadline a window still ends after its full length.

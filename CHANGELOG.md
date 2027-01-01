@@ -1,5 +1,18 @@
 # Zmiany w Parley
 
+## 2.8.1 (2027-01-01)
+
+- Paski limitów w widoku zespołu pokazują teraz, ile limitu zostało, a nie ile
+  zużyto. Kreska pokazuje czas, który został do odnowy, i przesuwa się w lewo.
+  Wypełnienie sięgające za kreskę oznacza, że limitu wystarczy do odnowy.
+  Kończące się przed kreską oznacza, że zużywasz go za szybko.
+- Kolor paska i liczby zależy od tempa. Jest spokojny, gdy limitu wystarczy do
+  odnowy, nawet jeśli zostało go mało. Jest pomarańczowy, gdy zużywasz go za
+  szybko, a czerwony, gdy zostało mniej niż połowa potrzebnego limitu lub nic.
+  Gdy nie wiadomo, ile czasu zostało do odnowy, kolor zależy od reszty limitu:
+  pomarańczowy poniżej 50%, czerwony poniżej 20%.
+- Paski limitów są cieńsze, a kreska nie zakrywa już małej reszty limitu.
+
 ## 2.8.0 (2027-01-01)
 
 - W widoku zespołu kreska na pasku limitu pokazuje, ile czasu okna już minęło.
