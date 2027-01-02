@@ -1,6 +1,6 @@
 # Zmiany w Parley
 
-## Niewydane
+## 2.10.0 (2027-01-02)
 
 - Monitor pokazuje swoją wersję oraz wersję Parley, na której działa
   monitorowana sesja (z wyróżnieniem różnicy kolorem ostrzeżenia i `?`, gdy
