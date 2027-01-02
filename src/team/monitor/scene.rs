@@ -1,5 +1,5 @@
 use super::live::{AgentReport, FRESH, Link, Links, Phase};
-use super::ui::cards::{Card, Chart, Gauge, Meter, Period, Scene, State, span};
+use super::ui::cards::{Card, Chart, Gauge, Meter, Period, Scene, State, Versions, span};
 use super::{Entry, Snapshot, label, trace, ui};
 use crate::team::quota::{self, Provider, Status, Window};
 use std::path::Path;
@@ -641,6 +641,20 @@ fn meter(p: &Provider, pools: &[Provider], now: u64) -> Meter {
     }
 }
 
+fn versions(boards: &[Snapshot], monitor: &str) -> Versions {
+    let mut sessions = Vec::new();
+    for board in boards {
+        let ver = board.parley_version.clone();
+        if !sessions.contains(&ver) {
+            sessions.push(ver);
+        }
+    }
+    Versions {
+        monitor: monitor.into(),
+        sessions,
+    }
+}
+
 pub(super) fn build(
     boards: &[Snapshot],
     closed_at_ms: Option<u64>,
@@ -654,6 +668,7 @@ pub(super) fn build(
     let selected = visible(&pools, boards);
     let mut scene = Scene {
         meters: selected.iter().map(|p| meter(p, &pools, now_ms)).collect(),
+        versions: Some(versions(boards, env!("CARGO_PKG_VERSION"))),
         ..Scene::default()
     };
     let active: Vec<_> = boards.iter().filter(|b| !b.agents.is_empty()).collect();
@@ -752,6 +767,7 @@ mod tests {
             pid,
             agents,
             id: "abcdef".into(),
+            parley_version: None,
             root: "test".into(),
             start: 0,
             launch: None,
@@ -1493,6 +1509,7 @@ mod grok_screen {
             pid: 42,
             agents,
             id: "abcdef012345".into(),
+            parley_version: None,
             root: root.into(),
             start: NOW / 1000 - 60,
             launch: None,

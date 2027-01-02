@@ -106,11 +106,20 @@ pub(in crate::team::monitor) struct Meter {
     pub(in crate::team::monitor) stale: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::team::monitor) struct Versions {
+    pub(in crate::team::monitor) monitor: String,
+    /// Distinct session versions in order of appearance (`None` = unknown `?`).
+    /// Empty when no session is connected yet.
+    pub(in crate::team::monitor) sessions: Vec<Option<String>>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(in crate::team::monitor) struct Scene {
     pub(in crate::team::monitor) cards: Vec<Card>,
     pub(in crate::team::monitor) meters: Vec<Meter>,
     pub(in crate::team::monitor) message: String,
+    pub(in crate::team::monitor) versions: Option<Versions>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -649,7 +658,8 @@ impl<'a> Sheet<'a> {
     }
 
     /// `at` and `room`: the free part of the bottom edge.
-    fn card(&mut self, area: Area, gx: usize, card: &Card, at: usize, room: usize) {
+    /// Returns the first column after any text drawn on the bottom edge.
+    fn card(&mut self, area: Area, gx: usize, card: &Card, at: usize, room: usize) -> usize {
         let Area { x, y, w, h } = area;
         self.frame(area, card.border());
         self.title(x, y, w, card);
@@ -685,11 +695,16 @@ impl<'a> Sheet<'a> {
         }
         let (bottom, end) = (y + h - 1, x + at + room);
         let mut p = self.label(x + at, bottom, &card.note, card.note_ink(), room);
+        let mut after = p;
         if !card.note.is_empty() {
             p += 1;
         }
         let room = end.saturating_sub(p);
-        self.label(p, bottom, &card.extra, Ink::Muted, room);
+        let extra_end = self.label(p, bottom, &card.extra, Ink::Muted, room);
+        if extra_end > p {
+            after = extra_end;
+        }
+        after
     }
 
     fn depths(&self, team: &[usize]) -> Vec<Shape> {
@@ -1019,13 +1034,76 @@ impl<'a> Sheet<'a> {
         }
     }
 
-    // Layouts. Each returns the first free row.
+    /// Monitor and session version in the free part of the bottom edge.
+    /// Uses a compact form if needed and yields completely when space is tight.
+    fn versions(&mut self, y: usize, left: usize, right: usize) {
+        let Some(ver) = &self.scene.versions else {
+            return;
+        };
+        if ver.monitor.is_empty() {
+            return;
+        }
+        let room = right.saturating_sub(left);
+        let build = |full: bool| -> Vec<(&str, Ink)> {
+            let mut parts: Vec<(&str, Ink)> = Vec::new();
+            parts.push((if full { " monitor " } else { " " }, Ink::Dim));
+            parts.push((&ver.monitor, Ink::Dim));
+            if !ver.sessions.is_empty() {
+                let sep = if !full {
+                    " · "
+                } else if ver.sessions.len() == 1 {
+                    " · sesja "
+                } else {
+                    " · sesje "
+                };
+                parts.push((sep, Ink::Dim));
+                for (i, s) in ver.sessions.iter().enumerate() {
+                    if i > 0 {
+                        parts.push((", ", Ink::Dim));
+                    }
+                    match s.as_deref() {
+                        Some(v) if v != ver.monitor => parts.push((v, Ink::Ask)),
+                        Some(v) => parts.push((v, Ink::Dim)),
+                        None => parts.push(("?", Ink::Dim)),
+                    }
+                }
+            }
+            parts.push((" ", Ink::Dim));
+            parts
+        };
+        let width_of = |parts: &[(&str, Ink)]| parts.iter().map(|(s, _)| cells(s)).sum::<usize>();
+        let full = build(true);
+        let chosen = if width_of(&full) <= room {
+            full
+        } else {
+            let compact = build(false);
+            if width_of(&compact) <= room {
+                compact
+            } else {
+                return;
+            }
+        };
+        let mut x = left;
+        for (text, ink) in chosen {
+            x = self.put(x, y, text, ink);
+        }
+    }
+
+    // Layouts. Each returns the first free row (and free left column on the bottom edge).
 
     /// `last`: the caption goes into the bottom edge of the last card.
-    fn cards(&mut self, team: &[usize], each: usize, left: usize, w: usize, last: bool) -> usize {
+    fn cards(
+        &mut self,
+        team: &[usize],
+        each: usize,
+        left: usize,
+        w: usize,
+        last: bool,
+    ) -> (usize, usize) {
         let scene = self.scene;
         let (shape, gx) = (self.depths(team), left + axis(w));
         let mut rows = Vec::new();
+        let mut bottom_left = left + 2;
         for (i, &k) in team.iter().enumerate() {
             let (indent, y) = (shape[i].0 * 4, i * each);
             let w = w - indent;
@@ -1039,7 +1117,11 @@ impl<'a> Sheet<'a> {
                 w,
                 h: each,
             };
-            self.card(area, gx, &scene.cards[k], at, w.saturating_sub(at + used));
+            let after = self.card(area, gx, &scene.cards[k], at, w.saturating_sub(at + used));
+            if caption {
+                let start = area.x + at;
+                bottom_left = if after > start { after + 1 } else { start };
+            }
             rows.push((y + each, y + (each - 1) / 2));
         }
         let rail = Rail {
@@ -1049,7 +1131,7 @@ impl<'a> Sheet<'a> {
             tee: true,
         };
         self.links(team, &shape, &rows, rail);
-        team.len() * each
+        (team.len() * each, bottom_left)
     }
 
     /// Cards share their edges, two rows for an agent.
@@ -1105,11 +1187,12 @@ impl<'a> Sheet<'a> {
     }
 
     /// One row for an agent. Questions and errors stay when there is no room for all.
-    fn lines(&mut self, team: &[usize], h: usize) -> usize {
+    fn lines(&mut self, team: &[usize], h: usize) -> (usize, usize) {
         let (scene, w, rows) = (self.scene, self.w, h - 2);
         let area = Area { x: 0, y: 0, w, h };
         self.frame(area, Ink::Frame);
         let mut shown = team.to_vec();
+        let mut bottom_left = 2;
         if team.len() > rows {
             let urgent = |k: &usize| matches!(scene.cards[*k].state, State::Ask | State::Fault);
             shown.sort_by_key(|k| !urgent(k));
@@ -1125,7 +1208,7 @@ impl<'a> Sheet<'a> {
             if lost > 0 {
                 p = self.bold(p, h - 1, &format!("?{lost} "), Ink::Ask);
             }
-            self.put(p, h - 1, "↑↓ ", Ink::Work);
+            bottom_left = self.put(p, h - 1, "↑↓ ", Ink::Work) + 1;
         }
         let (names, acts) = if w >= 72 { (16, 20) } else { (12, 9) };
         let model_cells = if w >= 56 { 13 } else { 8 };
@@ -1174,7 +1257,7 @@ impl<'a> Sheet<'a> {
             tee: false,
         };
         self.links(&shown, &shape, &places, rail);
-        h
+        (h, bottom_left)
     }
 
     /// The height of a card and the length of the first of at most two columns.
@@ -1277,6 +1360,7 @@ impl<'a> Sheet<'a> {
             };
             self.frame(area, Ink::Frame);
             self.put(2, 1, &cut(&self.scene.message, w - 4), Ink::Text);
+            self.versions(2, 2, w - 2);
             // As much room as one agent takes.
             (3, self.grid(&[], h - 2))
         } else {
@@ -1299,25 +1383,27 @@ impl<'a> Sheet<'a> {
             let n = team.len();
             let grid = self.grid(&team, free);
             let plan = self.fit(&team, free - grid.h);
-            let (mut y, last) = if let Some((each, split)) = plan {
+            let (mut y, last, bottom_left) = if let Some((each, split)) = plan {
                 let (left, right) = team.split_at(split);
                 if right.is_empty() {
-                    let y = self.cards(left, each, 0, w, true);
-                    (y, y)
+                    let (y, bottom_left) = self.cards(left, each, 0, w, true);
+                    (y, y, bottom_left)
                 } else {
                     let half = (w - 1) / 2;
-                    let y = self.cards(left, each, 0, half, false);
-                    let last = self.cards(right, each, w - half, half, true);
-                    (y.max(last), last)
+                    let (y, _) = self.cards(left, each, 0, half, false);
+                    let (last, bottom_left) = self.cards(right, each, w - half, half, true);
+                    (y.max(last), last, bottom_left)
                 }
             } else if n * 2 + 1 + grid.h <= free {
                 let y = self.stacked(&team);
-                (y, y)
+                (y, y, 2)
             } else {
-                let y = self.lines(&team, (n + 2).min(free - grid.h));
-                (y, y)
+                let (y, bottom_left) = self.lines(&team, (n + 2).min(free - grid.h));
+                (y, y, bottom_left)
             };
             self.caption(last - 1);
+            let caption_left = (w - 2 - caption_cells(w)).saturating_sub(1);
+            self.versions(last - 1, bottom_left, caption_left);
             if self.folds {
                 let x = self.put(2, y, &hint, Ink::Muted);
                 self.bold(x, y, "[a]", Ink::Work);
@@ -1405,6 +1491,7 @@ pub(in crate::team::monitor) fn fixture(count: usize) -> Scene {
         cards,
         meters,
         message: String::new(),
+        versions: None,
     }
 }
 
@@ -3005,5 +3092,111 @@ mod tests {
         for (w, h) in [(0, 0), (1, 1), (43, 24), (80, 7)] {
             picture(&fixture(3), w, h);
         }
+    }
+
+    #[test]
+    fn version_badge_matching_mismatch_unknown_and_narrow_windows() {
+        let with_versions = |count: usize, monitor: &str, sessions: Vec<Option<&str>>| {
+            let mut scene = fixture(count);
+            scene.versions = Some(Versions {
+                monitor: monitor.into(),
+                sessions: sessions.into_iter().map(|s| s.map(str::to_owned)).collect(),
+            });
+            scene
+        };
+
+        let col = |line: &str, needle: &str| {
+            let byte = line.find(needle).unwrap();
+            cells(&line[..byte])
+        };
+
+        // Matching versions: full badge in muted/dim ink, no warning ink.
+        let scene = with_versions(1, "2.9.0", vec![Some("2.9.0")]);
+        let pic = picture(&scene, 100, 14);
+        let lines = rows(&pic.canvas);
+        let y = lines
+            .iter()
+            .position(|r| r.contains("monitor 2.9.0 · sesja 2.9.0"))
+            .unwrap_or_else(|| panic!("missing matching badge:\n{}", lines.join("\n")));
+        let x = col(&lines[y], "sesja 2.9.0") + "sesja ".len();
+        assert_eq!(pic.canvas.row(y)[x].ink, Ink::Dim);
+
+        // Mismatching versions: session version highlighted in existing warning ink (Ink::Ask).
+        let scene = with_versions(1, "2.9.0", vec![Some("2.8.1")]);
+        let pic = picture(&scene, 100, 14);
+        let lines = rows(&pic.canvas);
+        let y = lines
+            .iter()
+            .position(|r| r.contains("monitor 2.9.0 · sesja 2.8.1"))
+            .unwrap_or_else(|| panic!("missing mismatch badge:\n{}", lines.join("\n")));
+        let row = pic.canvas.row(y);
+        let mon_x = col(&lines[y], "monitor");
+        let ses_x = col(&lines[y], "2.8.1");
+        assert_eq!(row[mon_x].ink, Ink::Dim);
+        assert_eq!(row[ses_x].ink, Ink::Ask);
+
+        // Unknown session version: renders `?` in dim ink without guessing.
+        let scene = with_versions(1, "2.9.0", vec![None]);
+        let pic = picture(&scene, 100, 14);
+        let lines = rows(&pic.canvas);
+        let y = lines
+            .iter()
+            .position(|r| r.contains("monitor 2.9.0 · sesja ?"))
+            .unwrap_or_else(|| panic!("missing unknown badge:\n{}", lines.join("\n")));
+        let q_x = col(&lines[y], "?");
+        assert_eq!(pic.canvas.row(y)[q_x].ink, Ink::Dim);
+
+        // Narrow window with free edge (80×24 stacked, 8 agents): compact form fits cleanly.
+        let scene = with_versions(8, "2.9.0", vec![Some("2.8.1")]);
+        let pic = picture(&scene, 80, 24);
+        let lines = rows(&pic.canvas);
+        let y = lines
+            .iter()
+            .position(|r| r.contains("2.9.0 · 2.8.1"))
+            .unwrap_or_else(|| panic!("missing compact badge:\n{}", lines.join("\n")));
+        assert!(lines[y].contains("aktywność"), "{}", lines[y]);
+        assert_eq!(pic.canvas.row(y)[col(&lines[y], "2.8.1")].ink, Ink::Ask);
+        assert!(lines.iter().all(|r| cells(r) == 80));
+
+        // Narrow window where last card has a note (80×24, 5 agents): version yields to note & caption.
+        let scene = with_versions(5, "2.9.0", vec![Some("2.8.1")]);
+        let pic = picture(&scene, 80, 24);
+        let lines = rows(&pic.canvas);
+        let y = lines
+            .iter()
+            .position(|r| r.contains("wraca za 1h 52m"))
+            .unwrap();
+        assert!(lines[y].contains("aktywność"), "{}", lines[y]);
+        assert!(!lines[y].contains("2.8.1"), "{}", lines[y]);
+        assert!(lines.iter().all(|r| cells(r) == 80));
+
+        // Very narrow window (44×8, 5 agents with scroll indicator): yields without breaking layout.
+        let pic = picture(&scene, 44, 8);
+        let lines = rows(&pic.canvas);
+        assert!(
+            lines
+                .iter()
+                .any(|r| r.contains("+2 ↑↓") && r.contains("[t]"))
+        );
+        assert!(lines.iter().all(|r| cells(r) == 44));
+
+        // Empty team: connected session shows both versions; waiting for session shows monitor only.
+        let mut connected = with_versions(0, "2.9.0", vec![Some("2.8.1")]);
+        connected.message = "Czekam na pierwszego agenta…".into();
+        let lines = rows(&picture(&connected, 80, 12).canvas);
+        assert!(
+            lines[2].contains("monitor 2.9.0 · sesja 2.8.1"),
+            "{}",
+            lines[2]
+        );
+
+        let mut waiting = with_versions(0, "2.9.0", vec![]);
+        waiting.message = "Czekam na sesję…".into();
+        let lines = rows(&picture(&waiting, 80, 12).canvas);
+        assert!(
+            lines[2].contains("monitor 2.9.0") && !lines[2].contains("sesja"),
+            "{}",
+            lines[2]
+        );
     }
 }

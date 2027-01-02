@@ -445,6 +445,7 @@ mod tests {
                 activity: Activity::idle(),
             }],
             id: "team".into(),
+            parley_version: None,
             root: "test".into(),
             start: 0,
             launch: None,

@@ -36,6 +36,18 @@ fn alive(pid: i32, start: u64) -> bool {
     info(pid).is_some_and(|info| info.pbi_start_tvsec <= start)
 }
 
+/// Process birth time in UNIX milliseconds, read from the OS without spawning a subprocess.
+#[cfg(target_os = "macos")]
+pub(super) fn started_ms(pid: u32) -> Option<u64> {
+    let pid: i32 = pid.try_into().ok().filter(|&p| p > 0)?;
+    let info = info(pid)?;
+    (info.pbi_start_tvsec > 0).then(|| {
+        info.pbi_start_tvsec
+            .saturating_mul(1000)
+            .saturating_add(info.pbi_start_tvusec / 1000)
+    })
+}
+
 /// Parent PID and program name of our own running process.
 #[cfg(target_os = "macos")]
 pub(in crate::team) fn parent(pid: u32) -> Option<(u32, String)> {
@@ -67,42 +79,59 @@ pub(in crate::team) fn parent(pid: u32) -> Option<(u32, String)> {
 }
 
 #[cfg(target_os = "linux")]
-fn alive(pid: i32, start: u64) -> bool {
+fn raw_started_ms(pid: i32) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
     let file = format!("/proc/{pid}/stat");
-    if !std::fs::metadata(&file).is_ok_and(|m| m.uid() == unsafe { libc::geteuid() }) {
-        return false;
+    if std::fs::metadata(&file).ok()?.uid() != unsafe { libc::geteuid() } {
+        return None;
     }
-    let Ok(stat) = std::fs::read(&file) else {
-        return false;
-    };
-    let Some(end) = stat.iter().rposition(|b| *b == b')') else {
-        return false;
-    };
+    let stat = std::fs::read(&file).ok()?;
+    let end = stat.iter().rposition(|b| *b == b')')?;
     let mut fields = stat[end + 1..]
         .split(|b| b.is_ascii_whitespace())
         .filter(|v| !v.is_empty());
     if matches!(fields.next(), None | Some(b"Z" | b"X")) {
-        return false;
+        return None;
     }
     // Field 22 is the process start in clock ticks since boot.
-    let Some(ticks) = fields
+    let ticks = fields
         .nth(18)
-        .and_then(|v| std::str::from_utf8(v).ok()?.parse::<u64>().ok())
-    else {
-        return false;
-    };
+        .and_then(|v| std::str::from_utf8(v).ok()?.parse::<u64>().ok())?;
     let frequency = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     let now = super::now_ms();
     let mut boot: libc::timespec = unsafe { std::mem::zeroed() };
     if frequency <= 0 || unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut boot) } != 0 {
-        return false;
+        return None;
     }
     let elapsed = (boot.tv_sec as u64) * 1000 + boot.tv_nsec as u64 / 1_000_000;
-    now.saturating_sub(elapsed)
-        .saturating_add(ticks.saturating_mul(1000) / frequency as u64)
-        / 1000
-        <= start.saturating_add(1)
+    Some(
+        now.saturating_sub(elapsed)
+            .saturating_add(ticks.saturating_mul(1000) / frequency as u64),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn alive(pid: i32, start: u64) -> bool {
+    raw_started_ms(pid).is_some_and(|ms| ms / 1000 <= start.saturating_add(1))
+}
+
+/// Process birth time in UNIX milliseconds, floored to whole seconds to cover
+/// clock-tick quantization and wall/boottime sampling jitter on Linux.
+#[cfg(target_os = "linux")]
+pub(super) fn started_ms(pid: u32) -> Option<u64> {
+    let pid: i32 = pid.try_into().ok().filter(|&p| p > 0)?;
+    let ms = raw_started_ms(pid)?;
+    (ms >= 1000).then_some((ms / 1000).saturating_mul(1000))
+}
+
+/// Lower bound in UNIX ms for journal rows belonging to a live server process.
+/// Prefers the OS process birth time (survives `hide()`/`show()` recreations of `Publisher`)
+/// and falls back to `snapshot_start_sec * 1000` if the birth time cannot be read.
+pub(super) fn live_since_ms(pid: u32, snapshot_start_sec: u64) -> u64 {
+    match started_ms(pid) {
+        Some(born_ms) if born_ms > 0 => born_ms,
+        _ => snapshot_start_sec.saturating_mul(1000),
+    }
 }
 
 /// When this process was started, on a clock that never goes back. Only good for
@@ -166,4 +195,16 @@ fn rejects_stale_start_or_mismatched_pid() {
     assert!(!matches(path, pid, 1));
     assert!(!matches(path, pid, super::now() + 600));
     assert!(!matches(Path::new("0.json"), pid, super::now()));
+}
+
+#[test]
+fn started_ms_reads_current_process_and_live_since_falls_back_to_snapshot_start() {
+    let pid = std::process::id();
+    let born_ms = started_ms(pid).expect("current process birth time");
+    assert!(born_ms > 0 && born_ms <= super::now_ms());
+    // Recreated Publisher (later snapshot.start after hide()/show()) still uses process birth time.
+    let later_start = super::now() + 600;
+    assert_eq!(live_since_ms(pid, later_start), born_ms);
+    // Unreadable PID falls back to snapshot.start * 1000.
+    assert_eq!(live_since_ms(u32::MAX, 2000), 2_000_000);
 }

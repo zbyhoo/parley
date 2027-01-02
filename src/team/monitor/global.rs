@@ -13,13 +13,15 @@ use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 pub(super) struct Catalog {
     logs: HashMap<PathBuf, (Stamp, Log)>,
+    live_logs: HashMap<PathBuf, (u64, journal::ServerVersions)>,
+    live_run_versions: HashMap<(String, String, u64, u32), String>,
     teams: HashMap<PathBuf, (Stamp, Saved, u64)>,
 }
 
@@ -36,6 +38,7 @@ pub(super) struct Row {
     pub id: String,
     pub host: &'static str,
     pub source: &'static str,
+    pub parley_version: Option<String>,
     pub start: u64,
     pub updated: u64,
     pub agents: Option<usize>,
@@ -44,6 +47,7 @@ pub(super) struct Row {
     pub live: bool,
     // Source identities only. Revalidate on open, including after a refresh.
     boards: Vec<(u64, u32)>,
+    live_boards: Vec<(u64, u32, Option<String>)>,
     saved: Vec<(String, Stamp)>,
     log_stamp: Option<Stamp>,
     private: bool,
@@ -219,6 +223,8 @@ impl Index {
             if !marker {
                 r.boards.push((board.start, board.pid));
                 r.agents = r.agents.max(board.agents.map(|a| a.len()));
+                let ver = journal::parse_version(board.parley_version.as_deref());
+                r.live_boards.push((board.start, board.pid, ver));
             }
             r.time(board.start * 1000, modified(&file));
         }
@@ -298,6 +304,8 @@ struct Board<A = serde::de::IgnoredAny> {
     start: u64,
     root: String,
     project: Option<String>,
+    #[serde(default)]
+    parley_version: Option<String>,
     agents: Option<Vec<A>>,
     /// None from a server too old to tell.
     private: Option<bool>,
@@ -411,6 +419,21 @@ pub(super) fn private_dir(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+pub(in crate::team) fn existing_log_file(key: &str, id: &str) -> Option<PathBuf> {
+    if !valid_id(id) || !project_key(key) {
+        return None;
+    }
+    let logs = state().ok()??.join("logs");
+    if !private_dir(&logs).ok()? {
+        return None;
+    }
+    let project = logs.join(key);
+    if !private_dir(&project).ok()? {
+        return None;
+    }
+    Some(project.join(format!("{id}.jsonl")))
+}
+
 pub(in crate::team) fn existing_project_dir(kind: &str) -> Option<PathBuf> {
     let folder = state().ok()??.join(kind);
     if !private_dir(&folder).ok()? {
@@ -496,6 +519,7 @@ struct Log {
     updated: u64,
     host: &'static str,
     native: Option<String>,
+    versions: journal::ServerVersions,
     private: bool,
     closed: bool,
     turns: usize,
@@ -508,6 +532,8 @@ struct Event {
     team_id: Option<String>,
     coordinator: Option<String>,
     coordinator_session_id: Option<String>,
+    parley_version: Option<String>,
+    server_pid: Option<u32>,
     /// Missing in journals of earlier versions.
     #[serde(default)]
     private: bool,
@@ -547,6 +573,14 @@ fn read_log(file: File, id: &str) -> Result<Log> {
         if ev.coordinator_session_id.is_some() {
             log.native = ev.coordinator_session_id;
         }
+        log.versions.observe(
+            id,
+            ev.team_id.as_deref(),
+            Some(ev.event.as_str()),
+            ev.server_pid,
+            ev.ts_ms,
+            ev.parley_version.as_deref(),
+        );
         log.private |= ev.private;
         match ev.event.as_str() {
             "team_closed" => log.closed = true,
@@ -568,6 +602,60 @@ fn read_log(file: File, id: &str) -> Result<Log> {
 }
 
 impl Catalog {
+    fn resolve_live_version(&mut self, row: &Row, allow_logs: bool) -> Option<String> {
+        // `live_boards` is sorted by `(start, pid)` ascending; check newest server first.
+        for &(start, pid, ref snapshot_ver) in row.live_boards.iter().rev() {
+            if let Some(ver) = snapshot_ver {
+                return Some(ver.clone());
+            }
+            let run_key = (row.key.clone(), row.id.clone(), start, pid);
+            if let Some(ver) = self.live_run_versions.get(&run_key) {
+                return Some(ver.clone());
+            }
+            if !allow_logs {
+                continue;
+            }
+            let Some(path) = existing_log_file(&row.key, &row.id) else {
+                continue;
+            };
+            let since_ms = super::process::live_since_ms(pid, start);
+            if let Some((_, log)) = self.logs.get(&path)
+                && let Some(ver) = log.versions.for_live(pid, since_ms)
+            {
+                let ver = ver.to_owned();
+                self.live_run_versions.insert(run_key, ver.clone());
+                return Some(ver);
+            }
+            if let Some(ver) = self.tail_live_log_version(&path, &row.id, pid, since_ms) {
+                self.live_run_versions.insert(run_key, ver.clone());
+                return Some(ver);
+            }
+        }
+        None
+    }
+
+    fn tail_live_log_version(
+        &mut self,
+        path: &Path,
+        id: &str,
+        pid: u32,
+        since_ms: u64,
+    ) -> Option<String> {
+        let file = journal::open(path, false).ok()?;
+        let size = file.metadata().ok()?.len();
+        let (offset, versions) = self.live_logs.entry(path.to_path_buf()).or_default();
+        if size < *offset {
+            *versions = journal::ServerVersions::default();
+            *offset = 0;
+        }
+        if size != *offset {
+            let mut reader = BufReader::new(file);
+            reader.seek(SeekFrom::Start(*offset)).ok()?;
+            journal::read_versions(reader, offset, id, versions);
+        }
+        versions.for_live(pid, since_ms).map(str::to_owned)
+    }
+
     fn logs(&mut self, index: &mut Index, dir: &Path) -> Result<()> {
         if !private_dir(dir)? {
             return Ok(());
@@ -623,6 +711,7 @@ impl Catalog {
                 r.private |= log.private;
                 r.closed = log.closed;
                 r.host = log.host;
+                r.parley_version = log.versions.latest().map(str::to_owned);
                 r.turns = log.turns;
                 r.failures = log.failures;
                 r.time(log.start, log.updated);
@@ -637,7 +726,8 @@ impl Catalog {
         if let Ok(cwd) = std::env::current_dir().and_then(|p| p.canonicalize()) {
             index.project(&cwd);
         }
-        match state() {
+        let state_root = state();
+        match &state_root {
             Ok(Some(root)) => {
                 if history && self.logs(&mut index, &root.join("logs")).is_err() {
                     index.incomplete = true;
@@ -662,6 +752,7 @@ impl Catalog {
             }
             Err(_) => index.incomplete = true,
         }
+        let allow_logs = std::env::var("PARLEY_LOG").as_deref() != Ok("0");
         let mut counts = HashMap::new();
         for name in index.names.values() {
             *counts.entry(name).or_insert(0) += 1;
@@ -673,11 +764,15 @@ impl Catalog {
             .filter(|r| history || r.live)
             .filter_map(|mut row| {
                 row.boards.sort_unstable();
+                row.live_boards.sort_unstable();
                 if row.project.is_empty() {
                     row.project = index.names.get(&row.key).cloned().unwrap_or_default();
                 }
                 if !row.matches_project(&query) {
                     return None;
+                }
+                if row.live {
+                    row.parley_version = self.resolve_live_version(&row, allow_logs);
                 }
                 if counts.get(&row.project).copied().unwrap_or_default() > 1 {
                     row.project = format!("{} · {}", &row.key[..6], row.project);
@@ -758,4 +853,220 @@ fn grok_screen_global_host_mapping() {
     assert_eq!(host("grok"), "grok");
     assert_eq!(host(crate::team::grok::LABEL), "grok");
     assert_eq!(host("unknown"), "—");
+}
+
+#[test]
+fn read_log_tracks_resumed_version_and_ignores_user_handling() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("team1.jsonl");
+    let data = concat!(
+        r#"{"team_id":"team1","event":"team_started","parley_version":"2.8.1","server_pid":101,"ts_ms":1000500}"#,
+        "\n",
+        r#"{"team_id":"team1","event":"user_handling","parley_version":"2.9.0","stage":"final","ts_ms":2000000}"#,
+        "\n",
+        r#"{"team_id":"other","event":"team_started","parley_version":"9.9.9","server_pid":101,"ts_ms":5000000}"#,
+        "\n",
+        r#"{"team_id":"team1","event":"team_resumed","parley_version":"2.9.0","server_pid":202,"ts_ms":3000200}"#,
+        "\n",
+        r#"{"team_id":"team1","event":"user_handling","parley_version":"2.9.1","stage":"final","ts_ms":4000000}"#,
+        "\n",
+    );
+    fs::write(&path, data).unwrap();
+    let log = read_log(File::open(&path).unwrap(), "team1").unwrap();
+    assert_eq!(log.versions.latest(), Some("2.9.0"));
+    assert_eq!(log.versions.for_live(101, 1_000_000), Some("2.8.1"));
+    // Reused PID 101 started much later must not inherit the old run's version.
+    assert_eq!(log.versions.for_live(101, 90_000_000), None);
+    // Current 2.9.0 run matches when ts_ms >= since_ms.
+    assert_eq!(log.versions.for_live(202, 3_000_000), Some("2.9.0"));
+    assert_eq!(log.versions.for_live(303, 3_000_000), None);
+}
+
+#[test]
+fn host_marker_never_supplies_version_and_multi_server_order_is_deterministic() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let pid = std::process::id();
+    let key = "1234567890abcdef";
+    let dir = temp.path().join(key);
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let host_file = dir.join(format!("{pid}.host"));
+    let host_json = serde_json::json!({
+        "root": "claude",
+        "start": super::now(),
+        "pid": pid,
+        "id": "teamhost1",
+        "private": false,
+        "parley_version": "2.9.0"
+    });
+    fs::write(&host_file, host_json.to_string()).unwrap();
+    fs::set_permissions(&host_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut index = Index::default();
+    index.live(key, &dir).unwrap();
+    let r = index.rows.values().next().unwrap();
+    assert!(r.live_boards.is_empty());
+    let mut catalog = Catalog::default();
+    assert_eq!(catalog.resolve_live_version(r, false), None);
+
+    // Multiple servers for the same ID: newest (start, pid) wins regardless of insertion order.
+    let mut row_a = Row {
+        key: key.into(),
+        id: "sameid".into(),
+        live: true,
+        live_boards: vec![
+            (1000, 10, Some("2.8.1".into())),
+            (2000, 20, Some("2.9.0".into())),
+        ],
+        ..Row::default()
+    };
+    let mut row_b = Row {
+        live_boards: vec![
+            (2000, 20, Some("2.9.0".into())),
+            (1000, 10, Some("2.8.1".into())),
+        ],
+        ..Row::default()
+    };
+    row_a.live_boards.sort_unstable();
+    row_b.live_boards.sort_unstable();
+    assert_eq!(
+        catalog.resolve_live_version(&row_a, false).as_deref(),
+        Some("2.9.0")
+    );
+    assert_eq!(
+        catalog.resolve_live_version(&row_b, false).as_deref(),
+        Some("2.9.0")
+    );
+}
+
+#[test]
+fn live_log_version_tails_incrementally_and_caches_only_resolved_runs() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("team1.jsonl");
+    let first = concat!(
+        r#"{"team_id":"team1","event":"team_started","parley_version":"2.8.1","server_pid":100,"ts_ms":1000500}"#,
+        "\n"
+    );
+    fs::write(&path, first).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut catalog = Catalog::default();
+    // Run (pid=200, since_ms=2_000_000) has not logged yet -> None, must not be permanently cached.
+    assert_eq!(
+        catalog.tail_live_log_version(&path, "team1", 200, 2_000_000),
+        None
+    );
+    assert_eq!(catalog.live_logs[&path].0, first.len() as u64);
+
+    // Server later appends team_resumed -> incremental tail picks it up immediately.
+    let second = concat!(
+        r#"{"team_id":"team1","event":"team_resumed","parley_version":"2.9.0","server_pid":200,"ts_ms":2000250}"#,
+        "\n"
+    );
+    let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    f.write_all(second.as_bytes()).unwrap();
+    drop(f);
+
+    assert_eq!(
+        catalog
+            .tail_live_log_version(&path, "team1", 200, 2_000_000)
+            .as_deref(),
+        Some("2.9.0")
+    );
+    assert_eq!(
+        catalog.live_logs[&path].0,
+        (first.len() + second.len()) as u64
+    );
+
+    // Once stored in live_run_versions, resolve_live_version serves from cache without reading disk.
+    let row = Row {
+        key: "1234567890abcdef".into(),
+        id: "team1".into(),
+        live: true,
+        live_boards: vec![(2000, 200, None)],
+        ..Row::default()
+    };
+    catalog
+        .live_run_versions
+        .insert((row.key.clone(), row.id.clone(), 2000, 200), "2.9.0".into());
+    assert_eq!(
+        catalog.resolve_live_version(&row, false).as_deref(),
+        Some("2.9.0")
+    );
+}
+
+#[test]
+fn private_dir_rejects_group_writable_project_log_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("1234567890abcdef");
+    fs::create_dir(&project).unwrap();
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(private_dir(&project).is_err());
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(private_dir(&project).unwrap());
+}
+
+#[test]
+fn parked_conversation_keeps_version_and_pre_birth_pid_gives_unknown() {
+    use std::os::unix::fs::PermissionsExt;
+    let pid = std::process::id();
+    let born_ms = super::process::started_ms(pid).expect("current process birth time");
+    let temp = tempfile::tempdir().unwrap();
+
+    // Case 1: Parked/restored conversation (hide() -> show()):
+    // team_started occurred right after process birth, while recreated Publisher has a much later start.
+    let parked_path = temp.path().join("parked1.jsonl");
+    let parked_ts = born_ms.saturating_add(1);
+    let later_snapshot_start = born_ms / 1000 + 600;
+    let parked_row = format!(
+        r#"{{"team_id":"parked1","event":"team_started","parley_version":"2.9.0","server_pid":{pid},"ts_ms":{parked_ts}}}"#
+    ) + "\n";
+    fs::write(&parked_path, &parked_row).unwrap();
+    fs::set_permissions(&parked_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let since_ms = super::process::live_since_ms(pid, later_snapshot_start);
+    assert!(since_ms <= parked_ts && parked_ts < later_snapshot_start * 1000);
+
+    // Global view path:
+    let mut catalog = Catalog::default();
+    assert_eq!(
+        catalog
+            .tail_live_log_version(&parked_path, "parked1", pid, since_ms)
+            .as_deref(),
+        Some("2.9.0")
+    );
+    // Team view path (WorkLog / ServerVersions):
+    let mut team_versions = journal::ServerVersions::default();
+    let mut pos = 0;
+    journal::read_versions(
+        parked_row.as_bytes(),
+        &mut pos,
+        "parked1",
+        &mut team_versions,
+    );
+    assert_eq!(team_versions.for_live(pid, since_ms), Some("2.9.0"));
+
+    // Case 2: Reused PID from before this process was born -> None (`?`) in both views.
+    let reused_path = temp.path().join("reused1.jsonl");
+    let pre_birth_ts = born_ms.saturating_sub(5_000);
+    let reused_row = format!(
+        r#"{{"team_id":"reused1","event":"team_started","parley_version":"2.8.1","server_pid":{pid},"ts_ms":{pre_birth_ts}}}"#
+    ) + "\n";
+    fs::write(&reused_path, &reused_row).unwrap();
+    fs::set_permissions(&reused_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let since_birth = super::process::live_since_ms(pid, born_ms / 1000);
+    assert_eq!(
+        catalog.tail_live_log_version(&reused_path, "reused1", pid, since_birth),
+        None
+    );
+    let mut team_reused = journal::ServerVersions::default();
+    let mut pos = 0;
+    journal::read_versions(reused_row.as_bytes(), &mut pos, "reused1", &mut team_reused);
+    assert_eq!(team_reused.for_live(pid, since_birth), None);
 }

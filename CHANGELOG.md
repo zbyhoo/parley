@@ -1,5 +1,11 @@
 # Zmiany w Parley
 
+## Niewydane
+
+- Monitor pokazuje swoją wersję oraz wersję Parley, na której działa
+  monitorowana sesja (z wyróżnieniem różnicy kolorem ostrzeżenia i `?`, gdy
+  wersja sesji jest nieznana).
+
 ## 2.9.0 (2027-01-02)
 
 - Wiadomość z innej sesji w tym samym projekcie budzi bezczynnego

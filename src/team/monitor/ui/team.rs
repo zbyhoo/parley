@@ -320,6 +320,7 @@ mod tests {
             shared: false,
             private: Some(false),
             id: id.into(),
+            parley_version: None,
             usage: None,
             pid,
             root: "test".into(),

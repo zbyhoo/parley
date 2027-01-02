@@ -4,7 +4,9 @@ mod agy;
 mod global;
 
 mod live;
-pub(super) use global::{existing_project_dir, public_project_paths, public_session_active};
+pub(super) use global::{
+    existing_log_file, existing_project_dir, public_project_paths, public_session_active,
+};
 pub(super) mod process;
 mod pulse;
 mod scene;
@@ -434,6 +436,8 @@ struct Snapshot {
     private: Option<bool>,
     #[serde(default)]
     id: String,
+    #[serde(default)]
+    parley_version: Option<String>,
     usage: Option<Usage>,
     pid: u32,
     root: String,
@@ -450,13 +454,17 @@ impl Snapshot {
 
 fn fill_history(boards: &mut [Snapshot], log: &mut super::journal::WorkLog) {
     for board in boards {
-        if let Some(times) = log.times(&board.id) {
+        if let Some(team_log) = log.team(&board.id) {
             for j in &mut board.agents {
                 if j.info["work_ms"].is_null()
-                    && let Some(work) = times.get(j.field("name"))
+                    && let Some(work) = team_log.times.get(j.field("name"))
                 {
                     j.info["work_ms"] = work.ms.into();
                 }
+            }
+            if board.parley_version.is_none() {
+                let since_ms = process::live_since_ms(board.pid, board.start);
+                board.parley_version = team_log.version(board.pid, since_ms).map(str::to_owned);
             }
         }
     }
@@ -544,6 +552,7 @@ impl Publisher {
         let mut file = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
         let snapshot = serde_json::json!({
             "project":self.project,"id":id,"launch":super::route::current().ok().flatten().map(|r|r.launch),"private":session::private(),"shared":session::shared(id),
+            "parley_version":env!("CARGO_PKG_VERSION"),
             "usage":usage,"pid":std::process::id(),"root":self.root,"start":self.start,"agents":agents
         });
         file.write_all(&serde_json::to_vec(&snapshot)?)?;
@@ -594,6 +603,7 @@ fn read() -> Result<Vec<Snapshot>> {
             if board.id.is_empty() {
                 board.id = board.pid.to_string();
             }
+            board.parley_version = super::journal::parse_version(board.parley_version.as_deref());
             for j in &mut board.agents {
                 j.explain();
                 // An older server only strips terminal sequences.

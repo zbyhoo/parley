@@ -400,7 +400,13 @@ fn chooser(boards: &[Snapshot], selected: usize, w: usize, h: usize) -> Vec<Line
     if w < 38 || h < 10 {
         return vec![Line::new(BOLD, "Parley · min. 38 × 10")];
     }
-    let mut rows = vec![Line::new(SELECT, " PARLEY ")];
+    let monitor_ver = env!("CARGO_PKG_VERSION");
+    let mut top = Line::new(SELECT, " PARLEY ");
+    let ver_tag = format!(" monitor {monitor_ver}");
+    if top.cells + len(&ver_tag) <= w {
+        top.put(DIM, ver_tag);
+    }
+    let mut rows = vec![top];
     let room = (h - 4) / 2;
     let offset = (selected + 1).saturating_sub(room);
     let mut body = vec![];
@@ -411,7 +417,22 @@ fn chooser(boards: &[Snapshot], selected: usize, w: usize, h: usize) -> Vec<Line
             format!(" {} ", s.id),
         );
         row.put(NORMAL, format!("  {}", s.root.trim_end_matches(" · MCP")));
-        row.right(w - 4, DIM, &tokens(s.usage));
+        let used_tokens = tokens(s.usage);
+        let ver = s.parley_version.as_deref().unwrap_or("?");
+        if w >= 54 && row.cells + 2 + len(ver) + 2 + len(&used_tokens) <= w - 4 {
+            let style = if s
+                .parley_version
+                .as_deref()
+                .is_some_and(|v| v != monitor_ver)
+            {
+                WARN
+            } else {
+                DIM
+            };
+            row.put(DIM, "  ");
+            row.put(style, ver);
+        }
+        row.right(w - 4, DIM, &used_tokens);
         body.push(row);
         let agents = s
             .agents
@@ -771,6 +792,7 @@ mod tests {
             shared: false,
             private: Some(false),
             id: "abcdef012345".into(),
+            parley_version: None,
             usage: None,
             pid: 1,
             root: "Claude Code · MCP".into(),
@@ -985,6 +1007,7 @@ mod grok_screen {
             shared: false,
             private: Some(false),
             id: "abcdef012345".into(),
+            parley_version: None,
             usage: None,
             pid: 99,
             root: crate::team::grok::LABEL.into(),
@@ -1248,5 +1271,47 @@ mod grok_screen {
 
         let p_miss = limits::provider(&grok_missing, NOW, 80);
         assert_eq!(p_miss[0].1, "Limit grok · nieznany");
+    }
+
+    #[test]
+    fn chooser_shows_monitor_version_once_and_session_version_when_room_allows() {
+        let current = env!("CARGO_PKG_VERSION");
+        let make = |id: &str, ver: Option<&str>| Snapshot {
+            launch: None,
+            shared: false,
+            private: Some(false),
+            id: id.into(),
+            parley_version: ver.map(str::to_owned),
+            usage: None,
+            pid: 1,
+            root: "Claude Code · MCP".into(),
+            start: now(),
+            agents: vec![],
+        };
+        let boards = [
+            make("same01", Some(current)),
+            make("old002", Some("0.0.1")),
+            make("unk003", None),
+        ];
+
+        let wide = chooser(&boards, 0, 80, 14);
+        assert!(wide[0].plain().contains(&format!("monitor {current}")));
+        let rendered: Vec<_> = wide.iter().map(|l| l.render(true)).collect();
+        let plain: Vec<_> = wide.iter().map(Line::plain).collect();
+        let old_row = plain.iter().position(|r| r.contains("old002")).unwrap();
+        assert!(plain[old_row].contains("0.0.1"), "{}", plain[old_row]);
+        assert!(
+            rendered[old_row].contains("\x1b[0;33m0.0.1"),
+            "{}",
+            rendered[old_row]
+        );
+        let unk_row = plain.iter().position(|r| r.contains("unk003")).unwrap();
+        assert!(plain[unk_row].contains("?"), "{}", plain[unk_row]);
+
+        let narrow = chooser(&boards, 0, 40, 14);
+        assert!(narrow[0].plain().contains(&format!("monitor {current}")));
+        let narrow_plain: Vec<_> = narrow.iter().map(Line::plain).collect();
+        assert!(narrow.iter().all(|l| l.cells <= 40));
+        assert!(!narrow_plain.iter().any(|r| r.contains("0.0.1")));
     }
 }

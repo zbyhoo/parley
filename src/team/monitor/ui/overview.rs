@@ -38,6 +38,7 @@ fn metadata(r: &Row) -> Vec<String> {
         format!("Klucz    {}", r.key),
         format!("Źródło   {}", r.source),
         format!("CLI      {}", r.host),
+        format!("Wersja   {}", r.parley_version.as_deref().unwrap_or("?")),
         format!("Sesja    {}", r.state()),
         format!("Zapis    {}", r.status()),
         format!("Start    {}", date(r.start)),
@@ -593,7 +594,14 @@ impl ViewState {
         if self.page.incomplete || self.details.as_ref().is_some_and(|r| r.partial) {
             top.put(WARN, " · niepełne");
         }
+        let monitor_ver = env!("CARGO_PKG_VERSION");
         let tall = h >= limits::TALL && !self.limits.is_empty();
+        if tall || self.limits.is_empty() || w >= 64 {
+            let tag = format!(" · {monitor_ver}");
+            if top.cells + len(&tag) + 2 <= w {
+                top.put(DIM, tag);
+            }
+        }
         let ms = super::super::now_ms();
         if !tall {
             let line = limits::compact(&self.limits, ms, w.saturating_sub(top.cells + 3));
@@ -725,6 +733,32 @@ impl ViewState {
                         DIM,
                         format!("  {}  {}", fit(&name(r), w - 27), date(r.updated)),
                     ));
+                } else if w >= 100 {
+                    let ver = r.parley_version.as_deref().unwrap_or("?");
+                    let mut row = Line::new(
+                        style,
+                        format!(
+                            "{mark} {} {} {} {}  {}  ",
+                            fit(&name(r), w - 81),
+                            fit(&r.id, 13),
+                            fit(r.summary(), 21),
+                            date(r.updated),
+                            fit(r.host, 6),
+                        ),
+                    );
+                    let mismatch = r.live
+                        && r.parley_version
+                            .as_deref()
+                            .is_some_and(|v| v != monitor_ver);
+                    let ver_style = if mismatch {
+                        WARN
+                    } else if i == self.selected {
+                        SELECT
+                    } else {
+                        DIM
+                    };
+                    row.put(ver_style, fit(ver, 8));
+                    body.push(row);
                 } else {
                     body.push(Line::new(
                         style,
@@ -1037,5 +1071,56 @@ mod tests {
         assert!(v.details.is_none());
         v.keys(b"/Agent1\r\r");
         assert!(v.visible.is_empty() && v.details.is_none());
+    }
+
+    #[test]
+    fn overview_shows_monitor_version_once_and_session_version_when_wide() {
+        let current = env!("CARGO_PKG_VERSION");
+        let make = |id: &str, ver: Option<&str>| {
+            let mut r = Row::default();
+            r.project = "parley".into();
+            r.id = id.into();
+            r.host = "claude";
+            r.live = true;
+            r.parley_version = ver.map(str::to_owned);
+            r
+        };
+        let mut v = ViewState::default();
+        v.sync(Page {
+            rows: vec![
+                make("same01", Some(current)),
+                make("old002", Some("0.0.1")),
+                make("unk003", None),
+            ],
+            incomplete: false,
+        });
+
+        let wide = v.draw(110, 12);
+        assert!(wide[0].plain().contains(current), "{}", wide[0].plain());
+        assert!(wide.iter().all(|l| l.cells <= 110));
+        let plain: Vec<_> = wide.iter().map(Line::plain).collect();
+        let old_idx = plain.iter().position(|r| r.contains("old002")).unwrap();
+        assert!(plain[old_idx].contains("0.0.1"), "{}", plain[old_idx]);
+        assert!(
+            wide[old_idx].render(true).contains("\x1b[0;33m0.0.1"),
+            "{}",
+            wide[old_idx].render(true)
+        );
+        let unk_idx = plain.iter().position(|r| r.contains("unk003")).unwrap();
+        assert!(plain[unk_idx].contains('?'), "{}", plain[unk_idx]);
+
+        // Selecting the mismatching row must preserve its warning color.
+        v.keys(b"j");
+        let wide_selected = v.draw(110, 12);
+        let sel_rendered = wide_selected[old_idx].render(true);
+        assert!(
+            sel_rendered.contains("\x1b[0;7m") && sel_rendered.contains("\x1b[0;33m0.0.1"),
+            "{sel_rendered}"
+        );
+
+        let narrow = v.draw(80, 12);
+        assert!(narrow[0].plain().contains(current), "{}", narrow[0].plain());
+        assert!(narrow.iter().all(|l| l.cells <= 80));
+        assert!(!narrow.iter().any(|l| l.plain().contains("0.0.1")));
     }
 }

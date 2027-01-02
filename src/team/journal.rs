@@ -39,39 +39,120 @@ pub(super) struct Work {
     pub ms: u64,
 }
 
-// Keep cumulative runtime for legacy sessions.
-// Keep an offset so refreshes only parse newly appended complete events.
-#[derive(Default)]
-pub(super) struct WorkLog {
-    teams: HashMap<String, (u64, HashMap<String, Work>)>,
-}
-
-impl WorkLog {
-    pub fn times(&mut self, id: &str) -> Option<&HashMap<String, Work>> {
-        if !session::valid_id(id) || std::env::var("PARLEY_LOG").as_deref() == Ok("0") {
+/// Accepts only strict SemVer-like strings (`MAJOR.MINOR.PATCH` with optional
+/// `-prerelease` / `+build`), rejecting arbitrary or malformed text.
+pub(super) fn parse_version(raw: Option<&str>) -> Option<String> {
+    let s = raw?;
+    if s.is_empty() || s.len() > 32 || !s.is_ascii() {
+        return None;
+    }
+    let (without_build, build) = match s.split_once('+') {
+        Some((head, b)) => (head, Some(b)),
+        None => (s, None),
+    };
+    let (core, pre) = match without_build.split_once('-') {
+        Some((head, p)) => (head, Some(p)),
+        None => (without_build, None),
+    };
+    let mut nums = core.split('.');
+    for _ in 0..3 {
+        let part = nums.next()?;
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        let file = open(
-            &monitor::existing_project_dir("logs")?.join(format!("{id}.jsonl")),
-            false,
-        )
-        .ok()?;
-        let (offset, times) = self.teams.entry(id.to_owned()).or_default();
-        let size = file.metadata().ok()?.len();
-        if size < *offset {
-            times.clear();
-            *offset = 0;
+    }
+    if nums.next().is_some() {
+        return None;
+    }
+    let valid_ext = |ext: &str| {
+        !ext.is_empty()
+            && ext.split('.').all(|seg| {
+                !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+    };
+    if pre.is_some_and(|p| !valid_ext(p)) || build.is_some_and(|b| !valid_ext(b)) {
+        return None;
+    }
+    Some(s.to_owned())
+}
+
+/// Shared journal version extractor used by both team and global monitors.
+/// Binds live server versions to `(team_id, server_pid, ts_ms >= since_ms)`
+/// and ignores hook events (`user_handling`).
+#[derive(Default)]
+pub(super) struct ServerVersions {
+    by_pid: HashMap<u32, (u64, String)>,
+    latest: Option<String>,
+}
+
+impl ServerVersions {
+    pub fn observe(
+        &mut self,
+        expected_id: &str,
+        team_id: Option<&str>,
+        event: Option<&str>,
+        server_pid: Option<u32>,
+        ts_ms: Option<u64>,
+        parley_version: Option<&str>,
+    ) {
+        if team_id != Some(expected_id) || event == Some("user_handling") {
+            return;
         }
-        if size != *offset {
-            let mut reader = BufReader::new(file);
-            reader.seek(SeekFrom::Start(*offset)).ok()?;
-            read_times(reader, offset, times);
+        let Some(ver) = parse_version(parley_version) else {
+            return;
+        };
+        if let (Some(pid), Some(ts)) = (server_pid, ts_ms) {
+            let update = self
+                .by_pid
+                .get(&pid)
+                .is_none_or(|(old_ts, _)| ts >= *old_ts);
+            if update {
+                self.by_pid.insert(pid, (ts, ver.clone()));
+            }
+            self.latest = Some(ver);
+        } else if matches!(event, Some("team_started" | "team_resumed")) {
+            // Historical-only fallback when an archived row lacks server_pid/ts_ms.
+            // Never used to guess a live server's version.
+            self.latest = Some(ver);
         }
-        Some(times)
+    }
+
+    /// Version of a live server run bound by `(pid, since_ms)`.
+    /// Returns `None` without a credible match (e.g. reused PID from before process birth).
+    pub fn for_live(&self, pid: u32, since_ms: u64) -> Option<&str> {
+        if since_ms == 0 {
+            return None;
+        }
+        let (ts_ms, ver) = self.by_pid.get(&pid)?;
+        (*ts_ms >= since_ms).then_some(ver.as_str())
+    }
+
+    /// Latest server version recorded in the journal (for historical/non-live rows).
+    pub fn latest(&self) -> Option<&str> {
+        self.latest.as_deref()
     }
 }
 
-fn read_times(reader: impl BufRead, offset: &mut u64, times: &mut HashMap<String, Work>) {
+#[derive(Default)]
+pub(super) struct TeamLog {
+    pub times: HashMap<String, Work>,
+    pub versions: ServerVersions,
+}
+
+impl TeamLog {
+    /// Version of the running server with `(pid, since_ms)`, or `None` if unknown.
+    pub fn version(&self, pid: u32, since_ms: u64) -> Option<&str> {
+        self.versions.for_live(pid, since_ms)
+    }
+}
+
+/// Incrementally parses newly appended complete JSONL rows into `versions`.
+pub(super) fn read_versions(
+    reader: impl BufRead,
+    offset: &mut u64,
+    expected_id: &str,
+    versions: &mut ServerVersions,
+) {
     let mut reader = reader;
     let mut line = String::new();
     while let Ok(n) = reader.read_line(&mut line) {
@@ -79,19 +160,87 @@ fn read_times(reader: impl BufRead, offset: &mut u64, times: &mut HashMap<String
             break;
         }
         *offset += n as u64;
-        if let Ok(row) = serde_json::from_str::<Value>(&line)
-            && let Some(name) = row["agent"].as_str()
-        {
-            match row["event"].as_str() {
-                Some("agent_created") => {
-                    times.insert(name.into(), Work::default());
+        if let Ok(row) = serde_json::from_str::<Value>(&line) {
+            versions.observe(
+                expected_id,
+                row["team_id"].as_str(),
+                row["event"].as_str(),
+                row["server_pid"]
+                    .as_u64()
+                    .and_then(|p| u32::try_from(p).ok()),
+                row["ts_ms"].as_u64(),
+                row["parley_version"].as_str(),
+            );
+        }
+        line.clear();
+    }
+}
+
+// Keep cumulative runtime for legacy sessions and server version per run.
+// Keep an offset so refreshes only parse newly appended complete events.
+#[derive(Default)]
+pub(super) struct WorkLog {
+    teams: HashMap<String, (u64, TeamLog)>,
+}
+
+impl WorkLog {
+    pub fn times(&mut self, id: &str) -> Option<&HashMap<String, Work>> {
+        self.team(id).map(|log| &log.times)
+    }
+
+    pub fn team(&mut self, id: &str) -> Option<&TeamLog> {
+        if !session::valid_id(id) || std::env::var("PARLEY_LOG").as_deref() == Ok("0") {
+            return None;
+        }
+        let path = monitor::existing_log_file(&monitor::project_key().ok()?, id)?;
+        let file = open(&path, false).ok()?;
+        let (offset, log) = self.teams.entry(id.to_owned()).or_default();
+        let size = file.metadata().ok()?.len();
+        if size < *offset {
+            *log = TeamLog::default();
+            *offset = 0;
+        }
+        if size != *offset {
+            let mut reader = BufReader::new(file);
+            reader.seek(SeekFrom::Start(*offset)).ok()?;
+            read_times(reader, offset, id, log);
+        }
+        Some(log)
+    }
+}
+
+fn read_times(reader: impl BufRead, offset: &mut u64, expected_id: &str, log: &mut TeamLog) {
+    let mut reader = reader;
+    let mut line = String::new();
+    while let Ok(n) = reader.read_line(&mut line) {
+        if !line.ends_with('\n') {
+            break;
+        }
+        *offset += n as u64;
+        if let Ok(row) = serde_json::from_str::<Value>(&line) {
+            let event = row["event"].as_str();
+            log.versions.observe(
+                expected_id,
+                row["team_id"].as_str(),
+                event,
+                row["server_pid"]
+                    .as_u64()
+                    .and_then(|p| u32::try_from(p).ok()),
+                row["ts_ms"].as_u64(),
+                row["parley_version"].as_str(),
+            );
+            if let Some(name) = row["agent"].as_str() {
+                match event {
+                    Some("agent_created") => {
+                        log.times.insert(name.into(), Work::default());
+                    }
+                    Some("turn_finished") => {
+                        let work = log.times.entry(name.into()).or_default();
+                        let ms = row["duration_ms"].as_u64().unwrap_or_default();
+                        work.ms = work.ms.saturating_add(ms);
+                    }
+                    _ => {}
                 }
-                Some("turn_finished") => {
-                    let work = times.entry(name.into()).or_default();
-                    let ms = row["duration_ms"].as_u64().unwrap_or_default();
-                    work.ms = work.ms.saturating_add(ms);
-                }
-                _ => {}
             }
         }
         line.clear();
@@ -613,25 +762,26 @@ fn consent_covers_every_session_but_a_private_one_names_nobody() {
 
 #[test]
 fn legacy_times_accumulate_completed_turns_until_the_role_is_recreated() {
-    let mut times = HashMap::new();
+    let mut log = TeamLog::default();
     let mut pos = 0;
     let data = br#"{"event":"turn_finished","agent":"a","duration_ms":2000}
 {"event":"agent_restored","agent":"a"}
 {"event":"turn_finished","agent":"a","duration_ms":3500,"tools":4,"usage":{"total":720,"output":35}}
 {"event":"turn_finished","agent":"b","duration_ms":900}
 "#;
-    read_times(&data[..data.len() - 2], &mut pos, &mut times);
-    assert_eq!(times["a"].ms, 5500);
-    assert!(!times.contains_key("b"));
-    read_times(&data[pos as usize..], &mut pos, &mut times);
-    assert_eq!(times["b"].ms, 900);
+    read_times(&data[..data.len() - 2], &mut pos, "team1", &mut log);
+    assert_eq!(log.times["a"].ms, 5500);
+    assert!(!log.times.contains_key("b"));
+    read_times(&data[pos as usize..], &mut pos, "team1", &mut log);
+    assert_eq!(log.times["b"].ms, 900);
     assert_eq!(pos as usize, data.len());
     read_times(
         &b"{\"event\":\"agent_created\",\"agent\":\"a\"}\n"[..],
         &mut pos,
-        &mut times,
+        "team1",
+        &mut log,
     );
-    assert_eq!(times["a"].ms, 0);
+    assert_eq!(log.times["a"].ms, 0);
 }
 
 #[test]
@@ -662,10 +812,73 @@ fn user_handling_format_and_worklog_isolation() {
     assert!(formatted.contains("session=sess-1"), "{formatted}");
 
     // WorkLog only aggregates subagent turn_finished rows and ignores user_handling.
-    let mut times = HashMap::new();
+    let mut log = TeamLog::default();
     let mut pos = 0;
     let line = format!("{row}\n");
-    read_times(line.as_bytes(), &mut pos, &mut times);
-    assert!(times.is_empty());
+    read_times(line.as_bytes(), &mut pos, "team1", &mut log);
+    assert!(log.times.is_empty());
     assert_eq!(pos as usize, line.len());
+}
+
+#[test]
+fn worklog_binds_server_version_to_run_pid_start_and_team_id() {
+    let mut log = TeamLog::default();
+    let mut pos = 0;
+    let data = concat!(
+        // Old run with PID 100 at t=1000s
+        r#"{"team_id":"team1","event":"team_started","parley_version":"2.8.1","server_pid":100,"ts_ms":1000500}"#,
+        "\n",
+        // Hook from newer binary: ignored
+        r#"{"team_id":"team1","event":"user_handling","parley_version":"2.9.0","stage":"final","ts_ms":1001000}"#,
+        "\n",
+        // Wrong team_id: ignored
+        r#"{"team_id":"other","event":"team_started","parley_version":"9.9.9","server_pid":100,"ts_ms":2000500}"#,
+        "\n",
+        // Missing server_pid: never accepted for live runs
+        r#"{"team_id":"team1","event":"team_resumed","parley_version":"2.9.5","ts_ms":2000600}"#,
+        "\n",
+        // Malformed version string: ignored
+        r#"{"team_id":"team1","event":"team_resumed","parley_version":"not-a-version","server_pid":250,"ts_ms":2000700}"#,
+        "\n",
+        // Legitimate resumed 2.9.0 run with PID 200 at t=2000s (snapshot.start = 2000, ts_ms = 2000123)
+        r#"{"team_id":"team1","event":"team_resumed","parley_version":"2.9.0","server_pid":200,"ts_ms":2000123}"#,
+        "\n",
+        // Hook from even newer binary after resume: ignored
+        r#"{"team_id":"team1","event":"user_handling","parley_version":"2.9.1","stage":"final","ts_ms":2002000}"#,
+        "\n",
+    );
+    read_times(data.as_bytes(), &mut pos, "team1", &mut log);
+
+    // Matching old run (PID 100, born at 1000s): returns 2.8.1.
+    assert_eq!(log.version(100, 1_000_000), Some("2.8.1"));
+    // Reused PID 100 from a day later (born at 90_000s): old entry rejected -> None (`?`).
+    assert_eq!(log.version(100, 90_000_000), None);
+    // Legitimate 2.9.0 run without snapshot parley_version (born at 2000s, ts_ms 2000123): returns 2.9.0.
+    assert_eq!(log.version(200, 2_000_000), Some("2.9.0"));
+    // Server born earlier (1900s) and wrote first journal event later (2000.123s): still matches.
+    assert_eq!(log.version(200, 1_900_000), Some("2.9.0"));
+    // Malformed version rejected.
+    assert_eq!(log.version(250, 2_000_000), None);
+    // Unknown PID (e.g. resumed with PARLEY_LOG=0) -> None (`?`).
+    assert_eq!(log.version(300, 2_000_000), None);
+    // Zero lower bound rejected.
+    assert_eq!(log.version(200, 0), None);
+
+    // Strict SemVer parser checks.
+    assert_eq!(parse_version(Some("2.9.0")).as_deref(), Some("2.9.0"));
+    assert_eq!(
+        parse_version(Some("2.10.0-rc.1+build.4")).as_deref(),
+        Some("2.10.0-rc.1+build.4")
+    );
+    for bad in [
+        "",
+        "2.9",
+        "v2.9.0",
+        "2.9.0 ",
+        "2.9.0 extra",
+        "unknown",
+        "1.2.3.4",
+    ] {
+        assert_eq!(parse_version(Some(bad)), None, "{bad:?}");
+    }
 }
