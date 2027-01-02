@@ -1,5 +1,46 @@
 # Zgodność Parley
 
+## Grok Build i własny adapter grok
+
+Nazwa `grok` jest zarezerwowana dla Grok Build 2.x `[unified]`. Jeśli był to
+Twój adapter, zmień jego nazwę w `~/.config/parley/adapters.json` i w szablonach
+zespołów. Parley nie zmienia tych plików. Przy `grok_reselect` wybierz ponownie
+model i podaj `clear_memory: true` w `update`. Aby nadal używać adaptera,
+wskaż jego nową nazwę w `backend`. Dla wbudowanego Groka wybierz `grok-4.7`
+i pomiń `effort`.
+
+Natywna sesja agenta zostaje w Groku. Wyczyszczenie pamięci w Parley
+odłącza ją od roli. Zmiana profilu piaskownicy, zmiana katalogów `--add-dir`
+zarządcy Grok lub brak zapisu profilu w starszym stanie oznacza nową rozmowę. Czat zarządcy wznawiaj przez
+`parley resume ID` z tym samym katalogiem `GROK_HOME`. Zapis zespołu Groka
+przechowuje ten katalog w opcjonalnym polu `grok_source`. Starsze zapisy
+bez tego pola pozostają czytelne.
+
+`parley grok` wymaga terminala do utworzenia zespołu. Wybierz folder, któremu
+ufasz, i sprawdź, czy działają w nim hooki. Zarządca zapisuje stan poza projektem,
+więc obsługuje wyłącznie wyłączoną piaskownicę Groka (`off` lub `disabled`).
+Parley zachowuje ograniczenia agentów. Jeśli nie potrafi przenieść danego
+ograniczenia do innego CLI, odmawia uruchomienia takiego agenta i podaje
+nazwę ograniczenia.
+
+Okna Parley z tym samym katalogiem źródłowym korzystają ze wspólnego profilu
+w `~/.local/state/parley/grok`. Parley uwzględnia zaufane foldery użytkownika,
+ale samo nie zatwierdza folderu. Odtwarza `config.toml` przy starcie, bez
+komentarzy, i dodaje serwer `parley_team`. Zmiany ustawień w tym oknie nie trafiają do oryginału.
+Wykrycie tokenu wpisanego wprost w konfiguracji zatrzymuje start. Użyj
+odwołania `${NAZWA}`. Samo `$NAZWA` wystarcza tylko w poleceniach i argumentach,
+które czyta powłoka. Agenci dostają zmienne środowiskowe z chwili otwarcia
+okna. Jeśli system nie pozwala ich odczytać, dostają tylko te, które Grok
+przekazał serwerowi MCP. Sesje, MCP, wtyczki i osobiste hooki
+pozostają dostępne. Instrukcje zarządcy trafiają przez MCP bez dodatkowego `--rules`.
+
+Grok może zgłosić tryb `acceptEdits` jako `default`. Aby cofnąć zgodę
+ze startu, użyj `parley resume ID --permission-mode default`. W trakcie pracy
+to wiadomość użytkownika wybiera zespół spośród rozmów otwartych w oknie.
+Po wyniki z tła wróć do tej rozmowy w tym samym oknie i napisz w niej.
+Bez powłoki albo w sesji prywatnej poproś wprost o sprawdzenie wyników.
+[Opis budzenia w Groku](events.md#6-budzenie-czatu-i-prywatność).
+
 ## Przejście z 1.x do 2.0.0
 
 Wersja 2.0.0 usuwa `parley service` z `parley_service` i `parley wait`,

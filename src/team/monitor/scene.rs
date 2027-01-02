@@ -51,7 +51,7 @@ fn tool(name: &str, mcp: bool) -> (&'static str, &str) {
     }
     match name {
         "Task" | "Agent" => ("zleca", "pracę"),
-        "Bash" | "run_command" => ("uruchamia", "polecenie"),
+        "Bash" | "run_command" | "run_terminal_command" => ("uruchamia", "polecenie"),
         "read_file" | "view_file" => ("czyta", "plik"),
         "edit_file" => ("zmienia", "plik"),
         "write_file" => ("pisze", "plik"),
@@ -62,6 +62,12 @@ fn tool(name: &str, mcp: bool) -> (&'static str, &str) {
 }
 
 pub(super) fn activity(text: &str) -> (&'static str, String) {
+    if text == "szuka narzędzia" {
+        return ("szuka", "narzędzia".into());
+    }
+    if text == "używa narzędzia" {
+        return ("używa", "narzędzia".into());
+    }
     let (word, arg) = text.split_once(' ').unwrap_or((text, ""));
     let (verb, what) = match word {
         "czyta" => ("czyta", file(arg)),
@@ -282,9 +288,16 @@ fn connect(agents: &[Entry], link: &Link, cards: &mut [Card], offset: usize) {
 }
 
 fn effort(value: &str) -> (&str, Option<u8>) {
+    if value == "brak" {
+        return ("", None);
+    }
+    if value.is_empty()
+        || value.eq_ignore_ascii_case("domyślny")
+        || value.eq_ignore_ascii_case("default")
+    {
+        return ("nieustalony", Some(0));
+    }
     let steps = match value {
-        "brak" => return ("", None),
-        "" | "domyślny" => return ("nieustalony", Some(0)),
         "low" | "minimal" => 1,
         "medium" => 2,
         "high" => 3,
@@ -307,7 +320,10 @@ fn model(raw: &str, effort: &str) -> String {
         .rsplit_once('-')
         .filter(|(_, s)| *s == effort)
         .map_or(name, |(stem, _)| stem);
-    if matches!(name, "" | "domyślny") {
+    if name.is_empty()
+        || name.eq_ignore_ascii_case("domyślny")
+        || name.eq_ignore_ascii_case("default")
+    {
         return "nieustalony".into();
     }
     let mut result = String::new();
@@ -355,7 +371,10 @@ impl Live<'_> {
                 None => Chart::Blank,
             };
         }
-        let builtin = matches!(j.field("backend"), "claude" | "codex" | "agy" | "pi");
+        let builtin = matches!(
+            j.field("backend"),
+            "claude" | "codex" | "agy" | "pi" | "grok"
+        );
         if !builtin || report.is_some_and(|a| !a.measured) {
             return Chart::Missing("bez pomiaru aktywności".into());
         }
@@ -483,6 +502,21 @@ fn visible<'a>(pools: &'a [Provider], boards: &[Snapshot]) -> Vec<&'a Provider> 
                 }
             }
             "claude" | "codex" => selected.push(p),
+            "grok" => {
+                let has_role = boards.iter().any(|b| {
+                    b.root == crate::team::grok::LABEL
+                        || b.root == crate::team::grok::BACKEND
+                        || b.agents
+                            .iter()
+                            .any(|j| j.field("backend") == crate::team::grok::BACKEND)
+                });
+                let has_counters = p.windows.iter().any(|w| w.remaining_percent.is_some());
+                let relevant_stale =
+                    p.status == Status::Stale && (p.read_at_ms.is_some() || !p.windows.is_empty());
+                if has_role || has_counters || relevant_stale {
+                    selected.push(p);
+                }
+            }
             _ if !p.windows.is_empty() => selected.push(p),
             _ => {}
         }
@@ -494,7 +528,8 @@ fn visible<'a>(pools: &'a [Provider], boards: &[Snapshot]) -> Vec<&'a Provider> 
         "claude" => 0,
         "codex" => 1,
         "agy" => 2,
-        _ => 3,
+        "grok" => 3,
+        _ => 4,
     });
     selected
 }
@@ -509,31 +544,59 @@ fn interval(minutes: u64) -> String {
 }
 
 fn left(w: &Window, now: u64) -> Option<f64> {
-    w.remaining_percent
-        .filter(|n| n.is_finite() && w.resets_at_ms.is_none_or(|t| t > now))
-        .map(|n| n.clamp(0.0, 100.0) / 100.0)
+    ui::limits::left(w, now).map(|n| n / 100.0)
 }
 
 fn meter(p: &Provider, pools: &[Provider], now: u64) -> Meter {
-    let short = p.windows.iter().find(|w| !w.is_long());
-    // The tightest one. Unknown windows come last.
-    let need = |w: &Window| left(w, now).map(|n| -n);
-    let long = p
-        .windows
-        .iter()
-        .filter(|w| w.is_long())
-        .max_by(|a, b| need(a).partial_cmp(&need(b)).unwrap());
+    if p.backend == crate::team::grok::BACKEND {
+        let eligible = p.grok_eligible(now);
+        let neutral = !eligible;
+        let w = p.windows.first();
+        let label = w.and_then(ui::limits::period).unwrap_or("plan");
+        let rem = w.and_then(|w| left(w, now));
+        let end = w.and_then(|w| w.resets_at_ms.filter(|&t| t > now));
+        let time_left = if neutral {
+            None
+        } else {
+            w.and_then(|w| w.time_left(now))
+        };
+        let low = if neutral || time_left.is_some() {
+            None
+        } else {
+            w.map(|w| p.low_window(w, now))
+        };
+        let spent = eligible && rem.is_some_and(|n| n <= 0.0);
+        let note = match (spent, p.status, end) {
+            (true, _, Some(t)) => format!("wraca za {}", interval((t - now).div_ceil(60_000))),
+            (true, _, None) => "limit wyczerpany".into(),
+            (_, Status::Unknown, _) => "brak pomiaru".into(),
+            _ if neutral => p
+                .read_at_ms
+                .map(|t| format!("pomiar sprzed {}", interval(now.saturating_sub(t) / 60_000)))
+                .unwrap_or_else(|| "brak pomiaru".into()),
+            _ => String::new(),
+        };
+        return Meter {
+            name: ui::limits::name(p, pools),
+            gauges: vec![Gauge {
+                label: label.into(),
+                left: rem,
+                time_left,
+                renews_in: end.map(|t| (t - now).div_ceil(60_000)),
+                neutral,
+                low,
+            }],
+            note,
+            spent,
+            stale: neutral && p.read_at_ms.is_some(),
+        };
+    }
+    let [short, long] = [false, true].map(|long| ui::limits::tight(p, long, now));
     let mut gauges = Vec::new();
     let mut spent = false;
     let mut reset = None;
     for w in short.into_iter().chain(long) {
-        let label = match w.period() {
-            "5 h" => "5h",
-            "10 h" => "10h",
-            "60 min" => "60m",
-            "7 dni" => "7d",
-            _ => "lim",
-        };
+        let label = ui::limits::period(w).unwrap_or("lim");
         let left = left(w, now);
         let end = w.resets_at_ms.filter(|&t| t > now);
         if left.is_some_and(|n| n <= 0.0) {
@@ -544,9 +607,9 @@ fn meter(p: &Provider, pools: &[Provider], now: u64) -> Meter {
             label: label.into(),
             left,
             time_left: w.time_left(now),
-            renewal: end
-                .map(|t| format!("odnowa za {}", interval((t - now).div_ceil(60_000))))
-                .unwrap_or_default(),
+            renews_in: end.map(|t| (t - now).div_ceil(60_000)),
+            neutral: false,
+            low: None,
         });
     }
     if gauges.is_empty() {
@@ -554,7 +617,9 @@ fn meter(p: &Provider, pools: &[Provider], now: u64) -> Meter {
             label: "5h".into(),
             left: None,
             time_left: None,
-            renewal: String::new(),
+            renews_in: None,
+            neutral: false,
+            low: None,
         });
     }
     let note = match (spent, p.status, reset) {
@@ -572,6 +637,7 @@ fn meter(p: &Provider, pools: &[Provider], now: u64) -> Meter {
         gauges,
         note,
         spent,
+        stale: !spent && p.status == Status::Stale && p.read_at_ms.is_some(),
     }
 }
 
@@ -1094,21 +1160,59 @@ mod tests {
         assert_eq!(m.gauges[0].left, Some(0.004));
         assert_eq!(m.gauges[1].left, Some(0.2));
         assert!(m.note.is_empty());
-        assert_eq!(m.gauges[0].renewal, "odnowa za 1h 52m");
+        assert_eq!(
+            [&m.gauges[0], &m.gauges[1]].map(|g| g.renews_in),
+            [Some(112); 2]
+        );
         assert!((m.gauges[0].time_left.unwrap() - 112. / 300.).abs() < 1e-9);
         assert!((m.gauges[1].time_left.unwrap() - 112. / 10080.).abs() < 1e-9);
         // It renewed at this very moment.
         assert_eq!(meters[1].gauges[0].time_left, None);
-        assert!(meters[1].gauges[0].renewal.is_empty());
+        assert_eq!(meters[1].gauges[0].renews_in, None);
         assert!(!meters[1].spent);
         assert_eq!(meters[1].gauges[0].left, None);
         assert_eq!(meters[1].note, "pomiar sprzed 3d 4h");
         assert_eq!(meters[2].gauges[0].left, None);
         assert_eq!(meters[2].note, "brak pomiaru");
         assert_eq!(meters[3].gauges[0].label, "60m");
-        // The reset is further than the length allows: keep the text only.
+        // The reset is further than the length allows: keep the time only.
         assert_eq!(meters[3].gauges[0].time_left, None);
-        assert_eq!(meters[3].gauges[0].renewal, "odnowa za 1h 52m");
+        assert_eq!(meters[3].gauges[0].renews_in, Some(112));
+    }
+
+    #[test]
+    fn tightest_short_window_is_shown_and_equal_ones_never_swap() {
+        let reset = NOW + 3_600_000;
+        let labels = |windows: Vec<Window>| {
+            let meters = build(&[], None, &[provider("claude", windows)], NOW).meters;
+            let gauges = meters[0].gauges.iter();
+            gauges
+                .map(|g| (g.label.clone(), g.left))
+                .collect::<Vec<_>>()
+        };
+        let all = vec![
+            window("", "5 h", 80., reset),
+            window("", "60 min", 30., reset),
+            // It is over, so its zero says nothing.
+            window("", "10 h", 0., NOW),
+            window("", "7 dni", 50., reset),
+        ];
+        let want = [("60m".to_owned(), Some(0.3)), ("7d".to_owned(), Some(0.5))];
+        assert_eq!(labels(all), want);
+        // An exhausted limit comes back with the last of its windows.
+        let spent = vec![
+            window("", "10 h", 0., reset),
+            window("", "5 h", 0., NOW + 4 * 3_600_000),
+        ];
+        let m = &build(&[], None, &[provider("claude", spent)], NOW).meters[0];
+        assert_eq!(m.note, "wraca za 4h 0m");
+        assert_eq!(m.gauges[0].renews_in, Some(240));
+        let even = vec![
+            window("", "5 h", 40., reset),
+            window("", "60 min", 40., reset),
+        ];
+        let turned = even.iter().rev().cloned().collect();
+        assert_eq!(labels(even), labels(turned));
     }
 
     #[test]
@@ -1131,8 +1235,8 @@ mod tests {
             painted += usize::from(next != old);
             old = next;
         }
-        // 69 cells in 5 hours, without the last one, which the mark never takes.
-        assert!((12..=13).contains(&painted), "{painted}");
+        // Once a minute for the time and at most 13 times for the mark: 63 cells in 5 hours.
+        assert!((60..=73).contains(&painted), "{painted}");
     }
 
     #[test]
@@ -1141,7 +1245,7 @@ mod tests {
             "agy",
             vec![
                 window("Gemini", "5 h · extra", 80., NOW + 60000),
-                window("Claude", "5 h", 0., NOW + 52 * 60000),
+                window("Claude and GPT models", "5 h", 0., NOW + 52 * 60000),
             ],
         )];
         let fallback = build(&[], None, &limits, NOW).meters;
@@ -1160,7 +1264,7 @@ mod tests {
         );
         let scene = build(&[b], None, &limits, NOW);
         assert_eq!(scene.meters.len(), 2);
-        assert_eq!(scene.meters[0].name, "agy Claude");
+        assert_eq!(scene.meters[0].name, "agy Claude/GPT");
         assert!(scene.meters[0].spent);
         assert_eq!(scene.meters[1].gauges[0].label, "5h");
         assert_eq!(scene.cards[0].effort, "high");
@@ -1353,5 +1457,311 @@ mod tests {
         let s = scene(&boards, 5000);
         assert!(s.cards[1].awaited && !s.cards[2].awaited);
         assert_eq!(s.cards[0].what, "na a");
+    }
+}
+
+#[cfg(test)]
+mod grok_screen {
+    use super::*;
+    use crate::team::monitor::Activity;
+    use serde_json::json;
+
+    const NOW: u64 = 1_893_456_000_000;
+    const WEEK_MS: u64 = 7 * 24 * 3_600_000;
+
+    fn mk_entry(name: &str, backend: &str, status: &str) -> Entry {
+        let mut activity = Activity::idle();
+        activity.start = NOW / 1000 - 30;
+        activity.last = activity.start;
+        activity.events.clear();
+        Entry {
+            generation: 0,
+            info: json!({
+                "status": status,
+                "backend": backend,
+                "name": name,
+                "indent": "",
+                "work_ms": 0
+            }),
+            usage: None,
+            activity,
+        }
+    }
+
+    fn mk_board(root: &str, agents: Vec<Entry>) -> Snapshot {
+        Snapshot {
+            pid: 42,
+            agents,
+            id: "abcdef012345".into(),
+            root: root.into(),
+            start: NOW / 1000 - 60,
+            launch: None,
+            usage: None,
+            private: Some(false),
+            shared: false,
+        }
+    }
+
+    fn mk_provider(
+        backend: &str,
+        status: Status,
+        read_at_ms: Option<u64>,
+        windows: Vec<Window>,
+    ) -> Provider {
+        Provider {
+            backend: backend.into(),
+            status,
+            windows,
+            read_at_ms,
+            source: "test".into(),
+            observed: Default::default(),
+            history: Default::default(),
+            expired_short: Default::default(),
+            behind_latch: Default::default(),
+        }
+    }
+
+    fn mk_win(scope: &str, label: &str, left: Option<f64>, reset: Option<u64>) -> Window {
+        Window {
+            scope: scope.into(),
+            label: label.into(),
+            remaining_percent: left,
+            resets_at_ms: reset,
+        }
+    }
+
+    #[test]
+    fn grok_worker_is_measured_fixed_effort_distinct_and_never_default() {
+        let mut fixed = mk_entry("grok-fixed", "grok", "running");
+        fixed.info["model"] = json!("grok-4.7");
+        fixed.info["effort_supported"] = json!(false);
+        fixed.activity.note("szuka narzędzia");
+
+        let mut unselected = mk_entry("grok-pick", "grok", "paused");
+        unselected.info["choice_required"] = json!(true);
+        unselected.info["model"] = json!("default");
+        unselected.info["effort"] = json!("domyślny");
+
+        let boards = [mk_board(crate::team::grok::LABEL, vec![fixed, unselected])];
+        let scene = build(
+            &boards,
+            None,
+            &[],
+            (&Links::default(), Period::Minute),
+            (NOW, Instant::now()),
+        );
+        // Backend grok is measured (shows Loading, not "bez pomiaru aktywności").
+        assert_eq!(
+            scene.cards[0].chart,
+            Chart::Missing("wczytuję wykres".into())
+        );
+        assert_eq!(scene.cards[0].model, "grok-4.7");
+        assert_eq!(scene.cards[0].steps, None);
+        assert!(scene.cards[0].effort.is_empty());
+        assert_eq!(
+            (scene.cards[0].verb.as_str(), scene.cards[0].what.as_str()),
+            ("szuka", "narzędzia")
+        );
+
+        // Unselected worker is distinct from fixed model and never displays "domyślny"/"default".
+        assert_eq!(scene.cards[1].model, "nieustalony");
+        assert_eq!(scene.cards[1].effort, "nieustalony");
+        assert_eq!(scene.cards[1].steps, Some(0));
+        assert_eq!(scene.cards[1].state, State::Ask);
+        assert_eq!(scene.cards[1].what, "wymaga wyboru modelu");
+        let debug = format!("{scene:?}");
+        assert!(!debug.contains("domyśln") && !debug.contains("default"));
+    }
+
+    #[test]
+    fn grok_visibility_order_and_meter_variants() {
+        let base_limits = |grok: Provider| {
+            vec![
+                mk_provider(
+                    "agy",
+                    Status::Ok,
+                    Some(NOW),
+                    vec![mk_win(
+                        "Gemini Models",
+                        "5 h",
+                        Some(80.0),
+                        Some(NOW + 3_600_000),
+                    )],
+                ),
+                grok,
+                mk_provider(
+                    "codex",
+                    Status::Ok,
+                    Some(NOW),
+                    vec![mk_win("primary", "5 h", Some(60.0), Some(NOW + 3_600_000))],
+                ),
+                mk_provider(
+                    "claude",
+                    Status::Ok,
+                    Some(NOW),
+                    vec![mk_win(
+                        "five_hour",
+                        "5 h",
+                        Some(70.0),
+                        Some(NOW + 3_600_000),
+                    )],
+                ),
+            ]
+        };
+
+        // Unrelated installation: unknown empty Grok without role allocates no meter.
+        let unrelated = base_limits(mk_provider("grok", Status::Unknown, None, vec![]));
+        let names: Vec<_> = build(
+            &[],
+            None,
+            &unrelated,
+            (&Links::default(), Period::Minute),
+            (NOW, Instant::now()),
+        )
+        .meters
+        .into_iter()
+        .map(|m| m.name)
+        .collect();
+        assert_eq!(names, ["claude", "codex", "agy"]);
+
+        // Live Grok role with unknown measurement shows single "plan" gauge (no synthetic 5h).
+        let grok_board = [mk_board(crate::team::grok::LABEL, vec![])];
+        let s = build(
+            &grok_board,
+            None,
+            &unrelated,
+            (&Links::default(), Period::Minute),
+            (NOW, Instant::now()),
+        );
+        assert_eq!(
+            s.meters.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["claude", "codex", "agy", "grok"]
+        );
+        let gm = &s.meters[3];
+        assert_eq!(gm.gauges.len(), 1);
+        assert_eq!(gm.gauges[0].label, "plan");
+        assert!(gm.gauges[0].neutral);
+        assert_eq!(gm.note, "brak pomiaru");
+        assert!(!gm.spent);
+
+        // Fresh null-period reading preserves fractional remainder, omits time_left, offers reset note.
+        let null_grok = mk_provider(
+            "grok",
+            Status::Ok,
+            Some(NOW),
+            vec![mk_win("plan", "plan", Some(57.75), Some(NOW + WEEK_MS))],
+        );
+        let s = build(
+            &[],
+            None,
+            &base_limits(null_grok),
+            (&Links::default(), Period::Minute),
+            (NOW, Instant::now()),
+        );
+        let gm = &s.meters[3];
+        assert_eq!(gm.gauges[0].label, "plan");
+        assert_eq!(gm.gauges[0].left, Some(0.5775));
+        assert_eq!(gm.gauges[0].time_left, None);
+        assert!(!gm.gauges[0].neutral);
+        assert_eq!(gm.gauges[0].low, Some(false));
+        assert!(!gm.spent);
+        assert_eq!(gm.gauges[0].renews_in, Some(7 * 1440));
+
+        // Monthly reading uses "mies.", omits time_left.
+        let monthly = mk_provider(
+            "grok",
+            Status::Ok,
+            Some(NOW),
+            vec![mk_win(
+                "plan",
+                "miesiąc",
+                Some(45.0),
+                Some(NOW + 20 * 86_400_000),
+            )],
+        );
+        let s = build(
+            &[],
+            None,
+            &base_limits(monthly),
+            (&Links::default(), Period::Minute),
+            (NOW, Instant::now()),
+        );
+        assert_eq!(s.meters[3].gauges[0].label, "mies.");
+        assert_eq!(s.meters[3].gauges[0].time_left, None);
+        assert_eq!(s.meters[3].gauges[0].low, Some(false));
+
+        // Weekly reading uses "7d" and real time_left.
+        let weekly = mk_provider(
+            "grok",
+            Status::Ok,
+            Some(NOW),
+            vec![mk_win("plan", "7 dni", Some(40.0), Some(NOW + WEEK_MS / 2))],
+        );
+        let s = build(
+            &[],
+            None,
+            &base_limits(weekly),
+            (&Links::default(), Period::Minute),
+            (NOW, Instant::now()),
+        );
+        assert_eq!(s.meters[3].gauges[0].label, "7d");
+        assert!(s.meters[3].gauges[0].time_left.is_some());
+        assert!(!s.meters[3].gauges[0].neutral);
+
+        // Stale zero reading is neutral, never spent, keeps age note.
+        let stale_zero = mk_provider(
+            "grok",
+            Status::Stale,
+            Some(NOW - 15 * 60_000),
+            vec![mk_win("plan", "plan", Some(0.0), Some(NOW + 3_600_000))],
+        );
+        let s = build(
+            &[],
+            None,
+            &base_limits(stale_zero),
+            (&Links::default(), Period::Minute),
+            (NOW, Instant::now()),
+        );
+        let gm = &s.meters[3];
+        assert!(gm.gauges[0].neutral);
+        assert!(!gm.spent);
+        assert_eq!(gm.gauges[0].time_left, None);
+        assert_eq!(gm.note, "pomiar sprzed 15m");
+
+        // Renewed (expired) reading clears amount, neutral, not spent.
+        let renewed = mk_provider(
+            "grok",
+            Status::Stale,
+            Some(NOW - 60_000),
+            vec![mk_win("plan", "plan", Some(0.0), Some(NOW))],
+        );
+        let s = build(
+            &[],
+            None,
+            &base_limits(renewed),
+            (&Links::default(), Period::Minute),
+            (NOW, Instant::now()),
+        );
+        assert_eq!(s.meters[3].gauges[0].left, None);
+        assert!(s.meters[3].gauges[0].neutral);
+        assert!(!s.meters[3].spent);
+
+        // Fresh zero reading sets spent=true and attaches recovery note.
+        let fresh_zero = mk_provider(
+            "grok",
+            Status::Ok,
+            Some(NOW),
+            vec![mk_win("plan", "plan", Some(0.0), Some(NOW + 90 * 60_000))],
+        );
+        let s = build(
+            &[],
+            None,
+            &base_limits(fresh_zero),
+            (&Links::default(), Period::Minute),
+            (NOW, Instant::now()),
+        );
+        assert!(s.meters[3].spent);
+        assert!(!s.meters[3].gauges[0].neutral);
+        assert_eq!(s.meters[3].note, "wraca za 1h 30m");
     }
 }

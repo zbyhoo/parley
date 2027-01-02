@@ -543,9 +543,11 @@ fn brief(name: &str, args: &Value) -> String {
             format!("przeszukuje {path}")
         }
         "szukanie" | "websearch" | "web_search" | "webfetch" => "korzysta z sieci".into(),
-        "terminal" | "bash" | "run_command" => {
+        "terminal" | "bash" | "run_command" | "run_terminal_command" => {
             terminal_brief(first(&["command", "cmd", "CommandLine"]).unwrap_or_default())
         }
+        "search_tool" => "szuka narzędzia".into(),
+        "use_tool" => "używa narzędzia".into(),
         "mcp" => format!("MCP · {}", args["tool"].as_str().unwrap_or("narzędzie")),
         "?" => "wywołuje narzędzie".into(),
         "wynik bez wywołania" => "wynik narzędzia".into(),
@@ -631,6 +633,21 @@ impl Trace {
         done: Option<(bool, String)>,
         count: bool,
     ) {
+        self.call_with(ms, id, name, args, done, count, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_with(
+        &mut self,
+        ms: u64,
+        id: Option<u64>,
+        name: &str,
+        args: &Value,
+        // Whether it failed and the text of the result.
+        done: Option<(bool, String)>,
+        count: bool,
+        track_repeats: bool,
+    ) {
         let existing = id.and_then(|id| self.ops.iter_mut().find(|op| op.id == Some(id)));
         let complete = match name {
             "terminal" => meaningful(&args["command"]),
@@ -639,13 +656,20 @@ impl Trace {
             _ => meaningful(args),
         };
         // Codex lists edited files, but not the changes, so edits of one file
-        // look the same.
-        let key = (name != "edycja" && !waits(name, args)).then(|| hash((name, args)));
+        // look the same. Sanitized Grok frames carry no distinguishing arguments.
+        let key =
+            (track_repeats && name != "edycja" && !waits(name, args)).then(|| hash((name, args)));
         let signature = key.filter(|_| complete);
         let bare = key.filter(|_| {
             !complete
                 && match name {
-                    "terminal" | "szukanie" | "?" | "wynik bez wywołania" => false,
+                    "terminal"
+                    | "run_terminal_command"
+                    | "search_tool"
+                    | "use_tool"
+                    | "szukanie"
+                    | "?"
+                    | "wynik bez wywołania" => false,
                     "MCP" => meaningful(&args["tool"]),
                     _ => true,
                 }
@@ -805,6 +829,41 @@ impl Trace {
                 )),
                 false,
             ),
+            "tool_call" | "tool_call_update" => {
+                let Some(id) = key("grok", &v["toolCallId"]) else {
+                    return;
+                };
+                let is_start = v["type"] == "tool_call";
+                let done = match v["status"].as_str() {
+                    Some("completed") => Some((false, "koniec".to_owned())),
+                    Some("failed" | "error" | "rejected" | "denied") => {
+                        Some((true, "błąd".to_owned()))
+                    }
+                    Some("cancelled" | "canceled") => Some((true, "anulowano".to_owned())),
+                    // pending, running, in_progress or missing status keep the span open.
+                    _ => None,
+                };
+                let raw_name = v["toolName"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        is_start
+                            .then(|| grok_kind_name(v["kind"].as_str()))
+                            .flatten()
+                    });
+                let sanitized_name = raw_name
+                    .map(|s| super::label(&clean(s), 48))
+                    .filter(|s| !s.is_empty());
+                let name = sanitized_name.as_deref().unwrap_or("?");
+                let mut args = json!({});
+                if let Some(loc) = first_location(&v["locations"]) {
+                    let safe = super::label(&clean(loc), 120);
+                    if !safe.is_empty() {
+                        args["path"] = json!(safe);
+                    }
+                }
+                self.call_with(ms, Some(id), name, &args, done, is_start, false);
+            }
             _ if v["event"] == "step_update" && v["step_update"]["step_type"] == "tool" => {
                 let s = &v["step_update"];
                 let id = key("agy", &s["step_index"]);
@@ -836,6 +895,31 @@ impl Trace {
         }
     }
 }
+fn grok_kind_name(kind: Option<&str>) -> Option<&'static str> {
+    match kind? {
+        "read" => Some("read_file"),
+        "edit" | "write" => Some("write"),
+        "search" => Some("grep"),
+        "execute" | "shell" | "terminal" => Some("run_terminal_command"),
+        _ => None,
+    }
+}
+
+fn first_location(v: &Value) -> Option<&str> {
+    if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) {
+        return Some(s);
+    }
+    for item in v.as_array()? {
+        if let Some(s) = item.as_str().filter(|s| !s.trim().is_empty()) {
+            return Some(s);
+        }
+        if let Some(s) = item["path"].as_str().filter(|s| !s.trim().is_empty()) {
+            return Some(s);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1253,6 +1337,168 @@ mod tests {
                     "state":state,"tool_name":"view_file","tool_info":{"parameters":{"AbsolutePath":"a"}}}}), 1);
             }
             assert_eq!((t.open(), t.ops[0].failed), (open, failed), "{state}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod grok_screen_trace {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn short_labels_interleaved_ids_multiline_and_redaction() {
+        let mut t = Trace::default();
+        for (i, (tool_name, loc, expected)) in [
+            ("read_file", Some("src/lib.rs"), "czyta src/lib.rs"),
+            ("grep", Some("src"), "przeszukuje src"),
+            ("glob", Some("src"), "przeszukuje src"),
+            ("list_dir", Some("src"), "przeszukuje src"),
+            ("write", Some("src/out.rs"), "zapisuje src/out.rs"),
+            ("run_terminal_command", None, "terminal"),
+            ("search_tool", None, "szuka narzędzia"),
+            ("use_tool", None, "używa narzędzia"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("id-{i}");
+            let mut ev = json!({
+                "type": "tool_call",
+                "toolCallId": id,
+                "toolName": tool_name,
+                "status": "pending",
+                "rawInput": {"secret": "SECRET_INPUT_CANARY"},
+                "rawOutput": {"text": "SECRET_OUTPUT_CANARY"},
+                "thought": "SECRET_THOUGHT_CANARY"
+            });
+            if let Some(path) = loc {
+                ev["locations"] = json!([{"path": path}]);
+            }
+            t.observe(&ev, 100 + i as u64);
+            assert_eq!(t.ops.back().unwrap().brief, expected, "{tool_name}");
+            t.observe(
+                &json!({"type":"tool_call_update","toolCallId":id,"status":"completed"}),
+                200 + i as u64,
+            );
+        }
+        assert_eq!(t.total, 8);
+        assert!(!t.open());
+        let dump = serde_json::to_string(&t.ops).unwrap();
+        assert!(!dump.contains("SECRET_INPUT_CANARY"));
+        assert!(!dump.contains("SECRET_OUTPUT_CANARY"));
+        assert!(!dump.contains("SECRET_THOUGHT_CANARY"));
+    }
+
+    #[test]
+    fn start_once_progress_stays_open_duplicate_terminal_ignored_and_multiline_id_internal() {
+        let mut t = Trace::default();
+        let multi = "call-2\nSECRET_ID_LINE";
+        // Start two interleaved calls.
+        t.observe(
+            &json!({"type":"tool_call","toolCallId":"call-1","toolName":"read_file","status":"pending","locations":["src/a.rs"]}),
+            100,
+        );
+        t.observe(
+            &json!({"type":"tool_call","toolCallId":multi,"toolName":"run_terminal_command","status":"running"}),
+            120,
+        );
+        // Duplicate start for call-1 must not double-count.
+        t.observe(
+            &json!({"type":"tool_call","toolCallId":"call-1","toolName":"read_file","status":"running"}),
+            130,
+        );
+        assert_eq!(t.total, 2);
+        assert!(t.open());
+
+        // Missing-status progress update never closes the call.
+        t.observe(
+            &json!({"type":"tool_call_update","toolCallId":"call-1"}),
+            150,
+        );
+        assert!(t.open());
+        assert_eq!(t.ops[0].end, None);
+
+        // Close multiline call as failed; duplicate terminal update must be ignored.
+        t.observe(
+            &json!({"type":"tool_call_update","toolCallId":multi,"status":"failed"}),
+            200,
+        );
+        t.observe(
+            &json!({"type":"tool_call_update","toolCallId":multi,"status":"completed"}),
+            250,
+        );
+        assert!(t.open()); // call-1 still open
+        assert_eq!(t.ops[1].end, Some(200));
+        assert!(t.ops[1].failed);
+
+        // Close call-1 as completed; duplicate cancelled update ignored.
+        t.observe(
+            &json!({"type":"tool_call_update","toolCallId":"call-1","status":"completed"}),
+            300,
+        );
+        t.observe(
+            &json!({"type":"tool_call_update","toolCallId":"call-1","status":"cancelled"}),
+            350,
+        );
+        assert!(!t.open());
+        assert_eq!(t.ops[0].end, Some(300));
+        assert!(!t.ops[0].failed);
+
+        // Multiline ID must never appear in displayed fields.
+        let dump = serde_json::to_string(&t.ops).unwrap();
+        assert!(!dump.contains("SECRET_ID_LINE"));
+        assert!(!dump.contains("call-2"));
+
+        // Orphan non-terminal updates do not grow state; orphan terminal updates stay bounded.
+        for i in 0..200 {
+            t.observe(
+                &json!({"type":"tool_call_update","toolCallId":format!("orphan-run-{i}"),"status":"running"}),
+                400 + i,
+            );
+        }
+        assert_eq!(t.ops.len(), 2);
+        for i in 0..100 {
+            t.observe(
+                &json!({"type":"tool_call_update","toolCallId":format!("orphan-end-{i}"),"status":"cancelled"}),
+                700 + i,
+            );
+        }
+        assert!(t.ops.len() <= 48);
+        assert!(t.recent.len() <= 1024);
+        assert!(!t.open());
+        assert_eq!(t.total, 2);
+    }
+
+    #[test]
+    fn repeated_grok_calls_without_distinguishing_args_never_trigger_loop_alarm() {
+        for (tool_name, locations) in [
+            ("run_terminal_command", Value::Null),
+            ("use_tool", Value::Null),
+            ("search_tool", Value::Null),
+            ("read_file", json!([{"path": "src/lib.rs"}])),
+        ] {
+            let mut t = Trace::default();
+            for i in 1..=5u64 {
+                let id = format!("{tool_name}-{i}");
+                let mut start = json!({
+                    "type": "tool_call",
+                    "toolCallId": id,
+                    "toolName": tool_name,
+                    "status": "running",
+                });
+                if !locations.is_null() {
+                    start["locations"] = locations.clone();
+                }
+                t.observe(&start, i * 1000);
+                t.observe(
+                    &json!({"type": "tool_call_update", "toolCallId": id, "status": "completed"}),
+                    i * 1000 + 200,
+                );
+            }
+            assert_eq!(t.total, 5, "{tool_name}");
+            assert_eq!(t.repeats(6000), 0, "{tool_name} must not false-alarm");
+            assert!(!t.open(), "{tool_name}");
         }
     }
 }

@@ -1297,8 +1297,11 @@ fn discovery_skips_parley_and_cli_state_directories() {
         (".config/parley/scratch", None),
         (".codex/scratch", None),
         (".claude/scratch", None),
+        (".grok/scratch", None),
         ("own-codex/scratch", Some("CODEX_HOME")),
         ("own-claude/scratch", Some("CLAUDE_CONFIG_DIR")),
+        ("own-grok/scratch", Some("GROK_HOME")),
+        ("original-grok/scratch", Some("PARLEY_GROK_SOURCE")),
     ]
     .into_iter()
     .enumerate()
@@ -1329,7 +1332,12 @@ fn relative_cli_state_paths_are_excluded_from_registration_and_history() {
     fs::create_dir_all(&teams).unwrap();
     fs::set_permissions(&teams, fs::Permissions::from_mode(0o700)).unwrap();
     let mut observer = f.command("source");
-    for (id, variable) in [("codex", "CODEX_HOME"), ("claude", "CLAUDE_CONFIG_DIR")] {
+    for (id, variable) in [
+        ("codex", "CODEX_HOME"),
+        ("claude", "CLAUDE_CONFIG_DIR"),
+        ("grok", "GROK_HOME"),
+        ("original", "PARLEY_GROK_SOURCE"),
+    ] {
         let state = format!("state-{id}");
         let mut cmd = f.command(&format!("{state}/scratch"));
         cmd.env(variable, "..")

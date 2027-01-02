@@ -121,6 +121,7 @@ fn host(s: &str) -> &'static str {
     match s {
         "codex" | "Codex · MCP" => "codex",
         "claude" | "Claude Code · MCP" => "claude",
+        "grok" | "Grok Build · MCP" => "grok",
         "pi" | "Pi · MCP" | "Demo · Pi" => "pi",
         _ => "—",
     }
@@ -379,7 +380,8 @@ pub(in crate::team) fn public_session_active(key: &str) -> bool {
             && super::process::matches(&path, p.pid, p.start)
         {
             if marker {
-                crate::team::launcher::HOSTS.contains(&p.root.as_str())
+                (crate::team::launcher::HOSTS.contains(&p.root.as_str())
+                    || p.root == crate::team::grok::BACKEND)
                     && p.shared.unwrap_or_else(|| {
                         p.id.as_deref()
                             .is_some_and(|id| crate::team::requests::registered_owner(key, id))
@@ -388,7 +390,7 @@ pub(in crate::team) fn public_session_active(key: &str) -> bool {
                 p.shared == Some(true)
                     && matches!(
                         p.root.as_str(),
-                        "Codex · MCP" | "Claude Code · MCP" | "Pi · MCP"
+                        "Codex · MCP" | "Claude Code · MCP" | "Grok Build · MCP" | "Pi · MCP"
                     )
             }
         } else {
@@ -749,4 +751,11 @@ fn runtime_discovery_rejects_stale_and_unsafe_snapshots_without_removing_them() 
     index.live(key, &dir).unwrap();
     assert!(index.rows.values().next().unwrap().agents.is_none());
     assert!(file.is_symlink());
+}
+
+#[test]
+fn grok_screen_global_host_mapping() {
+    assert_eq!(host("grok"), "grok");
+    assert_eq!(host(crate::team::grok::LABEL), "grok");
+    assert_eq!(host("unknown"), "—");
 }

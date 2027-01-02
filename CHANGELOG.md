@@ -1,5 +1,33 @@
 # Zmiany w Parley
 
+## Niewydane
+
+- Monitor pokazuje czas do odnowy krótkiego i długiego okna limitu przy
+  paskach w widoku zespołu i obok `↻` w widoku globalnym.
+- W węższym oknie monitor układa trzy lub więcej kart limitów w dwóch
+  rzędach, jeśli jest na to miejsce.
+- Widok globalny podaje, którego okna dotyczy procent. Gdy widać kilka
+  pul AGY, monitor pokazuje nazwy rodzin modeli, np. `agy Claude/GPT`.
+- Gdy dostawca ma kilka krótkich okien, karta pokazuje to, które najbardziej
+  ogranicza pracę. Gdy wyczerpało się kilka, pokazuje to, które odnowi się
+  najpóźniej.
+- Grok Build 2.x może prowadzić zespół przez `parley grok` albo pracować
+  jako agent z modelem `grok-4.7` bez pola `effort`. Monitor i `parley quota`
+  pokazują pozostały limit planu, jeśli konto go udostępnia.
+- Groka można wybrać w menu `parley` i wznowić przez `parley resume ID`.
+  Wyniki rozmowy w tle czekają na powrót do niej w tym samym oknie.
+  Zarządca wymaga wyłączonej piaskownicy Groka. Bez powłoki poproś
+  o sprawdzenie wyników w czacie. [Ustawienia Groka](README.md#grok-build).
+- W trybie edycji agent Grok zapisuje bez pytania w projekcie i w katalogach
+  `--add-dir`. Pod Codexem w `workspace-write` nie zapisze w tych katalogach.
+  Testy i kompilacja wymagają reguły zgody albo trybu `auto`. Agent Grok
+  tylko do odczytu nie używa serwerów MCP.
+- Gdy agent Grok albo agent pod zarządcą Grok nie może zachować ograniczenia
+  zarządcy, Parley nie uruchomi go i poda nazwę ograniczenia.
+  Dotyczy to też zakazów, które Grok rozumie inaczej niż Claude Code lub Pi.
+  [Lista ograniczeń](README.md#uprawnienia-i-pytania).
+- Jeśli masz własny adapter `grok`, [zmień jego nazwę](docs/compatibility.md#grok-build-i-własny-adapter-grok).
+
 ## 2.8.1 (2027-01-01)
 
 - Paski limitów w widoku zespołu pokazują teraz, ile limitu zostało, a nie ile

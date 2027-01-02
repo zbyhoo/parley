@@ -263,7 +263,7 @@ fn send(db: &Db, me: &str, team: &str, a: &Value) -> Result<Value> {
     let mut result = db.transaction(|| {
         let link = links::checked_link(db, me, dst)?;
         let created = link.is_none();
-        ensure!(!created || discoverable, "Source unavailable. Use a project directory outside HOME itself, temporary trees and Parley, Codex or Claude state directories, or ask the user to run parley requests link DIRECTORY in their terminal.");
+        ensure!(!created || discoverable, "Source unavailable. Use a project directory outside HOME itself, temporary trees and Parley, Codex, Claude or Grok state directories, or ask the user to run parley requests link DIRECTORY in their terminal.");
         ensure!(!created || !manual_only.contains(dst), catalog::MISSING);
         let prior = rows(
             db,

@@ -179,7 +179,8 @@ impl AgentReport {
             name: j.profile.name.clone(),
             generation: j.generation,
             turn: j.turn,
-            measured: super::super::config::BUILTINS.contains(&backend),
+            measured: super::super::config::BUILTINS.contains(&backend)
+                || backend == super::super::grok::BACKEND,
             born_ms: a.pulse.born_ms,
             trail: thin(a.pulse.view(period), most),
             now: a.pulse.now(),

@@ -65,19 +65,30 @@ impl Exclusions {
     fn new() -> Result<Self> {
         let home = fs::canonicalize(std::env::var_os("HOME").context("missing HOME")?)?;
         // The CLI catalog also resolves nonempty relative overrides from cwd.
-        let custom = ["CODEX_HOME", "CLAUDE_CONFIG_DIR"]
-            .into_iter()
-            .filter_map(std::env::var_os)
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from);
-        let state = [".local/state/parley", ".config/parley", ".codex", ".claude"]
-            .iter()
-            .map(|p| home.join(p))
-            .chain(custom)
-            .map(|p| p.canonicalize().unwrap_or(p))
-            // A setting that covers HOME must not hide every project.
-            .filter(|p| !home.starts_with(p))
-            .collect();
+        let custom = [
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "GROK_HOME",
+            "PARLEY_GROK_SOURCE",
+        ]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+        let state = [
+            ".local/state/parley",
+            ".config/parley",
+            ".codex",
+            ".claude",
+            ".grok",
+        ]
+        .iter()
+        .map(|p| home.join(p))
+        .chain(custom)
+        .map(|p| p.canonicalize().unwrap_or(p))
+        // A setting that covers HOME must not hide every project.
+        .filter(|p| !home.starts_with(p))
+        .collect();
         Ok(Self {
             home,
             temp: std::env::temp_dir().canonicalize().ok(),

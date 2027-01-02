@@ -10,9 +10,10 @@ use std::process::{Command, Stdio};
 pub(super) mod access;
 mod claude;
 mod codex;
+mod grok;
 mod pi;
 
-pub const HOSTS: [&str; 3] = ["claude", "codex", "pi"];
+pub const HOSTS: [&str; 4] = ["claude", "codex", "grok", "pi"];
 
 fn ids(entry: &Value) -> Vec<&str> {
     entry["models"]
@@ -42,7 +43,7 @@ fn menu(auto: bool) -> Result<()> {
         println!("  {}   parley {name:<9} {summary}", i + 1);
     }
     if choices.is_empty() {
-        println!("  Brak koordynatora w PATH. Zainstaluj Codex, Claude Code lub Pi.");
+        println!("  Brak koordynatora w PATH. Zainstaluj Claude Code, Codex, Grok Build lub Pi.");
     }
     let mut names = config::backends(&reg);
     names.retain(|n| data[n]["available"] != false);
@@ -84,6 +85,9 @@ fn models(args: &[String]) -> Result<()> {
         if force && let Err(e) = config::refresh_agy(&reg) {
             eprintln!("Parley · {e}. Pozostawiam poprzedni katalog Antigravity.");
         }
+        if force && let Err(e) = config::refresh_grok(&reg) {
+            eprintln!("Parley · {e}. Pozostawiam poprzedni katalog Groka.");
+        }
         config::models(&reg, !force)
     })?;
     if args.iter().any(|a| a == "--json") {
@@ -93,6 +97,10 @@ fn models(args: &[String]) -> Result<()> {
     for (name, entry) in data.as_object().unwrap() {
         let role = if entry["installed"] != true {
             "brak w PATH"
+        } else if entry["reason"] == "unsupported_version" {
+            "niedostępny · wymagany Grok Build 2.x [unified]"
+        } else if name == "grok" && entry["available"] == false {
+            "koordynator · podagent niedostępny (sprawdź katalog modeli)"
         } else if entry["available"] == false && entry["coordinator"] == true {
             "koordynator · podagent niedostępny (LM Studio wyłączone lub bez modelu)"
         } else if entry["coordinator"] == true {
@@ -111,7 +119,7 @@ fn models(args: &[String]) -> Result<()> {
         if models.is_empty() {
             println!(
                 "    {}",
-                if name == "agy" && entry["installed"] == true {
+                if matches!(name.as_str(), "agy" | "grok") && entry["installed"] == true {
                     "brak danych · parley models --refresh"
                 } else {
                     "brak danych"
@@ -119,7 +127,13 @@ fn models(args: &[String]) -> Result<()> {
             );
         }
         for id in models {
-            let selected = if entry["configured_model"] == id {
+            let selected = if name == "grok" {
+                if config::fixed_models(entry).any(|fixed| fixed == id) {
+                    "  (effort: brak)"
+                } else {
+                    "  (nieznany effort · niedostępny)"
+                }
+            } else if entry["configured_model"] == id {
                 "  (wybrany w Pi)"
             } else {
                 ""
@@ -128,7 +142,7 @@ fn models(args: &[String]) -> Result<()> {
         }
     }
     println!(
-        "\n  Dane lokalne. Dostęp do kont nie został sprawdzony. Dla Pi Parley pyta tylko\n  lokalny serwer LM Studio o listę modeli, bez ich ładowania."
+        "\n  Lista modeli nie potwierdza dostępu do kont. Dla Pi Parley pyta tylko\n  lokalny serwer LM Studio o listę modeli, bez ich ładowania."
     );
     Ok(())
 }
@@ -206,6 +220,12 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
     if alias && args == ["rex-tab"] {
         let _ = super::rex_tab::run();
         return Ok(());
+    }
+    if alias
+        && let [action, rest @ ..] = args
+        && action == "wake-grok"
+    {
+        return super::wake::grok_wait(rest);
     }
     if super::help::handle(args, alias)? {
         return Ok(());
@@ -308,6 +328,11 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
                 std::env::var_os("PARLEY_WORKER").is_none(),
                 "Parley workers cannot start a team server"
             );
+            // One static definition serves every Grok window.
+            let own_grok = rest == ["--coordinator", super::grok::BACKEND];
+            if own_grok {
+                grok::server_env()?;
+            }
             // Windows opened before an upgrade can still pass these flags. The
             // mode of the CLI now decides alone.
             let legacy = rest
@@ -333,9 +358,15 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
                 {
                     (host.as_str(), Some(id), false)
                 }
+                _ if own_grok => (super::grok::BACKEND, None, false),
                 _ => bail!("invalid team server arguments"),
             };
             let route = super::route::enter(host)?;
+            let run_id = match &route {
+                Some(r) if own_grok => Some(grok::window(r)?),
+                None if own_grok => bail!("foreign coordinator process"),
+                _ => run_id,
+            };
             if let Some(r) = &route {
                 ensure!(
                     run_id.as_deref() == Some(&r.launch),
@@ -347,16 +378,18 @@ pub(crate) fn run(args: &[String], alias: bool) -> Result<()> {
                     "coordinator changed conversation"
                 );
             }
-            let routed_codex = host == "codex" && route.is_some();
-            let foreground = if routed_codex {
+            // These hosts can keep several connections open.
+            let many = matches!(host, "codex" | "grok") && route.is_some();
+            let foreground = if many {
                 super::route::foreground()?
             } else {
                 None
             };
-            let standby = routed_codex && foreground.is_none();
+            let standby = many && foreground.is_none();
             let mut team = Team::new(match host {
                 "claude" => "Claude Code · MCP",
                 "pi" => "Pi · MCP",
+                "grok" => super::grok::LABEL,
                 _ => "Codex · MCP",
             })?;
             team.coordinator = host.into();
@@ -598,6 +631,9 @@ fn interactive(host: &str, opts: &[String]) -> bool {
             .any(|a| matches!(a.as_str(), "--help" | "-h" | "--version" | "-V"))
             && codex::interactive(opts);
     }
+    if host == "grok" {
+        return grok::interactive(opts);
+    }
     let mut args = opts.iter().map(String::as_str).peekable();
     let mut first_positional = true;
     while let Some(arg) = args.next() {
@@ -740,6 +776,41 @@ fn takes_value(host: &str, key: &str) -> bool {
                 | "--use-theme"
                 | "--tui-mode"
         ),
+        "grok" => matches!(
+            key,
+            "--add-dir"
+                | "--agent"
+                | "--agents"
+                | "--allow"
+                | "--allowedTools"
+                | "--allowed-tools"
+                | "--cwd"
+                | "--debug-file"
+                | "--deny"
+                | "--disallowedTools"
+                | "--disallowed-tools"
+                | "--effort"
+                | "--json-schema"
+                | "--leader-socket"
+                | "-m"
+                | "--max-turns"
+                | "--output-format"
+                | "--permission-mode"
+                | "--prompt-file"
+                | "--prompt-json"
+                | "--reasoning-effort"
+                | "--mode"
+                | "--exclude-tools"
+                | "--ref"
+                | "--rules"
+                | "-s"
+                | "--sandbox"
+                | "--session-id"
+                | "--system-prompt-file"
+                | "--system-prompt-override"
+                | "--tools"
+                | "--worktree-ref"
+        ),
         _ => false,
     }
 }
@@ -775,6 +846,48 @@ fn subcommand(host: &str, arg: &str) -> bool {
         "pi" => matches!(
             arg,
             "install" | "remove" | "uninstall" | "update" | "list" | "config" | "auth" | "mcp"
+        ),
+        "grok" => matches!(
+            arg,
+            "about"
+                | "agent"
+                | "agent-host"
+                | "ah"
+                | "automations"
+                | "bedrock"
+                | "clone"
+                | "cloud"
+                | "completions"
+                | "dashboard"
+                | "disk-usage"
+                | "doctor"
+                | "du"
+                | "env"
+                | "export"
+                | "generate-rule"
+                | "help"
+                | "inspect"
+                | "leader"
+                | "login"
+                | "logout"
+                | "mcp"
+                | "memory"
+                | "models"
+                | "persist"
+                | "plugin"
+                | "rule"
+                | "sessions"
+                | "setup"
+                | "team"
+                | "trace"
+                | "update"
+                | "usage"
+                | "v"
+                | "version"
+                | "whoami"
+                | "worker"
+                | "worktree"
+                | "wrap"
         ),
         _ => false,
     }
@@ -850,10 +963,22 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
             "Wznów zespół przez parley resume [id]"
         );
     }
+    let separator = |cli: &[String]| cli.iter().position(|v| v == "--").unwrap_or(cli.len());
+    if host == "grok" {
+        let opts = &cli[..separator(&cli)];
+        // Without a window there is nobody to manage a team.
+        if resume.is_none() && !interactive(host, opts) {
+            let mut cmd = host_command(host, private);
+            super::grok::original(&mut cmd)?;
+            cmd.env_remove("PARLEY_COORDINATOR");
+            return Err(cmd.args(&cli).exec()).with_context(|| format!("starting {host}"));
+        }
+        grok::check(opts)?;
+    }
     let limited = resume.is_some() && limit_file(&run_id)?.try_exists()?;
     if limited && !access::Access::parse(host, &cli).chooses_mode() {
         let mode = match host {
-            "claude" => ["--permission-mode", "plan"],
+            "claude" | "grok" => ["--permission-mode", "plan"],
             "pi" if config::pi_modes() => ["--perm", "plan"],
             "pi" => ["--tools", "read,grep,find,ls"],
             _ => ["--sandbox", "read-only"],
@@ -861,12 +986,13 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
         cli.splice(0..0, mode.map(String::from));
     }
     // Only explicit launch options count, never a prompt or a configuration file.
-    let opts = &cli[..cli.iter().position(|v| v == "--").unwrap_or(cli.len())];
+    let opts = &cli[..separator(&cli)];
     let interactive = interactive(host, opts);
     let mut native = access::Access::parse(host, opts);
     if host == "claude" {
         native.no_hooks = claude::hooks_off(opts);
     }
+    native.passable()?;
     if !native.unsupported.is_empty() {
         eprintln!(
             "Parley · Te opcje dotyczą tylko zarządcy i nie ograniczą agentów: {}.",
@@ -876,7 +1002,12 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
     let own = native.own_cli_only();
     if !own.is_empty() {
         eprintln!(
-            "Parley · Te zakazy obejmą tylko agentów {host}, bo inne CLI nie mają odpowiednika: {}.",
+            "Parley · Te zakazy obejmą tylko agentów {host}{}, bo inne CLI nie mają odpowiednika: {}.",
+            if host == "claude" {
+                " i grok (gdy Grok ma to narzędzie)"
+            } else {
+                ""
+            },
             own.join(", ")
         );
     }
@@ -911,10 +1042,13 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
     }
     let exe = super::exe_paths()?;
     let mut cmd = host_command(host, private);
+    super::grok::original(&mut cmd)?;
     if let Some(canonical) = &exe.canonical {
         cmd.env(super::STABLE_EXE_ENV, &exe.stable)
             .env(super::CANONICAL_EXE_ENV, canonical);
     }
+    // Attaching waits for the mode that only a hook can report.
+    let grok_wake = interactive && !private && !worker && native.grok_shell();
     native.attach(&mut cmd)?;
     let options = native.server_options()?;
     // 2.1.333 added protection against rapid asyncRewake loops.
@@ -924,6 +1058,8 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
         && match host {
             "claude" => claude_version >= Some([2, 1, 333]) && !native.no_hooks,
             "codex" => !codex::hooks_off(opts),
+            // A helper in the background of the chat replaces the socket.
+            "grok" => false,
             _ => true,
         })
     .then(|| super::wake::channel().ok())
@@ -1070,6 +1206,40 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
             if resume.is_some() {
                 cmd.arg("--resume").arg(&id);
             }
+        }
+        "grok" => {
+            let id = match resume {
+                Some(id) => {
+                    ensure!(super::grok::valid(id), "invalid coordinator session ID");
+                    id.to_owned()
+                }
+                None => super::grok::uuid()?,
+            };
+            grok::attach(
+                &mut cmd,
+                &cli,
+                &grok::Launch {
+                    exe: &exe,
+                    native: &id,
+                    resume: resume.is_some(),
+                    private,
+                    wake: grok_wake,
+                },
+            )?;
+            if let Some(value) = &options {
+                cmd.env(access::OPTIONS, value);
+            }
+            super::route::install(
+                &mut cmd,
+                host,
+                &run_id,
+                Some(&id),
+                read_only,
+                route_wait_limit_ms,
+                interactive && !private && !worker,
+            )?;
+            super::hooks::bind(&mut cmd, Some(&id))?;
+            super::hooks::attach(&mut cmd, host, &run_id, private, claude_version)?;
         }
         "pi" => {
             ensure!(

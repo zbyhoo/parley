@@ -102,6 +102,9 @@ pub(super) enum Phase {
     Unknown,
     Working(Option<u64>),
     Stopped(u64),
+    /// Grok shows background completions after Ctrl+C without starting a turn.
+    /// Notify the user as usual, but keep the listener until the next turn.
+    GrokCancelled(u64),
     Detached,
 }
 
@@ -137,7 +140,7 @@ impl Phase {
 
 // Esc, a hook timeout or an API error can end a turn without Stop. A turn
 // without any sign of life for this long no longer hides anything.
-const QUIET_MS: u64 = 10 * 60_000;
+pub(super) const QUIET_MS: u64 = 10 * 60_000;
 
 /// The last hook, tool call or wait() of the coordinator.
 static ACTIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -148,6 +151,12 @@ pub(super) fn active(at: u64) {
 
 fn quiet_since() -> u64 {
     ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Both the server and a helper with a signal already in flight must wait.
+pub(super) fn grok_hold(phase: Phase, now: u64) -> bool {
+    matches!(phase, Phase::GrokCancelled(_))
+        || matches!(phase, Phase::Stopped(at) if now.saturating_sub(at) < 1000)
 }
 
 fn live_phase(phase: Phase, now: u64) -> Phase {
@@ -178,10 +187,15 @@ pub(super) struct Progress {
 struct Idle {
     native: String,
     stream: Option<UnixStream>, // Codex has a separate queue command.
+    /// Grok waits in a background command of the chat.
+    helper: bool,
 }
 
 impl Idle {
     fn connected(&mut self) -> bool {
+        if self.helper {
+            return super::route::grok::is_armed(&self.native);
+        }
         self.stream.as_mut().is_none_or(|socket| {
             socket
                 .read(&mut [0])
@@ -391,6 +405,7 @@ fn receive(socket: UnixStream, host: &str, team: &str) -> Result<()> {
             state.idle = Some(Idle {
                 native,
                 stream: (host != "codex").then_some(socket),
+                helper: false,
             });
         }
         "StopFailure" | "Interrupt" => {
@@ -545,6 +560,15 @@ pub(super) fn seen(team: &str, id: u64) {
     }
 }
 
+/// The same for the requests of other projects.
+pub(super) fn seen_requests(team: &str) {
+    if let Some(sent) = &mut STATE.lock().unwrap().sent
+        && sent.team == team
+    {
+        sent.requests = None;
+    }
+}
+
 /// Send the signal, unless the user or a hook has changed the state since the
 /// reservation.
 fn signal(reserved: Reserved, generation: u64, user: u64) -> Result<(), Reserved> {
@@ -555,7 +579,11 @@ fn signal(reserved: Reserved, generation: u64, user: u64) -> Result<(), Reserved
     let Some(mut idle) = state.idle.take() else {
         return Err(reserved);
     };
-    if let Some(socket) = &mut idle.stream {
+    if idle.helper {
+        if super::route::grok::signal(&idle.native).is_err() {
+            return Err(reserved);
+        }
+    } else if let Some(socket) = &mut idle.stream {
         if socket.write_all(b"!").is_err() {
             return Err(reserved);
         }
@@ -786,10 +814,12 @@ fn decide(team: &mut Team, now: u64, notices: &[Value], phase: Phase) -> Result<
     let (working, stopped) = match phase {
         Phase::Detached => return Ok(()),
         // Stop is recorded before Claude or Pi attaches its wake listener.
-        Phase::Stopped(at) if now.saturating_sub(at) < 1000 => (true, false),
+        Phase::Stopped(at) | Phase::GrokCancelled(at) if now.saturating_sub(at) < 1000 => {
+            (true, false)
+        }
         // The coordinator handles its own team. It cannot answer another one.
         Phase::Working(_) => (true, false),
-        Phase::Stopped(_) => (false, true),
+        Phase::Stopped(_) | Phase::GrokCancelled(_) => (false, true),
         Phase::Unknown => (false, false),
     };
     let notices = if working { &[] } else { notices };
@@ -912,7 +942,10 @@ fn decide(team: &mut Team, now: u64, notices: &[Value], phase: Phase) -> Result<
         }
         STATE.lock().unwrap().settling = None;
         let alert = match old {
-            Some(kind) => Some((kind.into(), Some(ids.join(", ")))),
+            Some(kind) => Some((
+                kind.into(),
+                Some(notify::return_hint(&team.coordinator, &ids.join(", "))),
+            )),
             None if !question && alert.is_some() && matches!(request, Ok(Some(_))) => {
                 Some(("attention".into(), None))
             }
@@ -949,6 +982,7 @@ pub(super) fn tick(
         active(now);
         return decide(team, now, &[], Phase::Working(None));
     }
+    let grok = team.coordinator == super::grok::BACKEND;
     let (generation, ready, check, phase, missed) = {
         let Ok(mut state) = STATE.try_lock() else {
             return Ok(());
@@ -960,6 +994,16 @@ pub(super) fn tick(
             drop(state);
             return decide(team, now, &[], phase);
         }
+        // A short turn of Grok can start and end between two ticks.
+        if grok
+            && let Phase::Stopped(end) | Phase::GrokCancelled(end) = phase
+            && state.waking.as_ref().is_some_and(|(_, at)| {
+                u128::from(now.saturating_sub(end)) < at.elapsed().as_millis()
+            })
+        {
+            state.waking = None;
+            team.events.attention.warned = false;
+        }
         if state
             .waking
             .as_ref()
@@ -968,6 +1012,15 @@ pub(super) fn tick(
         {
             drop(state);
             return decide(team, now, &[], Phase::Working(None));
+        }
+        // The user has started a turn before the helper could end. Whatever that
+        // turn has not read needs another signal.
+        if grok
+            && state.waking.is_none()
+            && state.sent.as_ref().is_some_and(|sent| sent.team == team.id)
+            && let Some(store) = &team.store
+        {
+            state.missed |= super::route::grok::unsignal(&store.id);
         }
         // No turn has started for a whole minute.
         state.missed |= state.waking.take().is_some_and(|(id, _)| id == team.id);
@@ -980,6 +1033,14 @@ pub(super) fn tick(
         if check {
             state.request_check = Some(Instant::now());
         }
+        if grok {
+            let settled = team.store.as_ref().filter(|_| !grok_hold(phase, now));
+            state.idle = settled.map(|s| Idle {
+                native: s.id.clone(),
+                stream: None,
+                helper: true,
+            });
+        }
         let ready = !private
             && state.idle.as_mut().is_some_and(|idle| {
                 team.store.as_ref().is_some_and(|s| idle.native == s.id)
@@ -991,7 +1052,7 @@ pub(super) fn tick(
     if let Some(reserved) = missed {
         release(team, reserved);
     }
-    if ready && path().is_some() {
+    if ready && (grok || path().is_some()) {
         let mut ids = team.due_events(now, false);
         let user = super::route::current()
             .ok()
@@ -1052,6 +1113,67 @@ pub(super) fn tick(
         return Ok(());
     }
     decide(team, now, notices, phase)
+}
+
+/// The command that waits in the background of a Grok chat, without the IDs. None
+/// when a permission rule of Grok could not name this path exactly.
+pub(super) fn grok_helper(exe: &super::ExePaths) -> Option<String> {
+    let path = exe.stable.to_str()?;
+    (exe.stable.is_absolute()
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._+@-".contains(&b)))
+    .then(|| format!("{path} team wake-grok"))
+}
+
+pub(super) const GROK_OFF: &str = "Automatic wake is off in this window.";
+pub(super) const GROK_ASK: &str = "End your turn and ask the user to write to you once Parley shows that the agents have finished.";
+
+/// Whether the launcher has allowed the helper in this window.
+pub(super) fn grok_enabled() -> bool {
+    // Never set in a private window or for an agent.
+    cfg!(test) || std::env::var("PARLEY_GROK_WAKE").as_deref() == Ok("1")
+}
+
+/// What the manager should know about its wake-up while agents work.
+pub(super) fn grok_state(team: &Team) -> Option<Value> {
+    if !team.has_active_work() {
+        return None;
+    }
+    let manual =
+        |reason: &str| Some(json!({"state":"manual","hint":format!("{reason} {GROK_ASK}")}));
+    if !grok_enabled() {
+        return manual(GROK_OFF);
+    }
+    if !team.native.grok_shell() {
+        return manual("The current mode or rules do not allow the waiting command.");
+    }
+    match super::route::grok::state(&team.id).ok()? {
+        ("off", Some(command)) => Some(json!({"state":"off","command":command,
+            "hint":"Run this exact command once with run_terminal_command and block_until_ms=0, without notify_on_output, then end your turn."})),
+        ("manual", _) => manual(GROK_OFF),
+        (state, _) => Some(json!({"state":state,"hint":"End your turn."})),
+    }
+}
+
+/// The helper itself. It knows nothing about the work and has no rights.
+pub(super) fn grok_wait(args: &[String]) -> Result<()> {
+    use super::route::grok::{Helper, Wait};
+    let [project, launch, native, team] = args else {
+        bail!("invalid helper arguments");
+    };
+    ensure!(!excluded(), "no automatic wake in this session");
+    let helper = Helper::arm(project, launch, native, team)?;
+    loop {
+        match helper.check() {
+            Wait::Ready => {
+                println!("PARLEY_READY");
+                return Ok(());
+            }
+            Wait::Closed => return Ok(()),
+            Wait::Waiting => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
 }
 
 pub(super) fn context(team: &str, native: &str) -> String {
@@ -1481,6 +1603,7 @@ fn coordinator_turn_controls_attention() -> Result<()> {
                 STATE.lock().unwrap().idle = Some(Idle {
                     native: "thread".into(),
                     stream: Some(server),
+                    helper: false,
                 });
                 tick(team, &[], false, stopped)?;
                 Ok(client.read(&mut [0]).is_ok_and(|n| n == 1))
@@ -1545,6 +1668,7 @@ fn coordinator_turn_controls_attention() -> Result<()> {
                 STATE.lock().unwrap().idle = Some(Idle {
                     native: "thread".into(),
                     stream: Some(server),
+                    helper: false,
                 });
                 Ok(client)
             };
@@ -1617,6 +1741,7 @@ fn coordinator_turn_controls_attention() -> Result<()> {
                 STATE.lock().unwrap().idle = Some(Idle {
                     native: "thread".into(),
                     stream: Some(server),
+                    helper: false,
                 });
                 if case == "wake" {
                     tick(&mut team, &[], false, stopped)?;
@@ -2154,4 +2279,280 @@ fn attention_never_loses_or_repeats_a_call() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Ends the helper and its shell also when a test fails.
+#[cfg(test)]
+struct GrokHelper(std::process::Child);
+
+#[cfg(test)]
+impl GrokHelper {
+    /// What the helper has printed.
+    #[track_caller]
+    fn end(&mut self) -> Result<String> {
+        let line = std::panic::Location::caller().line();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.0.try_wait()?.is_none() {
+            ensure!(
+                Instant::now() < deadline,
+                "line {line}: the helper still waits"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut text = String::new();
+        self.0.stdout.take().unwrap().read_to_string(&mut text)?;
+        Ok(text)
+    }
+}
+
+#[cfg(test)]
+impl Drop for GrokHelper {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            unsafe { libc::killpg(self.0.id() as i32, libc::SIGKILL) };
+        }
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn grok_wake_signals_once_for_unread_events() -> Result<()> {
+    use super::route::grok::{fixture, is_armed, report, signal};
+    use crate::team::{Job, Task};
+    use std::os::unix::process::CommandExt;
+    const TEST: &str = "team::wake::grok_wake_signals_once_for_unread_events";
+    const NATIVE: &str = "00000000-0000-4000-8000-00000000000a";
+    let role = std::env::var("TEST_PARLEY_GROK_WAKE");
+    if role.as_deref() == Ok("helper") {
+        let project = std::env::var("TEST_PARLEY_GROK_PROJECT")?;
+        return grok_wait(&[&project, "host", NATIVE, "host"].map(String::from));
+    }
+    if role.as_deref() != Ok("server") {
+        let d = tempfile::tempdir()?;
+        let out = Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST])
+            .current_dir(d.path())
+            .env_clear()
+            .envs(monitor::test_env())
+            .env("HOME", d.path())
+            .env("PATH", d.path())
+            .env("PARLEY_RUN", "host")
+            .env("TEST_PARLEY_GROK_WAKE", "server")
+            .output()?;
+        assert!(out.status.success(), "{out:?}");
+        return Ok(());
+    }
+    project::write("notify", &json!(false))?;
+    let route = fixture(&monitor::directory()?, "host", NATIVE)?;
+    // The only test of this process.
+    unsafe { std::env::set_var(super::route::KEY, &route) };
+    let mut team = Team::default();
+    team.id = "host".into();
+    team.coordinator = super::grok::BACKEND.into();
+    team.bind(NATIVE, false)?;
+    let start = || -> Result<GrokHelper> {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "\"$0\" --exact \"$1\" --nocapture; exit $?"])
+            .arg(std::env::current_exe()?)
+            .arg(TEST)
+            // Grok may not pass the variables of Parley to a shell.
+            .env_remove(super::route::KEY)
+            .env("TEST_PARLEY_GROK_WAKE", "helper")
+            .env("TEST_PARLEY_GROK_PROJECT", monitor::project_key()?)
+            .env("GROK_HOME", "/")
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()?;
+        let mut helper = GrokHelper(child);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !is_armed(NATIVE) {
+            ensure!(helper.0.try_wait()?.is_none(), "the helper has ended");
+            ensure!(Instant::now() < deadline, "the helper has not started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(helper)
+    };
+    for name in ["one", "two"] {
+        let mut worker = Job::new(Task {
+            name: name.into(),
+            ..Default::default()
+        });
+        worker.turn = 1;
+        worker.info["status"] = json!("running");
+        team.jobs.push(worker);
+    }
+    let push = |team: &mut Team, i: usize| {
+        team.events.push(Some(&team.jobs[i]), "result", "test");
+        team.events.pending.back_mut().unwrap().event.ts_ms = 1;
+    };
+    let woken = |team: &Team| team.events.pending.iter().filter(|p| p.woken).count();
+    let stopped = Some(Phase::Stopped(1));
+    let working = Some(Phase::Working(None));
+
+    // A result that comes before the helper still wakes the manager.
+    push(&mut team, 0);
+    tick(&mut team, &[], false, stopped)?;
+    assert_eq!(woken(&team), 0);
+    assert!(signal(NATIVE).is_err());
+    let mut helper = start()?;
+    // Nothing interrupts a turn of the user, nor one that has just ended.
+    tick(&mut team, &[], false, working)?;
+    tick(&mut team, &[], false, Some(Phase::Stopped(project::now())))?;
+    assert_eq!(woken(&team), 0);
+    tick(&mut team, &[], false, stopped)?;
+    assert_eq!(woken(&team), 1);
+    assert_eq!(helper.end()?.matches("PARLEY_READY").count(), 1);
+    assert!(!is_armed(NATIVE));
+
+    // The woken turn has ended so soon that nobody saw it at work. The helper
+    // waits on when the result has already been read.
+    let stopped = Some(Phase::Stopped(project::now()));
+    std::thread::sleep(Duration::from_millis(1100));
+    team.ack_events(&[1])?;
+    let mut helper = start()?;
+    for _ in 0..3 {
+        tick(&mut team, &[], false, stopped)?;
+    }
+    assert!(helper.0.try_wait()?.is_none() && is_armed(NATIVE));
+    push(&mut team, 1);
+    tick(&mut team, &[], false, stopped)?;
+    assert!(helper.end()?.contains("PARLEY_READY"));
+
+    // The manager has read everything just before the signal came.
+    tick(&mut team, &[], false, working)?;
+    team.ack_events(&[2])?;
+    let mut helper = start()?;
+    signal(NATIVE)?;
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(helper.0.try_wait()?.is_none() && is_armed(NATIVE));
+    // So does a reply of a tool that has shown the result during a turn.
+    push(&mut team, 0);
+    let id = team.events.pending.back().unwrap().event.id;
+    assert!(team.reserve_wake(&[id], false)?);
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(helper.0.try_wait()?.is_none() && is_armed(NATIVE));
+    team.release_wake(&[id]);
+    // The user writes just before the signal. Their turn goes on, and only what
+    // it has not read wakes the manager later.
+    for read in [true, false] {
+        report(
+            "UserPromptSubmit",
+            NATIVE,
+            &json!({"prompt_id":format!("u{read}")}),
+        )?;
+        tick(&mut team, &[], false, stopped)?;
+        assert_eq!(woken(&team), 1);
+        tick(&mut team, &[], false, working)?;
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(helper.0.try_wait()?.is_none() && is_armed(NATIVE));
+        if read {
+            seen(&team.id, id);
+        }
+        let end = json!({"prompt_id":format!("u{read}"),"reason":"end_turn"});
+        report("Stop", NATIVE, &end)?;
+        tick(&mut team, &[], false, Some(Phase::Stopped(project::now())))?;
+        assert_eq!(woken(&team), usize::from(read));
+        if read {
+            std::thread::sleep(Duration::from_millis(1700));
+            assert!(helper.0.try_wait()?.is_none() && is_armed(NATIVE));
+            team.release_wake(&[id]);
+        }
+    }
+    tick(&mut team, &[], false, stopped)?;
+    assert!(helper.end()?.contains("PARLEY_READY"));
+    tick(&mut team, &[], false, working)?;
+
+    // The user goes to another chat. What they left ends there and calls them,
+    // and the manager of this chat starts only after they come back.
+    const OTHER: &str = "00000000-0000-4000-8000-00000000000b";
+    team.ack_events(&[id])?;
+    let mut helper = start()?;
+    let message =
+        |native: &str, id: &str| report("UserPromptSubmit", native, &json!({"prompt_id":id}));
+    message(OTHER, "b1")?;
+    push(&mut team, 1);
+    assert!(!hand_over(&mut team));
+    assert!(team.events.pending.back().unwrap().notified && woken(&team) == 0);
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(helper.0.try_wait()?.is_none());
+    message(NATIVE, "a1")?;
+    report(
+        "Stop",
+        NATIVE,
+        &json!({"prompt_id":"a1","reason":"end_turn"}),
+    )?;
+    tick(&mut team, &[], false, stopped)?;
+    assert!(helper.end()?.contains("PARLEY_READY"));
+
+    // An unread event from an earlier signal does not wake in a circle.
+    let mut helper = start()?;
+    tick(&mut team, &[], false, working)?;
+    team.checkpoint();
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(helper.0.try_wait()?.is_none());
+    report("SessionStart", NATIVE, &json!({}))?;
+    drop(helper);
+
+    // Grok displays background completions after Ctrl+C but does not start a
+    // turn. Notify the user and keep the same helper for their next message.
+    team.ack_events(&[team.events.pending.back().unwrap().event.id])?;
+    let mut helper = start()?;
+    message(NATIVE, "cancel")?;
+    tick(&mut team, &[], false, working)?;
+    report("StopCancelled", NATIVE, &json!({"prompt_id":"cancel"}))?;
+    for job in &mut team.jobs {
+        job.info["status"] = json!("done");
+    }
+    push(&mut team, 0);
+    let phase = || super::route::current().unwrap().unwrap().phase;
+    std::thread::sleep(Duration::from_millis(1100));
+    tick(&mut team, &[], false, Some(phase()))?;
+    assert_eq!(woken(&team), 0);
+    assert!(team.events.pending.back().unwrap().notified);
+    assert!(helper.0.try_wait()?.is_none() && is_armed(NATIVE));
+    // Another cancelled turn changes nothing.
+    message(NATIVE, "again")?;
+    tick(&mut team, &[], false, Some(phase()))?;
+    report("StopCancelled", NATIVE, &json!({"prompt_id":"again"}))?;
+    std::thread::sleep(Duration::from_millis(1100));
+    tick(&mut team, &[], false, Some(phase()))?;
+    assert!(woken(&team) == 0 && is_armed(NATIVE));
+    message(NATIVE, "back")?;
+    tick(&mut team, &[], false, Some(phase()))?;
+    assert_eq!(woken(&team), 0);
+    report("Stop", NATIVE, &json!({"prompt_id":"back"}))?;
+    tick(&mut team, &[], false, stopped)?;
+    assert!(helper.end()?.contains("PARLEY_READY"));
+    assert_eq!(woken(&team), 1);
+
+    // The end of the chat closes it without waking anybody, also after Ctrl+C.
+    tick(&mut team, &[], false, working)?;
+    let mut helper = start()?;
+    message(NATIVE, "last")?;
+    report("StopCancelled", NATIVE, &json!({"prompt_id":"last"}))?;
+    report("SessionEnd", NATIVE, &json!({}))?;
+    assert!(!helper.end()?.contains("PARLEY_READY"));
+    drain();
+    Ok(())
+}
+
+#[test]
+fn grok_wake_needs_a_plain_path() {
+    let helper = |path: &str| grok_helper(&super::ExePaths::from_stable(path.into()));
+    assert_eq!(
+        helper("/opt/homebrew/bin/parley").as_deref(),
+        Some("/opt/homebrew/bin/parley team wake-grok")
+    );
+    for path in [
+        "/my apps/parley",
+        "/a*/parley",
+        "/a(1)/parley",
+        "parley",
+        "/a;b/parley",
+    ] {
+        assert!(helper(path).is_none(), "{path}");
+    }
 }

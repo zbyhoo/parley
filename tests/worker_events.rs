@@ -1,5 +1,7 @@
 //! Exercise the real MCP process with an isolated, scripted CLIs.
 mod common;
+#[path = "common/grok.rs"]
+pub mod grok;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -941,4 +943,39 @@ fn provider_errors_never_relay_mcp_diagnostics() {
         assert_eq!(reply["status"], "failed", "{reply}");
         assert!(!reply.to_string().contains("PRIVATE_VALUE"), "{reply}");
     }
+}
+
+#[test]
+fn grok_matrix_terminal_events_and_ephemeral_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = grok::Server::new(dir.path());
+    for (task, code) in [
+        ("BADOPTIONS", "exit_nonzero"),
+        ("MISMATCH", "session_mismatch"),
+        ("DENIED", "permission_denied"),
+        ("PARTIAL", "output_limit"),
+        ("ERROR", "usage_limit"),
+    ] {
+        c.call("spawn", json!({"agents":[{"name":"g","backend":"grok","model":"grok-4.7","task":task,"persistent":false}]}));
+        let end = c.call("wait", json!({"name":"g"}));
+        assert_eq!(end["code"], code, "{end}");
+        assert_eq!(end["status"], "failed");
+        assert_eq!(end["exit_code"], if task == "BADOPTIONS" { 2 } else { 0 });
+        assert!(end["session_id"].is_null() && !end.to_string().contains("PRIVATE"));
+        if task == "DENIED" {
+            assert_eq!(end["denied_action"], "write");
+        }
+        if task == "ERROR" {
+            assert_eq!(end["turn_usage"]["total"], 13);
+        }
+        c.call("send", json!({"name":"g","message":"again"}));
+        let again = c.call("wait", json!({"name":"g"}));
+        assert_eq!(again["result"], "ok", "{task}: {again}");
+        c.call("remove", json!({"name":"g"}));
+    }
+    let ids = fs::read_to_string(dir.path().join("turns")).unwrap();
+    assert_eq!(
+        ids.lines().collect::<std::collections::HashSet<_>>().len(),
+        10
+    );
 }

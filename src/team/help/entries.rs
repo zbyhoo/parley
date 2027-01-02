@@ -53,7 +53,7 @@ pub(super) const COMMANDS: &[Entry] = &[
         name: "",
         summary: "Wybierz zainstalowanego koordynatora",
         usage: &["parley [--no-monitor]"],
-        details: "Pokazuje zainstalowane CLI, które mogą prowadzić czat (Claude Code, Codex, Pi), i dostępnych podagentów. W terminalu czeka na wybór numeru, nazwy lub q i uruchamia czat z zespołem.",
+        details: "Pokazuje zainstalowane CLI, które mogą prowadzić czat (Claude Code, Codex, Grok Build, Pi), i dostępnych podagentów. W terminalu czeka na wybór numeru, nazwy lub q i uruchamia czat z zespołem.",
         options: &[("--no-monitor", "Bez automatycznego panelu monitora w Rex i Herdr.")],
         scope: (Session, HOST_SCOPE),
         effect: "Od razu.",
@@ -62,9 +62,9 @@ pub(super) const COMMANDS: &[Entry] = &[
         examples: &[("parley", "Wybór koordynatora w bieżącym katalogu.")],
         errors: &[(
             "Brak koordynatora w PATH",
-            "Zainstaluj Codex, Claude Code lub Pi i sprawdź PATH.",
+            "Zainstaluj Codex, Claude Code, Grok Build lub Pi i sprawdź PATH.",
         )],
-        see: &["claude", "codex", "pi", "models"],
+        see: &["claude", "codex", "grok", "pi", "models"],
         ..ENTRY
     },
     Entry {
@@ -120,6 +120,31 @@ pub(super) const COMMANDS: &[Entry] = &[
         see: &["uprawnienia", "rozmowy", "resume"],
     },
     Entry {
+        name: "grok",
+        summary: "Czat w Grok Build z zespołem agentów",
+        usage: &["parley grok [--no-monitor] [--private] [argumenty Groka]"],
+        details: "Wymaga Grok Build 2.x [unified]. Najpierw uruchom grok w katalogu projektu i sprawdź logowanie oraz zaufanie do folderu. Zarządca wymaga wyłączonej piaskownicy Groka (off lub disabled) i aktywnych hooków. Opcje CLI pokaże grok --help. Bez terminala, w trybie drukowania i przy podkomendach działa sam Grok bez zespołu.
+Gdy budzenie jest dostępne, Parley ustawia GROK_AUTO_WAKE=1 tylko w tym oknie. Bez powłoki, po odmowie lub w trybie prywatnym poproś w czacie o sprawdzenie wyników. Po wyniki z tła wróć do danej rozmowy w tym samym oknie i napisz w niej.",
+        options: HOST_OPTIONS,
+        defaults: "Grok korzysta z osobnego profilu Parley. Zmiany ustawień w oknie Parley nie trafiają do oryginalnego config.toml. Tam wprowadzaj trwałe zmiany. Grok może pokazać acceptEdits jako zwykły tryb. Aby cofnąć zgodę na edycję, użyj parley resume ID --permission-mode default.",
+        scope: (Session, HOST_SCOPE),
+        effect: HOST_EFFECT,
+        caller: (User, HOST_CALLER),
+        output: HOST_OUTPUT,
+        examples: &[
+            ("parley grok", "Nowy czat i zespół."),
+            ("parley grok --permission-mode plan", "Agenci tylko czytają."),
+            ("grok --help", "Opcje samego Groka."),
+        ],
+        errors: &[
+            NO_CLI, USE_RESUME,
+            ("Zarządca Parley w Groku nie może działać w sandboxie", "Wybierz innego zarządcę albo profil off lub disabled, jeśli pozwalają na to zasady projektu."),
+            ("Parley nie może przekazać agentom ograniczenia …", "Popraw wartość podanej opcji albo ją usuń. Opcje bez wpływu na uprawnienia przechodzą do Groka."),
+            ("Parley nie kopiuje danych logowania", "Zastąp token w podanym ustawieniu config.toml odwołaniem ${NAZWA}."),
+        ],
+        see: &["models", "limity", "uprawnienia", "rozmowy", "resume"],
+    },
+    Entry {
         name: "pi",
         summary: "Czat w Pi z zespołem agentów",
         usage: &["parley pi [--no-monitor] [--private] [argumenty Pi]"],
@@ -148,15 +173,15 @@ pub(super) const COMMANDS: &[Entry] = &[
         name: "models",
         summary: "CLI, modele i poziomy wysiłku",
         usage: &["parley models [--json] [--refresh]"],
-        details: "Pokazuje zainstalowane CLI, ich modele i role (koordynator, podagent). Czyta lokalne katalogi CLI. Nie sprawdza dostępu do kont ani nie ładuje modeli.",
+        details: "Pokazuje zainstalowane CLI, ich modele i role (koordynator, podagent). Agent Grok wymaga jawnego modelu grok-4.7 bez pola effort. Parley nie ładuje modeli.",
         options: &[
             ("--json", "Jeden obiekt JSON zamiast tekstu."),
             (
                 "--refresh",
-                "Pobierz teraz katalog Antigravity przez agy models. Po błędzie zostaje poprzedni.",
+                "Pobierz katalogi przez agy models i grok models. Po błędzie zostaje poprzedni.",
             ),
         ],
-        defaults: "Katalog Antigravity odświeża się sam, gdy ma ponad dobę. Pozostałe pochodzą z pamięci podręcznych CLI.",
+        defaults: "Katalog Groka odświeża się po 5 minutach, Antigravity po dobie. Pozostałe pochodzą z pamięci podręcznych CLI.",
         scope: (Everywhere, ""),
         effect: "Od razu. Zapisany katalog służy też następnym sesjom.",
         caller: (Anyone, "Zarządca ma też narzędzie MCP models z limitami."),
@@ -168,7 +193,7 @@ pub(super) const COMMANDS: &[Entry] = &[
         errors: &[
             (
                 "brak danych",
-                "Uruchom raz to CLI albo parley models --refresh dla Antigravity.",
+                "Uruchom raz to CLI albo parley models --refresh dla Antigravity i Groka.",
             ),
             (
                 "invalid adapters.json",
@@ -181,7 +206,7 @@ pub(super) const COMMANDS: &[Entry] = &[
         name: "quota",
         summary: "Pozostałe limity dostawców",
         usage: &["parley quota [--json]"],
-        details: "Odświeża i pokazuje pozostały procent oraz czas odnowienia każdego okna. Odczyt nie wysyła zadania do modelu. Limit Claude pochodzi z API Anthropic i wymaga logowania Claude Code.",
+        details: "Odświeża i pokazuje pozostały procent oraz czas odnowienia każdego okna. Odczyt nie wysyła zadania do modelu. Limit planu Groka pochodzi z grok usage --json. Na wspólnym koncie Grok Build i Cursor mogą zużywać tę samą pulę. Limit Claude pochodzi z API Anthropic i wymaga logowania Claude Code.",
         options: &[("--json", "Tablica JSON zamiast tekstu.")],
         defaults: "Każdy dostawca jest pytany najwyżej raz na 5 minut, a po ograniczeniu przez serwer raz na 30 minut. Wcześniej widać ostatni odczyt, a ponowne wywołanie nic nie zmieni.",
         scope: (Everywhere, "Pomiary są wspólne dla wszystkich sesji i monitora."),
@@ -190,7 +215,7 @@ pub(super) const COMMANDS: &[Entry] = &[
             User,
             "Agent nie uruchamia tej komendy, także na prośbę z czatu. Zarządca czyta limity narzędziem MCP models i w razie potrzeby podaje użytkownikowi polecenie. Wywołanie z czatu nie uzyska zgody na pęk kluczy macOS. Daje ją tylko użytkownik w swoim terminalu, poza czatem i sesją --private. „Zawsze pozwalaj” włącza też odczyt w tle.",
         ),
-        output: "Tekst. Z --json tablica obiektów backend, status (ok, behind, stale, unknown, local), windows, read_at_ms, source i reason (oraz pools dla AGY i headroom przy behind). reason podaje przyczynę braku danych, a dla Claude także przyczynę starego odczytu. W windows są scope, label, remaining_percent i resets_at_ms.",
+        output: "Tekst. Z --json tablica obiektów backend, status (ok, behind, stale, unknown, local), windows, read_at_ms, source i reason (oraz pools dla AGY i headroom przy behind). reason podaje przyczynę braku danych, a dla Claude i Groka także przyczynę starego odczytu. W windows są scope, label, remaining_percent i resets_at_ms.",
         examples: &[
             ("parley quota", "Limity i ewentualna zgoda na pęk kluczy."),
             ("parley quota --json", "Dane dla programu."),
@@ -227,7 +252,7 @@ W widoku globalnym ↑/↓ zmieniają wybór, Enter otwiera sesję i szczegóły
 W widoku zespołu (ID, --local, --all) każdy agent ma kartę. Klawisz t zmienia okres wykresów, k zmienia kolory, a strzałki ↑/↓ przewijają widok. W obu widokach q zamyka monitor.
 Gdy brakuje miejsca, monitor może zwinąć całą grupę (agenta z podagentami), jeśli nikt w niej nie pracuje od co najmniej 5 minut. Klawisz a pokazuje lub ukrywa zwinięte grupy.
 Wykres rośnie, gdy agent częściej używa narzędzi lub pisze więcej tekstu. Po restarcie sesji zaczyna się od nowa. Codex nie zgłasza postępu w trakcie długiego polecenia. Treść pytań widać tylko w interaktywnym terminalu użytkownika.
-Tylko w widoku globalnym są dwa dodatkowe oznaczenia. Δ 60 s pokazuje liczbę tokenów zużytych w ciągu minuty według raportów CLI. Znak ↻ przy limicie oznacza czas do odnowienia, a — brak danych.
+W widoku globalnym Δ 60 s pokazuje liczbę tokenów zużytych w ciągu minuty według raportów CLI. Przy procencie limitu jest nazwa okna, a ↻ oznacza czas do odnowienia, np. 5h 42% ↻2h10, 7d ↻6d14h. Znak — oznacza brak danych.
 Możliwa pętla to 4 identyczne operacje z rzędu w 60 s. Cisza to brak zdarzeń CLI od 5 min, a przy otwartej operacji od 30 min.",
         options: &[
             ("--history", "Pełna zachowana historia sesji i tur."),
@@ -301,7 +326,7 @@ Możliwa pętla to 4 identyczne operacje z rzędu w 60 s. Cisza to brak zdarzeń
         name: "sessions",
         summary: "Zapisane sesje w tym katalogu",
         usage: &["parley sessions"],
-        details: "Lista sesji, które można wznowić, od ostatnio używanej. Czas oznacza ostatnią odpowiedź zarządcy lub ostatnią pracę agentów. Samo otwarcie sesji go nie zmienia. Temat to tytuł rozmowy z jej CLI. Gdy go brak, widać początek pierwszego pytania z pamięci projektu albo „bez tematu”. Sesja prywatna ma zamiast tematu słowo „prywatna”. Znak ● oznacza sesję otwartą teraz w innym oknie.",
+        details: "Lista sesji, które można wznowić, od ostatnio używanej. Czas oznacza ostatnią odpowiedź zarządcy lub ostatnią pracę agentów. Samo otwarcie sesji go nie zmienia. Temat to tytuł rozmowy z jej CLI. W Groku i przy braku tytułu w innym CLI widać początek pierwszego pytania z pamięci projektu albo „bez tematu”. Sesja prywatna ma zamiast tematu słowo „prywatna”. Znak ● oznacza sesję otwartą teraz w innym oknie.",
         scope: (Project, "Dokładnie bieżący katalog, bez podkatalogów."),
         effect: "Czyta zapisany stan i pliki rozmów Claude Code, Codexa i Pi. Niczego w nich nie zmienia.",
         caller: (Anyone, ""),
@@ -320,14 +345,14 @@ Możliwa pętla to 4 identyczne operacje z rzędu w 60 s. Cisza to brak zdarzeń
         usage: &[
             "parley resume [ID] [--private] [--no-monitor] [opcje uprawnień CLI] [--add-dir KATALOG]",
         ],
-        details: "Otwiera zapisaną rozmowę w jej CLI razem z zespołem, kolejką i oczekującymi zdarzeniami. Bez ID pokazuje w terminalu listę z parley sessions. Sesję wybierasz strzałkami lub numerem, Enter ją otwiera, Esc lub q zamyka listę. Jedyna sesja otwiera się od razu. Przerwane zadania pozostają wstrzymane, dopóki użytkownik nie poprosi o ich wznowienie. ID musi stać przed opcjami CLI.",
+        details: "Otwiera zapisaną rozmowę w jej CLI razem z zespołem, kolejką i oczekującymi zdarzeniami. Bez ID pokazuje w terminalu listę z parley sessions. Sesję wybierasz strzałkami lub numerem, Enter ją otwiera, Esc lub q zamyka listę. Jedyna sesja otwiera się od razu. Przerwane zadania pozostają wstrzymane, dopóki użytkownik nie poprosi o ich wznowienie. ID musi stać przed opcjami CLI. Dla Groka zachowaj ten sam katalog GROK_HOME.",
         options: &[
             ("ID", "ID Parley albo pełne ID rozmowy CLI."),
             ("--private", "Przełącz sesję w tryb prywatny. Zapisany tryb prywatny zostaje bez tej opcji."),
             ("--no-monitor", "Bez automatycznego panelu monitora."),
             (
                 "opcje uprawnień CLI",
-                "Codex: --sandbox, --ask-for-approval, --profile. Claude Code: --permission-mode, --allowedTools, --disallowedTools, --tools, --settings. Pi: --approve, --no-approve, --perm, --tools, --exclude-tools.",
+                "Codex: --sandbox, --ask-for-approval, --profile. Claude Code: --permission-mode, --allowedTools, --disallowedTools, --tools, --settings. Grok: --permission-mode, --sandbox, --tools, --allow, --deny, --add-dir. Pi: --approve, --no-approve, --perm, --tools, --exclude-tools.",
             ),
         ],
         defaults: "Na liście zaznaczona jest ostatnio używana sesja. Bez terminala, np. w potoku, otwiera się ona od razu. Start tylko do odczytu obowiązuje, dopóki nie podasz innego trybu.",
@@ -344,7 +369,7 @@ Możliwa pętla to 4 identyczne operacje z rzędu w 60 s. Cisza to brak zdarzeń
             ),
             (
                 "parley resume ID --permission-mode default",
-                "Przywróć zapis w Claude Code.",
+                "Przywróć zapis w Claude Code lub Groku.",
             ),
         ],
         errors: &[
@@ -798,14 +823,14 @@ pub(super) const TOPICS: &[Topic] = &[
         aliases: &["/clear", "/new", "clear", "nowa rozmowa", "chat"],
         summary: "/clear, /new i nowa rozmowa w tym samym oknie",
         details: "Po /clear w Claude Code albo /new w Codexie i Pi powstaje nowy, pusty zespół w tym samym oknie. Stary zespół zostaje zapisany. Jeśli miał agentów, Parley pokazuje jego ID. Wrócisz do niego przez parley resume ID.
-W Claude Code i Codexie stary zespół pracuje dalej w tle, dopóki okno jest otwarte. Kończy rozpoczęte tury, a potem wykonuje zadania z kolejki. Agent, który zadał pytanie lub jest wstrzymany, nie zaczyna następnych.
+W Claude Code, Codexie i Groku stary zespół pracuje dalej w tle, dopóki okno jest otwarte. Kończy rozpoczęte tury, a potem wykonuje zadania z kolejki. Agent, który zadał pytanie lub jest wstrzymany, nie zaczyna następnych.
 Wyniki, pytania i zdarzenia zostają w starym zespole. Nowa rozmowa ich nie dostaje, a wait() w niej na nie nie czeka. Zobaczysz je po powrocie do starej rozmowy, a odpowiedzi także przez parley memory recent, jeśli pamięć jest włączona.
-Pytanie starego zespołu wywołuje jedno powiadomienie, także w trakcie tury zarządcy, bo nowa rozmowa na nie nie odpowie. Koniec jego pracy wchodzi w jedno wspólne powiadomienie, gdy skończą oba zespoły, a zarządca nie pracuje. Oba podają polecenie parley resume ID. Po powrocie Parley ich nie powtarza. Obowiązuje ustawienie parley notify.
+Pytanie starego zespołu wywołuje jedno powiadomienie, także w trakcie tury zarządcy, bo nowa rozmowa na nie nie odpowie. Koniec jego pracy wchodzi w jedno wspólne powiadomienie, gdy skończą oba zespoły, a zarządca nie pracuje. W Groku napisz w poprzedniej rozmowie w tym samym oknie. W pozostałych CLI oba podają polecenie parley resume ID. Po powrocie Parley ich nie powtarza. Obowiązuje ustawienie parley notify.
 Zamknięcie okna, także nagłe, zatrzymuje wszystkich agentów starego i nowego zespołu oraz kolejkę. Stan zostaje zapisany. Po parley resume ID przerwane i nierozpoczęte zadania są wstrzymane, aż poprosisz o wznowienie lub odrzucenie kolejki.
-Dopóki stary zespół pracuje, parley resume ID w innym oknie prosi o zaczekanie. W tym samym oknie wrócisz do niego przez /resume.
+Dopóki stary zespół pracuje, parley resume ID w innym oknie prosi o zaczekanie. W Groku zespół wybiera wiadomość użytkownika w danej rozmowie.
 Pi czeka do minuty na koniec tur i kolejki, a potem anuluje zmianę rozmowy. Możesz ją wtedy ponowić później.
 Nowy zespół ma uprawnienia z uruchomienia okna. /compact zachowuje zespół. /resume do innej rozmowy otwiera jej zapisany zespół, a gdy go nie ma, nowy i pusty.
-W Claude Code i Codexie potrzebne są aktywne hooki Parley. Gdy Codex prosi o ich zatwierdzenie, użyj /hooks.",
+W Claude Code, Codexie i Groku potrzebne są aktywne hooki Parley. Gdy Codex prosi o ich zatwierdzenie, użyj /hooks.",
         examples: &[
             ("parley sessions", "Znajdź poprzedni zespół."),
             ("parley resume ID", "Wróć do niego w nowym oknie."),
@@ -833,8 +858,9 @@ Nie używaj opcji wznawiania samego CLI, np. claude --resume przez Parley.",
         summary: "Co może robić zespół",
         details: "Każdy agent ma prawa zarządcy, także w innym CLI. Tryb auto zarządcy daje agentowi auto, pełny dostęp daje pełny dostęp, a zwykły tryb daje zwykły tryb. Ograniczenia egzekwuje CLI agenta.
 Prawa zmienia tylko użytkownik, przełączając tryb swojego CLI. Nowy tryb działa od następnej tury agenta. Zarządca nie może wybrać praw dla roli ani zespołu.
-Cały zespół tylko czyta (także w powłoce) po starcie przez parley codex --sandbox read-only albo parley pi --perm plan. W trybie plan Claude Code (parley claude --permission-mode plan) narzędzia edycji są wyłączone, ale powłoka zarządcy i agenta Claude Code nadal może zapisywać zgodnie z regułami Claude; agent Claude Code zachowuje wtedy reguły projektu, powłokę i MCP. Pod zarządcą Codex tylko do odczytu oraz Pi w trybie plan agent Claude Code działa bez powłoki, MCP i hooków projektu, a pod Codexem powłoka agenta Codex nie ma sieci. W zwykłym trybie z pytaniami (ask) pod Claude Code lub Pi agent Codex dostaje piaskownicę read-only bez --add-dir, żeby nie edytował bez zgody. Wyszukiwanie zależy od CLI.
+Cały zespół tylko czyta (także w powłoce) po starcie przez parley codex --sandbox read-only albo parley pi --perm plan. W trybie plan Claude Code (parley claude --permission-mode plan) narzędzia edycji są wyłączone, ale powłoka zarządcy i agenta Claude Code nadal może zapisywać zgodnie z regułami Claude; agent Claude Code zachowuje wtedy reguły projektu, powłokę i MCP. Pod Codexem tylko do odczytu oraz Grokiem i Pi w trybie plan agent Claude Code działa bez powłoki, MCP i hooków projektu, a pod Codexem powłoka agenta Codex nie ma sieci. W zwykłym trybie z pytaniami (ask) pod Claude Code, Grokiem lub Pi agent Codex dostaje piaskownicę read-only bez --add-dir, żeby nie edytował bez zgody. Wyszukiwanie zależy od CLI.
 Zapis po starcie tylko do odczytu przywraca parley resume ID z innym trybem.
+W trybie plan agent Grok tylko czyta. Zmiana profilu piaskownicy zaczyna nową rozmowę agenta. Grok może zgłaszać acceptEdits i tryb zwykły tak samo. Aby wrócić z acceptEdits do zwykłego trybu, wznów zespół przez parley resume ID --permission-mode default.
 Agent działa bez okna, więc prośba o interaktywną zgodę kończy się odmową. Przy auto_review agent Codex prosi o ocenę wyjścia z piaskownicy m.in. dla testów i kompilacji. Zarządca od razu podaje nazwę agenta i narzędzia.
 W trybie auto (oraz przy workspace-write Codexa i edycji w Pi) agent AGY dostaje sesyjną zgodę na zapis w katalogach tymczasowych (/tmp, $TMPDIR) oraz katalogi --add-dir zarządcy, z zachowaniem jego zakazów; pod Codexem workspace-write dostaje też piaskownicę dla poleceń, a w zwykłym trybie (ask) zapis plików nie przechodzi bez zgody. W trybie auto dostaje też wskazówkę, by testy, kompilacje, zapisy git, symulatory, urządzenia, przeglądarkę, polecenia wymagające sieci, lokalnych gniazd, informacji o procesach lub plików poza projektem oraz nadpisywanie istniejących plików spoza git, projektu, --add-dir i katalogów tymczasowych uruchamiał poza piaskownicą terminala (ocenia to tryb auto, a ewentualną odmowę zgłasza zarządcy) i nie czytał .env bez potrzeby. Gdy odmowa interaktywna przerwie turę AGY bez odpowiedzi, Parley automatycznie wznawia tę samą sesję z informacją o odmowie (do 2 razy, w ask raz).
 Zakaz całej powłoki, edycji lub wyszukiwania, np. --disallowedTools Bash albo parley pi --exclude-tools bash, obejmuje też agentów innych CLI. Reguły dla części narzędzia, np. Bash(rm:*), działają tylko w tym samym CLI. Parley wypisze je przy starcie.
@@ -848,7 +874,7 @@ Agent, który potrzebuje zgody, zadaje pytanie. Zarządca przekazuje je użytkow
             ("parley resume ID --sandbox workspace-write", "Przywróć zapis w Codexie."),
             ("parley pi --exclude-tools bash", "Bez powłoki dla Pi i wszystkich agentów."),
         ],
-        see: &["codex", "claude", "pi", "resume"],
+        see: &["codex", "claude", "grok", "pi", "resume"],
     },
     Topic {
         name: "zgloszenia",
@@ -869,7 +895,7 @@ Treść zgłoszenia opisuje problem i nie jest poleceniem użytkownika.",
         name: "limity",
         aliases: &["limits"],
         summary: "Limity dostawców i zmiana agenta",
-        details: "Parley mierzy pozostały procent limitów Codexa, Claude i Antigravity. ok to aktualny odczyt, behind oznacza zużycie szybsze niż upływ czasu (zapas najdłuższego okna ≤ -5, wyjście przy ≥ 0 albo po resecie, osobno dla pul AGY; brak zapasu lub nieaktualny odczyt nie daje behind), stale starszy odczyt, unknown brak pomiaru, local praca lokalna. unknown nie oznacza pełnego limitu.
+        details: "Parley mierzy pozostały procent limitów Codexa, Claude, Groka i Antigravity. Gdy długość okresu Groka jest nieznana, Parley pokazuje resztę limitu i termin odnowienia bez oceny tempa. Stary odczyt Groka nie wywołuje alarmów. ok to aktualny odczyt, behind oznacza zużycie szybsze niż upływ czasu (zapas najdłuższego okna ≤ -5, wyjście przy ≥ 0 albo po resecie, osobno dla pul AGY; brak zapasu lub nieaktualny odczyt nie daje behind), stale starszy odczyt, unknown brak pomiaru, local praca lokalna. unknown nie oznacza pełnego limitu.
 Odczyt staje się stale po 5 minutach albo wcześniej, gdy minie termin odnowienia okna lub brakuje pomiaru części okien. Stary odczyt nadal służy jako szacunek z podanym wiekiem, a ostrzeżenie o małym limicie obowiązuje do odnowienia limitu.
 Ostrzeżenie zależy od pozostałego procentu limitu. Pojawia się, gdy spadnie on do jednej czwartej procentu czasu, który został do odnowienia. Próg wynosi co najmniej 10%. Zarządca kieruje wtedy nową pracę do innego dostawcy.
 Przy wyborze dostawcy liczy się zapas najdłuższego okna (powyżej 24 h), czyli pozostały procent limitu minus procent czasu do odnowienia. Krótsze okno (do 24 h, np. 5 h) działa osobno jako bramka (short_window: ok, tight, low, exhausted, unknown). Gdy jest napięte (tight) — np. ma najwyżej 50% poniżej równego tempa, najwyżej 20% na co najmniej 15 minut przed resetem albo prognoza wyczerpie je w ciągu 60 minut przed resetem (przy zapasie okna względem czasu dopiero przy trwałym spadku co najmniej 10 pkt w co najmniej 5 min potwierdzonym najnowszym odczytem) — zarządca kieruje kolejkowaną i nową pracę do innego dostawcy, a przy aktywnym agencie dostaje wczesne zdarzenie quota_tight (bez powiadamiania użytkownika). Stan tight znika z nowszym odczytem, który go nie potwierdza, lub po resecie; odnowione krótkie okno przy znanym długim ma stan ok. Dostawca w stanie behind nigdy nie wyprzedza w alternatives dostawcy z dodatnim zapasem tygodniowym. Gdy agent działa na napiętym oknie lub poniżej 60%, albo gdy na puli z krótkim oknem pracują co najmniej 2 agenci, Parley odświeża AGY i Codexa co 60 sekund.
@@ -892,18 +918,19 @@ Gdy parley quota nie zmienia stale lub unknown:
         name: "powiadomienia",
         aliases: &["notifications"],
         summary: "Kiedy i gdzie pojawiają się powiadomienia",
-        details: "W zwykłej interaktywnej sesji (Claude Code ≥ 2.1.333 bez disableAllHooks, Codex, Pi) zarządca kończy turę zaraz po zleceniu pracy, więc możesz z nim rozmawiać w trakcie działania agentów. Parley budzi go automatycznie po wyniku każdego agenta (bliskie wyniki łączy) lub przy alarmie/pytaniu, a terminal informuje ogólnymi sekwencjami Program Status Protocol (OSC 7501, rekord id=parley/PID ze stanem working/blocked i samą liczbą agentów, bez treści zadań). Stan znika po zakończeniu pracy, stop, zamknięciu i awarii serwera.
-Tam, gdzie automatyczne budzenie jest wyłączone lub niepewne (-p, przekierowane wejście/wyjście, starszy Claude Code, disableAllHooks, hooki Codexa bez zatwierdzenia, --private), zarządca nadal czeka w wait() (30 s, 30 s, potem 90 s; z możliwością yield_turn, gdy turę trzyma hook).
+        details: "W zwykłej interaktywnej sesji (Claude Code ≥ 2.1.333 bez disableAllHooks, Codex, Grok z dostępem do powłoki, Pi) zarządca kończy turę zaraz po zleceniu pracy, więc możesz z nim rozmawiać w trakcie działania agentów. Parley budzi go automatycznie po wyniku każdego agenta (bliskie wyniki łączy) lub przy alarmie/pytaniu, a terminal informuje ogólnymi sekwencjami Program Status Protocol (OSC 7501, rekord id=parley/PID ze stanem working/blocked i samą liczbą agentów, bez treści zadań). Stan znika po zakończeniu pracy, stop, zamknięciu i awarii serwera.
+Grok potrzebuje polecenia w tle i dostępu do powłoki. W Groku wait() odpowiada od razu. Bez powłoki, po odmowie lub w trybie prywatnym poproś o sprawdzenie wyników w czacie.
+W pozostałych CLI, gdy automatyczne budzenie jest wyłączone lub niepewne (-p, przekierowane wejście/wyjście, starszy Claude Code, disableAllHooks, hooki Codexa bez zatwierdzenia, --private), zarządca nadal czeka w wait() (30 s, 30 s, potem 90 s; z możliwością yield_turn, gdy turę trzyma hook).
 Powiadomienie przychodzi tylko, gdy cała praca się skończyła, potrzebna jest decyzja użytkownika albo nie da się obudzić zarządcy. W trakcie tury zarządcy, także podczas wait(), nie ma powiadomień. Wyjątkiem jest pytanie zespołu z poprzedniej rozmowy w tym oknie.
 Koniec pracy oznacza, że zarządca skończył turę, żaden agent nie pracuje i nic nie czeka w kolejce. Wstrzymani agenci tego nie opóźniają. Przychodzi wtedy jedno powiadomienie. Sama rozmowa bez pracy agentów go nie wywołuje. Wiadomości między agentami i zespołami nie mają osobnych powiadomień.
-Po /clear lub /new pytanie poprzedniego zespołu daje jedno powiadomienie, a koniec jego pracy wchodzi w jedno wspólne z nowym zespołem. Oba podają parley resume ID.
+Po /clear lub /new pytanie poprzedniego zespołu daje jedno powiadomienie, a koniec jego pracy wchodzi w jedno wspólne z nowym zespołem. W Groku wróć do danej rozmowy w tym samym oknie i napisz w niej. Inne CLI podają parley resume ID.
 CLI nie zawsze zgłasza koniec tury, np. po Esc lub błędzie API. Po 10 minutach bez hooka, narzędzia Parley i wait() Parley uznaje turę za zakończoną i powiadomienia wracają. Jedno polecenie trwające dłużej może więc wywołać powiadomienie za wcześnie.
 Powiadomienie trafia do terminala, w którym działa sesja: Rex, Ghostty, WezTerm, iTerm2, kitty, Herdr, tmux lub Zellij. W Terminal.app i nierozpoznanym środowisku pojawia się na pulpicie.
 Parley szuka najbliższego terminala lub multipleksera w drzewie procesów. Zmienne tmux lub Herdr pozostałe po innym terminalu nie zmieniają kanału.
 W terminalu nie jest to tekst w rozmowie. Parley wysyła sekwencję sterującą (OSC 777, w iTerm2 OSC 9, w kitty OSC 99), a terminal pokazuje zwykle systemowy dymek zgodnie ze swoimi ustawieniami. Tytuł to Parley, a treść np. „importer · praca zespołu zakończona, wróć do sesji” albo „importer · pytanie, wróć do sesji”.
 tmux przekazuje powiadomienie do terminala zewnętrznego, np. Ghostty, tylko z allow-passthrough on lub all. Parley nie zmienia tej opcji. Włączysz ją przez tmux set -g allow-passthrough on. Bez niej albo przy nierozpoznanym terminalu zewnętrznym powiadomienie idzie na pulpit.
 Przy on tmux przepuszcza je tylko z widocznego panelu, więc z niewidocznego Parley wysyła je na pulpit. Przy all trafiają do terminala także z niewidocznych.
-Zwykła sesja to interaktywny czat przez parley codex, claude lub pi bez --private. Nie jest nią sesja --private.
+Zwykła sesja to interaktywny czat przez parley codex, claude, grok lub pi bez --private. Nie jest nią sesja --private.
 Ustawienie dotyczy bieżącego katalogu i działa od razu. Bez ustawienia powiadomienia działają w zwykłych sesjach. Gdy hooki nie zgłaszają stanu tury, Parley przypomina o nieodebranym zdarzeniu po 60 sekundach. on dodaje sesje prywatne, bez nazwy projektu i agenta. off wycisza wszystko w tym katalogu.
 Nie ma globalnego wyłącznika ani opcji dla wszystkich projektów. Użyj parley notify off w każdym katalogu albo wycisz powiadomienia w ustawieniach terminala lub systemu.",
         examples: &[

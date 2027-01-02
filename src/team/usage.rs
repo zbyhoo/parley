@@ -49,6 +49,21 @@ impl Usage {
         Some(Self::new(value.input, value.output, value.cached))
     }
 
+    // Per turn, even on resume. Output already includes reasoning tokens.
+    pub(in crate::team) fn grok(u: &Value) -> Option<Self> {
+        let field = |key| match u.get(key) {
+            None | Some(Value::Null) => Some(0),
+            Some(v) => v.as_u64(),
+        };
+        let cached = field("cache_read_input_tokens")?;
+        let input = field("input_tokens")?
+            .saturating_add(cached)
+            .saturating_add(field("cache_creation_input_tokens")?);
+        let mut usage = Self::new(input, field("output_tokens")?, cached);
+        usage.total = usage.total.max(field("total_tokens")?);
+        (usage.total != 0).then_some(usage)
+    }
+
     fn pi(u: &Value) -> Option<Self> {
         let cached = count(u, "cacheRead");
         let input = count(u, "input")

@@ -1,6 +1,6 @@
 //! Optional user-owned adapters and role templates. Neither MCP nor a project
 //! can supply an executable or arguments. Selection uses local catalogs only.
-use super::{Task, agent::pi_default};
+use super::{Task, agent::pi_default, grok};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 const PI_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 pub const AGY_LEVELS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
-pub(super) const BUILTINS: [&str; 4] = ["agy", "claude", "codex", "pi"];
+pub(super) const BUILTINS: [&str; 5] = ["agy", "claude", "codex", "grok", "pi"];
 pub type Registry = BTreeMap<String, Adapter>;
 
 #[derive(Clone, Deserialize)]
@@ -65,7 +65,7 @@ impl Adapter {
     }
 }
 
-fn home() -> Result<PathBuf> {
+pub(super) fn home() -> Result<PathBuf> {
     let path = PathBuf::from(std::env::var_os("HOME").context("missing HOME")?);
     ensure!(path.is_absolute(), "HOME must be absolute");
     Ok(path)
@@ -121,6 +121,10 @@ pub(super) struct CodexSettings {
     servers: BTreeMap<String, CodexServer>,
     pub sandbox_configured: bool,
     pub permission_profile: bool,
+    /// The selected permission profile is not one built into Codex.
+    pub own_profile: bool,
+    /// A file of a trusted project is unreadable, so its limits are unknown.
+    pub unreadable: bool,
     pub exclude_slash_tmp: bool,
     pub exclude_tmpdir_env_var: bool,
     /// The feature that runs hooks and its older name, which counts less.
@@ -153,6 +157,9 @@ fn codex_settings(
         // override it with the legacy sandbox_mode flag.
         if active {
             settings.permission_profile |= layer.contains_key("default_permissions");
+            if let Some(name) = layer.get("default_permissions") {
+                settings.own_profile = !name.as_str().is_some_and(|n| n.starts_with(':'));
+            }
             settings.sandbox_configured |=
                 layer.contains_key("sandbox_mode") || layer.contains_key("default_permissions");
             let feature = |name: &str| layer.get("features")?.get(name)?.as_bool();
@@ -278,7 +285,7 @@ fn codex_settings(
         .find_map(|dir| project_trust(&base, dir).or_else(|| project_trust(&global, dir)))
         == Some("trusted");
     let ancestors: Vec<_> = cwd.ancestors().collect();
-    let mut uncertain_tmp = false;
+    let mut uncertain = false;
     for dir in ancestors.into_iter().rev() {
         let path = dir.join(".codex/config.toml");
         if path == user {
@@ -289,14 +296,15 @@ fn codex_settings(
             Ok(layer) => collect(&layer, true, dir_trusted),
             Err(_) if dir_trusted => {
                 // An unreadable or invalid config inside a trusted project leaves
-                // temp-dir exclusions uncertain; fail safe without extra writes.
-                uncertain_tmp = true;
+                // its limits uncertain; fail safe without extra rights.
+                uncertain = true;
             }
             Err(_) => {}
         }
     }
     drop(collect);
-    if uncertain_tmp {
+    if uncertain {
+        settings.unreadable = true;
         settings.exclude_slash_tmp = true;
         settings.exclude_tmpdir_env_var = true;
     }
@@ -357,6 +365,55 @@ impl CodexSettings {
 // Names only. Never invoke an MCP discovery command, interpolate variables,
 // report parse errors with snippets, or copy server definitions to argv.
 fn server_names(backend: &str) -> Result<Vec<String>> {
+    // Grok accepts comments and trailing commas in Cursor files.
+    // Keep quoted strings (including URLs and escapes) intact.
+    fn cursor_mcp(path: PathBuf) -> Option<Value> {
+        if !path.is_file() {
+            return None;
+        }
+        let text = fs::read_to_string(path).ok()?;
+        let mut chars = text.chars().peekable();
+        let mut clean = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => {
+                    clean.push(c);
+                    loop {
+                        let c = chars.next()?;
+                        clean.push(c);
+                        match c {
+                            '"' => break,
+                            '\\' => clean.push(chars.next()?),
+                            _ => {}
+                        }
+                    }
+                }
+                '/' => {
+                    match chars.next()? {
+                        '/' => {
+                            chars.by_ref().find(|c| *c == '\n');
+                        }
+                        '*' => loop {
+                            if chars.next()? == '*' && chars.next_if_eq(&'/').is_some() {
+                                break;
+                            }
+                        },
+                        _ => return None,
+                    }
+                    clean.push(' ');
+                }
+                '}' | ']' => {
+                    if let Some(prefix) = clean.trim_end().strip_suffix(',') {
+                        clean.truncate(prefix.len());
+                    }
+                    clean.push(c);
+                }
+                _ => clean.push(c),
+            }
+        }
+        serde_json::from_str(&clean).ok()
+    }
+
     let home = home()?;
     let cwd = std::env::current_dir()?;
     let mut names = BTreeMap::new();
@@ -400,6 +457,85 @@ fn server_names(backend: &str) -> Result<Vec<String>> {
         "pi" => {
             add(&read(pi_dir()?.join("mcp.json"))["mcpServers"]);
             add(&read(cwd.join(".pi/mcp.json"))["mcpServers"]);
+        }
+        "grok" => {
+            let config = |path: PathBuf| -> Result<toml::Table> {
+                if !path.is_file() {
+                    return Ok(toml::Table::new());
+                }
+                toml::from_str(&fs::read_to_string(path)?)
+                    .ok()
+                    .context("Nieprawidłowa konfiguracja Groka.")
+            };
+            let source = grok::catalog::source()?;
+            let user = config(source.join("config.toml"))?;
+            let compat = |vendor: &str| {
+                std::env::var(format!("GROK_{}_MCPS_ENABLED", vendor.to_ascii_uppercase()))
+                    .ok()
+                    .map(|s| {
+                        !matches!(
+                            s.to_ascii_lowercase().as_str(),
+                            "0" | "false" | "off" | "no"
+                        )
+                    })
+                    .or_else(|| user.get("compat")?.get(vendor)?.get("mcps")?.as_bool())
+                    .unwrap_or(true)
+            };
+            let root = cwd
+                .ancestors()
+                .find(|p| p.join(".git").exists())
+                .unwrap_or(&cwd);
+            let dirs: Vec<_> = cwd
+                .ancestors()
+                .take_while(|p| p.starts_with(root))
+                .collect();
+            // From lowest to highest priority, including untrusted project names.
+            if user
+                .get("claude_compat")
+                .and_then(|c| c.get("imported"))
+                .is_none()
+            {
+                for dir in dirs.iter().rev() {
+                    add(&read(dir.join(".mcp.json"))["mcpServers"]);
+                }
+            }
+            if compat("cursor") {
+                for dir in [&home, &cwd] {
+                    if let Some(value) = cursor_mcp(dir.join(".cursor/mcp.json")) {
+                        add(&value["mcpServers"]);
+                    }
+                }
+            }
+            if compat("claude") {
+                add(&read(home.join(".claude.json"))["mcpServers"]);
+            }
+            let mut native = |table: &toml::Table| {
+                if let Some(servers) = table.get("mcp_servers").and_then(toml::Value::as_table) {
+                    for (name, server) in servers {
+                        names.insert(
+                            name.clone(),
+                            server.is_table()
+                                && server.get("enabled").and_then(toml::Value::as_bool)
+                                    != Some(false),
+                        );
+                    }
+                }
+            };
+            native(&user);
+            for dir in dirs.iter().rev() {
+                let project = dir.join(".grok");
+                if project != source {
+                    native(&config(project.join("config.toml"))?);
+                }
+            }
+            if let Some(disabled) = user
+                .get("disabled_mcp_servers")
+                .and_then(toml::Value::as_array)
+            {
+                for name in disabled.iter().filter_map(toml::Value::as_str) {
+                    names.remove(name);
+                }
+            }
         }
         "agy" => {
             add(&read(home.join(".gemini/config/mcp_config.json"))["mcpServers"]);
@@ -608,6 +744,10 @@ pub fn adapters() -> Result<Registry> {
         serde_json::from_reader(File::open(&file)?).context("invalid adapters.json")?;
     for (name, adapter) in &map {
         super::validate_name(name)?;
+        ensure!(
+            name != grok::BACKEND,
+            "Nazwa grok jest zarezerwowana. Zmień nazwę adaptera w adapters.json i w korzystających z niego szablonach."
+        );
         ensure!(
             !BUILTINS.contains(&name.as_str())
                 && name != "antigravity"
@@ -925,15 +1065,16 @@ fn age(path: &std::path::Path) -> Option<u64> {
     )
 }
 
-const AGY_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+const CATALOG_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 const AGY_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn models(reg: &Registry, refresh: bool) -> Result<Value> {
     if refresh {
+        let _ = grok::catalog::refresh(reg, CATALOG_LOOKUP_TIMEOUT, true);
         let path = dir()?.join("agy-models.json");
         if age(&path).is_none_or(|s| s >= 86400) || cache(path).as_array().is_none_or(Vec::is_empty)
         {
-            let _ = refresh_agy_with_timeout(reg, AGY_LOOKUP_TIMEOUT);
+            let _ = refresh_agy_with_timeout(reg, CATALOG_LOOKUP_TIMEOUT);
         }
     }
     let mut out = catalog(reg)?;
@@ -1040,6 +1181,7 @@ pub fn catalog(reg: &Registry) -> Result<Value> {
     }
     out["agy"]["file_access"] =
         json!("AGY may request files outside the project. Its CLI can automatically deny access.");
+    out["grok"] = grok::catalog::entry().unwrap_or_else(|_| json!({"source":"grok models","models":[],"available":false,"reason":"catalog_unavailable"}));
     for backend in BUILTINS {
         out[backend]["installed"] = json!(installed(backend, reg));
         out[backend]["coordinator"] = json!(super::launcher::HOSTS.contains(&backend));
@@ -1066,6 +1208,22 @@ pub fn catalog(reg: &Registry) -> Result<Value> {
         }
     }
     Ok(out)
+}
+
+/// For tasks that are about to be chosen or started. A missing or old catalog of
+/// Grok is read first, so that nobody has to call models before.
+pub fn catalog_for<'a>(reg: &Registry, tasks: impl IntoIterator<Item = &'a Task>) -> Result<Value> {
+    let grok = tasks.into_iter().any(|t| t.backend == grok::BACKEND);
+    let failed = grok.then(|| grok::catalog::ready(reg).err()).flatten();
+    let mut out = catalog(reg)?;
+    if let Some(e) = failed {
+        out["grok"]["error"] = json!(format!("{e:#}"));
+    }
+    Ok(out)
+}
+
+pub(in crate::team) fn refresh_grok(reg: &Registry) -> Result<()> {
+    grok::catalog::refresh(reg, Duration::from_secs(12), false)
 }
 
 // Explicit refresh and coordinator startup can wait for a cold CLI.
@@ -1202,6 +1360,33 @@ pub fn require_choice(task: &mut Task, catalog: &Value) -> Result<()> {
     task.normalize_backend();
     task.explicit_model = task.model.is_some();
     let entry = &catalog[&task.backend];
+    if task.backend == grok::BACKEND {
+        task.effort_supported = None;
+        ensure!(
+            task.model.as_deref() == Some(grok::FIXED),
+            "Agent Grok wymaga modelu grok-4.7 bez pola effort."
+        );
+        ensure!(
+            entry["installed"] != false,
+            "Agent Grok niedostępny: brak programu grok w PATH."
+        );
+        ensure!(task.effort.is_none(), "grok-4.7: omit effort (brak)");
+        if let Some(cause) = entry["error"].as_str() {
+            anyhow::bail!("Agent Grok niedostępny: {cause}");
+        }
+        ensure!(
+            entry["reason"] != "unsupported_version",
+            "Agent Grok niedostępny: Parley wymaga Grok Build 2.x [unified]."
+        );
+        ensure!(
+            entry["models"]
+                .as_array()
+                .is_some_and(|models| models.iter().any(|m| model_id(m) == Some(grok::FIXED))),
+            "Agent Grok niedostępny: to konto nie ma modelu grok-4.7."
+        );
+        task.effort_supported = Some(false);
+        return Ok(());
+    }
     let model = task.model.as_deref().unwrap_or("").trim();
     let fixed = fixed_effort(task, entry);
     task.effort_supported = fixed.then_some(false);
@@ -1238,6 +1423,24 @@ pub fn discard_unsupported_effort(task: &mut Task, catalog: &Value) {
 pub fn restore(task: &mut Task, catalog: &Value, resuming: bool) {
     task.normalize_backend();
     let entry = &catalog[&task.backend];
+    if task.backend == grok::BACKEND {
+        // Preserve a previously verified selection if its catalog is
+        // temporarily unavailable. Dispatch still checks the current entry.
+        if task.explicit_model
+            && task.effort_supported == Some(false)
+            && task.model.as_deref() == Some(grok::FIXED)
+            && task.effort.is_none()
+        {
+            return;
+        }
+        if require_choice(task, catalog).is_err() {
+            task.model = None;
+            task.effort = None;
+            task.explicit_model = false;
+            task.effort_supported = None;
+        }
+        return;
+    }
     let ids = entry["models"]
         .as_array()
         .into_iter()
@@ -1330,7 +1533,7 @@ mod agy_tests {
         let refresh = tempfile::tempdir().unwrap();
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let result = update_agy_catalog(slow(), lookup.path(), AGY_LOOKUP_TIMEOUT);
+                let result = update_agy_catalog(slow(), lookup.path(), CATALOG_LOOKUP_TIMEOUT);
                 assert!(result.unwrap_err().to_string().contains("timed out"));
                 assert!(!lookup.path().join("agy-models.json").exists());
             });
@@ -1530,6 +1733,7 @@ fn codex_profile_and_project_layers() -> Result<()> {
     fs::write(sub.join(".codex/config.toml"), "broken = [")?;
     let uncertain = codex_settings(&user, &system, &sub, None)?;
     assert!(uncertain.exclude_slash_tmp && uncertain.exclude_tmpdir_env_var);
+    assert!(uncertain.unreadable && !parsed.unreadable);
 
     // Untrusted project MUST NOT override required, enabled, timeout, or exclude_* of global/user layers.
     fs::write(
@@ -1709,4 +1913,42 @@ env={token="PRIVATE_TOKEN"}
     assert!(args.contains(r#""project".required=false"#));
     assert!(!args.contains("PRIVATE_") && !args.contains("Ray"));
     Ok(())
+}
+
+#[test]
+fn grok_worker_selection() {
+    let catalog = json!({"grok":{"models":["grok-4.7","other"],"without_effort":["grok-4.7"]}});
+    let mut task = Task {
+        name: "worker".into(),
+        backend: "grok".into(),
+        ..Default::default()
+    };
+    for model in [
+        None,
+        Some(" "),
+        Some(" Default "),
+        Some(" DOMYŚLNY "),
+        Some("other"),
+        Some("grok-4.7 "),
+    ] {
+        task.model = model.map(str::to_owned);
+        task.effort_supported = Some(false);
+        assert!(require_choice(&mut task, &catalog).is_err());
+    }
+    task.model = Some(grok::FIXED.into());
+    task.effort = Some("high".into());
+    assert!(require_choice(&mut task, &catalog).is_err());
+    discard_unsupported_effort(&mut task, &catalog);
+    require_choice(&mut task, &catalog).unwrap();
+    assert!(task.explicit_model && task.effort_supported == Some(false));
+    task.validate(&Registry::new()).unwrap();
+    assert!(!task.needs_choice());
+    // An agent of a saved team that has not started yet keeps its model.
+    let empty = json!({"grok":{"models":[]}});
+    restore(&mut task, &empty, false);
+    assert!(!task.needs_choice());
+    task.effort_supported = None;
+    restore(&mut task, &empty, false);
+    assert!(task.needs_choice() && !task.explicit_model);
+    assert!(task.validate(&Registry::new()).is_ok());
 }

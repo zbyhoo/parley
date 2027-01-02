@@ -195,10 +195,7 @@ impl Events {
                     && code != "launch_failed"
                     && kind != "unavailable"
                     && (j.info["permissions"] != "read-only"
-                        || !matches!(
-                            j.profile.backend.as_str(),
-                            "codex" | "claude" | "pi" | "agy"
-                        ))
+                        || !super::config::BUILTINS.contains(&j.profile.backend.as_str()))
             }),
         };
         debug_assert!(json!(event).to_string().len() <= 576);

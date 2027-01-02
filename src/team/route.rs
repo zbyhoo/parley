@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+pub(super) mod grok;
+
 pub(super) const KEY: &str = "PARLEY_HOOK_ROUTE";
 pub(super) const HEARTBEAT_INTERVAL_MS: u64 = 2_000;
 pub(super) const HEARTBEAT_STALE_MS: u64 = 6_000;
@@ -309,7 +311,7 @@ pub(super) struct Route {
     /// pid, e.g. when Node starts the real CLI.
     coordinator: Option<u32>,
     launcher: u32,
-    cwd: PathBuf,
+    pub cwd: PathBuf,
     pub launch: String,
     /// The whole window was started read-only.
     pub limited: bool,
@@ -346,6 +348,9 @@ pub(super) struct Route {
     pub tty: Option<PathBuf>,
     pub current: Chat,
     previous: Vec<Chat>,
+    /// The chats and team calls of a Grok window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grok: Option<grok::Chats>,
 }
 
 pub(super) struct Seen {
@@ -406,13 +411,14 @@ pub(super) fn install(
             told: vec![],
         },
         previous: vec![],
+        grok: (host == "grok").then(|| grok::Chats::new(native)),
     };
     write(&path, &route)?;
     cmd.env(KEY, path);
     Ok(())
 }
 
-// Pi is spawned, whereas Claude and Codex replace the launcher with exec.
+// Pi is spawned, whereas Claude, Codex and Grok replace the launcher with exec.
 pub(super) fn pi_child(cmd: &Command, pid: u32) -> Result<()> {
     if let Some(path) = cmd
         .get_envs()
@@ -479,7 +485,7 @@ pub(super) fn load(known: &mut Option<Route>) -> Result<Option<Route>> {
         }
     }
     *known = Some(read(&path)?);
-    Ok(known.clone())
+    Ok(known.clone().map(Route::serving))
 }
 
 /// Check that this server belongs to the coordinator of the window.
@@ -939,7 +945,7 @@ impl Route {
                 told: vec![],
             }
         };
-        let back = notice_for(&self.current.id);
+        let back = notice_for(&self.host, &self.current.id);
         let mut old = std::mem::replace(&mut self.current, next);
         old.left =
             self.leaving.take() == Some(true) || status(&old.id).is_some_and(|(_, busy)| busy);
@@ -1034,7 +1040,7 @@ pub(super) fn call(thread: Option<&str>, standby: bool) -> Result<Route> {
         {
             r.server = Some(std::process::id());
         }
-        Ok(r.clone())
+        Ok(r.clone().serving())
     })
 }
 
@@ -1043,7 +1049,7 @@ pub(super) fn is_public(input: &serde_json::Value, memory: bool, typed: bool) ->
     edit(&env_path()?, |r| Ok(r.turn.is_public(input, memory, typed)))
 }
 
-/// A server other than this one owns the current Codex thread.
+/// A server other than this one owns the current chat of Codex or Grok.
 pub(super) fn taken(server: Option<u32>) -> bool {
     server.is_some_and(|pid| pid != std::process::id() && monitor::process::parent(pid).is_some())
 }
@@ -1376,7 +1382,7 @@ pub(super) fn serving(cmd: &Command) -> bool {
     })
 }
 
-fn notice_for(id: &str) -> Option<String> {
+fn notice_for(host: &str, id: &str) -> Option<String> {
     let (true, busy) = status(id)? else {
         return None;
     };
@@ -1385,9 +1391,8 @@ fn notice_for(id: &str) -> Option<String> {
     } else {
         "Poprzedni zespół został zapisany."
     };
-    Some(format!(
-        "Parley · {message} Wrócisz do niego przez parley resume {id}."
-    ))
+    let hint = super::notify::return_hint(host, id);
+    Some(format!("Parley · {message} Aby sprawdzić wyniki, {hint}."))
 }
 
 #[cfg(test)]
@@ -1427,6 +1432,7 @@ pub(super) fn fixture(current: &str, left: &[&str]) -> Result<()> {
         active: 0,
         current: chat(current, false),
         previous: left.iter().map(|id| chat(id, true)).collect(),
+        grok: None,
     };
     write(&env_path()?, &route)
 }
@@ -1462,6 +1468,7 @@ mod tests {
                 told: vec![],
             },
             previous: vec![],
+            grok: None,
         }
     }
 

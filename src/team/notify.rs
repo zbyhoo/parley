@@ -77,6 +77,14 @@ fn notification_setting() -> Result<Option<bool>> {
     }
 }
 
+pub(super) fn return_hint(host: &str, id: &str) -> String {
+    if host == super::grok::BACKEND {
+        format!("wróć do tej rozmowy w tym samym oknie Groka (zespół {id})")
+    } else {
+        format!("wróć do niego przez parley resume {id}")
+    }
+}
+
 pub(super) fn attention(project: &str, agent: Option<&str>, kind: &str) -> bool {
     // The wake queue retries a busy notifier. Explicitly disabled alerts
     // are already handled and must not be retried if the setting changes.
@@ -94,7 +102,7 @@ pub(super) fn attention(project: &str, agent: Option<&str>, kind: &str) -> bool 
         ));
     }
     // Another chat in this window has replaced the one with this team.
-    if let Some(id) = agent
+    if let Some(hint) = agent
         && let Some(what) = match kind {
             "old_question" => Some("pytanie w poprzednim zespole"),
             "all_question" => Some("zespół wymaga uwagi, w poprzednim czeka pytanie"),
@@ -105,9 +113,7 @@ pub(super) fn attention(project: &str, agent: Option<&str>, kind: &str) -> bool 
             _ => None,
         }
     {
-        return display(&format!(
-            "{project} · {what}, wróć do niego przez parley resume {id}"
-        ));
+        return display(&format!("{project} · {what}, {hint}"));
     }
     let label = match kind {
         "reply" => "odpowiedź na zgłoszenie",

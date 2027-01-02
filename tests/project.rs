@@ -1,11 +1,18 @@
 //! No private CLI state, network, OS notifications or model access.
 mod common;
+#[path = "common/grok.rs"]
+pub mod grok;
+#[path = "common/stdio.rs"]
+mod stdio;
+#[path = "common/grok_window.rs"]
+pub mod window;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use stdio::Client;
 
 fn cmd(path: &Path) -> Command {
     if !path.join("curl").exists() {
@@ -64,34 +71,16 @@ fn coordinator_hook(dir: &Path, host: &str, id: Option<&str>, body: Value) -> St
     assert!(output.status.success());
     String::from_utf8(output.stdout).unwrap()
 }
-struct Client(Child, BufReader<ChildStdout>);
+
 impl Client {
     fn new(dir: &Path, id: &str, shared: bool) -> Self {
         let mut c = cmd(dir);
         if shared {
             c.env("PARLEY_RUN", id);
         }
-        let mut child = c
-            .args(["team", "serve", "--id", id])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let out = BufReader::new(child.stdout.take().unwrap());
-        let mut peer = Self(child, out);
+        let mut peer = Self::start(c.args(["team", "serve", "--id", id]));
         peer.request("initialize", json!({}));
         peer
-    }
-    fn request(&mut self, method: &str, params: Value) -> Value {
-        writeln!(
-            self.0.stdin.as_mut().unwrap(),
-            "{}",
-            json!({"id":1,"method":method,"params":params})
-        )
-        .unwrap();
-        let mut s = String::new();
-        self.1.read_line(&mut s).unwrap();
-        serde_json::from_str::<Value>(&s).unwrap()["result"].take()
     }
     fn call(&mut self, name: &str, args: Value) -> Value {
         let out = self.request("tools/call", json!({"name":name,"arguments":args}));
@@ -99,12 +88,6 @@ impl Client {
             return out;
         }
         serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap()
-    }
-}
-impl Drop for Client {
-    fn drop(&mut self) {
-        drop(self.0.stdin.take());
-        let _ = self.0.wait();
     }
 }
 
@@ -916,23 +899,15 @@ fn global_monitor_across_worktrees_never_exports_local_tasks() {
     monitor(&["--once"]);
     assert!(!home.join(".local").exists());
     let start = |dir: &Path, id: &str| {
-        let mut child = cmd(dir)
-            .env("HOME", common::home(home))
-            .args([
-                "team",
-                "serve",
-                "--coordinator",
-                "claude",
-                &format!("CANARY-{id}"),
-                "--id",
-                id,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let out = BufReader::new(child.stdout.take().unwrap());
-        let mut c = Client(child, out);
+        let mut c = Client::start(cmd(dir).env("HOME", common::home(home)).args([
+            "team",
+            "serve",
+            "--coordinator",
+            "claude",
+            &format!("CANARY-{id}"),
+            "--id",
+            id,
+        ]));
         c.request("initialize", json!({}));
         c
     };
@@ -1594,14 +1569,21 @@ echo '{"type":"turn.completed","usage":{"input_tokens":800,"output_tokens":20}}'
 }
 
 #[test]
-fn quota_guides_roster_selection_before_any_mcp_call() {
-    for host in ["claude", "codex", "pi"] {
+fn grok_matrix_quota_guides_roster_selection_before_any_mcp_call() {
+    // Grok receives initial quota through MCP initialize, not SessionStart.
+    if std::env::var_os("GROK_FIXTURE").is_some() {
+        let mut peer = Client::start(&mut window::server_command());
+        let init = peer.request("initialize", json!({}));
+        fs::write("guide", init["instructions"].as_str().unwrap()).unwrap();
+        return;
+    }
+    for host in ["claude", "codex", "grok", "pi"] {
         for id in [Some("run"), None] {
             let tmp = tempfile::tempdir().unwrap();
             let d = tmp.path();
             let cache = d.join(".local/state/parley/quota");
             create_private_dir(&cache);
-            for name in ["claude", "codex", "agy", "pi"] {
+            for name in ["claude", "codex", "agy", "grok", "pi"] {
                 cli(d, name, "echo called >> attempted");
             }
             let now = std::time::SystemTime::now()
@@ -1635,8 +1617,7 @@ fn quota_guides_roster_selection_before_any_mcp_call() {
                     .unwrap()
                     .to_owned()
             };
-            for source in ["startup", "resume"] {
-                let start = context("SessionStart", source);
+            let check = |start: String| {
                 assert!(start.contains("call models before set_team or spawn"));
                 assert!(!start.contains("SECRET"));
                 let quota = |name: &str| -> Value {
@@ -1653,7 +1634,26 @@ fn quota_guides_roster_selection_before_any_mcp_call() {
                 assert_eq!(quota("claude")["status"], "stale");
                 assert!(quota("claude")["age_s"].as_u64().unwrap() >= 4980);
                 assert_eq!(quota("codex")["status"], "unknown");
+                if host == "grok" {
+                    assert_eq!(quota("grok")["remaining_percent"], 70.);
+                } else {
+                    assert_eq!(quota("grok")["status"], "unknown");
+                }
                 assert_eq!(quota("pi")["status"], "local");
+            };
+            if host == "grok" {
+                grok::install(d);
+                record("grok", 0, 70.);
+                let mut args = vec!["grok", "--no-monitor"];
+                if id.is_none() {
+                    args.push("--private");
+                }
+                window::window(d, &args, true);
+                check(fs::read_to_string(d.join("guide")).unwrap());
+                continue;
+            }
+            for source in ["startup", "resume"] {
+                check(context("SessionStart", source));
             }
             let prompt = if host == "pi" && id.is_none() {
                 assert!(context("Quota", "private_pi").contains("Quota agy "));

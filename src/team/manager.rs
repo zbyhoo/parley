@@ -3,7 +3,9 @@
 use super::agent::Permissions;
 use super::events::{Events, TurnSummary};
 use super::launcher::access::Access;
-use super::{Task, Usage, Worker, agent, config, diagnostics, journal::Journal, monitor, session};
+use super::{
+    Task, Usage, Worker, agent, config, diagnostics, grok, journal::Journal, monitor, session,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -146,6 +148,9 @@ pub(super) struct Job {
     #[serde(skip)]
     pub running: Option<Worker>,
     pub session_id: Option<String>,
+    /// None predates sandbox tracking. "inherit" means no --sandbox override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grok_sandbox: Option<String>,
     /// Completed turns in the current conversation session.
     #[serde(default, skip_serializing_if = "is_zero")]
     session_turns: u64,
@@ -231,6 +236,7 @@ impl Job {
             activity: monitor::Activity::idle(),
             running: None,
             session_id: None,
+            grok_sandbox: None,
             session_turns: 0,
             session_usage: None,
             clear_after_turn: false,
@@ -305,6 +311,13 @@ impl Job {
             "{}: unavailable backend, check models and update",
             self.profile.name
         );
+        let next = self.next_profile();
+        if next.backend == grok::BACKEND {
+            return config::require_choice(
+                &mut next.clone(),
+                &config::catalog_for(registry, [next])?,
+            );
+        }
         if self.needs_choice() {
             let catalog = config::catalog(registry)?;
             config::require_choice(&mut self.next_profile().clone(), &catalog)?;
@@ -362,6 +375,50 @@ impl Job {
         self.activity.dirty = true;
     }
 
+    fn clear_session(&mut self) {
+        self.session_id = None;
+        self.grok_sandbox = None;
+        self.session_turns = 0;
+        self.session_usage = None;
+        self.memory.clear();
+    }
+
+    fn legacy_grok(&self) -> bool {
+        self.profile.backend == grok::BACKEND
+            && (self.info["unavailable"] == "grok_reselect"
+                || self
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|id| !grok::valid(id))
+                || (self.profile.model.is_some()
+                    || self.session_id.is_some()
+                    || !self.memory.is_empty())
+                    && (!self.profile.explicit_model
+                        || self.profile.model.as_deref() != Some(grok::FIXED)
+                        || self.profile.effort_supported != Some(false)
+                        || self.profile.effort.is_some()))
+    }
+
+    fn session_for_launch(&self, sandbox: Option<&str>) -> Option<&str> {
+        self.session_id
+            .as_deref()
+            .filter(|_| sandbox.is_none() || self.grok_sandbox.as_deref() == sandbox)
+    }
+
+    fn bind_grok_sandbox(&mut self, sandbox: &str) {
+        if self.session_id.is_some() && self.session_for_launch(Some(sandbox)).is_none() {
+            self.clear_session();
+            self.activity.model = None;
+            self.activity.effort = None;
+            self.info["context_reset"] = json!(
+                "Grok started a new session because the sandbox profile or extra folders changed or were unknown. Previous conversation context was lost."
+            );
+            self.activity
+                .note("nowa sesja Groka bez kontekstu poprzedniej rozmowy");
+        }
+        self.grok_sandbox = Some(sandbox.into());
+    }
+
     fn apply_pending(&mut self, journal: &mut Journal, keep_dependency: bool) {
         let Some(mut profile) = self.next.take() else {
             return;
@@ -377,10 +434,7 @@ impl Job {
             || !profile.persistent
             || self.profile.backend != profile.backend
         {
-            self.session_id = None;
-            self.session_turns = 0;
-            self.session_usage = None;
-            self.memory.clear();
+            self.clear_session();
         }
         // Enabling persistence must not write a prior ephemeral turn's history.
         if !self.profile.persistent && profile.persistent {
@@ -569,9 +623,17 @@ impl Job {
             }
         }
         self.current = Some(turn);
-        match p.launch(&prompt, reg, background, self.session_id.as_deref(), native) {
+        // Grok restores the old sandbox and folders even if -r is used without them.
+        // Commit a new binding only after the replacement process has started.
+        let sandbox =
+            (p.backend == grok::BACKEND && p.persistent).then(|| native.grok_binding(p.write));
+        let session = self.session_for_launch(sandbox.as_deref());
+        match p.launch(&prompt, reg, background, session, native) {
             Ok(mut worker) => {
-                if self.session_id.is_some() {
+                if let Some(profile) = &sandbox {
+                    self.bind_grok_sandbox(profile);
+                }
+                if self.session_id.is_some() && p.backend != grok::BACKEND {
                     // A missing final report breaks continuity, particularly
                     // when we have already counted steps of an interrupted turn.
                     worker.stream.meter.resume(self.session_usage.take());
@@ -910,8 +972,10 @@ impl Team {
         let mut next = Self::empty()?;
         next.coordinator = self.coordinator.clone();
         next.native = Access::current(&self.coordinator);
-        next.native.refresh();
         next.id = id.into();
+        // The first Grok hook may arrive after the chat is created. Dispatch
+        // still needs a verified mode for this particular team.
+        next.refresh_mode();
         Ok(next)
     }
 
@@ -930,6 +994,7 @@ impl Team {
             self.monitor(match self.coordinator.as_str() {
                 "claude" => "Claude Code · MCP",
                 "pi" => "Pi · MCP",
+                "grok" => grok::LABEL,
                 _ => "Codex · MCP",
             });
         }
@@ -1143,8 +1208,14 @@ impl Team {
         }
     }
 
-    pub(super) fn refresh_mode(&mut self) {
+    fn read_access(&mut self) -> Result<()> {
         self.native.refresh();
+        self.native.grok_refresh(&self.id)
+    }
+
+    pub(super) fn refresh_mode(&mut self) {
+        // A missing record clears the live mode. Access::check blocks dispatch.
+        let _ = self.read_access();
         self.refresh_access();
     }
 
@@ -1187,7 +1258,10 @@ impl Team {
                 }
                 continue;
             }
-            self.native.refresh();
+            if self.read_access().is_err() {
+                self.abort_agy_recovery(i, "Manager permissions unavailable");
+                continue;
+            }
             let new_access = self.access_for(&self.jobs[i].profile);
             let new_mode = self.mode(&self.jobs[i]);
             let new_auto_sandbox = self
@@ -1274,7 +1348,16 @@ impl Team {
             let shared = self.shared();
             // The only place that starts a process. A finished turn can queue
             // work here, so read the mode again before each start.
-            self.native.refresh();
+            if self.read_access().is_err() {
+                let j = &mut self.jobs[i];
+                j.paused = true;
+                j.info["status"] = json!("paused");
+                j.info["code"] = json!("permission_denied");
+                j.activity.note("brak potwierdzenia uprawnień zarządcy");
+                self.events
+                    .push(Some(j), "unavailable", "permission_denied");
+                continue;
+            }
             let access = self.access_for(&self.jobs[i].profile);
             let mode = self.mode(&self.jobs[i]);
             let job = &mut self.jobs[i];
@@ -1441,7 +1524,7 @@ impl Team {
                 j.profile.name
             );
         }
-        let catalog = config::catalog(&self.registry)?;
+        let catalog = config::catalog_for(&self.registry, &tasks)?;
         for p in &mut tasks {
             p.quota_reason = super::quota::normalize_reason(p.quota_reason.as_deref())
                 .or_else(|| default_reason.clone());
@@ -1614,7 +1697,7 @@ impl Team {
     }
 
     pub fn spawn(&mut self, mut tasks: Vec<Task>, default_reason: Option<String>) -> Result<Value> {
-        let catalog = config::catalog(&self.registry)?;
+        let catalog = config::catalog_for(&self.registry, &tasks)?;
         for p in &mut tasks {
             config::require_choice(p, &catalog)?;
         }
@@ -1627,9 +1710,13 @@ impl Team {
         mut tasks: Vec<Task>,
         default_reason: Option<String>,
     ) -> Result<Value> {
-        let catalog = config::catalog(&self.registry)?;
+        let catalog = config::catalog_for(&self.registry, &tasks)?;
         for p in &mut tasks {
-            config::restore(p, &catalog, false);
+            if p.backend == grok::BACKEND && (p.model.is_some() || p.effort.is_some()) {
+                config::require_choice(p, &catalog)?;
+            } else {
+                config::restore(p, &catalog, false);
+            }
         }
         self.spawn_checked(tasks, default_reason)
     }
@@ -1723,7 +1810,7 @@ impl Team {
             status["note"] = json!(
                 "Not taken as an answer. The agent asked a question you have not read yet, so this message waits at the end of its queue. Call wait to read the question, then send the user's reply."
             );
-        } else if long_context_hint {
+        } else if long_context_hint && status["context_reset"].is_null() {
             status["context_hint"] = json!(
                 "This agent already has a long conversation context. Keep using it only if this task needs its prior context; for a separate task prefer spawn for a clean context."
             );
@@ -1756,7 +1843,8 @@ impl Team {
                 args.as_object().is_some_and(|a| a.len() == 1),
                 "save_template must be used alone"
             );
-            let catalog = config::catalog(&self.registry)?;
+            let catalog =
+                config::catalog_for(&self.registry, self.jobs.iter().map(Job::next_profile))?;
             let mut profiles = Vec::new();
             for j in &self.jobs {
                 let mut p = j.inherited_profile();
@@ -1881,22 +1969,43 @@ impl Team {
         }
         let quota_reason = super::quota::parse_reason(args.get("quota_reason"))?;
         for (k, v) in args.as_object().context("expected settings")? {
-            if matches!(k.as_str(), "restart" | "clear_memory" | "quota_reason") {
+            if matches!(
+                k.as_str(),
+                "name" | "restart" | "clear_memory" | "quota_reason"
+            ) {
                 continue;
             }
             ensure!(
-                !matches!(k.as_str(), "effort_supported" | "explicit_model")
-                    && (k == "group" || values.get(k).is_some()),
+                matches!(
+                    k.as_str(),
+                    "role"
+                        | "group"
+                        | "backend"
+                        | "model"
+                        | "effort"
+                        | "persistent"
+                        | "parent"
+                        | "peers"
+                        | "delegate"
+                ),
                 "unknown agent setting {k}"
             );
             values[k] = v.clone();
         }
         let mut p: Task = serde_json::from_value(values)?;
+        if p.backend == grok::BACKEND {
+            ensure!(args.get("effort").is_none(), "grok-4.7: omit effort (brak)");
+            ensure!(
+                j.info["unavailable"] != "grok_reselect"
+                    || (args["clear_memory"] == true && args.get("model").is_some()),
+                "Legacy Grok adapter: select a model and set clear_memory=true"
+            );
+        }
         if args.get("model").is_some() {
             p.explicit_model = p.model.is_some();
         }
         if changing_cli || choosing {
-            let catalog = config::catalog(&self.registry)?;
+            let catalog = config::catalog_for(&self.registry, [&p])?;
             if args.get("effort").is_none() {
                 config::discard_unsupported_effort(&mut p, &catalog);
             }
@@ -2323,7 +2432,7 @@ impl Team {
                     ..p.clone()
                 });
             }
-            let catalog = config::catalog(&self.registry)?;
+            let catalog = config::catalog_for(&self.registry, &children)?;
             for child in &mut children {
                 config::require_choice(child, &catalog)?;
             }
@@ -2553,6 +2662,7 @@ impl Team {
                 .collect();
             for j in &mut state.jobs {
                 let resuming = j.session_id.is_some() && !j.clear_after_turn;
+                let legacy_grok = j.legacy_grok();
                 for p in std::iter::once(&mut j.profile).chain(&mut j.next) {
                     p.normalize_backend();
                     if catalog.get(&p.backend).is_none() {
@@ -2567,7 +2677,7 @@ impl Team {
                     }
                 }
                 ensure!(
-                    j.session_id.as_deref().is_none_or(session::valid_id),
+                    legacy_grok || j.session_id.as_deref().is_none_or(session::valid_id),
                     "invalid saved CLI session"
                 );
                 ensure!(j.info.is_object(), "invalid saved status");
@@ -2606,6 +2716,7 @@ impl Team {
                     j.info.as_object_mut().unwrap().remove("code");
                 }
                 let problem = match catalog.get(&j.profile.backend) {
+                    _ if legacy_grok && j.profile.backend == grok::BACKEND => Some("grok_reselect"),
                     None => Some("missing_adapter"),
                     Some(entry) if entry["installed"] == false => Some("missing_cli"),
                     _ => None,
@@ -2697,13 +2808,9 @@ impl Team {
             self.events.attention = Default::default();
             self.jobs = state.jobs;
         }
-        for i in 0..self.jobs.len() {
-            let access = self.access_for(&self.jobs[i].profile);
-            let shown = displayed_permissions(&self.jobs[i].profile, access, &self.native);
-            let j = &mut self.jobs[i];
-            j.access = access;
-            j.info["permissions"] = json!(shown);
-        }
+        // The saved Parley ID selects the per-chat Grok mode record.
+        let _ = self.native.grok_refresh(&self.id);
+        self.refresh_access();
         if self.jobs.iter().any(|j| j.info["work_ms"].is_null()) {
             let mut log = super::journal::WorkLog::default();
             let times = log.times(&self.id);
@@ -3632,4 +3739,265 @@ fn remove_protects_active_and_unread_agents_unless_forced() {
         team.remove("busy", false, true).unwrap()["removed"],
         json!(["busy"])
     );
+}
+
+#[cfg(test)]
+fn grok_job() -> Job {
+    Job::new(Task {
+        name: "worker".into(),
+        backend: "grok".into(),
+        model: Some(grok::FIXED.into()),
+        persistent: true,
+        explicit_model: true,
+        effort_supported: Some(false),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn grok_worker_restore_without_session() {
+    for case in ["ephemeral", "idle", "template", "failed"] {
+        let mut j = grok_job();
+        match case {
+            "ephemeral" => {
+                j.profile.persistent = false;
+                j.finish("done", "ok".into());
+            }
+            "idle" => {}
+            "template" => {
+                j.profile.model = None;
+                j.profile.explicit_model = false;
+                j.profile.effort_supported = None;
+                assert_eq!(j.status()["choice_required"], true);
+            }
+            _ => j.finish("failed", "error".into()),
+        }
+        let mut saved: Job = serde_json::from_value(json!(j)).unwrap();
+        assert!(!saved.legacy_grok(), "{case}");
+        saved.session_id = Some("old-adapter".into());
+        assert!(saved.legacy_grok());
+    }
+}
+
+#[test]
+fn grok_worker_bind() -> Result<()> {
+    // Isolate both the saved team and the hook's process environment.
+    if std::env::var_os("TEST_PARLEY_GROK_BIND").is_none() {
+        let home = tempfile::tempdir()?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "team::manager::grok_worker_bind"])
+            .current_dir(home.path())
+            .env_clear()
+            .envs(monitor::test_env())
+            .env("HOME", home.path())
+            .env("PATH", home.path())
+            .env(
+                "PARLEY_HOOK_ACCESS",
+                json!({"host":"grok","marker":"aabbccddeeff"}).to_string(),
+            )
+            .env("TEST_PARLEY_GROK_BIND", "1")
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        return Ok(());
+    }
+
+    let mut team = Team::empty()?;
+    team.coordinator = grok::BACKEND.into();
+    let mut next = team.replacement("other")?;
+    assert!(next.native.check().is_err() && !next.native.grok_shell());
+    Access::grok_observe("other", "auto")?;
+    next.native.grok_refresh("other")?;
+    next.native.check()?;
+    assert!(next.native.grok_shell());
+    Access::grok_observe("saved", "plan")?;
+    let mut saved = team.replacement("saved")?;
+    saved.bind("thread", false)?;
+    let mut j = grok_job();
+    j.bind_grok_sandbox("read-only");
+    j.session_id = Some(grok::uuid()?);
+    let id = j.session_id.clone();
+    saved.jobs.push(j);
+    saved.jobs.push(Job::new(Task {
+        name: "template".into(),
+        backend: grok::BACKEND.into(),
+        persistent: true,
+        ..Default::default()
+    }));
+    saved.save()?;
+    drop(saved);
+    next.bind("thread", true)?;
+    next.native.check()?;
+    assert_eq!(next.id, "saved");
+    assert!(next.native.read_only() && !next.native.grok_shell());
+    assert_eq!(next.jobs[0].info["permissions"], "read-only");
+    assert_eq!(next.jobs[0].session_id, id);
+    assert_eq!(next.jobs[0].grok_sandbox.as_deref(), Some("read-only"));
+    assert_eq!(next.jobs[1].status()["choice_required"], true);
+    for job in &next.jobs {
+        assert_ne!(job.info["unavailable"], "grok_reselect");
+    }
+    Ok(())
+}
+
+#[test]
+fn grok_worker_poll() -> Result<()> {
+    use std::io::Write;
+    let id = grok::uuid()?;
+    let mut team = Team::default();
+    let mut j = grok_job();
+    j.profile.delegate = true;
+    team.jobs.push(j);
+    let delegate =
+        json!({"parley":1,"answer":"ok","spawn":[{"name":"child","role":"test","task":"go"}]})
+            .to_string();
+    for (stop, output, total, expected) in [
+        ("cancelled", 1, 1, "permission_denied"),
+        ("end_turn", 8, 9, "completed"),
+        ("end_turn", 3, 12, "completed"),
+        ("max_tokens", 2, 14, "output_limit"),
+    ] {
+        let j = &mut team.jobs[0];
+        let mut out = tempfile::tempfile()?;
+        if stop == "cancelled" {
+            writeln!(
+                out,
+                "{}",
+                json!({"type":"tool_call_update","toolCallId":"1","toolName":"write","status":"failed","rawOutput":{"rejected":true}})
+            )?;
+        }
+        let answer = if stop == "end_turn" { "ok" } else { &delegate };
+        writeln!(out, "{}", json!({"type":"text","data":answer}))?;
+        writeln!(
+            out,
+            "{}",
+            json!({"type":"end","sessionId":id,"stopReason":stop,"usage":{"output_tokens":output}})
+        )?;
+        let mut stream = super::stream::Stream::default();
+        stream.expect_grok(j.session_id.as_deref().unwrap_or(&id))?;
+        j.turn += 1;
+        j.current = Some(Turn::new("test".into(), None));
+        j.prior_usage = j.usage();
+        j.activity.next_turn("test");
+        j.denied = false;
+        j.carry_denied.clear();
+        j.running = Some(Worker {
+            plain: false,
+            spawn_ms: 0,
+            stream,
+            background: false,
+            interrupt_codex: false,
+            _guard: None,
+            out,
+            err: tempfile::tempfile()?,
+            started: Instant::now(),
+            child: std::process::Command::new("/usr/bin/true").spawn()?,
+        });
+        j.running.as_mut().unwrap().child.wait()?;
+        j.poll()?;
+        assert_eq!(j.info["exit_code"], 0);
+        assert_eq!(j.session_id.as_ref(), Some(&id));
+        assert_eq!(j.turn_usage().unwrap().total, output);
+        assert_eq!(j.usage().unwrap().total, total);
+        if stop == "max_tokens" {
+            assert!(j.result.contains(&delegate));
+        }
+        team.complete(0);
+        assert_eq!(team.jobs[0].info["code"], expected);
+        assert_eq!(team.jobs.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn grok_worker_sandbox_changes() {
+    const ID: &str = "00000000-0000-4000-8000-000000000001";
+    for (host, limited, full, expected) in [
+        ("grok", "plan", "auto", "read-only"),
+        ("grok", "plan", "default", "read-only"),
+        ("grok", "plan", "bypassPermissions", "read-only"),
+        (
+            "codex",
+            "workspace-write",
+            "danger-full-access",
+            "workspace",
+        ),
+    ] {
+        let profile = |mode: &str| {
+            let a: Access = serde_json::from_value(json!({"host":host,"mode":mode})).unwrap();
+            a.grok_binding(true)
+        };
+        let mut j = grok_job();
+        assert_eq!(profile(limited), expected);
+        assert_eq!(profile(full), "inherit");
+        j.bind_grok_sandbox(&profile(limited));
+        assert!(j.info["context_reset"].is_null());
+        for (old, next) in [(limited, full), (full, limited)] {
+            j.session_id = Some(ID.into());
+            j.session_turns = 4;
+            j = serde_json::from_value(json!(j)).unwrap();
+            assert_eq!(j.session_for_launch(Some(&profile(old))), Some(ID));
+            assert_eq!(j.session_for_launch(Some(&profile(next))), None);
+            j.bind_grok_sandbox(&profile(next));
+            assert!(j.session_id.is_none());
+            assert_eq!(j.session_turns, 0);
+            assert!(j.status()["context_reset"].is_string());
+        }
+    }
+    let mut old = grok_job();
+    old.session_id = Some(ID.into());
+    let saved: Job = serde_json::from_value(json!(old)).unwrap();
+    assert!(!saved.legacy_grok());
+    assert_eq!(saved.session_for_launch(Some("inherit")), None);
+    assert_eq!(saved.session_for_launch(None), Some(ID));
+}
+
+#[test]
+fn grok_worker_update_and_queue() {
+    let mut team = Team::default();
+    let mut j = grok_job();
+    j.session_id = Some("00000000-0000-4000-8000-000000000001".into());
+    team.jobs.push(j);
+    for args in [
+        json!({"name":"worker","permissions":"workspace-write"}),
+        json!({"name":"worker","team_permissions":"workspace-write","role":"Reviewer"}),
+    ] {
+        let result = team.update(&args).unwrap();
+        assert!(result["note"].is_string());
+        assert_eq!(result["permissions"], "read-only");
+    }
+    assert_eq!(team.jobs[0].profile.role.as_deref(), Some("Reviewer"));
+    for key in [
+        "explicit_model",
+        "effort_supported",
+        "write",
+        "demo",
+        "session_id",
+        "task",
+        "include_diff",
+        "unknown",
+        "effort",
+    ] {
+        assert!(
+            team.update(&json!({"name":"worker",(key):null})).is_err(),
+            "{key}"
+        );
+    }
+    assert!(team.jobs[0].session_id.is_some());
+    team.native = serde_json::from_value(json!({"host":"grok","marker":"invalid"})).unwrap();
+    for backend in ["grok", "claude"] {
+        let mut j = Job::new(Task {
+            name: backend.into(),
+            backend: backend.into(),
+            model: Some("fixture".into()),
+            effort_supported: Some(false),
+            ..Default::default()
+        });
+        j.enqueue(Turn::new("next".into(), None), &mut team.events);
+        team.jobs.push(j);
+    }
+    team.schedule();
+    for j in &team.jobs[1..] {
+        assert!(j.paused && j.running.is_none() && j.inbox.len() == 1);
+        assert_eq!(j.info["code"], "permission_denied");
+    }
 }

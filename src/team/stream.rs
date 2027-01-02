@@ -1,6 +1,7 @@
 //! Read incremental JSONL without moving the child's shared file offset.
 //! Keep only public tool activity and the final answer. Never forward the
 //! transcript, reasoning blocks, prompts, or tool results to the coordinator.
+mod grok;
 use super::monitor::Activity;
 use anyhow::Result;
 use serde_json::Value;
@@ -16,6 +17,8 @@ pub(super) struct Stream {
     pub meter: super::usage::Meter,
     offset: u64,
     partial: Vec<u8>,
+    grok_expected: Option<String>,
+    grok: grok::State,
     pub session: Option<String>,
     pub answer: String,
     pub error: String,
@@ -152,6 +155,18 @@ fn tool(activity: &mut Activity, name: &str, args: &Value) {
 }
 
 impl Stream {
+    // Grok traces expose only type, toolCallId, toolName, kind, status and
+    // sanitized locations. Count public text separately via Activity::worked.
+    pub(in crate::team) fn expect_grok(&mut self, id: &str) -> Result<()> {
+        anyhow::ensure!(super::grok::valid(id), "Nieprawidłowy UUID sesji Groka.");
+        anyhow::ensure!(
+            self.grok_expected.is_none(),
+            "Strumień Groka ma już przypisaną sesję."
+        );
+        self.grok_expected = Some(id.to_owned());
+        Ok(())
+    }
+
     // Monitor traces keep tool arguments and results for local inspection.
     // MCP errors can contain config values such as URLs and HTTP headers.
     // Retain protocol identifiers and status only, even for failed calls.
@@ -230,6 +245,9 @@ impl Stream {
     }
 
     pub fn check_exit(&mut self, backend: &str, success: bool) {
+        if backend == "grok" {
+            return self.grok_exit(success);
+        }
         if backend == "claude" && !self.completed && self.rejected_window {
             self.limit_code.get_or_insert("usage_limit");
         }
@@ -243,6 +261,25 @@ impl Stream {
                 }
                 _ => {}
             }
+        }
+    }
+
+    pub(super) fn failure_code(&mut self, code: Option<i32>) -> &'static str {
+        if self.grok_expected.is_some() && code == Some(2) {
+            self.error = "Grok odrzucił opcje uruchomienia.".into();
+        }
+        if let Some(limit) = self.limit_code {
+            limit
+        } else if self.terminal_denial {
+            "permission_denied"
+        } else if self.grok_expected.is_some() && self.changed_session {
+            "session_mismatch"
+        } else if code != Some(0) {
+            "exit_nonzero"
+        } else if !self.error.is_empty() {
+            "stream_error"
+        } else {
+            "empty_result"
         }
     }
 
@@ -279,11 +316,16 @@ impl Stream {
         if finished && !self.partial.is_empty() {
             self.consume(a, backend);
         }
+        if finished && (backend == Some("grok") || self.grok_expected.is_some()) {
+            self.grok_eof();
+        }
         Ok(())
     }
 
     fn consume(&mut self, a: &mut Activity, backend: Option<&str>) {
-        if let Ok(mut v) = serde_json::from_slice::<Value>(&self.partial) {
+        if self.grok_expected.is_some() || backend == Some("grok") {
+            self.grok_line(a);
+        } else if let Ok(mut v) = serde_json::from_slice::<Value>(&self.partial) {
             self.hide_mcp_payloads(&mut v);
             if let Some(backend) = backend {
                 super::quota::observe(backend, &v);
@@ -854,6 +896,23 @@ impl Stream {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn grok_contract_binds_exactly_one_uuid() {
+        let mut stream = Stream::default();
+        let id = "00000000-0000-4000-8000-000000000001";
+        assert!(stream.expect_grok("123456789abc").is_err());
+        assert!(stream.grok_expected.is_none());
+        stream.expect_grok(id).unwrap();
+        assert!(stream.expect_grok(id).is_err());
+        assert!(
+            stream
+                .expect_grok("00000000-0000-4000-8000-000000000002")
+                .is_err()
+        );
+        assert_eq!(stream.grok_expected.as_deref(), Some(id));
+        assert!(stream.session.is_none());
+    }
 
     #[test]
     fn codex_waits_for_the_model_between_messages_and_keeps_the_last_answer() {

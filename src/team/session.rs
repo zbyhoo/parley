@@ -64,10 +64,17 @@ struct Header<E = serde::de::IgnoredAny> {
     private: bool,
     updated_ms: Option<u64>,
     events: Option<E>,
+    /// The personal Grok home that has the history of this chat.
+    grok_source: Option<PathBuf>,
 }
 
 impl<E> Header<E> {
     fn check(&self, native: &str, cwd: &Path) -> Result<()> {
+        self.check_team(native, cwd)?;
+        self.check_source(super::grok::catalog::source)
+    }
+
+    fn check_team(&self, native: &str, cwd: &Path) -> Result<()> {
         ensure!(self.cwd == cwd, "wrong project for this team");
         ensure!(self.id == native, "wrong team session ID");
         ensure!(
@@ -76,6 +83,17 @@ impl<E> Header<E> {
             self.version
         );
         ensure!(self.version == 1, "invalid Parley team snapshot version");
+        Ok(())
+    }
+
+    fn check_source(&self, source: impl Fn() -> Result<PathBuf>) -> Result<()> {
+        if let Some(saved) = &self.grok_source {
+            ensure!(
+                *saved == source()?,
+                "Ta rozmowa Groka należy do innego katalogu. Ustaw GROK_HOME={}.",
+                saved.display()
+            );
+        }
         Ok(())
     }
 }
@@ -128,7 +146,8 @@ pub(super) fn pending_events(team: &str, native: &str) -> Result<Events> {
     );
     let file = open_snapshot(&directory()?.join(format!("{native}.json")))?;
     let preview: Header<Events> = serde_json::from_reader(std::io::BufReader::new(file))?;
-    preview.check(native, &std::env::current_dir()?.canonicalize()?)?;
+    // A shell of Grok may not know the personal home.
+    preview.check_team(native, &std::env::current_dir()?.canonicalize()?)?;
     ensure!(
         !preview.private && preview.parley_id.as_deref() == Some(team),
         "wrong team"
@@ -156,6 +175,7 @@ pub(super) fn find(native: &str, host: &str, cwd: &Path) -> Result<Option<Found>
         .ok()
         .filter(|h: &Header| h.id == native && h.coordinator == host && h.version > 0)
         .context("Nie można odczytać zespołu zapisanego dla tej rozmowy.")?;
+    saved.check_source(super::grok::catalog::source)?;
     let id = saved.parley_id.filter(|id| valid_id(id));
     let name = id.as_deref().unwrap_or(native);
     ensure!(
@@ -310,6 +330,9 @@ impl Store {
         data["private"] = json!(private());
         data["id"] = json!(self.id);
         data["cwd"] = json!(self.cwd);
+        if data["coordinator"] == super::grok::BACKEND {
+            data["grok_source"] = json!(super::grok::catalog::source()?);
+        }
         data["custom_limits"] = json!(true);
         data["jobs"] = json!(records);
         {
@@ -598,4 +621,24 @@ fn failed_reservations_roll_back_only_new_marks_and_retry_after_recovery() {
             .take(2)
             .all(|p| p.woken && p.notified)
     );
+}
+
+#[test]
+fn grok_profile_keeps_the_home_of_a_saved_chat() {
+    let header = |extra: Value| -> Header {
+        let mut data = json!({"version":1,"cwd":"/p","id":"n","coordinator":"grok"});
+        data.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(data).unwrap()
+    };
+    let source = || Ok(PathBuf::from("/home/.grok"));
+    let same = header(json!({"grok_source":"/home/.grok/"}));
+    same.check_source(source).unwrap();
+    let other = header(json!({"grok_source":"/work/grok"}));
+    let e = other.check_source(source).unwrap_err().to_string();
+    assert!(e.contains("GROK_HOME=/work/grok"), "{e}");
+    // Chats of other hosts never ask for the Grok home.
+    let unknown = || -> Result<PathBuf> { anyhow::bail!("no Grok") };
+    header(json!({})).check_source(unknown).unwrap();
 }

@@ -5,6 +5,7 @@ mod config;
 mod db;
 mod diagnostics;
 mod events;
+mod grok;
 mod guard;
 mod help;
 mod hooks;
@@ -488,6 +489,7 @@ impl Job {
         let exit = w
             .try_wait()
             .inspect_err(|_| self.info["code"] = json!("worker_error"))?;
+        let grok = !w.plain && self.profile.backend == grok::BACKEND;
         if w.plain {
             self.denied = false;
             self.info["denied"] = json!(false);
@@ -531,6 +533,9 @@ impl Job {
                 info.remove("denied_action");
                 info.remove("denied_actions");
             }
+            if grok && let Some(exit) = &exit {
+                w.stream.check_exit(grok::BACKEND, exit.success());
+            }
             if self.profile.persistent {
                 if let Some(id) = w.stream.session.take() {
                     let valid = !w.stream.changed_session && session::valid_id(&id);
@@ -562,7 +567,7 @@ impl Job {
         if let Some(exit) = exit {
             self.info["exit_code"] = json!(exit.code());
             let codex = self.profile.backend == "codex";
-            if !w.plain {
+            if !w.plain && !grok {
                 w.stream.check_exit(&self.profile.backend, exit.success());
             }
             if codex && !w.stream.completed && w.stream.error.is_empty() {
@@ -636,25 +641,16 @@ impl Job {
                 self.recovery_session_seen = false;
             }
             if exit.success()
+                && (!grok || (w.stream.completed && !w.stream.changed_session))
                 && w.stream.error.is_empty()
                 && !text.is_empty()
                 && w.stream.limit_code.is_none()
                 && !w.stream.terminal_denial
             {
                 self.info["code"] = json!("completed");
-                self.finish("done", text.to_owned());
+                self.finish("done", if grok { answer } else { text.to_owned() });
             } else {
-                self.info["code"] = json!(w.stream.limit_code.unwrap_or_else(|| {
-                    if w.stream.terminal_denial {
-                        "permission_denied"
-                    } else if !exit.success() {
-                        "exit_nonzero"
-                    } else if !w.stream.error.is_empty() {
-                        "stream_error"
-                    } else {
-                        "empty_result"
-                    }
-                }));
+                self.info["code"] = json!(w.stream.failure_code(exit.code()));
                 let mut reason = if w.stream.terminal_denial && w.stream.limit_code.is_none() {
                     "CLI denied permission".to_owned()
                 } else {
@@ -664,6 +660,7 @@ impl Job {
                 if w.plain && reason.is_empty() {
                     reason = diagnostics::adapter_stderr(&w.err).unwrap_or_default();
                 } else if !w.plain
+                    && !grok
                     && let Some(detail) = diagnostics::stderr(&w.err)
                     && !reason.contains(&detail)
                 {

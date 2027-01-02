@@ -392,4 +392,52 @@ mod tests {
             assert_eq!(a.pulse.now(), [0; 3], "{name}");
         }
     }
+
+    #[test]
+    fn grok_pulse() {
+        let path = format!(
+            "{}/tests/fixtures/pulse/grok.jsonl",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let events: Vec<serde_json::Value> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let mut file = tempfile::tempfile().unwrap();
+        let (mut stream, mut a) = (Stream::default(), Activity::new("grok-recorded"));
+        stream
+            .expect_grok("00000000-0000-4000-8000-000000000001")
+            .unwrap();
+        let mut next = events.iter().peekable();
+        let mut points = 0.0;
+        let mut at = 0;
+        while next.peek().is_some() {
+            at += 100;
+            while let Some(event) = next.next_if(|e| e["ms"].as_u64().unwrap() <= at) {
+                writeln!(file, "{}", event["event"]).unwrap();
+            }
+            let waiting = a.pulse.points;
+            stream
+                .read_from(&file, false, &mut a, Some("grok"))
+                .unwrap();
+            points += a.pulse.points - waiting;
+            let open = a.trace.open();
+            a.pulse.tick(START + at, true, open);
+            assert!(a.pulse.now()[2] < 242);
+        }
+        stream.read_from(&file, true, &mut a, Some("grok")).unwrap();
+        assert_eq!(a.tools, 2);
+        let counted = (points - 2.0) * CHARS;
+        assert!((counted - 7.0).abs() < 0.01, "{counted}");
+        assert!(!a.trace.open());
+        assert_eq!(stream.answer, "abcżółć");
+        assert!(!stream.answer.contains("SECRET_THOUGHT"));
+        let ops = serde_json::to_string(&a.trace.ops).unwrap();
+        assert!(!ops.contains("SECRET_THOUGHT") && !ops.contains("SECRET_DENIAL"));
+        for i in 1..=30 {
+            a.pulse.tick(START + at + i * 100, false, false);
+        }
+        assert_eq!(a.pulse.now(), [0; 3]);
+    }
 }

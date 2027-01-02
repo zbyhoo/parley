@@ -1,0 +1,10 @@
+{"ms":100,"event":{"type":"available_commands","data":["/help"]}}
+{"ms":200,"event":{"type":"thought","data":"SECRET_THOUGHT_DO_NOT_SHOW"}}
+{"ms":300,"event":{"type":"tool_call","toolCallId":"call-1","toolName":"read_file","kind":"read","status":"pending","locations":[{"path":"src/lib.rs"}]}}
+{"ms":400,"event":{"type":"tool_call","toolCallId":"call-2\nline2","toolName":"run_terminal_command","kind":"execute","status":"running"}}
+{"ms":600,"event":{"type":"tool_call_update","toolCallId":"call-1","status":"running"}}
+{"ms":900,"event":{"type":"tool_call_update","toolCallId":"call-2\nline2","status":"failed","rawOutput":{"rejected":true,"message":"SECRET_DENIAL_TEXT"}}}
+{"ms":1100,"event":{"type":"tool_call_update","toolCallId":"call-1","status":"completed"}}
+{"ms":1300,"event":{"type":"text","data":"abc"}}
+{"ms":1500,"event":{"type":"text","data":"żółć"}}
+{"ms":1700,"event":{"type":"end","sessionId":"00000000-0000-4000-8000-000000000001","stopReason":"end_turn","usage":{"input_tokens":147,"cache_read_input_tokens":14208,"cache_creation_input_tokens":0,"output_tokens":39,"reasoning_tokens":35,"total_tokens":14394}}}

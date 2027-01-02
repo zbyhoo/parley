@@ -1,5 +1,7 @@
 //! Exercise the real stdio endpoint without a login or model calls.
 mod common;
+#[path = "common/grok.rs"]
+pub mod grok;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -4039,7 +4041,7 @@ fn choice_schema_and_instructions_cover_role_difficulty_and_fixed_models() {
 fn missing_catalog_never_relaxes_explicit_choice_requirements() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = Client::new(dir.path());
-    for cli in ["codex", "pi", "claude", "agy"] {
+    for cli in ["codex", "pi", "claude", "agy", "grok"] {
         for partial in [
             json!({"name":"a","backend":cli}),
             json!({"name":"a","backend":cli,"effort":"high"}),
@@ -5444,4 +5446,186 @@ fn events_unacknowledged_alarm_survives_server_sigkill() {
         "Use option A?"
     );
     assert_eq!(c.call("wait", json!({}))["status"], "idle");
+}
+
+#[test]
+fn grok_matrix_catalog_and_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut c = grok::Server::new(d);
+    let entry = &c.call("models", json!({}))["grok"];
+    assert_eq!(entry["without_effort"], json!(["grok-4.7"]));
+    assert_eq!(entry["models"][1]["available"], false);
+    let task = "Zażółć\n\ndrugi wiersz";
+    let profile = json!({"backend":"grok","name":"g","model":"grok-4.7","task":task});
+    for (field, value) in [
+        ("model", "default"),
+        ("model", "experimental"),
+        ("effort", "high"),
+    ] {
+        let mut bad = profile.clone();
+        bad[field] = json!(value);
+        c.reject("spawn", json!({"agents":[bad]}));
+    }
+    assert!(!d.join("turns").exists());
+    c.call("spawn", json!({"agents":[profile]}));
+    let first = c.call("wait", json!({"name":"g"}));
+    assert_eq!(first["result"], "ok", "{first}");
+    assert_eq!(first["turn_usage"]["total"], 13);
+    let id = first["session_id"].as_str().unwrap();
+    assert_eq!(id.len(), 36);
+    let args = || fs::read_to_string(d.join("grok.args")).unwrap();
+    assert!(args().contains(&format!("-s\n{id}\n")));
+    assert!(!args().contains(task));
+    let input = fs::read_to_string(d.join("grok.in")).unwrap();
+    assert!(input.ends_with(task));
+    assert!(input.contains("Return your answer to the coordinator"));
+    assert!(!input.contains("parley_team") && !input.contains("Parley manager"));
+    assert!(!args().contains("team serve") && !args().contains("--rules"));
+    c.call("update", json!({"name":"g","role":"test"}));
+    c.call("send", json!({"name":"g","message":"kolejna"}));
+    let next = c.call("wait", json!({"name":"g"}));
+    assert_eq!(next["session_id"], id);
+    assert_eq!(next["usage"]["total"], 26);
+    assert_eq!(next["turn_usage"]["total"], 13);
+    assert!(args().contains(&format!("-r\n{id}\n")));
+    assert!(
+        !fs::read_to_string(d.join("grok.in"))
+            .unwrap()
+            .contains(task)
+    );
+    assert_eq!(
+        c.call("list", json!({"name":"g"}))["agents"][0]["role"],
+        "test"
+    );
+    c.call("remove", json!({"name":"g"}));
+    assert_eq!(c.call("list", json!({}))["agents"], json!([]));
+}
+
+fn grok_client(d: &Path) -> Client {
+    let mut cmd = grok::command(d);
+    cmd.args(["team", "serve"]);
+    Client::start(cmd)
+}
+
+#[test]
+fn grok_matrix_first_choice_reads_the_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    grok::install(d);
+    fs::copy(d.join("grok"), d.join("codex")).unwrap();
+    let forget = || fs::remove_dir_all(d.join(".local/state/parley/catalog")).unwrap();
+    let calls = || {
+        let calls = fs::read_to_string(d.join("models.calls")).unwrap();
+        calls.lines().count()
+    };
+    let g = |name: &str| json!({"name":name,"backend":"grok","model":"grok-4.7"});
+    let mut c = grok_client(d);
+    c.bind("first");
+    c.send(1, "tools/list", json!({}));
+    let list = c.read();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let spawn = tools.iter().find(|t| t["name"] == "spawn").unwrap();
+    let choices = spawn["inputSchema"]["properties"]["agents"]["items"]["anyOf"].to_string();
+    assert!(choices.contains("grok-4.7"), "{choices}");
+    assert!(!d.join("models.calls").exists());
+    let mut first = g("g");
+    first["task"] = json!("check");
+    c.call("spawn", json!({"agents":[first]}));
+    assert_eq!(c.call("wait", json!({"name":"g"}))["result"], "ok");
+    assert_eq!(calls(), 1);
+    c.call("remove", json!({"name":"g"}));
+
+    forget();
+    let codex = json!({"name":"c","backend":"codex","model":"x","effort":"high"});
+    c.call(
+        "set_team",
+        json!({"replace":[],"shared_role":"check","agents":[g("g"),codex]}),
+    );
+    assert_eq!(calls(), 2);
+    forget();
+    c.call("update", g("c"));
+    assert_eq!(calls(), 3);
+    drop(c);
+
+    // The saved team starts its first turn without any catalog.
+    forget();
+    let mut c = grok_client(d);
+    c.bind("first");
+    assert_eq!(calls(), 3);
+    c.call("send", json!({"name":"g","message":"check"}));
+    assert_eq!(c.call("wait", json!({"name":"g"}))["result"], "ok");
+    assert_eq!(calls(), 4);
+}
+
+#[test]
+fn grok_matrix_refused_choice_names_the_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    grok::install(d);
+    let mut c = grok_client(d);
+    let mut refused = |cause: &str| {
+        let agent = json!({"name":"g","backend":"grok","model":"grok-4.7","task":"check"});
+        c.send(
+            1,
+            "tools/call",
+            json!({"name":"spawn","arguments":{"agents":[agent]}}),
+        );
+        let reply = c.read();
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(cause), "{text}");
+        assert!(!text.to_lowercase().contains("call models"), "{text}");
+    };
+    for (state, cause) in [
+        ("logged-out", "brak logowania Groka"),
+        ("hanging", "Grok nie odpowiedział w ciągu 5 s."),
+    ] {
+        fs::write(d.join(state), "").unwrap();
+        refused(cause);
+        fs::remove_file(d.join(state)).unwrap();
+    }
+    fs::rename(d.join("grok"), d.join("gone")).unwrap();
+    refused("brak programu grok");
+    fs::write(d.join("legacy"), "").unwrap();
+    fs::copy(d.join("gone"), d.join("grok")).unwrap();
+    refused("Parley wymaga Grok Build 2.x [unified].");
+    assert!(!d.join("turns").exists());
+}
+
+#[test]
+fn grok_matrix_unsupported_version_never_starts_an_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    grok::install(d);
+    fs::write(
+        d.join("grok"),
+        r#"#!/bin/sh
+if test "$*" = --version; then echo 'grok 1.0.0'; exit; fi
+echo "$*" >> "$HOME/unexpected"
+exit 1
+"#,
+    )
+    .unwrap();
+    let other = d.join("other");
+    fs::create_dir(&other).unwrap();
+    let start_in = |dir: &Path| {
+        let mut cmd = grok::command(d);
+        grok::Server::start(cmd.args(["team", "serve"]).current_dir(dir))
+    };
+    let start = || start_in(d);
+    // Later processes get the answer of the first one, also in another project.
+    for dir in [d, d, &other] {
+        let entry = &start_in(dir).call("models", json!({}))["grok"];
+        assert_eq!(entry["installed"], true);
+        assert_eq!(entry["available"], false);
+        assert_eq!(entry["reason"], "unsupported_version");
+    }
+    let mut c = start();
+    c.reject(
+        "spawn",
+        json!({"agents":[{"name":"g","backend":"grok","model":"grok-4.7","task":"check"}]}),
+    );
+    drop(c);
+    assert!(!d.join("unexpected").exists());
 }

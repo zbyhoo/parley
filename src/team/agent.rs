@@ -1,5 +1,5 @@
 //! One profile per session name. A task starts a fresh CLI process.
-use super::{Worker, config::Registry, stream};
+use super::{Worker, config::Registry, grok, stream};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -9,6 +9,13 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
+
+fn prompt_file(prompt: &str) -> Result<File> {
+    let mut input = tempfile::tempfile()?;
+    input.write_all(prompt.as_bytes())?;
+    input.rewind()?;
+    Ok(input)
+}
 
 pub(super) fn diff() -> Result<String> {
     let output = Command::new("git")
@@ -166,6 +173,20 @@ impl Task {
         let custom = reg.get(backend.as_str());
         match backend.as_str() {
             "codex" | "pi" | "claude" => {}
+            "grok" => {
+                if self.model.is_none() && self.task.is_none() && self.effort.is_none() {
+                    self.explicit_model = false;
+                    self.effort_supported = None;
+                } else {
+                    ensure!(
+                        self.model.as_deref() == Some(grok::FIXED)
+                            && self.effort.is_none()
+                            && self.effort_supported == Some(false)
+                            && self.explicit_model,
+                        "Grok requires a verified grok-4.7 selection without effort"
+                    );
+                }
+            }
             "agy" => {
                 if let (Some(model), Some(level)) = (&self.model, &self.effort)
                     && let Some(encoded) = agy_effort(model)
@@ -215,13 +236,10 @@ impl Task {
         native: &super::launcher::access::Access,
     ) -> Result<Command> {
         let backend = self.backend.as_str();
-        let mut input = tempfile::tempfile()?;
         let write = self.write;
         if let Some(adapter) = reg.get(backend) {
             cmd = adapter.command(self)?;
-            input.write_all(prompt.as_bytes())?;
-            input.rewind()?;
-            cmd.stdin(input);
+            cmd.stdin(prompt_file(prompt)?);
             return Ok(cmd);
         }
         // A writable profile uses the CLI's own headless permission policy.
@@ -361,19 +379,53 @@ impl Task {
             cmd.args([flag, id]);
         }
         if backend == "agy" {
+            let mut input = tempfile::tempfile()?;
             cmd.arg("--print=");
             writeln!(
                 input,
                 "{}",
                 json!({"event":"user","message":{"role":"user","content":prompt}})
             )?;
+            input.rewind()?;
+            cmd.stdin(input);
         } else {
             cmd.arg(if backend == "codex" { "-" } else { "-p" });
-            input.write_all(prompt.as_bytes())?;
+            cmd.stdin(prompt_file(prompt)?);
         }
-        input.rewind()?;
-        cmd.stdin(input);
         Ok(cmd)
+    }
+
+    fn grok_command(
+        &self,
+        cmd: &mut Command,
+        session: Option<&str>,
+        stream: &mut stream::Stream,
+        native: &super::launcher::access::Access,
+    ) -> Result<()> {
+        let resume = session.filter(|_| self.persistent);
+        let id = match resume {
+            Some(id) => id.to_owned(),
+            None => grok::uuid()?,
+        };
+        stream.expect_grok(&id)?;
+        let model = self.model.as_deref().context("missing Grok model")?;
+        cmd.args([
+            "--no-auto-update",
+            "--output-format",
+            "streaming-json",
+            "-m",
+            model,
+            if resume.is_some() { "-r" } else { "-s" },
+            &id,
+            "-p",
+        ]);
+        // A resumed session keeps its folders, and Grok refuses them again.
+        if resume.is_none() {
+            for dir in native.grok_dirs(self.write) {
+                cmd.arg("--add-dir").arg(dir);
+            }
+        }
+        Ok(())
     }
 
     pub fn launch(
@@ -401,7 +453,21 @@ impl Task {
                 cmd.args(["--sandbox", "workspace-write"]);
             }
         }
-        let mut cmd = self.command(cmd, prompt, reg, session, native)?;
+        let mut stream = stream::Stream::default();
+        let mut cmd = if self.backend == grok::BACKEND {
+            let mut selected = self.clone();
+            super::config::require_choice(
+                &mut selected,
+                &super::config::catalog_for(reg, [self])?,
+            )?;
+            grok::version()?;
+            self.grok_command(&mut cmd, session, &mut stream, native)?;
+            cmd.stdin(prompt_file(prompt)?);
+            cmd
+        } else {
+            self.command(cmd, prompt, reg, session, native)?
+        };
+        grok::original(&mut cmd)?;
         let out = tempfile::tempfile()?;
         let err = tempfile::tempfile()?;
         let interrupt_codex = self.backend == "codex" && self.write;
@@ -422,6 +488,8 @@ impl Task {
         let child = cmd
             .env("PARLEY_WORKER", "1")
             .env_remove("REX_BLOCK")
+            .env_remove("PARLEY_REX_TAB")
+            .env_remove(super::route::KEY)
             .env_remove("PARLEY_WAKE")
             .env_remove("PARLEY_COORDINATOR")
             .env_remove("PARLEY_SCREEN")
@@ -440,7 +508,7 @@ impl Task {
             .spawn()
             .with_context(|| format!("starting {}", self.backend))?;
         Ok(Worker {
-            stream: stream::Stream::default(),
+            stream,
             child,
             background,
             interrupt_codex,
@@ -526,4 +594,57 @@ fn codex_resume_respects_access_without_changing_user_config() {
             assert!(!cmd.get_envs().any(|(key, _)| key == "CODEX_HOME"));
         }
     }
+}
+
+#[test]
+fn grok_worker_command() -> Result<()> {
+    use std::io::Read;
+    let prompt = "żółć\n\ndrugi wiersz\n";
+    let mut read = String::new();
+    prompt_file(prompt)?.read_to_string(&mut read)?;
+    assert_eq!(read, prompt);
+    let id = "00000000-0000-4000-8000-000000000001";
+    for (persistent, previous, flag) in [
+        (true, None, "-s"),
+        (true, Some(id), "-r"),
+        (false, Some(id), "-s"),
+    ] {
+        let task = Task {
+            backend: "grok".into(),
+            persistent,
+            write: true,
+            model: Some(grok::FIXED.into()),
+            ..Default::default()
+        };
+        let mut cmd = Command::new("grok");
+        let access: super::launcher::access::Access =
+            serde_json::from_value(json!({"host":"grok","mode":"acceptEdits","dirs":["/lib"]}))?;
+        access.apply("grok", true, &mut cmd)?;
+        task.grok_command(&mut cmd, previous, &mut stream::Stream::default(), &access)?;
+        let argv = cmd
+            .get_args()
+            .map(|s| s.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            argv.iter().filter(|s| matches!(**s, "-r" | "-s")).count(),
+            1
+        );
+        assert!(argv.windows(2).any(|p| p == ["--deny", grok::DENY]));
+        assert!(
+            argv.windows(2)
+                .any(|p| p == ["--permission-mode", "acceptEdits"])
+        );
+        assert!(argv.windows(2).any(|p| p == ["-m", grok::FIXED]));
+        // Grok refuses folders together with -r.
+        assert_eq!(
+            argv.windows(2).any(|p| p == ["--add-dir", "/lib"]),
+            flag == "-s"
+        );
+        assert!(argv.contains(&"-p"));
+        let selected = argv.windows(2).find(|p| p[0] == flag).unwrap()[1];
+        assert!(grok::valid(selected));
+        assert_eq!(selected == id, flag == "-r");
+        assert!(!argv.contains(&prompt) && !argv.contains(&"--effort"));
+    }
+    Ok(())
 }

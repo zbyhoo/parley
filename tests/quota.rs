@@ -1,5 +1,7 @@
 //! Exercise the real CLI and shared cache with isolated HOME and fake providers.
 mod common;
+#[path = "common/grok.rs"]
+pub mod grok;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -24,6 +26,24 @@ fn cli(root: &Path, name: &str, body: &str) {
     fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
+
+fn grok_probe(root: &Path, body: &str) {
+    cli(
+        root,
+        "grok",
+        &format!(
+            r#"
+if test "$*" = --version; then echo 'grok 2.0.31 [unified]'; exit; fi
+test "$*" = 'usage --json'
+{body}"#
+        ),
+    );
+}
+
+const GROK: &str = r#"
+echo grok >> "$HOME/grok.calls"
+echo '{"status":"ok","period":"weekly","usedPercent":10,"resetsAt":"2100-01-01T00:00:00Z"}'
+"#;
 
 fn run(root: &Path) -> Value {
     let out = parley(root).args(["quota", "--json"]).output().unwrap();
@@ -93,6 +113,7 @@ fn probes_do_not_inherit_the_coordinators_wake_channel() {
     for (name, body) in [("agy", AGY), ("codex", CODEX)] {
         cli(d, name, &format!("{guard}\n{body}"));
     }
+    grok_probe(d, &format!("{guard}\n{GROK}"));
     let out = parley(d)
         .env("PARLEY_WAKE", "PRIVATE")
         .env("PARLEY_COORDINATOR", "1")
@@ -107,7 +128,7 @@ fn probes_do_not_inherit_the_coordinators_wake_channel() {
         .unwrap();
     assert!(out.status.success());
     let all: Value = serde_json::from_slice(&out.stdout).unwrap();
-    for name in ["agy", "codex"] {
+    for name in ["agy", "codex", "grok"] {
         assert_eq!(provider(&all, name)["status"], "ok");
     }
 }
@@ -122,7 +143,9 @@ fn cli_normalizes_limits_and_never_saves_account_data() {
     cli(d, "pi", ": > invoked");
     let all = run(d);
     assert!(!all.to_string().contains("PRIVATE"));
-    assert_eq!(all.as_array().unwrap().len(), 4);
+    assert_eq!(all.as_array().unwrap().len(), 5);
+    assert_eq!(provider(&all, "grok")["status"], "unknown");
+    assert_eq!(provider(&all, "grok")["reason"], "not_installed");
     let agy = provider(&all, "agy");
     assert_eq!(agy["status"], "ok");
     assert_eq!(agy["windows"].as_array().unwrap().len(), 2);
@@ -216,6 +239,7 @@ fn parallel_sessions_share_a_single_read_per_provider() {
     let d = root.path();
     cli(d, "agy", &format!("/bin/sleep 0.1\n{AGY}"));
     cli(d, "codex", CODEX);
+    grok_probe(d, GROK);
     let sessions: Vec<_> = (0..6)
         .map(|i| {
             let project = d.join(format!("project{i}"));
@@ -231,11 +255,11 @@ fn parallel_sessions_share_a_single_read_per_provider() {
     for session in sessions {
         let out = session.wait_with_output().unwrap();
         let all = serde_json::from_slice(&out.stdout).unwrap();
-        for name in ["agy", "codex"] {
+        for name in ["agy", "codex", "grok"] {
             assert_eq!(provider(&all, name)["status"], "ok");
         }
     }
-    for name in ["agy", "codex"] {
+    for name in ["agy", "codex", "grok"] {
         assert_eq!(
             fs::read_to_string(d.join(format!("{name}.calls"))).unwrap(),
             format!("{name}\n")
@@ -309,18 +333,23 @@ fn timeout_bounds_both_probes_and_kills_descendants() {
 }
 
 #[test]
-fn interrupt_terminate_and_hangup_cancel_both_groups() {
+fn grok_matrix_interrupt_terminate_and_hangup_cancel_all_groups() {
     for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         let root = tempfile::tempdir().unwrap();
         let d = root.path();
         cli(d, "agy", HANG);
         cli(d, "codex", HANG);
+        grok_probe(d, HANG);
         let mut cmd = parley(d)
             .arg("quota")
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let paths = [d.join("agy.pids"), d.join("codex.pids")];
+        let paths = [
+            d.join("agy.pids"),
+            d.join("codex.pids"),
+            d.join("grok.pids"),
+        ];
         started(&mut cmd, &paths);
         assert_eq!(unsafe { libc::kill(cmd.id() as i32, sig) }, 0);
         until(|| cmd.try_wait().unwrap().is_some());
@@ -511,9 +540,10 @@ fn background_quota_stops_when_its_mcp_owner_exits() {
     for signal in [None, Some(libc::SIGTERM), Some(libc::SIGKILL)] {
         let root = tempfile::tempdir().unwrap();
         let d = root.path();
-        for name in ["agy", "codex"] {
-            cli(d, name, &format!("echo \"$PPID\" > \"$0.owner\"\n{HANG}"));
-        }
+        let probe = format!("echo \"$PPID\" > \"$0.owner\"\n{HANG}");
+        cli(d, "agy", &probe);
+        cli(d, "codex", &probe);
+        grok_probe(d, &probe);
         let mut server = parley(d)
             .args(["team", "serve"])
             .stdin(Stdio::piped())
@@ -523,6 +553,7 @@ fn background_quota_stops_when_its_mcp_owner_exits() {
         let paths = [
             d.join("agy.pids"),
             d.join("codex.pids"),
+            d.join("grok.pids"),
             d.join("agy.owner"),
         ];
         started(&mut server, &paths);
@@ -544,6 +575,7 @@ fn quota_helper_never_starts_probes_for_a_missing_server() {
     let d = dir.path();
     cli(d, "agy", ": > attempted");
     cli(d, "codex", ": > attempted");
+    cli(d, "grok", ": > attempted");
     let status = parley(d)
         .args(["team", "refresh-quota", "0"])
         .status()
@@ -910,7 +942,7 @@ fn models_give_no_hint_for_a_missing_cli_and_its_login_is_ignored() {
     let reply: Value = serde_json::from_str(&line).unwrap();
     let models: Value =
         serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    for name in ["claude", "codex"] {
+    for name in ["claude", "codex", "grok"] {
         let quota = &models[name]["quota"];
         assert_eq!(quota["reason"], "not_installed");
         assert!(quota.get("hint").is_none(), "{quota}");
@@ -935,4 +967,84 @@ fn quota_explains_unknown_without_repeating_provider_output() {
         "{text}"
     );
     check_cache(d);
+}
+
+#[test]
+fn grok_matrix_plan_and_cache() {
+    let root = tempfile::tempdir().unwrap();
+    let d = root.path();
+    grok::install(d);
+    let mut c = grok::Server::start(
+        parley(d)
+            .args(["team", "serve"])
+            .env("GROK_HOME", d.join("overlay"))
+            .env("PARLEY_GROK_SOURCE", d.join("personal"))
+            .env("PARLEY_GROK_HOME_SET", "1")
+            .env("PARLEY_GROK_AUTH_PATH", d.join("personal/auth.json"))
+            .env("PARLEY_GROK_AUTH_SET", "0"),
+    );
+    let mut models = c.call("models", json!({}));
+    until(|| {
+        if models["grok"]["quota"]["status"] == "ok" {
+            return true;
+        }
+        models = c.call("models", json!({}));
+        false
+    });
+    let quota = &models["grok"]["quota"];
+    assert_eq!(quota["source"], "grok usage --json");
+    assert!(quota["headroom"].is_null());
+    assert_eq!(quota["windows"][0]["remaining_percent"], 87.5);
+    assert_eq!(quota["windows"][0]["resets_at_ms"], 4102444800000u64);
+    drop(c);
+    let all = run(d);
+    assert_eq!(
+        all.as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["backend"] == "grok")
+            .count(),
+        1
+    );
+    assert!(!all.to_string().contains("PRIVATE"));
+    assert_eq!(
+        fs::read_to_string(d.join("usage.calls")).unwrap(),
+        format!("{}/personal\n", d.display())
+    );
+    check_cache(d);
+
+    // Even an exhausted plan must no longer raise an alarm after a failed refresh.
+    let path = d.join(CACHE).join("grok.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["windows"][0]["remaining_percent"] = json!(0);
+    record["failure"] = json!("failed");
+    fs::write(path, record.to_string()).unwrap();
+    let mut c = grok::Server::start(parley(d).args(["team", "serve"]));
+    let list = c.call("list", json!({}));
+    assert_eq!(list["quota"]["grok"]["status"], "stale", "{list}");
+    assert!(list["quota"]["grok"]["headroom"].is_null());
+}
+
+#[test]
+fn grok_matrix_no_login_partial_and_malformed() {
+    for (body, reason) in [
+        ("echo 'Not logged in PRIVATE' >&2; exit 1", "grok_no_login"),
+        (
+            r#"echo '{"status":"ok","partialFailure":"PRIVATE","usedPercent":1}'"#,
+            "failed",
+        ),
+        ("echo 'PRIVATE'", "invalid_format"),
+        (r#"echo '{"status":"apiKey"}'"#, "grok_no_usage"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let d = root.path();
+        grok_probe(d, body);
+        let all = run(d);
+        let row = provider(&all, "grok");
+        assert_eq!(row["status"], "unknown");
+        assert_eq!(row["reason"], reason, "{row}");
+        assert_eq!(row["windows"], json!([]));
+        assert!(!row.to_string().contains("PRIVATE"));
+        check_cache(d);
+    }
 }

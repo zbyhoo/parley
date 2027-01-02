@@ -87,8 +87,12 @@ pub(in crate::team::monitor) struct Gauge {
     pub(in crate::team::monitor) left: Option<f64>,
     /// The part of the window left until the reset, 0 to 1.
     pub(in crate::team::monitor) time_left: Option<f64>,
-    /// The same in words, for a bar without the mark. May be empty.
-    pub(in crate::team::monitor) renewal: String,
+    /// Minutes until the reset, rounded up. None when unknown or already over.
+    pub(in crate::team::monitor) renews_in: Option<u64>,
+    /// Old or informational reading: dimmed, no alarm, no red zero, no pace, no renewal tick.
+    pub(in crate::team::monitor) neutral: bool,
+    /// Explicit low flag from Provider for fresh durationless readings (e.g. Grok plan/monthly).
+    pub(in crate::team::monitor) low: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -98,6 +102,8 @@ pub(in crate::team::monitor) struct Meter {
     /// When empty, the drawing describes the bars that it shows.
     pub(in crate::team::monitor) note: String,
     pub(in crate::team::monitor) spent: bool,
+    /// The note tells the age of an old reading.
+    pub(in crate::team::monitor) stale: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -201,6 +207,77 @@ pub(in crate::team::monitor) fn span(seconds: Option<u64>) -> String {
     }
 }
 
+/// `name` in `room` cells. Names that differ only behind the cut keep their ends
+/// instead, and a number when even that is not enough.
+pub(in crate::team::monitor) fn distinct(name: &str, all: &[String], room: usize) -> String {
+    let head = |name: &str| cut(name, room);
+    let end = |name: &str| {
+        let mut tail = name;
+        while cells(tail) + 1 > room && !tail.is_empty() {
+            tail = &tail[tail.chars().next().map_or(0, char::len_utf8)..];
+        }
+        format!("…{}", tail.trim_start())
+    };
+    let same = |short: &dyn Fn(&str) -> String| {
+        let own = short(name);
+        all.iter().any(|n| n != name && short(n) == own)
+    };
+    if !same(&head) {
+        head(name)
+    } else if !same(&end) {
+        end(name)
+    } else {
+        let mut names: Vec<_> = all.iter().filter(|n| head(n) == head(name)).collect();
+        names.sort_unstable();
+        names.dedup();
+        let number = names.iter().position(|n| *n == name).unwrap_or(0) + 1;
+        let number = format!(" {number}");
+        format!("{}{number}", cut(name, room.saturating_sub(number.len())))
+    }
+}
+
+/// Time to a reset in at most two units and TIME cells. Hours after days have two
+/// digits, so that the text does not change its width every day.
+pub(in crate::team::monitor) fn renewal(minutes: u64) -> String {
+    let (hours, days) = (minutes / 60, minutes / 1440);
+    match (days, hours) {
+        (0, 0) => format!("{minutes}m"),
+        (0, _) => format!("{hours}h{:02}", minutes % 60),
+        (1..10, _) => format!("{days}d{:02}h", hours % 24),
+        (10..1000, _) => format!("{days}d"),
+        _ => "999d+".into(),
+    }
+}
+
+/// The first unit of `renewal`, in at most SHORT_TIME cells.
+fn short_renewal(minutes: u64) -> String {
+    match (minutes / 1440, minutes / 60) {
+        (0, 0) => format!("{minutes}m"),
+        (0, hours) => format!("{hours}h"),
+        (days @ 1..100, _) => format!("{days}d"),
+        _ => "99+".into(),
+    }
+}
+
+const TIME: usize = 5;
+const SHORT_TIME: usize = 3;
+/// The cells of a meter with a two-letter label, without its bar and time.
+const PLAIN: usize = 11;
+/// The shortest bar next to a full time.
+const ROOMY: usize = 7;
+/// The narrowest meter of a grid: a bar of 4 cells and a short time.
+const GRID: usize = PLAIN + 4 + SHORT_TIME + 1;
+
+/// How the meters are laid out. It depends on the size of the window and on the number
+/// of meters and agents, never on a reading.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Grid {
+    cols: usize,
+    two: bool,
+    /// With the frame. 0 without meters.
+    h: usize,
+}
+
 /// Drops a leading `#session ` prefix when keeping it would starve the agent name.
 fn fit_name(name: &str, room: usize) -> String {
     if cells(name) <= room {
@@ -233,6 +310,19 @@ fn percent(left: Option<f64>, time_left: Option<f64>) -> String {
             .iter()
             .any(|&k| left < k && whole as f64 >= k * 100.0);
     format!("{}%", whole - usize::from(early))
+}
+
+fn percent_for(
+    left: Option<f64>,
+    time_left: Option<f64>,
+    neutral: bool,
+    low: Option<bool>,
+) -> String {
+    if neutral || low.is_some() {
+        percent(left, Some(0.0))
+    } else {
+        percent(left, time_left)
+    }
 }
 
 /// Without the time a bar is red below LOW and orange below SPARE.
@@ -296,6 +386,14 @@ fn bar_ink(alarm: Alarm, k: f64) -> Ink {
         Alarm::Calm => Ink::Tone(step(0.0, 40.0)),
         Alarm::Warn => Ink::Alert(step(10.0, 14.0)),
         Alarm::High => Ink::Alert(20),
+    }
+}
+
+fn short_label(label: &str) -> &str {
+    match label {
+        "mies." => "m",
+        "plan" => "pl",
+        _ => label,
     }
 }
 
@@ -637,89 +735,260 @@ impl<'a> Sheet<'a> {
         }
     }
 
-    fn meters(&mut self, y: usize, h: usize) {
-        let (scene, w) = (self.scene, self.w);
-        self.frame(Area { x: 0, y, w, h }, Ink::Frame);
-        let n = scene.meters.len().min((w - 1) / 14).max(1);
-        let edge = |i: usize| (i * (w - 1) * 2 + n) / (2 * n);
-        let hidden = scene.meters.len().saturating_sub(n);
+    /// The meters in one frame, in one or two rows of equal columns.
+    fn meters(&mut self, y: usize, grid: Grid) {
+        let (scene, w, cols) = (self.scene, self.w, grid.cols);
+        let rows = 1 + usize::from(grid.two);
+        let n = scene.meters.len().min(rows * cols);
+        let edge = |i: usize| (i * (w - 1) * 2 + cols) / (2 * cols);
+        let hidden = scene.meters.len() - n;
         let mut meters: Vec<_> = scene.meters.iter().collect();
-        if hidden > 0 {
-            meters.sort_by_key(|m| !m.spent);
+        // Everybody keeps the place, only the last one gives way to an exhausted one.
+        if !meters[n - 1].spent
+            && let Some(k) = (n..meters.len()).find(|&k| meters[k].spent)
+        {
+            meters.swap(n - 1, k);
         }
-        for (i, meter) in meters.into_iter().take(n).enumerate() {
-            let (a, b) = (edge(i), edge(i + 1));
-            if i > 0 {
-                self.put(a, y, "┬", Ink::Frame);
-                for row in y + 1..y + h - 1 {
-                    self.put(a, row, "│", Ink::Frame);
-                }
-                self.put(a, y + h - 1, "┴", Ink::Frame);
+        // One column of times for all meters: a passing minute, a new reading or a
+        // missing one never changes the length of a bar.
+        let least = if grid.two { GRID } else { GRID + 2 };
+        let time = match (w - 1) / cols {
+            cells if cells > PLAIN + ROOMY + TIME => TIME,
+            cells if cells >= least => SHORT_TIME,
+            _ => 0,
+        };
+        let step = (grid.h - 1) / rows;
+        for row in 0..rows {
+            // The last row may be shorter. Its frame ends with its last meter.
+            let count = (n - row * cols).min(cols);
+            let y = y + row * step;
+            let end = edge(count);
+            let line = "─".repeat(end - 1);
+            if row == 0 {
+                self.put(0, y, &format!("╭{line}╮"), Ink::Frame);
             }
-            let wide = b - a >= cells(&meter.name) + 11;
-            let p = if hidden > 0 && i + 1 == n {
-                self.put(a + 2, y, &format!(" +{hidden} "), Ink::Muted)
-            } else {
-                self.put(a + 2, y, if wide { " limit " } else { " " }, Ink::Muted)
-            };
-            let name = cut(&meter.name, b.saturating_sub(p + 2));
-            self.bold(p, y, &format!("{name} "), Ink::White);
+            self.put(0, y + step, &format!("╰{line}╯"), Ink::Frame);
+            for i in 0..=count {
+                let (top, bottom) = match i {
+                    0 => ("├", "╰"),
+                    i if i == cols => ("┤", "╯"),
+                    i if i == count => ("┼", "╯"),
+                    _ => ("┼", "┴"),
+                };
+                if row > 0 {
+                    self.put(edge(i), y, top, Ink::Frame);
+                } else if i > 0 && i < count {
+                    self.put(edge(i), y, "┬", Ink::Frame);
+                }
+                for y in y + 1..y + step {
+                    self.put(edge(i), y, "│", Ink::Frame);
+                }
+                self.put(edge(i), y + step, bottom, Ink::Frame);
+            }
+            for (i, meter) in meters[row * cols..][..count].iter().enumerate() {
+                let (x, last) = (edge(i), row * cols + i + 1 == n);
+                let area = Area {
+                    x,
+                    y,
+                    w: edge(i + 1) - x,
+                    h: step + 1,
+                };
+                self.meter(area, meter, time, if last { hidden } else { 0 }, grid.two);
+            }
+        }
+    }
 
-            let labels = meter.gauges.iter().map(|g| cells(&g.label));
-            let start = 3 + labels.max().unwrap_or(2);
-            let bar = (b - a).saturating_sub(6 + start);
-            let first = if h == 3 && meter.spent {
-                meter
-                    .gauges
-                    .iter()
-                    .position(|g| g.left.is_some_and(|k| k <= 0.0))
-                    .unwrap_or(0)
+    /// One meter in its frame. In a grid the note stands next to the name, because the
+    /// lower edge belongs to the meter below.
+    fn meter(&mut self, area: Area, meter: &'a Meter, time: usize, hidden: usize, grid: bool) {
+        let Area { x: a, y, w, h } = area;
+        let b = a + w;
+        let bar_cells =
+            |label: usize| w.saturating_sub(PLAIN - 2 + label + time + usize::from(time > 0));
+        // A grid keeps room for a note, so that the name stays in its place.
+        let wide = w >= cells(&meter.name) + if grid { 28 } else { 11 };
+        // Without the column the lower edge belongs to the times, so that the age of
+        // the reading moves here. The word is as long as the usual one.
+        let old = time == 0 && meter.stale && wide && hidden == 0;
+        let word = match hidden {
+            0 if old => " stare ".into(),
+            0 if wide => " limit ".into(),
+            0 => " ".into(),
+            n => format!(" +{n} "),
+        };
+        let p = self.put(a + 2, y, &word, Ink::Muted);
+        let names: Vec<_> = self.scene.meters.iter().map(|m| m.name.clone()).collect();
+        let name = distinct(&meter.name, &names, b.saturating_sub(p + 2));
+        let named = self.bold(p, y, &format!("{name} "), Ink::White);
+
+        let least = if time > 0 { ROOMY } else { 3 };
+        let label = |g: &'a Gauge| -> &'a str {
+            if bar_cells(cells(&g.label)) >= least {
+                &g.label
             } else {
-                0
+                short_label(&g.label)
+            }
+        };
+        let labels = meter.gauges.iter().map(|g| cells(label(g))).max();
+        let labels = labels.unwrap_or(2);
+        let start = 3 + labels;
+        let bar = bar_cells(labels);
+        let spent = |g: &Gauge| !g.neutral && g.left.is_some_and(|k| k <= 0.0);
+        let first = if h == 3 && meter.spent {
+            // The one that keeps the agents waiting longest.
+            let all = meter.gauges.iter().enumerate().rev();
+            all.filter(|(_, g)| spent(g))
+                .max_by_key(|(_, g)| g.renews_in)
+                .map_or(0, |(k, _)| k)
+        } else {
+            0
+        };
+        let shown = meter.gauges[first..].iter().take(h - 2);
+        for (r, gauge) in shown.clone().enumerate() {
+            let y = y + 1 + r;
+            self.put(a + 2, y, label(gauge), Ink::Muted);
+            let pct = percent_for(gauge.left, gauge.time_left, gauge.neutral, gauge.low);
+            let (alarm, mark_time) = if gauge.neutral {
+                (None, None)
+            } else if let Some(is_low) = gauge.low.filter(|_| gauge.time_left.is_none()) {
+                let a = gauge.left.map(|k| {
+                    if k <= 0.0 {
+                        Alarm::High
+                    } else if is_low {
+                        Alarm::Warn
+                    } else {
+                        Alarm::Calm
+                    }
+                });
+                (a, None)
+            } else {
+                (
+                    gauge.left.map(|k| alarm(k, gauge.time_left)),
+                    gauge.time_left,
+                )
             };
-            let shown = meter.gauges[first..].iter().take(h - 2);
-            let mut note = meter.note.as_str();
-            for (r, gauge) in shown.clone().enumerate() {
-                let y = y + 1 + r;
-                self.put(a + 2, y, &gauge.label, Ink::Muted);
-                let pct = percent(gauge.left, gauge.time_left);
-                let alarm = gauge.left.map(|k| alarm(k, gauge.time_left));
-                let ink = match alarm {
+            let ink = if gauge.neutral {
+                Ink::Muted
+            } else {
+                match alarm {
                     None => Ink::Muted,
                     Some(_) if gauge.left == Some(0.0) => Ink::Fault,
                     Some(Alarm::Calm) => Ink::White,
                     Some(alarm) => bar_ink(alarm, 0.0),
+                }
+            };
+            let end = b - 1 - time - usize::from(time > 0);
+            self.bold(end - cells(&pct), y, &pct, ink);
+            if let Some(minutes) = gauge.renews_in.filter(|_| time > 0) {
+                let text = if time == TIME {
+                    renewal(minutes)
+                } else {
+                    short_renewal(minutes)
                 };
-                self.bold(b - 1 - cells(&pct), y, &pct, ink);
-                let (fill, mark) = bar_parts(gauge.left, gauge.time_left, bar);
-                for k in 0..bar {
-                    let ink = match alarm {
+                let ink = if gauge.neutral {
+                    Ink::Dim
+                } else if spent(gauge) {
+                    Ink::White
+                } else {
+                    Ink::Muted
+                };
+                self.put(b - 1 - cells(&text), y, &text, ink);
+            }
+            let (fill, mark) = bar_parts(gauge.left, mark_time, bar);
+            for k in 0..bar {
+                let ink = if gauge.neutral {
+                    if k < fill { Ink::Dim } else { Ink::Empty }
+                } else {
+                    match alarm {
                         Some(alarm) if k < fill => {
                             bar_ink(alarm, k as f64 / (bar - 1).max(1) as f64)
                         }
                         _ => Ink::Empty,
-                    };
-                    self.put(a + start + k, y, "▬", ink);
-                }
-                if let Some(k) = mark {
-                    self.put(a + start + k, y, "┃", Ink::Mark);
-                }
-                if mark.is_none() && note.is_empty() {
-                    note = &gauge.renewal;
-                }
+                    }
+                };
+                self.put(a + start + k, y, "▬", ink);
             }
+            if let Some(k) = mark {
+                self.put(a + start + k, y, "┃", Ink::Mark);
+            }
+        }
+        let room = if grid {
+            b.saturating_sub(named + 4)
+        } else {
+            w - 5
+        };
+        let fits = |all: Vec<String>| all.into_iter().find(|s| cells(s) <= room);
+        let text = |g: &Gauge, full: bool| match g.renews_in {
+            None => "—".into(),
+            Some(t) if full => renewal(t),
+            Some(t) => short_renewal(t),
+        };
+        // The time of a window that has no bar here.
+        let all = meter.gauges.iter().enumerate();
+        let rest = all
+            .filter(|(i, g)| !(first..first + h - 2).contains(i) && g.renews_in.is_some())
+            .map(|(_, g)| [true, false].map(|full| format!("{} {}", label(g), text(g, full))))
+            .next();
+        let known = shown.clone().any(|g| g.renews_in.is_some());
+        // Without the column: the same times, in the order of the bars.
+        let mut times = None;
+        if time == 0 && known && (meter.note.is_empty() || meter.spent || old) {
+            let join = |full: &dyn Fn(&Gauge) -> bool| {
+                let all = shown.clone().map(|g| text(g, full(g)));
+                all.collect::<Vec<_>>().join(" · ")
+            };
+            let full = join(&|_| true);
+            let mut all: Vec<_> = rest
+                .iter()
+                .flatten()
+                .map(|r| format!("{full} · {r}"))
+                .collect();
+            if shown.len() == 1 {
+                all.push(format!("za {full}"));
+            }
+            all.extend([full, join(&spent)]);
+            if !meter.spent {
+                all.push(join(&|_| false));
+            }
+            times = fits(all);
+        }
+        // The full time next to the bar already says when the limit comes back.
+        let told = time == TIME && shown.clone().any(|g| spent(g) && g.renews_in.is_some());
+        let mut alarm = meter.spent;
+        let note = if let Some(times) = times {
+            times
+        } else {
+            let mut note = if told { "" } else { meter.note.as_str() };
             if note.is_empty() && shown.clone().all(|g| g.left.is_none()) {
                 note = "brak pomiaru";
             }
-            if cells(note) > b - a - 5 {
-                note = match note {
-                    "brak pomiaru" => "brak pom.",
-                    _ => note.split_once(' ').map_or(note, |(_, rest)| rest),
-                };
+            let rest = rest.filter(|_| time > 0);
+            let rest = rest.into_iter().flatten();
+            if note.is_empty() {
+                alarm = false;
+                fits(rest.collect()).unwrap_or_default()
+            } else if let Some(both) = fits(rest.map(|r| format!("{note} · {r}")).collect()) {
+                both
+            } else {
+                if cells(note) > room {
+                    note = match note {
+                        "brak pomiaru" => "brak pom.",
+                        _ => note.split_once(' ').map_or(note, |(_, rest)| rest),
+                    };
+                }
+                if cells(note) > room {
+                    note = note.strip_prefix("za ").unwrap_or(note);
+                }
+                cut(note, room)
             }
-            let ink = if meter.spent { Ink::Fault } else { Ink::Muted };
-            self.label(a + 2, y + h - 1, note, ink, b - a - 3);
-        }
+        };
+        let ink = if alarm { Ink::Fault } else { Ink::Muted };
+        let (x, y) = if grid {
+            (b.saturating_sub(cells(&note) + 3), y)
+        } else {
+            (a + 2, y + h - 1)
+        };
+        self.label(x, y, &note, ink, room + 2);
     }
 
     /// The periods of the charts and the colors, with their keys.
@@ -953,6 +1222,41 @@ impl<'a> Sheet<'a> {
         team
     }
 
+    /// One row of meters when they fit next to each other with a full time, otherwise
+    /// two. The agents come first: a second row never leaves them simpler cards, and no
+    /// lower ones while somebody asks. Then one row still shows both windows. Two rows
+    /// with one window each are only for a window too narrow for all providers in one.
+    fn grid(&self, team: &[usize], room: usize) -> Grid {
+        let (n, count) = (team.len(), self.scene.meters.len());
+        if count == 0 {
+            return Grid::default();
+        }
+        let two = count > 2 && (self.w - 1) / count <= PLAIN + ROOMY + TIME;
+        let one = count.min((self.w - 1) / 14);
+        let all = [(true, 7), (true, 5), (false, 4), (false, 3)];
+        let all = all
+            .into_iter()
+            .filter(|&(pair, h)| !pair || two && (h == 7 || one < count));
+        let asks = |k: &usize| self.scene.cards[*k].state == State::Ask;
+        let asks = team.iter().any(asks);
+        let fit = |h: usize| self.fit(team, room.saturating_sub(h));
+        let cards = |&(_, h): &(bool, usize)| {
+            n > 0 && h > 3 && fit(h).is_some() && (!asks || fit(h) == fit(4))
+        };
+        let stacked = |&(_, h): &(bool, usize)| n * 2 + 1 + h <= room;
+        let lines = |&(_, h): &(bool, usize)| n + 2 + h <= room;
+        let found = all.clone().find(cards);
+        let found = found.or_else(|| all.clone().find(stacked));
+        let found = found.or_else(|| all.clone().find(lines));
+        let (two, h) = found.unwrap_or((false, 3));
+        let cols = if two {
+            count.div_ceil(2).min((self.w - 1) / GRID)
+        } else {
+            one
+        };
+        Grid { cols, two, h }
+    }
+
     fn draw(&mut self, h: usize) {
         let w = self.w;
         if w < 44 || h < 8 {
@@ -962,8 +1266,9 @@ impl<'a> Sheet<'a> {
             return;
         }
         let mut team: Vec<_> = (0..self.scene.cards.len()).collect();
+        // Folding counts on one row, so a second one never hides an agent.
         let limits = if self.scene.meters.is_empty() { 0 } else { 4 };
-        let y = if team.is_empty() {
+        let (y, grid) = if team.is_empty() {
             let area = Area {
                 x: 0,
                 y: 0,
@@ -972,12 +1277,12 @@ impl<'a> Sheet<'a> {
             };
             self.frame(area, Ink::Frame);
             self.put(2, 1, &cut(&self.scene.message, w - 4), Ink::Text);
-            3
+            // As much room as one agent takes.
+            (3, self.grid(&[], h - 2))
         } else {
             let mut free = h;
-            let mut plan = self.fit(&team, free - limits);
             let mut hint = String::new();
-            if plan.is_none() && h >= 12 {
+            if self.fit(&team, free - limits).is_none() && h >= 12 {
                 let fewer = self.fold(&team, h - 1 - limits);
                 let hidden = team.len() - fewer.len();
                 if hidden > 0 {
@@ -988,11 +1293,12 @@ impl<'a> Sheet<'a> {
                     } else {
                         hint = format!("+{hidden} gotowe  ");
                         team = fewer;
-                        plan = self.fit(&team, free - limits);
                     }
                 }
             }
             let n = team.len();
+            let grid = self.grid(&team, free);
+            let plan = self.fit(&team, free - grid.h);
             let (mut y, last) = if let Some((each, split)) = plan {
                 let (left, right) = team.split_at(split);
                 if right.is_empty() {
@@ -1004,16 +1310,11 @@ impl<'a> Sheet<'a> {
                     let last = self.cards(right, each, w - half, half, true);
                     (y.max(last), last)
                 }
-            } else if n * 2 + 1 + limits.min(3) <= free {
+            } else if n * 2 + 1 + grid.h <= free {
                 let y = self.stacked(&team);
                 (y, y)
             } else {
-                let limits = if free >= n + 2 + limits {
-                    limits
-                } else {
-                    limits.min(3)
-                };
-                let y = self.lines(&team, (n + 2).min(free - limits));
+                let y = self.lines(&team, (n + 2).min(free - grid.h));
                 (y, y)
             };
             self.caption(last - 1);
@@ -1022,10 +1323,10 @@ impl<'a> Sheet<'a> {
                 self.bold(x, y, "[a]", Ink::Work);
                 y += 1;
             }
-            y
+            (y, grid)
         };
-        if limits > 0 {
-            self.meters(y, limits.min(h - y));
+        if grid.h > 0 {
+            self.meters(y, grid);
         }
     }
 }
@@ -1071,30 +1372,33 @@ pub(in crate::team::monitor) fn fixture(count: usize) -> Scene {
         })
         .collect();
     let meters = [
-        ("claude", [0.38, 0.69], [0.43, 0.5], "2h 10m", "", false),
-        ("codex", [0.62, 0.26], [0.1, 0.6], "30m", "", false),
+        ("claude", [0.38, 0.69], [0.43, 0.5], [130, 5040], "", false),
+        ("codex", [0.62, 0.26], [0.1, 0.6], [30, 6048], "", false),
         (
             "agy",
             [0.0, 0.43],
             [0.37, 1.0],
-            "1h 52m",
+            [112, 10_080],
             "wraca za 1h 52m",
             true,
         ),
     ]
     .into_iter()
-    .map(|(name, left, time_left, renewal, note, spent)| Meter {
+    .map(|(name, left, time_left, renews_in, note, spent)| Meter {
         name: name.into(),
         gauges: (0..2)
             .map(|i| Gauge {
                 label: ["5h", "7d"][i].into(),
                 left: Some(left[i]),
                 time_left: Some(time_left[i]),
-                renewal: format!("odnowa za {renewal}"),
+                renews_in: Some(renews_in[i]),
+                neutral: false,
+                low: None,
             })
             .collect(),
         note: note.into(),
         spent,
+        stale: false,
     })
     .collect();
     Scene {
@@ -1147,9 +1451,9 @@ mod tests {
 │ limit agy                                                                    │
 ╰─ wraca za 1h 52m ───── aktywność 1 min  5 min  30 min  całość [t] mięta [k] ─╯
 ╭─ limit claude ──────────┬─ limit codex ────────────┬─ limit agy ─────────────╮
-│ 5h ▬▬▬▬▬▬┃▬▬▬▬▬▬▬▬  38% │ 5h ▬┃▬▬▬▬▬▬▬▬▬▬▬▬▬▬  62% │ 5h ▬▬▬▬▬┃▬▬▬▬▬▬▬▬▬   0% │
-│ 7d ▬▬▬▬▬▬▬┃▬▬▬▬▬▬▬  69% │ 7d ▬▬▬▬▬▬▬▬▬┃▬▬▬▬▬▬  26% │ 7d ▬▬▬▬▬▬▬▬▬▬▬▬▬┃▬  43% │
-╰─────────────────────────┴──────────────────────────┴─ wraca za 1h 52m ───────╯
+│ 5h ▬▬▬┃▬▬▬▬▬  38%  2h10 │ 5h ▬┃▬▬▬▬▬▬▬▬  62%   30m │ 5h ▬▬▬┃▬▬▬▬▬   0%  1h52 │
+│ 7d ▬▬▬▬┃▬▬▬▬  69% 3d12h │ 7d ▬▬▬▬▬▬┃▬▬▬  26% 4d04h │ 7d ▬▬▬▬▬▬▬┃▬  43% 7d00h │
+╰─────────────────────────┴──────────────────────────┴─────────────────────────╯
 "),
         (80, 24, 8, "
 ╭─   api-fix ────────────────────────────────────── gpt-6.3-astra high ▁▂▃▄▅ ──╮
@@ -1170,9 +1474,9 @@ mod tests {
 │ pisze   CHANGELOG.md      1m                                                 │
 ╰─────────────────────── aktywność 1 min  5 min  30 min  całość [t] mięta [k] ─╯
 ╭─ limit claude ──────────┬─ limit codex ────────────┬─ limit agy ─────────────╮
-│ 5h ▬▬▬▬▬▬┃▬▬▬▬▬▬▬▬  38% │ 5h ▬┃▬▬▬▬▬▬▬▬▬▬▬▬▬▬  62% │ 5h ▬▬▬▬▬┃▬▬▬▬▬▬▬▬▬   0% │
-│ 7d ▬▬▬▬▬▬▬┃▬▬▬▬▬▬▬  69% │ 7d ▬▬▬▬▬▬▬▬▬┃▬▬▬▬▬▬  26% │ 7d ▬▬▬▬▬▬▬▬▬▬▬▬▬┃▬  43% │
-╰─────────────────────────┴──────────────────────────┴─ wraca za 1h 52m ───────╯
+│ 5h ▬▬▬┃▬▬▬▬▬  38%  2h10 │ 5h ▬┃▬▬▬▬▬▬▬▬  62%   30m │ 5h ▬▬▬┃▬▬▬▬▬   0%  1h52 │
+│ 7d ▬▬▬▬┃▬▬▬▬  69% 3d12h │ 7d ▬▬▬▬▬▬┃▬▬▬  26% 4d04h │ 7d ▬▬▬▬▬▬▬┃▬  43% 7d00h │
+╰─────────────────────────┴──────────────────────────┴─────────────────────────╯
 "),
         (60, 20, 8, "
 ╭─   api-fix ─────────────────────── gpt-6.3-astra ▁▂▃▄▅ ──╮
@@ -1194,7 +1498,7 @@ mod tests {
 ╰─────────────────────── 1 min  5 min  30 min  całość [t] ─╯
 ╭─ limit claude ────┬─ limit codex ────┬─ limit agy ───────╮
 │ 5h ▬▬▬┃▬▬▬▬▬  38% │ 5h ▬┃▬▬▬▬▬▬  62% │ 5h ▬▬▬┃▬▬▬▬▬   0% │
-╰───────────────────┴──────────────────┴─ wraca za 1h 52m ─╯
+╰─ 2h10 · 7d 3d12h ─┴─ 30m · 7d 4d04h ─┴─ 1h52 · 7d 7d00h ─╯
 "),
         (50, 14, 8, "
 ╭────────────────────────────────────────────────╮
@@ -1210,7 +1514,7 @@ mod tests {
 ╭─ claude ──────┬─ limit codex ──┬─ limit agy ───╮
 │ 5h ▬▬┃▬▬  38% │ 5h ▬┃▬▬▬▬  62% │ 5h ▬┃▬▬▬   0% │
 │ 7d ▬▬┃▬▬  69% │ 7d ▬▬▬┃▬▬  26% │ 7d ▬▬▬┃▬  43% │
-╰───────────────┴────────────────┴─ za 1h 52m ───╯
+╰─ 2h · 3d ─────┴─ 30m · 4d04h ──┴─ 1h52 · 7d ───╯
 "),
         (44, 8, 5, "
 ╭──────────────────────────────────────────╮
@@ -1220,7 +1524,7 @@ mod tests {
 ╰─ +2 ↑↓ ───────────────────── 1 min  [t] ─╯
 ╭─ claude ────┬─ codex ──────┬─ limit agy ─╮
 │ 5h ▬▬▬  38% │ 5h ▬▬▬▬  62% │ 5h ▬▬▬   0% │
-╰─ za 2h 10m ─┴─ za 30m ─────┴─ za 1h 52m ─╯
+╰─ za 2h10 ───┴─ za 30m ─────┴─ za 1h52 ───╯
 "),
     ];
 
@@ -1288,7 +1592,7 @@ mod tests {
         scene.meters.push(spent);
         for w in 44..=56 {
             let lines = rows(&picture(&scene, w, 8).canvas);
-            assert!(lines[5].find("agy max").unwrap() < lines[5].find("claude").unwrap());
+            assert!(lines[5].find("claude").unwrap() < lines[5].find("+1 agy").unwrap());
             assert!(lines[5].contains("+1"));
             assert!(lines[6].contains(" 0%"));
             assert!(lines[7].contains("brak pom"));
@@ -1304,7 +1608,9 @@ mod tests {
             label: "5h".into(),
             left: Some(left),
             time_left,
-            renewal: "odnowa za 2h 10m".into(),
+            renews_in: Some(130),
+            neutral: false,
+            low: None,
         };
         scene.meters.truncate(1);
         scene.meters[0].gauges = vec![gauge];
@@ -1475,11 +1781,11 @@ mod tests {
         ] {
             assert_eq!(alarm(left, None), want, "{left}");
             let (_, rows) = one_meter(47, left, None);
-            assert!(rows[4].contains(&format!(" {number} │")), "{rows:?}");
+            assert!(rows[4].contains(&format!(" {number}  2h10 │")), "{rows:?}");
         }
         // With it the number is only rounded.
         let (_, rows) = one_meter(47, 0.499, Some(0.3));
-        assert!(rows[4].contains(" 50% │"), "{rows:?}");
+        assert!(rows[4].contains(" 50%  2h10 │"), "{rows:?}");
         // With an unchanged limit time only calms it down.
         for l in 0..=200 {
             let all = (0..=2000).rev().map(|t| t as f64 / 2000.0);
@@ -1494,36 +1800,528 @@ mod tests {
         let (marked, text) = one_meter(47, 0.5, Some(0.2));
         let (plain, _) = one_meter(47, 0.5, None);
         assert!(text.iter().all(|row| !row.contains("odnowa")), "{text:?}");
-        for x in (0..47).filter(|&x| x != 12) {
+        for x in (0..47).filter(|&x| x != 10) {
             assert_eq!(marked.canvas.row(4)[x], plain.canvas.row(4)[x], "{x}");
         }
-        assert_eq!(marked.canvas.row(4)[12].ink, Ink::Mark);
+        assert_eq!(marked.canvas.row(4)[10].ink, Ink::Mark);
         assert!(text[4].contains(" 50%"));
     }
 
-    #[test]
-    fn bar_without_a_time_mark_keeps_the_text_in_the_same_layout() {
-        let (marked, a) = one_meter(47, 0.5, Some(0.5));
-        let (plain, b) = one_meter(47, 0.5, None);
-        assert!(!b[4].contains('┃') && b[6].contains("odnowa za 2h 10m"));
-        assert_eq!(a.len(), b.len());
-        for y in [0, 1, 2, 3, 5, 7] {
-            assert_eq!(marked.canvas.row(y), plain.canvas.row(y));
+    fn grok(left: f64, renews_in: Option<u64>, neutral: bool) -> Meter {
+        Meter {
+            name: "grok".into(),
+            gauges: vec![Gauge {
+                label: "mies.".into(),
+                left: Some(left),
+                time_left: None,
+                renews_in,
+                neutral,
+                low: (!neutral).then_some(false),
+            }],
+            note: String::new(),
+            spent: !neutral && left <= 0.0,
+            stale: neutral,
         }
+    }
+
+    /// Only the meters, with both windows each.
+    fn meters(scene: &Scene, w: usize) -> (Picture, Vec<String>) {
+        let mut scene = scene.clone();
+        scene.cards.truncate(1);
+        let (picture, rows) = meters_below(&scene, w, 16);
+        (picture, rows)
+    }
+
+    /// The rows of the meters below the agents.
+    fn meters_below(scene: &Scene, w: usize, h: usize) -> (Picture, Vec<String>) {
+        let picture = picture(scene, w, h);
+        let rows = rows(&picture.canvas);
+        let y = rows.iter().rposition(|r| r.starts_with('╭')).unwrap();
+        let rows = rows[y..].iter().map(|r| r.trim_end().to_owned());
+        let rows = rows.filter(|r| !r.is_empty()).collect();
+        (picture, rows)
+    }
+
+    /// The first providers of: claude, codex, exhausted agy, grok and a second agy.
+    fn providers(count: usize, agents: usize) -> Scene {
+        let mut scene = fixture(0);
+        scene.cards = crowd(agents).cards;
+        for card in &mut scene.cards {
+            card.state = State::Work;
+            card.rested = None;
+        }
+        scene.meters.push(grok(0.57, Some(28_800), false));
+        scene.meters.push(scene.meters[1].clone());
+        scene.meters[4].name = "agy Claude/GPT".into();
+        scene.meters.truncate(count);
+        scene
+    }
+
+    #[test]
+    fn renewal_has_at_most_two_units_and_a_known_width() {
+        for (minutes, long, short) in [
+            (1, "1m", "1m"),
+            (59, "59m", "59m"),
+            (60, "1h00", "1h"),
+            (70, "1h10", "1h"),
+            (1439, "23h59", "23h"),
+            (1440, "1d00h", "1d"),
+            (9480, "6d14h", "6d"),
+            (14_399, "9d23h", "9d"),
+            (14_400, "10d", "10d"),
+            (43_200, "30d", "30d"),
+            (525_600, "365d", "99+"),
+            (u64::MAX, "999d+", "99+"),
+        ] {
+            assert_eq!(renewal(minutes), long);
+            assert_eq!(short_renewal(minutes), short);
+            assert!(cells(long) <= TIME && cells(short) <= SHORT_TIME);
+        }
+    }
+
+    #[test]
+    fn bars_keep_their_length_while_the_time_runs_out_or_is_unknown() {
+        for count in 2..=5 {
+            let mut scene = fixture(1);
+            while scene.meters.len() < count {
+                scene.meters.push(grok(0.5, Some(28_800), false));
+            }
+            scene.meters.truncate(count);
+            for w in 44..=200 {
+                let mut shape = None;
+                for left in [None, Some(1), Some(600), Some(9480), Some(99_999_999)] {
+                    for g in scene.meters.iter_mut().flat_map(|m| &mut m.gauges) {
+                        g.renews_in = left;
+                    }
+                    let (_, rows) = meters(&scene, w);
+                    // Everything but the times: bars, percentages and frames.
+                    let at: Vec<Vec<usize>> = rows[1..3]
+                        .iter()
+                        .map(|row| {
+                            let cells = row.chars().enumerate();
+                            let kept = cells.filter(|(_, c)| "▬┃│%".contains(*c));
+                            kept.map(|(x, _)| x).collect()
+                        })
+                        .collect();
+                    assert_eq!(*shape.get_or_insert(at.clone()), at, "{w} {count}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_meters_shorten_the_time_then_move_it_to_the_frame() {
+        let mut scene = fixture(1);
+        scene.meters.truncate(2);
+        scene.meters[0].gauges[0].renews_in = Some(70);
+        scene.meters[0].gauges[1].renews_in = Some(9480);
+        scene.meters[1].gauges[1].renews_in = None;
+        let (_, rows) = meters(&scene, 49);
+        assert!(rows[1].contains("38%  1h10 │") && rows[2].contains("69% 6d14h │"));
+        // Nothing stands in for an unknown time.
+        assert!(rows[2].ends_with(" 26%       │"), "{rows:?}");
+        let (_, rows) = meters(&scene, 46);
+        assert!(rows[1].contains("38%  1h │") && rows[2].contains("69%  6d │"));
+        assert!(!rows[3].contains('h'));
+        // Ten agents leave room for one row only.
+        scene.cards = providers(1, 10).cards;
+        scene.meters.push(grok(0.5, Some(28_800), false));
+        let (_, rows) = meters_below(&scene, 60, 16);
+        assert!(rows[1].contains("38% │") && rows[1].contains('┃'));
+        assert!(rows[3].starts_with("╰─ 1h10 · 6d14h ─"), "{rows:?}");
+        assert!(rows[3].contains("─ 30m · — ─") && rows[3].contains("─ za 20d ─"));
+        scene.meters.push(grok(0.5, None, false));
+        let (_, rows) = meters_below(&scene, 60, 16);
+        assert!(rows[3].starts_with("╰─ 1h · 6d ─"), "{rows:?}");
+        assert!(rows[3].ends_with("┴──────────────╯"), "{rows:?}");
+    }
+
+    #[test]
+    fn time_of_grok_needs_no_mark_and_an_old_reading_stays_grey() {
+        let mut scene = fixture(1);
+        for (neutral, ink) in [(false, Ink::Muted), (true, Ink::Dim)] {
+            scene.meters.truncate(1);
+            scene.meters.push(grok(0.57, Some(28_800), neutral));
+            let (picture, rows) = meters(&scene, 80);
+            assert!(rows[1].ends_with(" 57%   20d │"), "{rows:?}");
+            assert!(rows[1].contains("│ mies. ▬"));
+            assert_eq!(rows[1].matches('┃').count(), 1);
+            let y = (0..16).find(|&y| text(picture.canvas.row(y)) == rows[1]);
+            assert_eq!(picture.canvas.row(y.unwrap())[75].ink, ink);
+        }
+    }
+
+    #[rustfmt::skip]
+    const METERS: [(usize, usize, usize, usize, &str); 8] = [
+        (3, 60, 16, 1, "
+╭─ claude ────────────────────┬─ codex ────────────────────╮
+│ 5h ▬▬▬▬▬┃▬▬▬▬▬▬▬  38%  2h10 │ 5h ▬┃▬▬▬▬▬▬▬▬▬▬  62%   30m │
+│ 7d ▬▬▬▬▬▬┃▬▬▬▬▬▬  69% 3d12h │ 7d ▬▬▬▬▬▬▬┃▬▬▬▬  26% 4d04h │
+├─ agy ───────────────────────┼────────────────────────────╯
+│ 5h ▬▬▬▬┃▬▬▬▬▬▬▬▬   0%  1h52 │
+│ 7d ▬▬▬▬▬▬▬▬▬▬▬┃▬  43% 7d00h │
+╰─────────────────────────────╯
+"),
+        (4, 60, 16, 1, "
+╭─ claude ────────────────────┬─ codex ────────────────────╮
+│ 5h ▬▬▬▬▬┃▬▬▬▬▬▬▬  38%  2h10 │ 5h ▬┃▬▬▬▬▬▬▬▬▬▬  62%   30m │
+│ 7d ▬▬▬▬▬▬┃▬▬▬▬▬▬  69% 3d12h │ 7d ▬▬▬▬▬▬▬┃▬▬▬▬  26% 4d04h │
+├─ agy ───────────────────────┼─ grok ─────────────────────┤
+│ 5h ▬▬▬▬┃▬▬▬▬▬▬▬▬   0%  1h52 │ mies. ▬▬▬▬▬▬▬▬▬  57%   20d │
+│ 7d ▬▬▬▬▬▬▬▬▬▬▬┃▬  43% 7d00h │                            │
+╰─────────────────────────────┴────────────────────────────╯
+"),
+        (4, 60, 16, 5, "
+╭─ claude ─────┬─ codex ──────┬─ limit agy ─┬─ limit grok ─╮
+│ 5h ▬▬▬▬  38% │ 5h ▬▬▬▬  62% │ 5h ▬▬▬   0% │ m ▬▬▬▬▬  57% │
+│ 7d ▬▬▬▬  69% │ 7d ▬▬▬▬  26% │ 7d ▬▬▬  43% │              │
+╰─ 2h · 3d ────┴─ 30m · 4d ───┴─ 1h52 · 7d ─┴─ za 20d ─────╯
+"),
+        (4, 60, 16, 12, "
+╭─ claude ─────┬─ codex ──────┬─ limit agy ─┬─ limit grok ─╮
+│ 5h ▬▬▬▬  38% │ 5h ▬▬▬▬  62% │ 5h ▬▬▬   0% │ m ▬▬▬▬▬  57% │
+╰─ za 2h10 ────┴─ za 30m ─────┴─ za 1h52 ───┴─ za 20d ─────╯
+"),
+        (4, 80, 24, 5, "
+╭─ limit claude ────────────────────────┬─ limit codex ────────────────────────╮
+│ 5h ▬▬▬▬▬▬▬▬▬┃▬▬▬▬▬▬▬▬▬▬▬▬▬  38%  2h10 │ 5h ▬▬┃▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬  62%   30m │
+│ 7d ▬▬▬▬▬▬▬▬▬▬▬┃▬▬▬▬▬▬▬▬▬▬▬  69% 3d12h │ 7d ▬▬▬▬▬▬▬▬▬▬▬▬▬┃▬▬▬▬▬▬▬▬  26% 4d04h │
+├─ limit agy ───────────────────────────┼─ limit grok ─────────────────────────┤
+│ 5h ▬▬▬▬▬▬▬▬┃▬▬▬▬▬▬▬▬▬▬▬▬▬▬   0%  1h52 │ mies. ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬  57%   20d │
+│ 7d ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬┃▬  43% 7d00h │                                      │
+╰───────────────────────────────────────┴──────────────────────────────────────╯
+"),
+        (4, 120, 36, 5, "
+╭─ limit claude ──────────────┬─ limit codex ───────────────┬─ limit agy ────────────────┬─ limit grok ────────────────╮
+│ 5h ▬▬▬▬▬┃▬▬▬▬▬▬▬  38%  2h10 │ 5h ▬┃▬▬▬▬▬▬▬▬▬▬▬  62%   30m │ 5h ▬▬▬▬┃▬▬▬▬▬▬▬   0%  1h52 │ mies. ▬▬▬▬▬▬▬▬▬▬  57%   20d │
+│ 7d ▬▬▬▬▬▬┃▬▬▬▬▬▬  69% 3d12h │ 7d ▬▬▬▬▬▬▬┃▬▬▬▬▬  26% 4d04h │ 7d ▬▬▬▬▬▬▬▬▬▬┃▬  43% 7d00h │                             │
+╰─────────────────────────────┴─────────────────────────────┴────────────────────────────┴─────────────────────────────╯
+"),
+        (4, 160, 55, 5, "
+╭─ limit claude ────────────────────────┬─ limit codex ─────────────────────────┬─ limit agy ──────────────────────────┬─ limit grok ──────────────────────────╮
+│ 5h ▬▬▬▬▬▬▬▬▬┃▬▬▬▬▬▬▬▬▬▬▬▬▬  38%  2h10 │ 5h ▬▬┃▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬  62%   30m │ 5h ▬▬▬▬▬▬▬▬┃▬▬▬▬▬▬▬▬▬▬▬▬▬   0%  1h52 │ mies. ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬  57%   20d │
+│ 7d ▬▬▬▬▬▬▬▬▬▬▬┃▬▬▬▬▬▬▬▬▬▬▬  69% 3d12h │ 7d ▬▬▬▬▬▬▬▬▬▬▬▬▬┃▬▬▬▬▬▬▬▬▬  26% 4d04h │ 7d ▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬┃▬  43% 7d00h │                                       │
+╰───────────────────────────────────────┴───────────────────────────────────────┴──────────────────────────────────────┴───────────────────────────────────────╯
+"),
+        (5, 60, 16, 2, "
+╭─ claude ──────────┬─ codex ──────────┬─ agy ─ za 1h 52m ─╮
+│ 5h ▬▬┃▬▬  38%  2h │ 5h ▬▬▬▬  62% 30m │ 5h ▬┃▬▬▬   0%  1h │
+│ 7d ▬▬┃▬▬  69%  3d │ 7d ▬▬▬▬  26%  4d │ 7d ▬▬▬┃▬  43%  7d │
+├─ grok ────────────┼─ agy Claude/GPT ─┼───────────────────╯
+│ m ▬▬▬▬▬▬  57% 20d │ 5h ▬▬▬▬  62% 30m │
+│                   │ 7d ▬▬▬▬  26%  4d │
+╰───────────────────┴──────────────────╯
+"),
+    ];
+    #[test]
+    fn every_provider_has_its_place_in_every_size() {
+        for (count, w, h, agents, golden) in METERS {
+            let (_, rows) = meters_below(&providers(count, agents), w, h);
+            let case = format!("{count} meters, {w}×{h}, {agents} agents");
+            assert_eq!(rows.join("\n"), golden.trim(), "{case}");
+        }
+    }
+
+    #[test]
+    fn meters_take_a_second_row_only_when_one_is_too_narrow() {
+        let names = ["claude", "codex", "agy", "grok", "agy Claude/GPT"];
+        for count in 1..=5 {
+            // Five do not fit in a narrower window.
+            for w in if count == 5 { 58 } else { 44 }..=200 {
+                let (_, rows) = meters_below(&providers(count, 1), w, 24);
+                let titles: Vec<_> = rows.iter().filter(|r| r.starts_with(['╭', '├'])).collect();
+                // All of them, always in the same order and with a time at every bar.
+                let all = titles.iter().map(|r| r.as_str()).collect::<String>();
+                let mut from = 0;
+                for name in &names[..count] {
+                    let at = all[from..].find(&format!(" {name} "));
+                    from += at.unwrap_or_else(|| panic!("{name}, {w}: {all}")) + name.len();
+                }
+                let two = count > 2 && (w - 1) / count < 24;
+                assert_eq!(titles.len(), 1 + usize::from(two), "{count} {w}");
+                assert_eq!(rows.len(), if two { 7 } else { 4 });
+                assert!(
+                    !rows.last().unwrap().contains("za "),
+                    "{count} {w}: {rows:?}"
+                );
+                // Equal columns: the walls of both rows stand below each other.
+                let walls = |r: &str| -> Vec<usize> {
+                    let walls = r.chars().enumerate().filter(|(_, c)| *c == '│');
+                    walls.map(|(x, _)| x).collect()
+                };
+                let first = walls(&rows[1]);
+                assert!(
+                    first
+                        .windows(2)
+                        .all(|p| (p[1] - p[0]).abs_diff(first[1]) <= 1)
+                );
+                if two {
+                    assert!(first.starts_with(&walls(&rows[4])), "{rows:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn second_row_of_meters_never_costs_an_agent_its_place() {
+        const QUESTION: &str = "Usunąć-tabelę-users_old-na-zawsze?";
+        for (w, h) in [(60, 16), (60, 20), (80, 24), (80, 36)] {
+            for agents in 1..=40 {
+                let mut scene = providers(4, agents);
+                scene.cards[agents - 1].state = State::Ask;
+                scene.cards[agents - 1].what = QUESTION.into();
+                let case = format!("{agents} agents, {w}×{h}");
+                let many = picture(&scene, w, h);
+                let all = rows(&many.canvas);
+                // A question is cut at most, never hidden.
+                assert!(all.join("\n").contains("Usunąć-"), "{case}");
+                let two = all
+                    .iter()
+                    .any(|r| r.starts_with("├─") && r.contains(" grok "));
+                assert!(!two || many.max_scroll == 0, "{case}");
+                // Without a question the same agents may leave more room.
+                scene.cards[agents - 1].state = State::Work;
+                let calm = rows(&picture(&scene, w, h).canvas).join("\n");
+                let calm = calm.contains("├─ limit agy ─");
+                assert!(!two || w == 60 || calm, "{case}");
+                let room = [1, 2, 3, 4, 5, 7, 8].contains(&agents);
+                assert!(calm || w == 60 || !room, "{case}");
+                scene.cards[agents - 1].state = State::Ask;
+                // The same kind of cards as with two providers in one row.
+                scene.meters.truncate(2);
+                let few = rows(&picture(&scene, w, h).canvas);
+                let kind = |all: &[String]| {
+                    let bottoms = all.iter().filter(|r| r.starts_with('╰')).count();
+                    (all[1].contains("#00"), bottoms > 2)
+                };
+                assert_eq!(kind(&all), kind(&few), "{case}");
+                if few.join("\n").contains(QUESTION) {
+                    assert!(all.join("\n").contains(QUESTION), "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn second_row_waits_until_a_long_question_is_answered() {
+        let question = "Czy usunąć starą tabelę użytkowników i przenieść dane \
+                        do nowej bazy jeszcze przed wydaniem?";
+        let mut scene = providers(4, 5);
+        scene.cards[3].what = question.into();
+        scene.cards[3].state = State::Ask;
+        let read = |scene: &Scene| {
+            let all = rows(&picture(scene, 80, 24).canvas);
+            let words = all.join(" ").replace(['│', '─', '╮', '╭'], " ");
+            let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+            (words, all)
+        };
+        let (words, all) = read(&scene);
+        assert!(words.contains("wydaniem?"), "{words}");
+        // Both windows and both times are still there.
+        assert!(all[21].contains("│ 5h ▬") && all[22].contains("│ 7d ▬"));
+        assert!(all[23].starts_with("╰─ 2h10 · 3d12h ─"), "{}", all[23]);
+        // Only the state of the agent counts, not the words.
+        scene.cards[3].what = "Tak?".into();
+        assert!(read(&scene).1[20].contains(" grok "));
+        scene.cards[3].state = State::Work;
+        assert!(
+            read(&scene)
+                .1
+                .iter()
+                .any(|r| r.starts_with("├─ limit agy ─"))
+        );
+    }
+
+    #[test]
+    fn both_times_stay_next_to_an_alarm_or_an_old_reading() {
+        // Six agents: one row, but both windows.
+        let (_, rows) = meters_below(&providers(4, 6), 80, 24);
+        assert!(rows[2].contains("│ 7d ▬"), "{rows:?}");
+        assert!(rows[3].starts_with("╰─ 2h10 · 3d12h ─"), "{rows:?}");
+        assert!(rows[3].contains("┴─ 1h52 · 7d00h ─"), "{rows:?}");
+        let mut scene = providers(4, 10);
+        let (_, rows) = meters_below(&scene, 60, 16);
+        // The exhausted one tells the full time.
+        assert!(rows[3].contains("┴─ 1h52 · 7d ─"), "{rows:?}");
+        for m in &mut scene.meters[1..3] {
+            (m.stale, m.spent) = (true, false);
+            m.note = "pomiar sprzed 15m".into();
+        }
+        let (_, rows) = meters_below(&scene, 60, 16);
+        assert!(rows[0].contains("┬─ stare agy ─"), "{rows:?}");
+        assert!(rows[3].contains("┴─ 1h52 · 7d ─"), "{rows:?}");
+        // No room for the word: the age matters more.
+        assert!(rows[0].contains("┬─ codex ─") && rows[3].contains("┴─ sprzed 15m ─"));
+        // One bar each: the other time stands in the frame.
+        let mut scene = providers(2, 5);
+        scene.cards[0].state = State::Ask;
+        let (_, rows) = meters_below(&scene, 80, 10);
+        assert!(rows[2].starts_with("╰─ 7d 3d12h ─"), "{rows:?}");
+    }
+
+    #[test]
+    fn hidden_exhausted_meter_takes_only_the_last_place() {
+        let mut scene = providers(4, 5);
+        scene.meters[2].spent = false;
+        let places = |scene: &Scene| {
+            let top = rows(&picture(scene, 50, 8).canvas)[5].clone();
+            ["claude", "codex", "agy", "grok"].map(|n| top.find(&format!(" {n} ")))
+        };
+        let old = places(&scene);
+        assert!(old[2].is_some() && old[3].is_none());
+        scene.meters[3].spent = true;
+        let new = places(&scene);
+        assert_eq!(old[..2], new[..2]);
+        assert!(new[2].is_none() && new[3].is_some());
+    }
+
+    #[test]
+    fn readings_never_move_the_meters() {
+        for count in 1..=5 {
+            for (w, h) in [(60, 16), (80, 24), (120, 36), (160, 55)] {
+                for agents in [1, 5, 9, 12] {
+                    let mut scene = providers(count, agents);
+                    let frame = |scene: &Scene| {
+                        let rows = rows(&picture(scene, w, h).canvas);
+                        // The last place may go to an exhausted hidden one.
+                        let crowded = rows.iter().any(|r| r.contains("─ +1 "));
+                        let names = ["claude", "codex", "agy", "grok"];
+                        let names = names.iter().take(if crowded { 3 } else { 4 });
+                        let places = rows.iter().enumerate().flat_map(|(y, r)| {
+                            names.clone().map(move |n| {
+                                let at = r.find(&format!(" {n} "))?;
+                                Some((y, r[..at].chars().count()))
+                            })
+                        });
+                        places.flatten().collect::<Vec<_>>()
+                    };
+                    let old = frame(&scene);
+                    for (i, m) in scene.meters.iter_mut().enumerate() {
+                        m.spent = i % 2 == 0;
+                        m.note = ["wraca za 23h 59m", "pomiar sprzed 23h 59m"][i % 2].into();
+                        for g in &mut m.gauges {
+                            g.left = [Some(0.0), None][i % 2];
+                            g.renews_in = None;
+                        }
+                    }
+                    assert_eq!(old, frame(&scene), "{count} {w}×{h} {agents}");
+                }
+            }
+        }
+    }
+
+    fn named(scene: &Scene, i: usize, room: usize) -> String {
+        let names: Vec<_> = scene.meters.iter().map(|m| m.name.clone()).collect();
+        distinct(&names[i], &names, room)
+    }
+
+    #[test]
+    fn two_pools_never_look_the_same() {
+        let mut scene = providers(5, 12);
+        for names in [
+            ["agy Gemini", "agy Claude/GPT"],
+            ["agy Gemini Pro", "agy Gemini Flash"],
+            ["agy Gemini Pro 2 models", "agy Gemini Pro 3 models"],
+        ] {
+            for w in 44..=200 {
+                let shown = [3, 4].map(|i| {
+                    scene.meters[i].name = names[i - 3].into();
+                    i
+                });
+                for room in 5..=40 {
+                    let [a, b] = shown.map(|i| named(&scene, i, room));
+                    assert!(
+                        a != b && cells(&a) <= room && cells(&b) <= room,
+                        "{a} {b} {room}"
+                    );
+                }
+                let all = rows(&picture(&scene, w, 24).canvas);
+                assert!(all.iter().all(|r| cells(r) == w));
+            }
+        }
+        let name = |i: usize, room| named(&scene, i, room);
+        // The ends tell more than a number, which is the last resort.
+        assert_eq!(name(3, 10), "…2 models");
+        assert!(name(3, 7).ends_with(" 1") && name(4, 7).ends_with(" 2"));
+        scene.meters[3].name = "agy Gemini".into();
+        scene.meters[4].name = "agy Claude/GPT".into();
+        let name = |i: usize, room| named(&scene, i, room);
+        assert_eq!(
+            (name(3, 9), name(4, 9)),
+            ("agy Gemi…".into(), "agy Clau…".into())
+        );
+    }
+
+    #[test]
+    fn note_in_a_grid_stands_by_its_own_name() {
+        let mut scene = providers(4, 1);
+        scene.meters[0].note = "pomiar sprzed 15m".into();
+        scene.meters[2].note = "limit wyczerpany".into();
+        for g in &mut scene.meters[2].gauges {
+            g.renews_in = None;
+        }
+        let (_, rows) = meters(&scene, 80);
+        assert!(rows[0].starts_with("╭─ limit claude ──── pomiar sprzed 15m ─┬─ limit codex ─"));
+        assert!(rows[3].starts_with("├─ limit agy ──────── limit wyczerpany ─┼─ limit grok ─"));
+        let (_, rows) = meters(&scene, 60);
+        assert!(rows[0].starts_with("╭─ claude ─────── "), "{rows:?}");
+        assert!(rows[0].contains("sprzed 15m ─┬─ codex ─"), "{rows:?}");
+    }
+
+    #[test]
+    fn exhausted_limit_tells_its_time_in_one_row_and_only_once() {
+        let mut scene = fixture(5);
+        let spent = scene.meters.pop().unwrap();
+        scene.meters.truncate(1);
+        scene.meters.push(spent);
+        let last = |scene: &Scene, w| {
+            let picture = picture(scene, w, 8);
+            let rows = rows(&picture.canvas);
+            let x = w - 3;
+            (
+                picture.canvas.row(6)[x].ink,
+                rows[6].clone(),
+                rows[7].clone(),
+            )
+        };
+        let (ink, row, frame) = last(&scene, 60);
+        assert!(row.ends_with("  0%  1h52 │"), "{row}");
+        assert_eq!(ink, Ink::White);
+        assert!(!frame.contains("wraca"), "{frame}");
+        // A single unit is not enough here, so the exact time stays below.
+        let (_, row, frame) = last(&scene, 46);
+        assert!(row.ends_with("  0%  1h │"), "{row}");
+        assert!(frame.contains("wraca za 1h 52m"), "{frame}");
+        // Of two exhausted windows the later one holds the agents.
+        scene.meters[1].gauges[1].left = Some(0.0);
+        let (_, row, _) = last(&scene, 60);
+        assert!(
+            row.contains("│ 7d ") && row.ends_with("  0% 7d00h │"),
+            "{row}"
+        );
+        // Without a known time it still says why.
+        for g in &mut scene.meters[1].gauges {
+            g.renews_in = None;
+        }
+        scene.meters[1].note = "limit wyczerpany".into();
+        let (_, row, frame) = last(&scene, 60);
+        assert!(row.contains("│ 5h ") && frame.contains("limit wyczerpany"));
     }
 
     #[test]
     fn missing_measurement_is_judged_by_the_visible_bars() {
-        let gauge = |label: &str, left, time_left, renewal: &str| Gauge {
+        let gauge = |label: &str, left, time_left, renews_in| Gauge {
             label: label.into(),
             left,
             time_left,
-            renewal: renewal.into(),
+            renews_in,
+            neutral: false,
+            low: None,
         };
-        let unknown = gauge("5h", None, None, "");
-        let timed = gauge("7d", None, Some(0.5), "odnowa za 3d 12h");
-        let untimed = gauge("7d", None, None, "odnowa za 3d 12h");
-        let measured = gauge("7d", Some(0.5), None, "");
+        let unknown = gauge("5h", None, None, None);
+        let timed = gauge("7d", None, Some(0.5), Some(5040));
+        let untimed = gauge("7d", None, None, Some(5040));
+        let measured = gauge("7d", Some(0.5), None, None);
         // The last row of the meters in the lowest and in the usual frame.
         let notes = |gauges: [&Gauge; 2]| {
             let mut scene = fixture(5);
@@ -1537,8 +2335,9 @@ mod tests {
             })
         };
         let missing = "brak pomiaru";
-        assert_eq!(notes([&unknown, &timed]), [missing, missing]);
-        assert_eq!(notes([&unknown, &untimed]), [missing, "odnowa za 3d 12h"]);
+        let both = "brak pomiaru · 7d 3d12h";
+        assert_eq!(notes([&unknown, &timed]), [both, missing]);
+        assert_eq!(notes([&unknown, &untimed]), [both, missing]);
         assert_eq!(notes([&unknown, &unknown]), [missing, missing]);
         assert_eq!(notes([&unknown, &measured]), [missing, ""]);
         assert_eq!(notes([&measured, &unknown]), ["", ""]);
@@ -1581,11 +2380,11 @@ mod tests {
         let inks = |left: f64, time: Option<f64>| {
             let (picture, _) = one_meter(47, left, time);
             let row = picture.canvas.row(4);
-            let bar: Vec<_> = (5..40).map(|x| row[x].ink).collect();
-            (bar, row[44].ink)
+            let bar: Vec<_> = (5..34).map(|x| row[x].ink).collect();
+            (bar, row[38].ink)
         };
         let (full, number) = inks(1.0, None);
-        assert_eq!((full[0], full[34]), (Ink::Tone(0), Ink::Tone(40)));
+        assert_eq!((full[0], full[28]), (Ink::Tone(0), Ink::Tone(40)));
         assert_eq!(number, Ink::White);
         for (left, time, alarm) in [
             (0.46, 0.3, Alarm::Calm),

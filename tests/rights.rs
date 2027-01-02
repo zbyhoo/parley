@@ -1,6 +1,12 @@
 //! Agents of every CLI get the rights of the manager. This compares the
 //! complete arguments of the started processes, not an intermediate value.
 mod common;
+#[path = "common/grok.rs"]
+pub mod grok;
+#[path = "common/stdio.rs"]
+mod stdio;
+#[path = "common/grok_window.rs"]
+pub mod window;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -77,7 +83,8 @@ if test -z "$PARLEY_WORKER"; then
     exit 0
 fi
 cat > "$0.in"
-printf '%s\n' "$@" > "$0.args"
+printf '%s\n' "$@" > "$0.tmp"
+mv "$0.tmp" "$0.args"
 cat <<'EOF'
 {answer}
 EOF
@@ -118,6 +125,25 @@ fn server_options(text: &str) -> String {
 impl<'a> Manager<'a> {
     /// Launch the CLI through Parley, as the user does.
     fn launch(root: &'a Path, host: &'a str, options: &[&str]) -> Self {
+        let (mut cmd, access, session) = Self::server_command(root, host, options);
+        let mut server = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = BufReader::new(server.stdout.take().unwrap());
+        Self {
+            root,
+            host,
+            access,
+            session,
+            meta: json!({}),
+            server,
+            out,
+        }
+    }
+
+    fn server_command(root: &Path, host: &str, options: &[&str]) -> (Command, String, String) {
         let out = parley(root)
             .args([host, "--private", "--no-monitor"])
             .args(options)
@@ -134,24 +160,10 @@ impl<'a> Manager<'a> {
         if host != "codex" {
             cmd.args(["--coordinator", host, &session]);
         }
-        let mut server = cmd
-            .env("PARLEY_PRIVATE", "1")
+        cmd.env("PARLEY_PRIVATE", "1")
             .env("PARLEY_HOOK_ACCESS", &access)
-            .env("PARLEY_HOOK_OPTIONS", &options)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let out = BufReader::new(server.stdout.take().unwrap());
-        Self {
-            root,
-            host,
-            access,
-            session,
-            meta: json!({}),
-            server,
-            out,
-        }
+            .env("PARLEY_HOOK_OPTIONS", options);
+        (cmd, access, session)
     }
 
     /// The CLI reports the mode that the user has just selected.
@@ -228,6 +240,17 @@ const READ: [&str; 4] = [
     "--mode json --provider lmstudio --offline --no-extensions --no-mcp --no-skills --no-context-files --no-prompt-templates --no-approve --tools read,grep,find,ls --no-session --model sample/local --thinking high -p",
 ];
 
+fn reading(host: &str) -> [String; 4] {
+    let mut expected = READ.map(String::from);
+    if host != "claude" {
+        expected[0] = r#"--output-format stream-json --verbose --include-partial-messages --permission-mode plan --strict-mcp-config --disable-slash-commands --tools Read,Grep,Glob,WebSearch,WebFetch --permission-prompts none --settings {"deniedMcpServers":[{"serverName":"parley_team"}],"disableAllHooks":true} --no-session-persistence --model sonnet --effort high -p"#.into();
+    }
+    if host == "codex" {
+        expected[1] = r#"--no-daemon --ask-for-approval never exec --json --skip-git-repo-check --disable plugins --disable apps --disable hooks --disable multi_agent --disable multi_agent_v2 --sandbox read-only --ignore-rules -c approval_policy="never" --ephemeral --model test-gpt --effort high -"#.into();
+    }
+    expected
+}
+
 /// Complete arguments of an agent that may write, with its rights in front.
 fn writing(rights: [&str; 4]) -> [String; 4] {
     let rest = [
@@ -291,13 +314,7 @@ fn check(host: &str, options: &[&str], steps: &[(&str, Option<[&str; 4]>)]) {
         if !mode.is_empty() {
             manager.switch(mode);
         }
-        let mut expected = rights.map_or_else(|| READ.map(String::from), writing);
-        if rights.is_none() && matches!(host, "codex" | "pi") {
-            expected[0] = r#"--output-format stream-json --verbose --include-partial-messages --permission-mode plan --strict-mcp-config --disable-slash-commands --tools Read,Grep,Glob,WebSearch,WebFetch --permission-prompts none --settings {"deniedMcpServers":[{"serverName":"parley_team"}],"disableAllHooks":true} --no-session-persistence --model sonnet --effort high -p"#.into();
-        }
-        if host == "codex" && rights.is_none() {
-            expected[1] = r#"--no-daemon --ask-for-approval never exec --json --skip-git-repo-check --disable plugins --disable apps --disable hooks --disable multi_agent --disable multi_agent_v2 --sandbox read-only --ignore-rules -c approval_policy="never" --ephemeral --model test-gpt --effort high -"#.into();
-        }
+        let expected = rights.map_or_else(|| reading(host), writing);
         let review = expected[1].contains("auto_review");
         for (actual, expected) in manager.agents().iter().zip(expected) {
             assert_eq!(*actual, expected, "{host} {options:?} {mode}");
@@ -1715,4 +1732,242 @@ esac
     assert!(agy_no_tmp.contains("proceed-in-sandbox"), "{agy_no_tmp}");
     drop(codex_mgr);
     let _ = fs::remove_file(&codex_cfg);
+}
+
+#[test]
+fn grok_matrix_worker_inherits_manager_mode() {
+    for (host, opts, mode, sandbox) in [
+        (
+            "claude",
+            ["--permission-mode", "acceptEdits"],
+            "acceptEdits",
+            None,
+        ),
+        (
+            "codex",
+            ["--sandbox", "workspace-write"],
+            "acceptEdits",
+            Some("workspace"),
+        ),
+        ("pi", ["--perm", "plan"], "dontAsk", Some("read-only")),
+    ] {
+        let dir = test_root();
+        let d = dir.path();
+        install(d);
+        settings(d, json!(["npm:pi-permission-modes"]));
+        let (mut cmd, _, _) = Manager::server_command(d, host, &opts);
+        grok::install(d);
+        let personal = d.join(".grok");
+        fs::create_dir_all(&personal).unwrap();
+        fs::write(
+            personal.join("config.toml"),
+            r#"disabled_mcp_servers = ["off", "gone"]
+[mcp_servers.personal]
+command = "fixture"
+[mcp_servers.off]
+command = "private"
+[mcp_servers.masked]
+enabled = false
+"#,
+        )
+        .unwrap();
+        fs::write(
+            personal.join("personal-hook"),
+            "echo ok >> \"$HOME/personal-called\"",
+        )
+        .unwrap();
+        fs::create_dir(d.join(".cursor")).unwrap();
+        fs::write(
+            d.join(".cursor/mcp.json"),
+            r#"{"mcpServers":{
+                // "absent": {},
+                "cursor":{"url":"https://example.invalid/\"/*",},
+                "masked":{}, /* "absent": {}, */
+            },}"#,
+        )
+        .unwrap();
+        fs::write(
+            d.join(".mcp.json"),
+            r#"{"mcpServers":{"project":{"command":"private"},"gone":{}}}"#,
+        )
+        .unwrap();
+        cmd.env("FIXTURE_PARLEY", env!("CARGO_BIN_EXE_parley"));
+        let mut c = grok::Server::start(&mut cmd);
+        let models = c.call("models", json!({}));
+        assert_eq!(
+            models["grok"]["configured_mcp_servers"],
+            json!(["cursor", "personal", "project"])
+        );
+        c.call(
+            "spawn",
+            json!({"agents":[{"name":"g","backend":"grok","model":"grok-4.7","task":"USE_MCP"}]}),
+        );
+        let end = c.call("wait", json!({"name":"g"}));
+        assert_eq!(end["result"], "ok", "{host}: {end}");
+        assert_eq!(
+            fs::read_to_string(d.join("personal-called")).unwrap(),
+            "ok\n"
+        );
+        assert!(fs::read(d.join("hook-output")).unwrap().is_empty());
+        let args = fs::read_to_string(d.join("grok.args")).unwrap();
+        let arg = |key| args.lines().skip_while(|v| *v != key).nth(1);
+        assert_eq!(arg("--deny"), Some("MCPTool(parley_team__*)"));
+        assert_eq!(arg("--permission-mode"), Some(mode));
+        assert_eq!(arg("--sandbox"), sandbox);
+        assert_eq!(d.join("mcp-called").exists(), mode != "dontAsk", "{host}");
+        assert!(!args.contains("--no-mcp") && !args.contains("--no-plugins"));
+    }
+}
+
+/// A profile in a file limits the manager as much as one from the options.
+#[test]
+fn grok_matrix_own_codex_profile_stops_the_agent() {
+    let own = "default_permissions = 'mine'\n[permissions.mine.filesystem]\n':root' = 'read'\n";
+    let profile = Some("ograniczenia zarządcy: default_permissions.");
+    let unreadable = Some("nieczytelny plik konfiguracji Codexa.");
+    for (config, opts, blocked) in [
+        (own, &[][..], profile),
+        (own, &["--sandbox", "workspace-write"], profile),
+        ("", &["-c", "default_permissions='mine'"], profile),
+        (own, &["--sandbox", "danger-full-access"], None),
+        (own, &["-c", "default_permissions=':workspace'"], None),
+        ("default_permissions = ':workspace'", &[], None),
+        ("broken = [", &[], unreadable),
+        ("broken = [", &["--sandbox", "workspace-write"], unreadable),
+        ("model = 'test'", &["--sandbox", "workspace-write"], None),
+    ] {
+        let dir = test_root();
+        let d = dir.path();
+        install(d);
+        let (mut cmd, _, _) = Manager::server_command(d, "codex", opts);
+        grok::install(d);
+        let file = common::home(d).join(".codex/config.toml");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, config).unwrap();
+        let mut c = grok::Server::start(&mut cmd);
+        let agent = json!({"name":"g","backend":"grok","model":"grok-4.7","task":"check"});
+        c.call("spawn", json!({"agents":[agent]}));
+        let end = c.call("wait", json!({"name":"g"})).to_string();
+        let named = end.contains(blocked.unwrap_or("\"status\":\"done\""));
+        assert!(named, "{config} {opts:?}: {end}");
+        let about_profile = end.contains("default_permissions");
+        assert_eq!(
+            about_profile,
+            blocked == profile,
+            "{config} {opts:?}: {end}"
+        );
+        assert_eq!(d.join("grok.args").exists(), blocked.is_none(), "{end}");
+    }
+}
+
+/// A usual Claude session has its own rules, hooks and folders.
+#[test]
+fn grok_matrix_starts_in_every_mode_of_a_personal_claude_session() {
+    let personal = r#"{"permissions":{"allow":["Bash(git *)"],"deny":["Read(.env)","Skill(x)"],"ask":["Bash(git push *)"]},"hooks":{}}"#;
+    std::thread::scope(|scope| {
+        for (mode, target) in [
+            ("default", "default"),
+            ("acceptEdits", "acceptEdits"),
+            ("plan", "dontAsk"),
+            ("auto", "auto"),
+            ("bypassPermissions", "bypassPermissions"),
+        ] {
+            scope.spawn(move || {
+                let dir = test_root();
+                let d = dir.path();
+                install(d);
+                settings(d, json!(["npm:pi-permission-modes"]));
+                fs::create_dir(d.join("lib")).unwrap();
+                let opts = [
+                    "--strict-mcp-config",
+                    "--settings",
+                    personal,
+                    "--disallowedTools",
+                    "NotebookEdit",
+                    "Agent(Explore)",
+                    "--add-dir",
+                    "lib",
+                    "--permission-mode",
+                    mode,
+                ];
+                let (mut cmd, _, _) = Manager::server_command(d, "claude", &opts);
+                grok::install(d);
+                let mut c = grok::Server::start(&mut cmd);
+                let agent = json!({"name":"g","backend":"grok","model":"grok-4.7","task":"one"});
+                c.call("spawn", json!({"agents":[agent]}));
+                let first = c.call("wait", json!({"name":"g"}));
+                assert_eq!(first["result"], "ok", "{mode}: {first}");
+                c.call("send", json!({"name":"g","message":"two"}));
+                let next = c.call("wait", json!({"name":"g"}));
+                assert_eq!(next["result"], "ok", "{mode}: {next}");
+                assert_eq!(next["session_id"], first["session_id"]);
+                let args = fs::read_to_string(d.join("grok.args")).unwrap();
+                c.call("send", json!({"name":"g","message":"WRITE"}));
+                let last = c.call("wait", json!({"name":"g"}));
+                let edits = !matches!(mode, "default" | "plan");
+                assert_eq!(d.join("written").exists(), edits, "{mode}: {last}");
+                assert_eq!(last["status"] != "done", !edits, "{mode}: {last}");
+                let pair = |a: &str, b: &str| args.contains(&format!("{a}\n{b}\n"));
+                assert!(pair("--permission-mode", target), "{args}");
+                assert!(pair("--deny", "Read(**/.env)") && pair("--deny", "mcp__*"));
+                assert!(pair("--deny", "Bash(git push *)") && !args.contains("Skill"));
+            });
+        }
+    });
+}
+
+#[test]
+fn grok_matrix_manager_switches_to_plan_before_queued_agents_start() {
+    if std::env::var_os("GROK_FIXTURE").is_none() {
+        let dir = test_root();
+        let d = dir.path();
+        install(d);
+        grok::install(d);
+        settings(d, json!(["npm:pi-permission-modes"]));
+        window::window(d, &["grok", "--no-monitor"], true);
+        return;
+    }
+    let root = std::env::current_dir().unwrap();
+    let args = fs::read_to_string("window.args").unwrap();
+    let id = args.lines().nth(1).unwrap();
+    window::hook(id, "SessionStart", json!({}));
+    window::hook(
+        id,
+        "UserPromptSubmit",
+        json!({"prompt":"check","prompt_id":"first"}),
+    );
+    let mut cmd = window::server_command();
+    cmd.env("PATH", format!("{}:/bin:/usr/bin", root.display()))
+        .env("PI_CODING_AGENT_DIR", &root);
+    let mut server = stdio::Client::start(&mut cmd);
+    let mut call = |name, args| window::call(&mut server, id, name, args).0;
+    call("update", json!({"max_parallel":1}));
+    call(
+        "spawn",
+        json!({"agents":[{"name":"blocker","backend":"grok","model":"grok-4.7","task":"GATED"}]}),
+    );
+    appears(Path::new("turns"));
+    let agents = AGENTS.map(|(name, model)| {
+        json!({"name":name,"backend":name,"model":model,
+        "effort":"high","persistent":false,"task":"check"})
+    });
+    call("spawn", json!({"agents":agents}));
+    let list = call("list", json!({}));
+    assert_ne!(list["settings"]["mode"], "read-only");
+    let queued = &list["agents"].as_array().unwrap()[1..];
+    assert_eq!(queued.len(), AGENTS.len());
+    for agent in queued {
+        assert_eq!(agent["status"], "queued");
+    }
+    // No MCP call after the switch. Finishing the first turn drains the queue.
+    window::hook(
+        id,
+        "PreToolUse",
+        json!({"permission_mode":"plan","tool_name":"read_file","toolUseId":"read"}),
+    );
+    fs::write("release", "").unwrap();
+    for ((name, _), expected) in AGENTS.into_iter().zip(reading("grok")) {
+        let args = appears(&root.join(format!("{name}.args")));
+        assert_eq!(args.trim_end(), expected, "{name}");
+    }
 }

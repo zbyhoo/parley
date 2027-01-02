@@ -74,12 +74,13 @@ struct Topic {
 }
 
 /// Commands that Parley runs itself through `parley team`.
-const INTERNAL: [&str; 5] = [
+const INTERNAL: [&str; 6] = [
     "hook",
     "refresh-agy",
     "refresh-quota",
     "request-start",
     "serve",
+    "wake-grok",
 ];
 /// They explain in their own words that they are not commands.
 const OTHER_CLI: [&str; 2] = ["agy", "antigravity"];
@@ -262,7 +263,7 @@ Składnia, przykłady i błędy    parley help KOMENDA lub parley KOMENDA --help
 Opis tematu                    parley help TEMAT
 Wszystko dla agentów           parley help --json
 
-Podagenci: agy (Antigravity), claude, codex, pi (LM Studio) i własne adaptery.
+Podagenci: agy (Antigravity), claude, codex, grok, pi (LM Studio) i własne adaptery.
 Treść zadań i wyniki mogą trafiać do dostawców wybranych CLI.",
     );
     out

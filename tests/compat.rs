@@ -1,5 +1,7 @@
 //! Read releases through the real CLI and stdio MCP. Only temporary copies are writable.
 mod common;
+#[path = "common/grok.rs"]
+pub mod grok;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
@@ -463,4 +465,58 @@ fn hook_only_previews_a_matching_nonprivate_snapshot_with_safe_permissions() {
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
     assert!(!preview());
+}
+
+#[test]
+fn grok_matrix_reserved_adapter_and_historical_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let config = d.join(".config/parley/adapters.json");
+    let original = r#"{"grok":{"command":"/old/adapter"}}"#;
+    write(&config, original);
+    let output = command(d).args(["models", "--json"]).output().unwrap();
+    assert!(!output.status.success());
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        message.contains("grok")
+            && message.contains("adapters.json")
+            && message.contains("szablon")
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    fs::remove_file(config).unwrap();
+
+    let path = team_snapshot(d, "0.19.0", 1);
+    let mut snapshot: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    snapshot["jobs"][0]["profile"]["backend"] = json!("grok");
+    snapshot["jobs"][0]["info"]["backend"] = json!("grok");
+    write(&path, snapshot.to_string());
+    grok::install(d);
+    let mut c = grok::Server::start(
+        command(d)
+            .args([
+                "team",
+                "serve",
+                "--session",
+                "compatthread",
+                "--id",
+                "compatteam",
+            ])
+            .env("PARLEY_RUN", "compatteam")
+            .env("PARLEY_PROJECT", d),
+    );
+    let first = &c.call("list", json!({"name":"reader"}))["agents"][0];
+    assert_eq!(first["unavailable"], "grok_reselect", "{first}");
+    assert_eq!(first["session_id"], "native-test");
+    c.call("models", json!({}));
+    c.reject("update", json!({"name":"reader","model":"grok-4.7"}));
+    c.call(
+        "update",
+        json!({"name":"reader","model":"grok-4.7","clear_memory":true}),
+    );
+    let second = &c.call("list", json!({"name":"reader"}))["agents"][0];
+    assert!(
+        second["unavailable"].is_null() && second["session_id"].is_null(),
+        "{second}"
+    );
+    assert!(!d.join("turns").exists());
 }

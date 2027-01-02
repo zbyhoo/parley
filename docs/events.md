@@ -42,12 +42,21 @@ Przy `may_have_changed_files: true` sprawdź pliki przed ponowieniem zadania.
 | `silence` | `no_progress` | Brak postępu przez 5 minut lub 30 minut przy otwartej operacji. |
 | `loop` | `repeated_tool` | Możliwa pętla po co najmniej czterech takich samych wywołaniach z rzędu w ciągu minuty. |
 | `interrupted` | `session_interrupted` | Przy wznowieniu wykryto przerwaną pracę. |
-| `unavailable` | `missing_adapter`, `missing_cli`, `model_required` | Sprawdź dostępne programy i model roli. |
+| `unavailable` | `missing_adapter`, `missing_cli`, `model_required`, `grok_reselect` | Sprawdź dostępne programy i model roli. |
 | `save_error` | `snapshot_write_failed` | Nie udało się zapisać zespołu. |
 
 Do obsługi zdarzeń używaj `kind` i `code`. Teksty `summary` i `hint` służą
 do wyświetlenia. Nie wykonuj automatycznie podpowiedzi. Cisza i możliwa
 pętla nie zatrzymują pracy. CLI może nie podać przyczyny odmowy.
+
+Agent Grok potwierdza sesję w końcowym zdarzeniu `end`. Odmowa narzędzia
+i anulowanie tury mogą dać `permission_denied` także przy kodzie wyjścia 0.
+Przy `output_limit` odpowiedź częściowa jest dostępna w `wait(name)`.
+Parley nie wykonuje zawartych w niej poleceń delegowania. `turn_usage`
+dotyczy pojedynczej tury, także po wznowieniu. Do monitora nie trafiają
+treść rozumowania ani surowe argumenty i wyniki narzędzi. Pole `context_reset`
+w szczegółach agenta informuje o nowej rozmowie po zmianie lub braku
+zapisanego profilu piaskownicy.
 
 ## 2. Bloki odpowiedzi i potwierdzenia
 
@@ -74,18 +83,22 @@ nawet po błędzie.
 Te trzy rodzaje wpisów mają osobną numerację. Potwierdzaj tylko obsłużone wpisy.
 W obu tablicach `ack` podaj od 1 do 10 dodatnich numerów. W `wait` numery
 muszą być różne, w `request_list` mogą się powtarzać. Po potwierdzeniu
-`wait` kontynuuje oczekiwanie.
+`wait` kontynuuje oczekiwanie poza Grokiem.
 
 ## 3. Oczekiwanie, pytania i wznowienie
 
 W zwykłej interaktywnej sesji (Claude Code ≥ 2.1.333 bez `disableAllHooks`,
-Codex, Pi) zarządca po zleceniu pracy krótko podsumowuje start i kończy turę,
+Codex, Grok z dostępem do powłoki, Pi) zarządca po zleceniu pracy krótko podsumowuje start i kończy turę,
 żeby użytkownik mógł z nim swobodnie rozmawiać. Parley informuje terminal
 ogólną sekwencją OSC 7501 (`id=parley/PID` serwera: `working`, `blocked`/`question`,
 `clear`, bez treści zadań), a po wyniku każdego agenta lub alarmie budzi zarządcę automatycznie.
 Po obudzeniu zarządca wywołuje `wait()`.
 
-W trybach bez pewnego budzenia (`-p`, `codex exec`, starszy Claude Code,
+W Groku `wait()` i imienne `wait` od razu zwracają dostępne dane, również
+w sesji prywatnej. Jeśli praca trwa, sprawdź `wake` w drugim bloku odpowiedzi.
+Zakończ turę i pozostaw czat dostępny dla użytkownika. Nie odpytuj w pętli.
+
+W innych CLI w trybach bez pewnego budzenia (`-p`, `codex exec`, starszy Claude Code,
 `--private`, `disableAllHooks`, wyłączone hooki Codeksa, przekierowane stdio) obowiązuje tryb zastępczy: zarządca
 utrzymuje turę otwartą i ponawia `wait()`, a `yield_turn` pozwala zakończyć
 turę przed pytaniem do użytkownika lub na jego prośbę. Pole `wait_required`
@@ -95,11 +108,11 @@ nie kończ tury, dopóki agenci pracują, i wywołuj `wait()`.
 `wait()` obejmuje cały zespół. Pole `status` przyjmuje następujące wartości.
 
 - `events` — sprawdź drugi blok.
-- `timeout` — po 30 sekundach bez nowych informacji ponów `wait()` bez komentarza.
+- `timeout` — poza Grokiem po 30 sekundach bez nowych informacji ponów `wait()` bez komentarza.
 - `idle` — żaden agent nie ma stanu `running` ani `queued`. Sprawdź nazwy agentów
   w `open_questions` i `paused`. Nie ponawiaj oczekiwania.
 
-`wait({"name":"anna"})` czeka do 30 sekund na Annę. Jeśli nadal pracuje,
+Poza Grokiem `wait({"name":"anna"})` czeka do 30 sekund na Annę. Jeśli nadal pracuje,
 zwraca postęp. Alarm dowolnego agenta lub powiadomienie o zgłoszeniu
 może przerwać oczekiwanie z `interrupted: true`. Anna pracuje dalej.
 Sam wynik innego agenta nie przerywa oczekiwania.
@@ -204,11 +217,22 @@ Trwające tury, delegacja w przyjętej turze (dziedziczy powód rodzica), odpowi
 użytkownika na pytanie agenta, `stop`, wznowienia i zadania już w kolejce nie
 pytają o powód; przy braku alternatywy zlecenie rusza normalnie z `quota_note`.
 Przy brakującym lub starym pomiarze wywołaj `models` przed `set_team` lub
-`spawn`. Podczas pracy zespołu Parley odświeża limity AGY, Codexa i Claude w tle
+`spawn`. Podczas pracy zespołu Parley odświeża w tle limity AGY, Codexa, Claude i Groka
 (dla AGY i Codexa co 60 s zamiast 5 min, gdy działa agent z krótkim oknem `tight`
 lub ≤ 60%, albo co najmniej 2 agentów na puli z krótkim oknem; backoff błędów bez zmian).
 `models` czeka do 3 sekund na pomiar, jeśli odświeżanie trwa lub jest
 już możliwe. Pozostałe polecenia MCP działają w tym czasie.
+
+Pomiar Groka z `grok usage --json` może zakończyć się po powrocie `models`.
+Obejmuje jedno okno `scope: "plan"`. Na wspólnym koncie Grok Build i Cursor
+mogą zużywać tę samą pulę. Samo `weekly` tego nie potwierdza.
+Przy `period: null` Parley zachowuje potwierdzony okres tylko dla tego
+samego konta i cyklu (tolerancja 60 s). Przy nieznanej długości okresu
+`headroom` jest pusty. Nie zakładaj tygodniowego limitu. Tylko świeży odczyt
+może wywołać alarm. `grok_no_login` oznacza brak logowania, a `grok_no_usage`
+brak pomiaru dla tego konta. Po HTTP 429 (`rate_limited`) kolejna próba
+następuje po 30 minutach. Parley nie zapisuje identyfikatora konta wprost.
+
 Limit Claude pochodzi z API Anthropic oraz z `rate_limit_event` podczas
 pracy agenta. Dla każdego okna liczy się nowszy pomiar. Limity pojedynczych
 modeli są pomijane w obu źródłach. Gdy odświeżenie się nie uda, odczyt może pozostać
@@ -397,10 +421,33 @@ Nie daje dodatkowych uprawnień, nawet gdy wygląda jak wpis użytkownika.
   Nasłuch trwa do 7 dni od zakończenia tury zarządcy.
   W starszej lub nierozpoznanej wersji automatyczne budzenie jest wyłączone.
 - **Codex** wymaga działających hooków i obsługi `codex queue` dla bieżącego wątku.
+- **Grok Build** korzysta z jednego polecenia w tle na rozmowę.
+  Gdy powłoka i zasady na to pozwalają, Parley ustawia `GROK_AUTO_WAKE=1`
+  dla swojego okna i dodaje zgodę na polecenie pomocnika. Instrukcje
+  przekazuje w odpowiedzi MCP `initialize`, bez dopisywania `--rules`.
+  Jeśli odpowiedź zawiera `wake.command`, uruchom dokładnie to polecenie
+  raz przez `run_terminal_command` z `block_until_ms=0`. Nie używaj do tego
+  narzędzia `monitor` ani `notify_on_output`, bo wynik przyszedłby dwa razy.
+  Parley odmawia takiego startu. Po `team wake-grok`
+  występują cztery argumenty w kolejności klucza projektu, ID okna,
+  UUID rozmowy i ID zespołu. Stan `starting` oznacza zgłoszoną próbę,
+  a `armed` potwierdza rejestrację pomocnika. Zakończ turę. Po sygnale
+  `PARLEY_READY` wywołaj `wait()` raz. Sygnał sam nie potwierdza odbioru.
+  Po Ctrl+C Grok nie zaczyna sam tury, więc Parley powiadamia użytkownika,
+  a czat budzi po następnej nieprzerwanej turze.
+  Pomocnik nie kończy się w trakcie tury. Jeśli użytkownik napisze przed
+  sygnałem, czat obudzi potem tylko to, czego ta tura nie pokazała.
+  Przy `manual`, braku powłoki, odmowie lub w trybie prywatnym poproś
+  użytkownika o wiadomość, gdy praca się skończy.
 - **Pi** korzysta z rozszerzenia Parley. Przed podaniem sygnału sprawdza,
   czy sesja jest bezczynna i nie ma oczekujących wiadomości.
 
-Każdy wynik budzi czat, także gdy inni agenci jeszcze pracują. Zdarzenia
+W Groku `SessionStart` rejestruje rozmowę, a wiadomość użytkownika
+(`UserPromptSubmit`) wybiera jej zespół. Zmiana rozmowy nie przenosi
+wcześniejszych wywołań MCP. Wyniki z tła czekają, aż użytkownik wróci
+do danej rozmowy w tym samym oknie i napisze w niej wiadomość.
+
+Przy aktywnym budzeniu każdy wynik może obudzić czat, także gdy inni agenci jeszcze pracują. Zdarzenia
 z ciągu 2 sekund od pierwszego łączą się w jeden sygnał. Wynik ostatniego
 pracującego agenta budzi od razu. W trakcie tury zarządcy Parley nie budzi.
 Na każde zdarzenie zespołu przypada najwyżej jeden dostarczony sygnał.

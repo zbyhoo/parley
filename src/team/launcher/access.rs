@@ -1,7 +1,7 @@
 //! Permission options belong to one coordinator process, never to a saved
 //! profile or to arguments supplied by the model.
 use super::{monitor, takes_list, takes_value};
-use crate::team::journal;
+use crate::team::{grok, journal};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -69,6 +69,8 @@ struct Options {
     /// The only built-in Claude tools available.
     tools: Option<Vec<String>>,
     args: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    removed: Vec<String>,
 }
 
 /// Built-in abilities the user took away from the manager as a whole.
@@ -112,6 +114,7 @@ fn options<'a>(host: &str, opts: &'a [String]) -> Vec<Opt<'a>> {
                     arg.as_bytes().get(1),
                     Some(b's' | b'a' | b'p' | b'c' | b'i' | b'm' | b'C')
                 ),
+                "grok" => arg.starts_with("-m"),
                 "claude" => matches!(arg.as_bytes().get(1), Some(b'n' | b'd' | b'w' | b'r')),
                 "pi" => {
                     !matches!(
@@ -131,8 +134,19 @@ fn options<'a>(host: &str, opts: &'a [String]) -> Vec<Opt<'a>> {
             arg.split_once('=')
                 .map_or((arg, None), |(k, v)| (k, Some(v)))
         };
-        let list = takes_list(host, key);
+        let list = host != "grok" && takes_list(host, key);
         let takes = list
+            || (host == "grok"
+                && (grok_value(key)
+                    || matches!(
+                        key,
+                        "-m" | "--rules"
+                            | "--effort"
+                            | "--reasoning-effort"
+                            | "--debug-file"
+                            | "--system-prompt-file"
+                            | "--system-prompt-override"
+                    )))
             || if host == "codex" {
                 super::codex::takes_value(key)
             } else {
@@ -253,10 +267,192 @@ fn conversation_key(key: &str) -> bool {
         )
 }
 
+fn grok_value(key: &str) -> bool {
+    matches!(
+        key,
+        "--permission-mode"
+            | "--sandbox"
+            | "--allow"
+            | "--allowedTools"
+            | "--allowed-tools"
+            | "--deny"
+            | "--disallowedTools"
+            | "--tools"
+            | "--disallowed-tools"
+            | "--exclude-tools"
+            | "--mode"
+            | "--add-dir"
+    )
+}
+
+/// Whether Grok reads every character of a pattern as Claude does.
+fn plain(pattern: &str) -> bool {
+    !pattern.contains(|c: char| c.is_control() || "'\"\\,()[]{}!$`?".contains(c))
+}
+
+/// One deny rule of Claude in the form that Grok enforces. None when Grok would
+/// read it differently, as then no agent may start.
+fn grok_rules(rule: &str) -> Option<Vec<String>> {
+    let (tool, pattern) = match rule.split_once('(') {
+        Some((tool, rest)) => (tool.trim(), rest.strip_suffix(')')?),
+        None => (rule.trim(), ""),
+    };
+    let all = matches!(pattern, "" | "*" | "**" | ":*");
+    let name = |c: char| c.is_ascii_alphanumeric() || "_-*".contains(c);
+    Some(match tool {
+        "Task" | "Agent" => vec!["Agent".into()],
+        "*" | "WebSearch" => vec![tool.into()],
+        // These give no access to anything. A headless Grok stops at a rule for
+        // a tool it does not have.
+        "Skill" | "SlashCommand" | "TodoWrite" | "AskUserQuestion" | "EnterPlanMode"
+        | "ExitPlanMode" | "BashOutput" | "KillShell" | "TaskOutput" | "TaskStop" => Vec::new(),
+        // Grok has other names for the servers of plugins.
+        _ if tool.starts_with("mcp__") => (!tool.starts_with("mcp__plugin_")
+            && tool.chars().all(name))
+        .then(|| vec![tool.into()])?,
+        "Bash" | "WebFetch" | "Read" | "Grep" | "Glob" | "Edit" | "Write" if all => {
+            vec![tool.into()]
+        }
+        "NotebookEdit" if all => vec!["Edit(**/*.ipynb)".into()],
+        _ if !plain(pattern) => return None,
+        "Bash" => {
+            // Grok reads :* as the end of plain text, not of a pattern.
+            if pattern.strip_suffix(":*").is_some_and(|p| p.contains('*')) {
+                return None;
+            }
+            // For Claude "git push *" covers the command alone, too.
+            let alone = pattern.strip_suffix(" *").map(|p| format!("Bash({p})"));
+            alone.into_iter().chain([rule.into()]).collect()
+        }
+        "WebFetch" if pattern.starts_with("domain:") && !pattern.contains('*') => {
+            vec![rule.into()]
+        }
+        "Read" | "Grep" | "Glob" | "Edit" | "Write" => grok_paths(tool, pattern)?,
+        "NotebookEdit" => grok_paths("Edit", pattern)?,
+        _ => return None,
+    })
+}
+
+/// Claude reads paths like .gitignore, where a folder covers its files, / is the
+/// project and // the root of the disk. Any other path that it denies, such as
+/// secrets/**, holds at any depth.
+fn grok_paths(tool: &str, pattern: &str) -> Option<Vec<String>> {
+    let path = pattern.trim_end_matches('/');
+    let rest = path
+        .strip_prefix("~/")
+        .or(path.strip_prefix("./"))
+        .unwrap_or(path.trim_start_matches('/'));
+    // A search of Grok does not follow ".." in a rule.
+    if rest.is_empty() || rest.starts_with('~') || rest.split('/').any(|p| matches!(p, "." | ".."))
+    {
+        return None;
+    }
+    let bases = if path.starts_with("//") {
+        vec![format!("/{rest}")]
+    } else if path.starts_with('/') {
+        vec![path.to_owned(), format!("./{rest}")]
+    } else if path.starts_with("~/") {
+        let home = std::env::var("HOME").ok()?;
+        if !plain(&home) || home.contains('*') {
+            return None;
+        }
+        vec![path.to_owned(), format!("{home}/{rest}")]
+    } else if path.starts_with("**/") {
+        vec![path.to_owned()]
+    } else {
+        vec![format!("**/{rest}")]
+    };
+    // Nor does it follow a link.
+    let mut place = match &path[..path.len() - rest.len()] {
+        "~/" => PathBuf::from(std::env::var_os("HOME")?),
+        root if root.starts_with("//") => PathBuf::from("/"),
+        _ => std::env::current_dir().ok()?,
+    };
+    for part in rest.split('/').take_while(|part| !part.contains('*')) {
+        place.push(part);
+        if place.is_symlink() {
+            return None;
+        }
+    }
+    let rules = bases.iter().flat_map(|base| {
+        let inside = (!base.ends_with("**")).then(|| format!("{tool}({base}/**)"));
+        std::iter::once(format!("{tool}({base})")).chain(inside)
+    });
+    Some(rules.collect())
+}
+
+/// A rule of Claude that allows, when Grok does not read more into it. There a
+/// command without a star is only the beginning, and a domain has subdomains.
+fn grok_allowed(rule: &str) -> Option<String> {
+    let (tool, pattern) = match rule.split_once('(') {
+        Some((tool, rest)) => (tool.trim(), rest.strip_suffix(')')?),
+        None => (rule.trim(), ""),
+    };
+    if pattern.contains([',', '(', ')', '[', '{', '?', '\\', '$', '\'', '"']) {
+        return None;
+    }
+    let all = matches!(pattern, "" | "*" | "**");
+    match tool {
+        "Bash" if all => Some("Bash".into()),
+        "Bash" => {
+            let pattern = match pattern.strip_suffix(":*") {
+                Some(p) if p.trim().is_empty() || p.contains('*') => return None,
+                Some(p) => format!("{p} *"),
+                None => pattern.to_owned(),
+            };
+            pattern.ends_with('*').then(|| format!("Bash({pattern})"))
+        }
+        "Edit" | "Write" if all => Some("Edit".into()),
+        "Edit" | "Write" if pattern.split('/').any(|part| part == "..") => None,
+        "Edit" | "Write" => match pattern.strip_prefix("//") {
+            Some(path) => Some(format!("Edit(/{path})")),
+            None if pattern.starts_with("~/") => Some(format!("Edit({pattern})")),
+            None => {
+                let path = pattern.strip_prefix("./").unwrap_or(pattern);
+                // Claude starts at the project also with one slash.
+                let path = path.strip_prefix('/').unwrap_or(path);
+                path.contains('/').then(|| format!("Edit(./{path})"))
+            }
+        },
+        "WebFetch" if all => Some("WebFetch".into()),
+        "Task" | "Agent" if all => Some("Task".into()),
+        _ => (tool.starts_with("mcp__") && pattern.is_empty()).then(|| tool.to_owned()),
+    }
+}
+
+fn grok_argument(value: &str) -> bool {
+    !value.trim().is_empty() && !value.trim_start().starts_with('-') && !value.contains('\0')
+}
+
+fn grok_tool_name(tool: &str) -> bool {
+    grok_argument(tool) && !tool.contains(',')
+}
+
+fn grok_mode(mode: &str) -> bool {
+    matches!(
+        mode,
+        "plan" | "default" | "dontAsk" | "acceptEdits" | "auto" | BYPASS
+    )
+}
+
 /// Resuming accepts permission options only.
 pub(super) fn resumable(host: &str, opts: &[String]) -> bool {
     !opts.iter().any(|a| a == "--")
         && options(host, opts).iter().all(|o| match host {
+            "grok" => {
+                grok_value(o.key)
+                    || matches!(
+                        o.key,
+                        "--always-approve"
+                            | "--yolo"
+                            | "--dangerously-skip-permissions"
+                            | "--auto-review"
+                            | "--plan"
+                            | "--no-subagents"
+                            | "--disable-web-search"
+                            | "--no-memory"
+                    )
+            }
             "claude" => matches!(
                 o.key,
                 "--permission-mode"
@@ -314,6 +510,8 @@ pub(super) fn resumable(host: &str, opts: &[String]) -> bool {
 pub(in crate::team) struct Access {
     host: String,
     mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grok_sandbox: Option<String>,
     approval: Option<String>,
     reviewer: Option<String>,
     profile: Option<String>,
@@ -395,6 +593,9 @@ struct AgyEnv {
     user_settings: Option<PathBuf>,
     allow_slash_tmp: bool,
     allow_tmpdir: bool,
+    /// Codex has its own permission profile, which nothing else can describe.
+    /// None when its configuration is unreadable.
+    own_profile: Option<bool>,
 }
 
 impl AgyEnv {
@@ -405,15 +606,16 @@ impl AgyEnv {
         let user_settings = home
             .as_ref()
             .map(|h| h.join(".gemini/antigravity-cli/settings.json"));
-        let (no_slash_tmp, no_tmpdir) = if access.host == "codex" {
+        let ((no_slash_tmp, no_tmpdir), own_profile) = if access.host == "codex" {
             match super::super::config::local_codex_settings(access.profile()) {
-                Ok(s) => {
-                    access.codex_temp_exclusions((s.exclude_slash_tmp, s.exclude_tmpdir_env_var))
-                }
-                Err(_) => (true, true),
+                Ok(s) => (
+                    access.codex_temp_exclusions((s.exclude_slash_tmp, s.exclude_tmpdir_env_var)),
+                    (!s.unreadable).then(|| access.codex_own_profile(s.own_profile)),
+                ),
+                Err(_) => ((true, true), None),
             }
         } else {
-            (false, false)
+            ((false, false), Some(false))
         };
         Self {
             home,
@@ -421,6 +623,7 @@ impl AgyEnv {
             user_settings,
             allow_slash_tmp: !no_slash_tmp,
             allow_tmpdir: !no_tmpdir,
+            own_profile,
         }
     }
 }
@@ -761,7 +964,201 @@ fn is_known_manager_only_option(host: &str, key: &str) -> bool {
     }
 }
 
+const GROK_READ: [&str; 4] = ["read_file", "grep", "list_dir", "glob"];
+const GROK_POLICY: &str = "Nie można zachować ograniczeń zarządcy dla tego agenta.";
+
+fn cannot_keep(backend: &str, name: &str) -> anyhow::Error {
+    anyhow::anyhow!("Agent {backend} nie może zachować ograniczenia zarządcy: {name}.")
+}
+
+/// A queued agent must not start with the rights from before a failed save. An
+/// empty record has none, and it is no longer the one from the launch.
+fn forget_grok(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path);
+    match file {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 impl Access {
+    fn unsupported_option(&mut self, key: &str) {
+        // Never leak an attached short-option value (e.g. -xPRIVATE or -x/tmp/PRIVATE).
+        let label = if !key.starts_with("--") && key.len() > 2 {
+            key.chars().take(2).collect::<String>()
+        } else {
+            key.to_owned()
+        };
+        let clean = super::super::diagnostics::clean(&label, 64);
+        if !clean.is_empty() {
+            self.unsupported.push(clean);
+        }
+    }
+
+    /// False for a restriction that Parley cannot pass on. The last mode and
+    /// sandbox count, while lists of tools join, as in Grok.
+    fn grok_option(&mut self, opt: &Opt<'_>) -> bool {
+        let key = opt.key;
+        let value = opt.values.first().copied().unwrap_or_default();
+        if grok_value(key) && !grok_argument(value) {
+            return false;
+        }
+        match key {
+            "--permission-mode" if grok_mode(value) => self.mode = Some(value.into()),
+            // Hidden names from 2.0.31 count as well. Help does not list them all.
+            "--always-approve" | "--yolo" | "--dangerously-skip-permissions"
+                if opt.values.is_empty() =>
+            {
+                self.mode = Some(BYPASS.into())
+            }
+            "--auto-review" if opt.values.is_empty() => self.mode = Some("auto".into()),
+            "--plan" if opt.values.is_empty() => self.mode = Some("plan".into()),
+            "--mode" if value == "plan" => self.mode = Some(value.into()),
+            "--sandbox"
+                if matches!(
+                    value,
+                    "enabled"
+                        | "disabled"
+                        | "off"
+                        | "workspace"
+                        | "read-only"
+                        | "strict"
+                        | "minimal"
+                ) =>
+            {
+                self.grok_sandbox = Some(value.into())
+            }
+            "--add-dir" => self.dirs.push(value.into()),
+            "--deny" | "--disallowedTools" => self.options.deny.push(value.into()),
+            "--allow" | "--allowed-tools" | "--allowedTools" => {
+                if !(value.starts_with("Bash(") && value.ends_with(" team wake-grok *)")) {
+                    self.options.args.extend(["--allow".into(), value.into()]);
+                }
+            }
+            "--tools" | "--disallowed-tools" | "--exclude-tools" => {
+                let tools = if key == "--tools" {
+                    self.options.tools.get_or_insert_default()
+                } else {
+                    &mut self.options.removed
+                };
+                let names = value.split(',').map(str::trim).filter(|t| !t.is_empty());
+                tools.extend(names.map(String::from));
+                return !tools.is_empty() && tools.iter().all(|t| grok_tool_name(t));
+            }
+            "--no-subagents" | "--disable-web-search" | "--no-memory" if opt.values.is_empty() => {
+                self.options.args.push(key.into())
+            }
+            "--permission-mode" | "--sandbox" | "--always-approve" | "--yolo" => return false,
+            "--dangerously-skip-permissions" | "--auto-review" | "--plan" | "--mode" => {
+                return false;
+            }
+            "--no-subagents" | "--disable-web-search" | "--no-memory" => return false,
+            // Anything else changes the chat, not the rights.
+            _ => {}
+        }
+        true
+    }
+
+    fn grok_path(&self, team: &str) -> Result<PathBuf> {
+        anyhow::ensure!(
+            self.host == "grok" && crate::team::session::valid_id(team),
+            GROK_POLICY
+        );
+        let path = self
+            .mode_path()?
+            .ok_or_else(|| anyhow::anyhow!(GROK_POLICY))?;
+        Ok(path.with_extension(format!("{team}.grok-mode")))
+    }
+
+    // Only the route's verified owner may report a mode. Hooks do not get OPTIONS.
+    pub(in crate::team) fn grok_observe(team: &str, mode: &str) -> Result<()> {
+        let access: Self = serde_json::from_str(&std::env::var(KEY)?)?;
+        let path = access.grok_path(team)?;
+        access
+            .save_grok(&path, mode)
+            .map_err(|e| match forget_grok(&path) {
+                Ok(()) => e,
+                Err(old) => e.context(format!("The previous mode may still apply: {old}")),
+            })
+    }
+
+    fn read_grok(&self, path: &Path) -> Result<(String, bool)> {
+        let mut raw = String::new();
+        journal::open(path, false)?
+            .take(64)
+            .read_to_string(&mut raw)?;
+        let initial = raw.strip_prefix("initial:");
+        let mode = initial.unwrap_or(&raw);
+        anyhow::ensure!(
+            grok_mode(mode)
+                && (initial.is_none()
+                    || (matches!(mode, "acceptEdits" | "dontAsk")
+                        && self.mode.as_deref() == Some(mode))),
+            GROK_POLICY
+        );
+        Ok((mode.into(), initial.is_some()))
+    }
+
+    fn save_grok(&self, path: &Path, mode: &str) -> Result<()> {
+        anyhow::ensure!(grok_mode(mode), GROK_POLICY);
+        let old = path.try_exists()?.then(|| self.read_grok(path).ok());
+        // 2.0.31 can report default for the initial grant until the first switch.
+        let initial = self.mode.as_deref().filter(|m| {
+            matches!(*m, "acceptEdits" | "dontAsk")
+                && (mode == "default" || mode == *m)
+                && old
+                    .as_ref()
+                    .is_none_or(|old| old.as_ref().is_some_and(|(_, initial)| *initial))
+        });
+        let next = initial.unwrap_or(mode);
+        if old
+            .flatten()
+            .is_some_and(|(m, i)| m == next && i == initial.is_some())
+        {
+            return Ok(());
+        }
+        let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+        if initial.is_some() {
+            file.write_all(b"initial:")?;
+        }
+        file.write_all(next.as_bytes())?;
+        file.persist(path)?;
+        Ok(())
+    }
+
+    pub(in crate::team) fn grok_refresh(&mut self, team: &str) -> Result<()> {
+        if self.host == "grok" {
+            self.live = None;
+            self.live = Some(self.read_grok(&self.grok_path(team)?)?.0);
+            self.check()?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::team) fn grok_shell(&self) -> bool {
+        self.host == "grok"
+            && self.check().is_ok()
+            && !self.read_only()
+            && !self.denied().shell
+            && matches!(
+                self.grok_sandbox.as_deref(),
+                None | Some("disabled" | "off")
+            )
+            && !self.grok_denials().iter().any(|r| {
+                let tool = r.split('(').next().unwrap_or("").trim();
+                tool.contains('*')
+                    || matches!(
+                        tool,
+                        "Bash" | "Shell" | "run_terminal_command" | "run_terminal_cmd"
+                    )
+            })
+    }
+
     pub(super) fn parse(host: &str, opts: &[String]) -> Self {
         let mut out = Self {
             host: host.into(),
@@ -769,7 +1166,18 @@ impl Access {
         };
         let mut own_settings = None;
         let mut allow = Vec::new();
+        let mut plan = false;
         for opt in options(host, opts) {
+            if host == "grok" {
+                plan |= opt.key == "--plan" || (opt.key == "--mode" && opt.values == ["plan"]);
+                if !out.grok_option(&opt) {
+                    out.lost = true;
+                    out.unsupported.clear();
+                    out.unsupported_option(opt.key);
+                    break;
+                }
+                continue;
+            }
             let key = opt.key;
             let flag = opt.values.is_empty();
             let value = opt.values.first().copied().unwrap_or_default();
@@ -893,22 +1301,20 @@ impl Access {
                 }
                 _ => {
                     if key.starts_with('-') && !is_known_manager_only_option(host, key) {
-                        // Never leak an attached short-option value (e.g. -xPRIVATE or -x/tmp/PRIVATE).
-                        let label = if !key.starts_with("--") && key.len() > 2 {
-                            key.chars().take(2).collect::<String>()
-                        } else {
-                            key.to_owned()
-                        };
-                        let clean = super::super::diagnostics::clean(&label, 64);
-                        if !clean.is_empty() {
-                            out.unsupported.push(clean);
-                        }
+                        out.unsupported_option(key);
                     }
                 }
             }
         }
         if let Some(value) = own_settings {
             out.claude_settings(value, &mut allow);
+        }
+        if host == "grok" {
+            // Grok takes --plan together with --always-approve. Plan allows less.
+            if !out.lost && plan {
+                out.mode = Some("plan".into());
+            }
+            return out;
         }
         out.options.deny.retain(|rule| !own_rule(rule));
         allow.retain(|rule| !own_rule(rule));
@@ -975,6 +1381,7 @@ impl Access {
     /// Whether the options select a mode, instead of leaving it to the CLI.
     pub(super) fn chooses_mode(&self) -> bool {
         self.mode.is_some()
+            || self.grok_sandbox.as_deref() == Some("read-only")
             || self.bypass
             || self.approve_for_me
             // Pi without permission modes has only its list of tools.
@@ -995,6 +1402,16 @@ impl Access {
             Level::Auto => "tryb automatyczny",
             Level::Full => "pełny dostęp",
         }
+    }
+
+    /// Stop the launch when agents would not get a restriction of the manager.
+    pub(super) fn passable(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.lost,
+            "Parley nie może przekazać agentom ograniczenia {}. Popraw wartość tej opcji albo ją usuń.",
+            self.unsupported.join(", ")
+        );
+        Ok(())
     }
 
     pub(super) fn attach(&mut self, cmd: &mut Command) -> Result<()> {
@@ -1021,6 +1438,7 @@ impl Access {
 
     fn restore(host: &str, raw: Option<&str>, options: Option<&str>) -> Self {
         let empty = || Self {
+            lost: host == "grok",
             host: host.into(),
             ..Self::default()
         };
@@ -1033,7 +1451,7 @@ impl Access {
                 ..empty()
             };
         };
-        if access.host != host {
+        if access.host != host || (host == "grok" && access.marker.is_none()) {
             return empty();
         }
         if access.has_options {
@@ -1042,13 +1460,34 @@ impl Access {
                 None => access.lost = true,
             }
         }
+        if host == "grok" {
+            // OPTIONS is a separate channel. Never replay arbitrary argv from it.
+            let mut args = access.options.args.iter();
+            let mut valid = true;
+            while let Some(arg) = args.next() {
+                valid &= match arg.as_str() {
+                    "--allow" => args.next().is_some_and(|rule| grok_argument(rule)),
+                    "--disable-web-search" | "--no-subagents" | "--no-memory" => true,
+                    _ => false,
+                };
+            }
+            access.lost |=
+                access.has_options != (access.options != Options::default())
+                    || !access.mode.as_deref().is_none_or(grok_mode)
+                    || access.options.deny.iter().any(|r| !grok_argument(r))
+                    || access.options.removed.iter().any(|t| !grok_tool_name(t))
+                    || access.options.tools.as_ref().is_some_and(|list| {
+                        list.is_empty() || list.iter().any(|t| !grok_tool_name(t))
+                    })
+                    || !valid;
+        }
         access
     }
 
     /// Why no agent can start. Never replace unknown rights with a guess.
     pub(in crate::team) fn check(&self) -> Result<()> {
         anyhow::ensure!(
-            !self.lost,
+            !self.lost && !(self.host == "grok" && self.marker.is_some() && self.live.is_none()),
             "Parley cannot read the launch options of this window, so the rights of its agents are unknown. No agent was started. Tell the user to close this window and run: parley resume"
         );
         Ok(())
@@ -1072,6 +1511,7 @@ impl Access {
     // Only the validated parent hook can report a live mode. A payload alone
     // never turns on a bypass that the user has not allowed at launch.
     pub(in crate::team) fn observe(host: &str, value: &str) -> Result<()> {
+        anyhow::ensure!(host != "grok", GROK_POLICY);
         let access = Self::current(host);
         let mode = match host {
             "pi" if pi_mode(value) => value,
@@ -1158,6 +1598,9 @@ impl Access {
 
     /// Read the mode the user has selected since the last call.
     pub(in crate::team) fn refresh(&mut self) {
+        if self.host == "grok" {
+            return;
+        }
         if let Some(mode) = self.path().and_then(|p| read_mode(&self.host, &p)) {
             self.live = Some(mode);
         }
@@ -1204,11 +1647,23 @@ impl Access {
             && !codex_no_escalation
     }
 
+    fn codex_sandbox_level(&self) -> Level {
+        self.codex.unwrap_or(match self.mode.as_deref() {
+            Some("read-only") => Level::Read,
+            _ if self.bypass => Level::Full,
+            Some("danger-full-access") => Level::Full,
+            _ if self.reviews() => Level::Auto,
+            Some("workspace-write") => Level::Edits,
+            _ => Level::Ask,
+        })
+    }
+
     pub(in crate::team) fn level(&self) -> Level {
         // A live mode always replaces the one from the launch options.
         let mode = self.live.as_deref().or(self.mode.as_deref());
         match self.host.as_str() {
-            "claude" => match mode {
+            "grok" if self.grok_sandbox.as_deref() == Some("read-only") => Level::Read,
+            "claude" | "grok" => match mode {
                 Some("plan") => Level::Read,
                 Some("acceptEdits") => Level::Edits,
                 Some("auto") => Level::Auto,
@@ -1220,14 +1675,7 @@ impl Access {
                 if self.live.as_deref() == Some("plan") {
                     return Level::Read;
                 }
-                let level = self.codex.unwrap_or(match self.mode.as_deref() {
-                    Some("read-only") => Level::Read,
-                    _ if self.bypass => Level::Full,
-                    Some("danger-full-access") => Level::Full,
-                    _ if self.reviews() => Level::Auto,
-                    Some("workspace-write") => Level::Edits,
-                    _ => Level::Ask,
-                });
+                let level = self.codex_sandbox_level();
                 // "untrusted" asks before most commands, also inside the sandbox.
                 if self.effective_approval() == Some("untrusted") && !self.bypass {
                     level.min(Level::Ask)
@@ -1271,7 +1719,9 @@ impl Access {
         let args = &self.options.args;
         let flag = |names: [&str; 2]| args.iter().any(|a| names.contains(&a.as_str()));
         let mut on = !flag(["--no-tools", "-nt"])
-            && (name == "web_search" || !flag(["--no-builtin-tools", "-nbt"]));
+            && (name == "web_search"
+                || name.starts_with("mcp__")
+                || !flag(["--no-builtin-tools", "-nbt"]));
         if let Some(pair) = args.windows(2).rfind(|pair| pair[0] == "--tools") {
             let list: Vec<_> = pair[1].split(',').map(str::trim).collect();
             // Only +name and -name change the default tools.
@@ -1344,6 +1794,15 @@ impl Access {
         (no_slash_tmp, no_tmpdir)
     }
 
+    /// Options win over the files of Codex.
+    fn codex_own_profile(&self, configured: bool) -> bool {
+        self.codex_overrides()
+            .rfind(|(key, _)| config_root(key) == "default_permissions")
+            .map_or(configured, |(_, name)| {
+                !name.trim_matches(['\'', '"']).starts_with(':')
+            })
+    }
+
     /// Whether Parley still has to select the sandbox of a Codex agent.
     /// `configured` covers any choice in the user's files, `profile` only
     /// a permission profile, which may differ from the plain modes.
@@ -1375,8 +1834,33 @@ impl Access {
         })
     }
 
+    fn grok_tool(&self, name: &str) -> bool {
+        let alias = match name {
+            "run_terminal_command" => "run_terminal_cmd",
+            "edit" => "search_replace",
+            _ => name,
+        };
+        !self.denies(name)
+            && !self.denies(alias)
+            && self
+                .options
+                .tools
+                .as_ref()
+                .is_none_or(|list| list.iter().any(|t| t == name || t == alias))
+    }
+
+    /// Grok splits a value at every comma.
+    fn grok_denials(&self) -> Vec<String> {
+        let deny: Vec<_> = self.options.deny.iter().map(String::as_str).collect();
+        rules(&deny)
+    }
+
     fn denies(&self, tool: &str) -> bool {
-        self.options.deny.iter().any(|rule| rule == tool)
+        self.options
+            .deny
+            .iter()
+            .chain(&self.options.removed)
+            .any(|rule| rule == tool)
     }
 
     fn denied(&self) -> Denied {
@@ -1391,6 +1875,25 @@ impl Access {
                     .is_some_and(|list| !list.iter().any(|t| t == "default" || t == tool))
         };
         match self.host.as_str() {
+            "grok" => {
+                let web = self
+                    .options
+                    .args
+                    .iter()
+                    .any(|a| a == "--disable-web-search");
+                let rules = self.grok_denials();
+                // Write is another name for Edit in a rule.
+                let files = rules.iter().any(|r| matches!(r.as_str(), "Edit" | "Write"));
+                Denied {
+                    read: GROK_READ.iter().all(|t| !self.grok_tool(t)),
+                    shell: !self.grok_tool("run_terminal_command")
+                        || rules.iter().any(|r| r == "Bash"),
+                    edit: !self.grok_tool("edit") || files,
+                    write: !self.grok_tool("write") || files,
+                    search: web || !self.grok_tool("web_search"),
+                    fetch: web || !self.grok_tool("web_fetch"),
+                }
+            }
             "claude" => Denied {
                 read: READ_TOOLS.iter().all(|t| gone(t)),
                 shell: gone("Bash"),
@@ -1434,6 +1937,9 @@ impl Access {
     /// the manager's CLI (or cannot be enforced in all other CLIs), so the
     /// launcher names them to the user.
     pub(super) fn own_cli_only(&self) -> Vec<&str> {
+        if self.host == "grok" {
+            return Vec::new();
+        }
         let denied = self.denied();
         self.options
             .deny
@@ -1459,9 +1965,347 @@ impl Access {
         self.denied().search
     }
 
+    /// The first limit of the manager that an agent of another CLI cannot keep,
+    /// when one of the two is Grok. Never drop a limit without a word.
+    fn grok_blocker(&self, backend: &str) -> Option<String> {
+        let d = self.denied();
+        let arg = |names: &[&str]| {
+            let found = self
+                .options
+                .args
+                .iter()
+                .find(|a| names.contains(&a.as_str()));
+            found.cloned()
+        };
+        match self.host.as_str() {
+            "grok" => {
+                if let Some(profile) = self.grok_sandbox.as_deref()
+                    && !matches!(profile, "disabled" | "off")
+                {
+                    return Some(format!("--sandbox {profile}"));
+                }
+                if self.options.tools.is_some() {
+                    return Some("--tools".into());
+                }
+                let rules = self.options.deny.iter().chain(&self.options.removed);
+                arg(&["--no-subagents", "--no-memory"])
+                    .or_else(|| {
+                        let known = |rule: &&String| {
+                            !matches!(
+                                rule.as_str(),
+                                "Bash"
+                                    | "run_terminal_command"
+                                    | "run_terminal_cmd"
+                                    | "search_replace"
+                                    | "Write"
+                                    | "write"
+                                    | "Edit"
+                                    | "edit"
+                                    | "web_search"
+                                    | "web_fetch"
+                            )
+                        };
+                        let rule = rules.clone().find(known)?;
+                        Some(super::super::diagnostics::clean(rule, 64))
+                    })
+                    .or_else(|| (backend == "agy" && d.search).then(|| "web_search".into()))
+                    .or_else(|| {
+                        (d.fetch && !d.search && !matches!(backend, "claude" | "agy"))
+                            .then(|| "web_fetch".into())
+                    })
+            }
+            "claude" => arg(&["--restricted"])
+                .or_else(|| {
+                    let mut args = self.options.args.iter();
+                    let value = args.find(|a| *a == "--settings").and(args.next())?;
+                    (settings(value)?["sandbox"]["enabled"] == true)
+                        .then(|| "sandbox (--settings)".into())
+                })
+                .or_else(|| {
+                    let mut deny = self.options.deny.iter();
+                    let rule = deny.find(|rule| grok_rules(rule).is_none())?;
+                    Some(super::super::diagnostics::clean(rule, 64))
+                }),
+            // A pattern for all tools may mean those of a server.
+            "pi" => self
+                .pi_denials()
+                .find(|rule| rule.contains('*') && *rule != "*" && !rule.starts_with("mcp__"))
+                .map(|rule| super::super::diagnostics::clean(rule, 64)),
+            "codex" if self.grok_worker_sandbox(true) == Some("workspace") => self
+                .codex_overrides()
+                .map(|(key, _)| key)
+                .find(|key| config_root(key) == "permissions")
+                .map(Into::into),
+            _ => None,
+        }
+    }
+
+    fn pi_denials(&self) -> impl Iterator<Item = &str> {
+        let tools = self.options.args.windows(2).filter(|p| p[0] == "--tools");
+        let off = tools.flat_map(|p| p[1].split(','));
+        let off = off.filter_map(|t| t.trim().strip_prefix('-'));
+        self.options.deny.iter().map(String::as_str).chain(off)
+    }
+
+    fn grok_cross(&self, backend: &str) -> Result<()> {
+        match self.grok_blocker(backend) {
+            Some(name) => Err(cannot_keep(backend, &name)),
+            None => Ok(()),
+        }
+    }
+
+    /// Limits of another CLI as arguments of Grok, and the reading tools left.
+    fn grok_translated(&self) -> (Vec<String>, Vec<&'static str>) {
+        let denied = self.denied();
+        let lists = |tool: &str| {
+            let tools = self.options.tools.as_ref();
+            tools.is_none_or(|list| list.iter().any(|t| t == "default" || t == tool))
+        };
+        let mut rules = Vec::new();
+        for (off, rule) in [
+            (denied.shell, "Bash"),
+            (denied.edit, "Edit"),
+            (denied.write, "Write"),
+        ] {
+            rules.extend(off.then(|| rule.to_owned()));
+        }
+        let mut read = GROK_READ.to_vec();
+        match self.host.as_str() {
+            "claude" => {
+                // grok_blocker has refused the others.
+                let known = self.options.deny.iter().filter_map(|r| grok_rules(r));
+                rules.extend(known.flatten());
+                if !lists("Agent") && !lists("Task") {
+                    rules.push("Agent".into());
+                }
+                if self
+                    .options
+                    .args
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "--strict-mcp-config" | "--safe-mode" | "--bare"))
+                {
+                    rules.push("mcp__*".into());
+                }
+                read.retain(|name| {
+                    let tool = match *name {
+                        "read_file" => "Read",
+                        "grep" => "Grep",
+                        _ => "Glob",
+                    };
+                    lists(tool) && !self.denies(tool)
+                });
+            }
+            "pi" => {
+                let mcp = self.pi_denials().filter(|rule| rule.starts_with("mcp__"));
+                rules.extend(mcp.map(String::from));
+                if !self.pi_tool("mcp__any__any") {
+                    rules.push("mcp__*".into());
+                }
+                read.retain(|name| {
+                    self.pi_tool(match *name {
+                        "read_file" => "read",
+                        "glob" => "find",
+                        "list_dir" => "ls",
+                        name => name,
+                    })
+                });
+            }
+            _ => {
+                if self.denies("multi_agent") {
+                    rules.push("Agent".into());
+                }
+            }
+        }
+        let mut args = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for rule in rules.into_iter().filter(|r| seen.insert(r.clone())) {
+            args.extend(["--deny".into(), rule]);
+        }
+        if denied.search || denied.fetch {
+            args.push("--disable-web-search".into());
+        }
+        let gone: Vec<_> = GROK_READ
+            .into_iter()
+            .filter(|t| !read.contains(t))
+            .collect();
+        if !gone.is_empty() {
+            args.extend(["--disallowed-tools".into(), gone.join(",")]);
+        }
+        (args, read)
+    }
+
+    /// What the manager does without asking. Nobody can answer a headless Grok,
+    /// and there its acceptEdits refuses every edit that no rule allows.
+    ///
+    /// Folders become rules, too. Grok refuses --add-dir next to the project, in
+    /// a folder it does not trust, in any sandbox and with -r. Reading there
+    /// needs no consent.
+    fn grok_allow(&self, cmd: &mut Command) {
+        let mut rules = std::collections::BTreeSet::new();
+        if self.level() == Level::Edits && !self.codex_reads() {
+            rules.insert("Edit(./**)".to_owned());
+            // A rule to allow counts as written and with links followed, without "..".
+            let mut dirs = Vec::new();
+            for dir in &self.dirs {
+                dirs.extend(dir.canonicalize().ok());
+                dirs.extend(std::path::absolute(dir).ok().filter(|dir| {
+                    !dir.components()
+                        .any(|part| part == std::path::Component::ParentDir)
+                }));
+            }
+            // A name with the syntax of patterns could allow more.
+            let special = ['*', '?', '[', ']', '{', '}', '(', ')', ',', '\\', '$'];
+            let dirs = dirs.iter().filter_map(|dir| dir.to_str());
+            for dir in dirs.filter(|dir| !dir.contains(special)) {
+                rules.insert(format!("Edit({}/**)", dir.trim_end_matches('/')));
+            }
+        }
+        if self.host == "claude" {
+            let mut args = self.options.args.iter();
+            args.find(|arg| *arg == "--allowedTools");
+            let own: Vec<_> = args.take_while(|arg| !arg.starts_with("--")).collect();
+            // Grok does not tell Edit from Write, so it takes both.
+            let both = |rule: &&&String| {
+                let other = [("Edit", "Write"), ("Write", "Edit")];
+                let twin = other
+                    .iter()
+                    .find_map(|(a, b)| Some(format!("{b}{}", rule.strip_prefix(a)?)));
+                twin.is_none_or(|twin| own.contains(&&twin))
+            };
+            rules.extend(
+                own.iter()
+                    .filter(both)
+                    .filter_map(|rule| grok_allowed(rule)),
+            );
+        }
+        for rule in rules {
+            cmd.args(["--allow", &rule]);
+        }
+    }
+
+    /// The folders of a Grok manager. Its session keeps them from the start.
+    pub(in crate::team) fn grok_dirs(&self, write: bool) -> Vec<PathBuf> {
+        let open = matches!(
+            self.grok_worker_sandbox(write),
+            None | Some("disabled" | "off")
+        );
+        if self.host != "grok" || !open {
+            return Vec::new();
+        }
+        let dirs = self.dirs.iter().filter_map(|d| std::path::absolute(d).ok());
+        dirs.collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// Everything that Grok fixes when a session starts.
+    pub(in crate::team) fn grok_binding(&self, write: bool) -> String {
+        let mut out = self
+            .grok_worker_sandbox(write)
+            .unwrap_or("inherit")
+            .to_owned();
+        for dir in self.grok_dirs(write) {
+            out.push('\n');
+            out.push_str(&dir.to_string_lossy());
+        }
+        out
+    }
+
+    // Grok binds this choice to a session. None leaves the user's defaults intact.
+    fn grok_worker_sandbox(&self, write: bool) -> Option<&str> {
+        if !write || self.read_only() {
+            Some("read-only")
+        } else if self.host == "codex"
+            && matches!(self.codex_sandbox_level(), Level::Auto | Level::Edits)
+        {
+            // An untrusted approval policy lowers workspace-write to Ask,
+            // but the filesystem restriction still applies.
+            Some("workspace")
+        } else {
+            self.grok_sandbox.as_deref()
+        }
+    }
+
+    fn grok_limit(&self, write: bool, cmd: &mut Command) -> Result<()> {
+        cmd.args(["--deny", grok::DENY]);
+        let mut read = GROK_READ.to_vec();
+        if self.host == "grok" {
+            read.retain(|t| self.grok_tool(t));
+            for rule in &self.options.deny {
+                // A window only warns about a rule like Skill(x), an agent stops.
+                let parts = rules(&[rule]);
+                let bad = |r: &String| {
+                    ["Skill", "SlashCommand", "NotebookEdit", "Agent(", "Task("]
+                        .iter()
+                        .any(|name| r.starts_with(name))
+                };
+                if parts.iter().any(bad) {
+                    for rule in parts {
+                        let keep = if bad(&rule) {
+                            grok_rules(&rule).unwrap_or_default()
+                        } else {
+                            vec![rule]
+                        };
+                        for rule in keep {
+                            cmd.args(["--deny", &rule]);
+                        }
+                    }
+                } else {
+                    cmd.args(["--deny", rule]);
+                }
+            }
+            if !self.options.removed.is_empty() {
+                cmd.args(["--disallowed-tools", &self.options.removed.join(",")]);
+            }
+            if write {
+                if let Some(tools) = &self.options.tools {
+                    cmd.args(["--tools", &tools.join(",")]);
+                }
+                cmd.args(&self.options.args);
+            } else {
+                let web = self.options.args.iter();
+                cmd.args(web.filter(|arg| *arg == "--disable-web-search"));
+            }
+        } else {
+            let (args, left) = self.grok_translated();
+            cmd.args(args);
+            read = left;
+        }
+        if write {
+            self.grok_allow(cmd);
+        }
+        if let Some(profile) = self.grok_worker_sandbox(write) {
+            cmd.args(["--sandbox", profile]);
+        }
+        if !write {
+            // Do not weaken a separate network or shell sandbox by replacing it.
+            if let Some(profile) = self.grok_sandbox.as_deref()
+                && !matches!(profile, "disabled" | "off" | "read-only")
+            {
+                return Err(cannot_keep(grok::BACKEND, &format!("--sandbox {profile}")));
+            }
+            if read.is_empty() {
+                return Err(cannot_keep(grok::BACKEND, "brak narzędzi odczytu"));
+            }
+            cmd.args(["--tools", &read.join(",")]);
+            // That list leaves MCP on, and a server can change anything. The lists
+            // of tools to remove join, and a denial wins over every other rule.
+            cmd.args(["--disallowed-tools", "search_tool,use_tool"]);
+            cmd.args(["--deny", "MCPTool(*)"]);
+            cmd.args(["--no-memory", "--no-subagents"]);
+            // Grok cannot switch off its own hooks, but they stay in its sandbox.
+            cmd.env("GROK_CLAUDE_HOOKS_ENABLED", "0");
+            cmd.env("GROK_CURSOR_HOOKS_ENABLED", "0");
+        }
+        Ok(())
+    }
+
     /// Denials that also hold for an agent limited to reading. They never
     /// widen the tools selected for such an agent.
     fn limit(&self, backend: &str, write: bool, cmd: &mut Command) -> anyhow::Result<()> {
+        if self.host == "grok" && backend == "grok" {
+            return self.grok_limit(write, cmd);
+        }
         if self.host != backend {
             return self.limit_other(backend, write, cmd);
         }
@@ -1530,6 +2374,28 @@ impl Access {
         cmd: &mut Command,
     ) -> anyhow::Result<()> {
         let denied = self.denied();
+        if self.host == "grok" || backend == "grok" {
+            self.grok_cross(backend)?;
+            if backend == "grok" {
+                // Such a profile may also deny reading.
+                if self.codex_sandbox_level() != Level::Full {
+                    anyhow::ensure!(
+                        agy_env.own_profile.is_some(),
+                        "Agent {backend} nie może wystartować: nieczytelny plik konfiguracji Codexa."
+                    );
+                    if agy_env.own_profile == Some(true) {
+                        return Err(cannot_keep(backend, "default_permissions"));
+                    }
+                }
+                // The sandbox of Grok always lets commands write there.
+                if self.grok_worker_sandbox(true) == Some("workspace")
+                    && !(agy_env.allow_slash_tmp && agy_env.allow_tmpdir)
+                {
+                    return Err(cannot_keep(backend, "sandbox_workspace_write.exclude_*"));
+                }
+                return self.grok_limit(write, cmd);
+            }
+        }
         let select = |rows: &[(bool, &[&'static str])]| -> Vec<&'static str> {
             rows.iter()
                 .filter(|(on, _)| *on)
@@ -1592,6 +2458,7 @@ impl Access {
                         user_settings: agy_env.user_settings.clone(),
                         allow_slash_tmp: !no_slash,
                         allow_tmpdir: !no_tmp,
+                        own_profile: agy_env.own_profile,
                     };
                     agy_temp_write_rules(&effective_env)
                 } else {
@@ -1678,7 +2545,18 @@ impl Access {
         cmd: &mut Command,
     ) -> anyhow::Result<()> {
         let write = write && !self.read_only();
+        if self.host == "grok" || backend == "grok" {
+            self.check()?;
+        }
         self.limit(backend, write, cmd)?;
+        if backend == "grok" {
+            if write {
+                self.translate(backend, false, cmd);
+            } else {
+                cmd.args(["--permission-mode", "dontAsk"]);
+            }
+            return Ok(());
+        }
         // A native Claude plan still needs the user's tool list, settings,
         // MCP restrictions and plugin selection. Task::command sets plan.
         if !write && !(backend == "claude" && self.host == "claude") {
@@ -1765,6 +2643,22 @@ impl Access {
     fn translate(&self, backend: &str, pi_modes: bool, cmd: &mut Command) {
         let level = self.level();
         match (backend, level) {
+            ("grok", _) => {
+                let mode = match level {
+                    Level::Full => BYPASS,
+                    Level::Auto => "auto",
+                    Level::Edits => "acceptEdits",
+                    Level::Read => "dontAsk",
+                    Level::Ask
+                        if self.host == "grok"
+                            && self.live.as_deref().or(self.mode.as_deref()) == Some("dontAsk") =>
+                    {
+                        "dontAsk"
+                    }
+                    Level::Ask => "default",
+                };
+                cmd.args(["--permission-mode", mode]);
+            }
             (_, Level::Read) => {}
             ("claude" | "agy", Level::Full) => {
                 cmd.arg("--dangerously-skip-permissions");
@@ -1854,6 +2748,505 @@ impl Access {
 mod tests {
     use super::*;
 
+    fn grok_args(opts: &[&str]) -> Access {
+        Access::parse(
+            "grok",
+            &opts.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn grok_access_modes() {
+        for (name, level, target) in [
+            ("plan", Level::Read, "dontAsk"),
+            ("default", Level::Ask, "default"),
+            ("dontAsk", Level::Ask, "dontAsk"),
+            ("acceptEdits", Level::Edits, "acceptEdits"),
+            ("auto", Level::Auto, "auto"),
+            (BYPASS, Level::Full, BYPASS),
+        ] {
+            let a = grok_args(&["--permission-mode", name, "--add-dir", "extra"]);
+            assert_eq!(a.level(), level);
+            let argv = flags("grok", &["--permission-mode", name], "grok");
+            assert!(argv.windows(2).any(|p| p == ["--deny", grok::DENY]));
+            assert!(argv.windows(2).any(|p| p == ["--permission-mode", target]));
+            assert_eq!(argv.iter().filter(|s| *s == "--permission-mode").count(), 1);
+            for cli in ["codex", "pi", "claude", "agy"] {
+                let args = other_with(&a, cli, true, level != Level::Read, &clean_agy_env());
+                let dir =
+                    cli != "pi" && level != Level::Read && !(cli == "codex" && level == Level::Ask);
+                assert_eq!(
+                    args.matches("--add-dir ").count(),
+                    usize::from(dir),
+                    "{name} {cli}: {args}"
+                );
+                if level == Level::Full {
+                    assert!(args.contains("dangerously") || args.contains("yolo"));
+                }
+            }
+            let claude = flags("claude", &["--permission-mode", name], "grok");
+            assert!(claude.windows(2).any(|p| p
+                == [
+                    "--permission-mode",
+                    if name == "dontAsk" { "default" } else { target }
+                ]));
+        }
+        assert!(flags("codex", &["-sworkspace-write"], "grok").contains(&"acceptEdits".into()));
+        assert!(flags("pi", &["--perm=build"], "grok").contains(&"auto".into()));
+    }
+
+    #[test]
+    fn grok_access_codex_workspace() {
+        let mut a = Access::parse("codex", &[]);
+        for (mode, expected) in [
+            ("workspace-write", Some("workspace")),
+            ("danger-full-access", None),
+            ("workspace-write", Some("workspace")),
+            ("read-only", Some("read-only")),
+        ] {
+            let approval = if mode == "workspace-write" {
+                "untrusted"
+            } else {
+                "on-request"
+            };
+            a.observe_call(
+                &json!({"x-codex-turn-metadata":{"sandbox_mode":mode,"approval_policy":approval}}),
+            );
+            let mut cmd = Command::new("grok");
+            a.apply("grok", true, &mut cmd).unwrap();
+            let mut args = cmd.get_args();
+            let profile = args.find(|v| *v == "--sandbox").and_then(|_| args.next());
+            assert_eq!(profile.and_then(|v| v.to_str()), expected);
+        }
+    }
+
+    #[test]
+    fn grok_access_aliases() {
+        for profile in ["off", "disabled"] {
+            let opts = ["--yolo", "--sandbox", profile];
+            assert!(resumable("grok", &opts.map(String::from)));
+            let a = grok_args(&opts);
+            assert!(a.grok_shell());
+            assert_eq!(a.level(), Level::Full);
+            assert!(a.grok_cross("claude").is_ok());
+            let argv = flags("grok", &opts, "grok");
+            assert!(argv.windows(2).any(|p| p == ["--sandbox", profile]));
+            assert!(argv.windows(2).any(|p| p == ["--permission-mode", BYPASS]));
+            let mut cmd = Command::new("grok");
+            a.apply("grok", false, &mut cmd).unwrap();
+            assert!(cmd.get_args().any(|v| v == "read-only"));
+            assert!(!cmd.get_args().any(|v| v == profile));
+        }
+        let a = grok_args(&["--tools=run_terminal_cmd,search_replace"]);
+        assert!(a.grok_shell() && !a.denied().edit);
+        let a = grok_args(&[
+            "--deny=run_terminal_cmd",
+            "--disallowed-tools=search_replace",
+        ]);
+        assert!(!a.grok_shell() && a.denied().shell && a.denied().edit);
+        assert!(a.grok_cross("claude").is_ok());
+        assert!(!grok_args(&["--deny=run_terminal_cmd(git *)"]).grok_shell());
+    }
+
+    #[test]
+    fn grok_access_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+        for mode in ["acceptEdits", "dontAsk"] {
+            let mut a = grok_args(&["--permission-mode", mode]);
+            let path = one.with_extension(mode);
+            for _ in 0..2 {
+                a.save_grok(&path, "default").unwrap();
+                assert_eq!(a.read_grok(&path).unwrap().0, mode);
+            }
+            a.save_grok(&two, "plan").unwrap();
+            a.save_grok(&path, BYPASS).unwrap();
+            a.live = Some(a.read_grok(&path).unwrap().0);
+            assert_eq!(a.level(), Level::Full);
+            assert_eq!(a.read_grok(&two).unwrap().0, "plan");
+            a.save_grok(&path, "default").unwrap();
+            assert_eq!(a.read_grok(&path).unwrap().0, "default");
+            assert!(a.save_grok(&path, "unknown").is_err());
+            // After a failed save nobody knows the rights, until the next one.
+            std::fs::remove_file(&path).unwrap();
+            forget_grok(&path).unwrap();
+            a.save_grok(&path, "default").unwrap();
+            assert_eq!(a.read_grok(&path).unwrap().0, mode);
+            forget_grok(&path).unwrap();
+            assert!(a.read_grok(&path).is_err());
+            a.save_grok(&path, "default").unwrap();
+            assert_eq!(a.read_grok(&path).unwrap().0, "default");
+        }
+        let mut a = grok_args(&["--sandbox=read-only"]);
+        a.live = Some(BYPASS.into());
+        assert_eq!(a.level(), Level::Read);
+        assert!(a.grok_refresh("../other").is_err());
+    }
+
+    #[test]
+    fn grok_access_limits() {
+        let opts = [
+            "--always-approve",
+            "--tools=grep,write,glob",
+            "--disallowed-tools",
+            "glob",
+            "--deny=Bash(git *)",
+            "--allow",
+            "Bash(/bin/parley team wake-grok *)",
+            "--no-subagents",
+            "--disable-web-search",
+            "--",
+            "--permission-mode=auto",
+        ];
+        let a = grok_args(&opts);
+        assert!(!a.grok_shell());
+        assert!(grok_args(&[]).grok_shell());
+        assert!(grok_args(&["--deny=MCPTool(other__*)"]).grok_shell());
+        assert!(resumable("grok", &["--no-memory".into()]));
+        let last = grok_args(&[
+            "--permission-mode=auto",
+            "--sandbox=strict",
+            "--tools=grep",
+            "--max-turns",
+            "5",
+            "--agent",
+            "plan",
+            "--agents={}",
+            "--new-option",
+            "--tools=write,",
+            "--sandbox=off",
+            "--permission-mode=plan",
+        ]);
+        last.passable().unwrap();
+        assert!(last.level() == Level::Read && last.grok_sandbox.as_deref() == Some("off"));
+        assert_eq!(last.options.tools.unwrap(), ["grep", "write"]);
+        assert!(last.unsupported.is_empty());
+        let e = grok_args(&["--agent=x", "--sandbox=mine", "--yolo"]).passable();
+        assert!(
+            e.unwrap_err()
+                .to_string()
+                .contains("ograniczenia --sandbox.")
+        );
+        for flag in [
+            "--debug-file",
+            "--system-prompt-file",
+            "--system-prompt-override",
+        ] {
+            let a = grok_args(&[flag, "--yolo"]);
+            assert!(!a.lost && a.level() == Level::Ask, "{flag}");
+        }
+        let raw = r#"{"host":"grok","marker":"aabbccddeeff","has_options":true}"#;
+        for options in [
+            None,
+            Some("{}"),
+            Some(r#"{"args":["--permission-mode","bypassPermissions"]}"#),
+            Some(r#"{"deny":["--yolo"]}"#),
+            Some(r#"{"tools":[]}"#),
+            Some(r#"{"tools":["read_file,write"]}"#),
+            Some(r#"{"removed":["--allow"]}"#),
+        ] {
+            assert!(Access::restore("grok", Some(raw), options).lost);
+        }
+        let writable = flags("grok", &opts, "grok").join(" ");
+        assert!(!writable.contains("wake-grok"));
+        assert!(writable.contains("--deny Bash(git *)"));
+        assert!(writable.contains("--no-subagents"));
+        assert!(writable.contains("--disable-web-search"));
+        let mut cmd = Command::new("grok");
+        a.apply("grok", false, &mut cmd).unwrap();
+        let args: Vec<_> = cmd.get_args().map(|v| v.to_str().unwrap()).collect();
+        assert!(
+            args.windows(4)
+                .any(|a| a == ["--sandbox", "read-only", "--tools", "grep"])
+        );
+        // The removed tools of the manager stay next to those for MCP.
+        for pair in [
+            ["--disallowed-tools", "glob"],
+            ["--disallowed-tools", "search_tool,use_tool"],
+            ["--deny", "Bash(git *)"],
+            ["--deny", "MCPTool(*)"],
+            ["--no-memory", "--no-subagents"],
+        ] {
+            assert!(args.windows(2).any(|a| a == pair), "{pair:?}: {args:?}");
+        }
+        assert!(a.apply("codex", true, &mut Command::new("codex")).is_err());
+        for arg in [
+            "--tools=write",
+            "--permission-mode=other",
+            "--always-approve=1",
+            "--sandbox=???",
+            "--deny",
+            "--tools=",
+        ] {
+            assert!(
+                grok_args(&[arg]).apply("grok", false, &mut cmd).is_err(),
+                "{arg}"
+            );
+        }
+    }
+
+    fn has(argv: &[String], a: &str, b: &str) -> bool {
+        argv.windows(2).any(|pair| pair == [a, b])
+    }
+
+    #[test]
+    fn grok_access_personal_sessions() {
+        let settings = r#"{"permissions":{"allow":["Bash(git *)"],"deny":["Read(.env)","Bash(rm -rf:*)"],"ask":["Bash(git push *)"]},"hooks":{"Stop":[]}}"#;
+        for (mode, target) in [
+            ("default", "default"),
+            ("acceptEdits", "acceptEdits"),
+            ("plan", "dontAsk"),
+            ("auto", "auto"),
+            (BYPASS, BYPASS),
+        ] {
+            let opts = [
+                "--strict-mcp-config",
+                "--settings",
+                settings,
+                "--disallowedTools",
+                "Skill(deploy)",
+                "NotebookEdit",
+                "Agent(Explore)",
+                "mcp__mail__send",
+                "--allowedTools",
+                "mcp__parley_team__spawn",
+                "Bash(npm run:*)",
+                "Bash(make)",
+                "--add-dir",
+                "/other/lib",
+                "--permission-mode",
+                mode,
+            ];
+            let argv = flags("claude", &opts, "grok");
+            assert!(has(&argv, "--permission-mode", target), "{argv:?}");
+            for rule in [
+                "Read(**/.env)",
+                "Read(**/.env/**)",
+                "Bash(rm -rf:*)",
+                "Bash(git push *)",
+                "Bash(git push)",
+                "Edit(**/*.ipynb)",
+                "Agent",
+                "mcp__mail__send",
+                "mcp__*",
+            ] {
+                assert!(has(&argv, "--deny", rule), "{rule}: {argv:?}");
+            }
+            assert!(!argv.iter().any(|a| a.contains("Skill") || a == "--add-dir"));
+            // Only reading goes without MCP, whatever else the manager denies.
+            let reading = mode == "plan";
+            assert_eq!(has(&argv, "--deny", "MCPTool(*)"), reading);
+            assert_eq!(
+                has(&argv, "--disallowed-tools", "search_tool,use_tool"),
+                reading
+            );
+            // The other modes decide on their own.
+            let edits = mode == "acceptEdits";
+            for rule in ["Edit(./**)", "Edit(/other/lib/**)"] {
+                assert_eq!(has(&argv, "--allow", rule), edits, "{mode} {rule}");
+            }
+            for rule in ["Bash(npm run *)", "Bash(git *)"] {
+                assert_eq!(has(&argv, "--allow", rule), mode != "plan", "{mode} {rule}");
+            }
+            assert!(!argv.iter().any(|a| a == "Bash(make)"));
+        }
+        // The usual folder next to the project. Grok folds no ".." in such a rule.
+        let argv = flags(
+            "claude",
+            &["--add-dir=../", "--permission-mode=acceptEdits"],
+            "grok",
+        );
+        let parent = std::path::absolute(".").unwrap().canonicalize().unwrap();
+        let rule = format!("Edit({}/**)", parent.parent().unwrap().display());
+        assert!(has(&argv, "--allow", &rule), "{argv:?}");
+        assert!(!argv.iter().any(|a| a.contains("..")));
+        let argv = flags("claude", &["--tools", "Read,Edit,Write"], "grok");
+        assert!(has(&argv, "--deny", "Bash") && has(&argv, "--deny", "Agent"));
+        assert!(has(&argv, "--disallowed-tools", "grep,list_dir,glob"));
+        let argv = flags(
+            "pi",
+            &[
+                "--perm=build",
+                "-xt",
+                "bash,mcp__x__*,other",
+                "--tools=+read,-mcp__y__*",
+            ],
+            "grok",
+        );
+        assert!(has(&argv, "--deny", "Bash") && has(&argv, "--deny", "mcp__x__*"));
+        assert!(has(&argv, "--deny", "mcp__y__*"));
+        assert!(!has(&argv, "--deny", "mcp__*") && !argv.contains(&"other".into()));
+        let codex = [
+            "-sworkspace-write",
+            "--profile=mine",
+            "--disable=other",
+            "--add-dir=/x",
+            "-c",
+            "sandbox_workspace_write.network_access=true",
+        ];
+        assert!(has(
+            &flags("codex", &codex, "grok"),
+            "--sandbox",
+            "workspace"
+        ));
+        for (host, opts, name) in [
+            ("claude", vec!["--restricted"], "--restricted"),
+            (
+                "claude",
+                vec!["--settings", r#"{"sandbox":{"enabled":true}}"#],
+                "sandbox (--settings)",
+            ),
+            (
+                "codex",
+                vec!["-sworkspace-write", "-c", "permissions.x.y=1"],
+                "permissions.x.y",
+            ),
+            (
+                "claude",
+                vec!["--disallowedTools", "Read(../x/**)"],
+                "Read(../x/**)",
+            ),
+            ("pi", vec!["-xt", "*mail*"], "*mail*"),
+            ("pi", vec!["--tools=+read,-*mail*"], "*mail*"),
+            ("grok", vec!["--sandbox=strict"], "--sandbox strict"),
+            ("grok", vec!["--deny=Bash(git *)"], "Bash(git *)"),
+        ] {
+            let backend = if host == "grok" { "claude" } else { "grok" };
+            let opts: Vec<_> = opts.iter().map(|s| s.to_string()).collect();
+            let mut a = Access::parse(host, &opts);
+            a.live = Some("auto".into());
+            let e = a
+                .apply(backend, true, &mut Command::new(backend))
+                .unwrap_err();
+            assert!(e.to_string().contains(&format!("zarządcy: {name}.")), "{e}");
+        }
+    }
+
+    #[test]
+    fn grok_access_rules_of_claude() {
+        let home = std::env::var("HOME").unwrap();
+        for (rule, expected) in [
+            (
+                "Read(/secret)",
+                "Read(/secret) Read(/secret/**) Read(./secret) Read(./secret/**)",
+            ),
+            ("Read(//opt/x/)", "Read(/opt/x) Read(/opt/x/**)"),
+            ("Edit(src/*.rs)", "Edit(**/src/*.rs) Edit(**/src/*.rs/**)"),
+            ("Read(secrets/**)", "Read(**/secrets/**)"),
+            ("Edit(./a/b/)", "Edit(**/a/b) Edit(**/a/b/**)"),
+            (
+                "Write(~/.ssh/**)",
+                &format!("Write(~/.ssh/**) Write({home}/.ssh/**)"),
+            ),
+            ("Edit(*)", "Edit"),
+            ("Edit(:*)", "Edit"),
+            ("Read(a/./)", "-"),
+            ("Bash(rm -r:*)", "Bash(rm -r:*)"),
+            ("Bash(git push *)", "Bash(git push) Bash(git push *)"),
+            ("WebFetch(domain:x.com)", "WebFetch(domain:x.com)"),
+            ("mcp__a__b(x:1)", "mcp__a__b"),
+            ("TodoWrite", ""),
+            // Grok would read these differently, so its agent does not start.
+            ("Bash(a,b:*)", "-"),
+            ("Bash(rm *x:*)", "-"),
+            ("Bash(echo ')')", "-"),
+            ("Bash(echo \\)", "-"),
+            ("Bash(echo", "-"),
+            ("*)", "-"),
+            ("Read(~/)", "-"),
+            ("Read(~)", "-"),
+            ("Read(/)", "-"),
+            ("Read(//)", "-"),
+            ("Read(./)", "-"),
+            ("Edit(../x/**)", "-"),
+            ("Edit(a/../b)", "-"),
+            ("WebFetch(domain:*.x.com)", "-"),
+            ("mcp__plugin_a_b__c", "-"),
+            ("Unknown(x)", "-"),
+        ] {
+            let rules = grok_rules(rule).map_or("-".into(), |rules| rules.join(" "));
+            assert_eq!(rules, expected, "{rule}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink(&root, root.join("link")).unwrap();
+        let rule = |path: &str| grok_rules(&format!("Read(/{}/{path})", root.display()));
+        assert!(rule("link/x/**").is_none() && rule("*/link").is_some());
+        for (rule, expected) in [
+            ("Bash", "Bash"),
+            ("Bash(git *)", "Bash(git *)"),
+            ("Bash(npm test)", ""),
+            ("Bash(a,b:*)", ""),
+            ("Bash(:*)", ""),
+            ("Write(src/**)", "Edit(./src/**)"),
+            ("Edit(/src/**)", "Edit(./src/**)"),
+            ("Edit(//x/**)", "Edit(/x/**)"),
+            ("Edit(../x/**)", ""),
+            ("Edit(a.txt)", ""),
+            ("WebFetch(domain:x.com)", ""),
+            ("mcp__a__b", "mcp__a__b"),
+            ("Skill(x)", ""),
+        ] {
+            assert_eq!(grok_allowed(rule).unwrap_or_default(), expected, "{rule}");
+        }
+        for (opts, edits) in [
+            (vec!["--disallowedTools=Edit"], false),
+            (vec!["--tools=Read,Bash"], false),
+            (vec![], true),
+        ] {
+            let opts = [&opts[..], &["--permission-mode=acceptEdits"]].concat();
+            let argv = flags("claude", &opts, "grok");
+            assert_eq!(argv.contains(&"Edit(./**)".into()), edits, "{opts:?}");
+        }
+        for (rules, both) in [("Edit(a/**)", false), ("Edit(a/**) Write(a/**)", true)] {
+            let argv = flags("claude", &["--allowedTools", rules], "grok");
+            assert_eq!(argv.contains(&"Edit(./a/**)".into()), both, "{rules}");
+        }
+        for rule in ["--deny=Edit", "--deny=Read(a),Write"] {
+            let denied = grok_args(&[rule]).denied();
+            assert!(denied.edit && denied.write, "{rule}");
+        }
+        assert!(!grok_args(&["--deny=Read(a),Bash"]).grok_shell());
+        let argv = flags("grok", &["--permission-mode=acceptEdits"], "grok");
+        assert!(has(&argv, "--allow", "Edit(./**)"));
+        let argv = flags(
+            "grok",
+            &["--deny=Skill(x) MCPTool(a__*)", "--deny=Agent(y)"],
+            "grok",
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|a| a.contains("Skill") || a.contains("(y)"))
+        );
+        assert!(argv.contains(&"MCPTool(a__*)".into()) && argv.contains(&"Agent".into()));
+        // Names that help does not list.
+        let a = grok_args(&[
+            "--exclude-tools=run_terminal_cmd",
+            "--plan",
+            "--always-approve",
+        ]);
+        assert!(a.denied().shell && !a.grok_shell() && a.level() == Level::Read);
+        assert_eq!(
+            grok_args(&["--mode", "plan", "--yolo"]).level(),
+            Level::Read
+        );
+        assert_eq!(
+            grok_args(&["--yolo", "--debug-file", "--plan"]).level(),
+            Level::Full
+        );
+        assert!(grok_args(&["--mode=ask"]).passable().is_err());
+        assert_eq!(
+            grok_args(&["--dangerously-skip-permissions"]).level(),
+            Level::Full
+        );
+        // Folders belong to a new session, and their change needs another one.
+        let a = grok_args(&["--add-dir=/b", "--add-dir=/a", "--permission-mode=auto"]);
+        assert_eq!(a.grok_binding(true), "inherit\n/a\n/b");
+        assert_eq!(a.grok_binding(false), "read-only");
+        assert!(!flags("grok", &["--add-dir=/a"], "grok").contains(&"--add-dir".into()));
+    }
+
     fn flags(host: &str, options: &[&str], backend: &str) -> Vec<String> {
         let options: Vec<_> = options.iter().map(|s| s.to_string()).collect();
         let access = Access::parse(host, &options);
@@ -1869,6 +3262,7 @@ mod tests {
             user_settings: None,
             allow_slash_tmp: true,
             allow_tmpdir: true,
+            own_profile: Some(false),
         }
     }
 
@@ -2752,6 +4146,7 @@ mod tests {
             user_settings: Some(user_cfg.clone()),
             allow_slash_tmp: true,
             allow_tmpdir: true,
+            own_profile: Some(false),
         };
 
         // Auto mode (Claude, Codex, Pi): temp dirs allowed (including /tmp, canonical /private/tmp,
@@ -2940,6 +4335,7 @@ mod tests {
                 user_settings: None,
                 allow_slash_tmp: true,
                 allow_tmpdir: true,
+                own_profile: Some(false),
             };
             assert_eq!(
                 agy_temp_write_rules(&hostile_env),
@@ -3008,6 +4404,7 @@ mod tests {
                 user_settings: Some(missing.clone()),
                 allow_slash_tmp: true,
                 allow_tmpdir: true,
+                own_profile: Some(false),
             };
             let mut cmd = Command::new("agy");
             access
@@ -3027,6 +4424,7 @@ mod tests {
                     user_settings: Some(bad.clone()),
                     allow_slash_tmp: true,
                     allow_tmpdir: true,
+                    own_profile: Some(false),
                 };
                 let mut cmd = Command::new("agy");
                 let err = access
@@ -3088,6 +4486,7 @@ mod tests {
             user_settings: None,
             allow_slash_tmp: true,
             allow_tmpdir: true,
+            own_profile: Some(false),
         };
         let no_slash = parse(
             "codex",
@@ -3196,6 +4595,7 @@ mod tests {
             user_settings: None,
             allow_slash_tmp: true,
             allow_tmpdir: true,
+            own_profile: Some(false),
         };
         assert!(agy_temp_write_rules(&home_in_tmp).is_empty());
     }

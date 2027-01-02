@@ -175,16 +175,29 @@ impl Entry {
             .model
             .as_deref()
             .or(self.info["model"].as_str())
+            .filter(|m| {
+                !m.is_empty()
+                    && !m.eq_ignore_ascii_case("default")
+                    && !m.eq_ignore_ascii_case("domyślny")
+            })
             .unwrap_or("nieustalony")
     }
     pub(super) fn effort(&self) -> &str {
-        super::effort_label(
+        if self.info["effort_supported"].as_bool() == Some(false) {
+            return "brak";
+        }
+        let value = super::effort_label(
             self.field("backend"),
             self.model(),
             self.activity.effort.as_deref(),
             self.info["effort"].as_str(),
             self.info["effort_supported"].as_bool(),
-        )
+        );
+        if value.eq_ignore_ascii_case("default") || value.eq_ignore_ascii_case("domyślny") {
+            "nieustalony"
+        } else {
+            value
+        }
     }
     fn phase(&self) -> Option<&'static str> {
         match self.info["round"].as_str()? {
@@ -887,5 +900,353 @@ mod tests {
             let row = s.agents[0].snapshot_row(true, now());
             assert!(row.starts_with(&format!(" └─ {mark} ada")), "{row}");
         }
+    }
+}
+
+#[cfg(test)]
+mod grok_screen {
+    use super::*;
+    use crate::team::monitor::{Activity, live::Links, scene};
+    use crate::team::quota::{Provider, Status, Window};
+    use cards::canvas::Ink;
+    use serde_json::json;
+
+    const NOW: u64 = 1_893_456_000_000;
+    const WEEK_MS: u64 = 7 * 24 * 3_600_000;
+
+    fn mk_provider(
+        backend: &str,
+        status: Status,
+        read_at_ms: Option<u64>,
+        windows: Vec<Window>,
+    ) -> Provider {
+        Provider {
+            backend: backend.into(),
+            status,
+            windows,
+            read_at_ms,
+            source: "test".into(),
+            observed: Default::default(),
+            history: Default::default(),
+            expired_short: Default::default(),
+            behind_latch: Default::default(),
+        }
+    }
+
+    fn mk_win(scope: &str, label: &str, left: Option<f64>, reset: Option<u64>) -> Window {
+        Window {
+            scope: scope.into(),
+            label: label.into(),
+            remaining_percent: left,
+            resets_at_ms: reset,
+        }
+    }
+
+    fn grok_board() -> Snapshot {
+        let mut active = Entry {
+            generation: 1,
+            usage: None,
+            info: json!({
+                "name": "grok-dev",
+                "role": "Wdrożenie",
+                "backend": "grok",
+                "model": "grok-4.7",
+                "effort_supported": false,
+                "status": "running",
+                "indent": "",
+                "work_ms": 15_000
+            }),
+            activity: Activity::new("Zbadaj zmianę"),
+        };
+        active.activity.start = NOW / 1000 - 20;
+        active.activity.note("czyta src/lib.rs");
+
+        let mut ask = Entry {
+            generation: 2,
+            usage: None,
+            info: json!({
+                "name": "grok-q",
+                "role": "Pytanie",
+                "backend": "grok",
+                "model": "grok-4.7",
+                "effort_supported": false,
+                "status": "done",
+                "question": true,
+                "approval": {"question": "Zatwierdzić migrację?"},
+                "indent": "",
+                "work_ms": 8_000
+            }),
+            activity: Activity::idle(),
+        };
+        ask.activity.end = Some(NOW / 1000 - 5);
+
+        Snapshot {
+            launch: None,
+            shared: false,
+            private: Some(false),
+            id: "abcdef012345".into(),
+            usage: None,
+            pid: 99,
+            root: crate::team::grok::LABEL.into(),
+            start: NOW / 1000 - 120,
+            agents: vec![active, ask],
+        }
+    }
+
+    fn render_rows(canvas: &cards::canvas::Canvas) -> Vec<String> {
+        (0..canvas.height())
+            .map(|y| {
+                canvas
+                    .row(y)
+                    .iter()
+                    .filter(|c| c.ch != '\0')
+                    .map(|c| c.ch)
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn one_screen_layouts_at_60x16_80x24_and_120x36_across_grok_limit_states() {
+        let board = grok_board();
+        assert_eq!(board.agents[0].effort(), "brak");
+        let header_line = root(&board);
+        assert!(header_line.contains("Grok Build · MCP"));
+        assert!(header_line.contains("w toku 1/2"));
+        assert!(header_line.contains("? pytania 1"));
+        assert!(!header_line.contains("domyśln"));
+
+        let base = [
+            mk_provider(
+                "claude",
+                Status::Ok,
+                Some(NOW),
+                vec![mk_win(
+                    "five_hour",
+                    "5 h",
+                    Some(70.0),
+                    Some(NOW + 3_600_000),
+                )],
+            ),
+            mk_provider(
+                "codex",
+                Status::Ok,
+                Some(NOW),
+                vec![mk_win("primary", "5 h", Some(62.0), Some(NOW + 3_600_000))],
+            ),
+            mk_provider(
+                "agy",
+                Status::Ok,
+                Some(NOW),
+                vec![mk_win(
+                    "Gemini Models",
+                    "5 h",
+                    Some(85.0),
+                    Some(NOW + 3_600_000),
+                )],
+            ),
+        ];
+
+        let variants = [
+            (
+                "null-period",
+                mk_provider(
+                    "grok",
+                    Status::Ok,
+                    Some(NOW),
+                    vec![mk_win("plan", "plan", Some(45.0), Some(NOW + WEEK_MS))],
+                ),
+            ),
+            (
+                "renewed",
+                mk_provider(
+                    "grok",
+                    Status::Stale,
+                    Some(NOW - 120_000),
+                    vec![mk_win("plan", "plan", Some(0.0), Some(NOW))],
+                ),
+            ),
+            (
+                "weekly",
+                mk_provider(
+                    "grok",
+                    Status::Ok,
+                    Some(NOW),
+                    vec![mk_win("plan", "7 dni", Some(40.0), Some(NOW + WEEK_MS / 2))],
+                ),
+            ),
+            (
+                "stale-zero",
+                mk_provider(
+                    "grok",
+                    Status::Stale,
+                    Some(NOW - 20 * 60_000),
+                    vec![mk_win("plan", "plan", Some(0.0), Some(NOW + 3_600_000))],
+                ),
+            ),
+        ];
+
+        for (tag, grok) in variants {
+            let mut limits = base.to_vec();
+            limits.push(grok);
+            let sc = scene::build(
+                std::slice::from_ref(&board),
+                None,
+                &limits,
+                (&Links::default(), cards::Period::Minute),
+                (NOW, Instant::now()),
+            );
+            assert_eq!(
+                sc.meters
+                    .iter()
+                    .map(|m| m.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["claude", "codex", "agy", "grok"],
+                "{tag}"
+            );
+
+            for (w, h) in [(60, 16), (60, 20), (80, 24), (120, 36)] {
+                let pic = cards::draw(&sc, &cards::Look::default(), w, h);
+                assert_eq!((pic.canvas.width(), pic.canvas.height()), (w, h));
+                let lines = render_rows(&pic.canvas);
+                let full = lines.join("\n");
+                // One screen, stable provider order in meter header, no "domyślny".
+                let place = |name: &str| {
+                    let name = format!(" {name} ");
+                    let y = lines
+                        .iter()
+                        .position(|l| l.contains(&name) && l.starts_with(['╭', '├']))
+                        .unwrap_or_else(|| panic!("{tag} {w}×{h}:\n{full}"));
+                    let x = lines[y].find(&name).unwrap();
+                    (y, lines[y][..x].chars().count())
+                };
+                let all = ["claude", "codex", "agy", "grok"].map(place);
+                assert!(all.is_sorted(), "{tag} {w}×{h}:\n{full}");
+                // Two by two unless the window is wide or a question needs the room.
+                let one = w == 120 || h == 16;
+                let (meter_y, _) = all[3];
+                assert_eq!(all[0].0 == meter_y, one, "{tag} {w}×{h}:\n{full}");
+                assert_eq!((all[0].0, meter_y), (all[1].0, all[2].0));
+                assert!(meter_y + 3 <= h, "{tag} {w}×{h}: meter_y={meter_y}");
+                assert!(!full.contains("domyśln"), "{tag} {w}×{h}:\n{full}");
+                assert!(full.contains("grok-dev"), "{tag} {w}×{h}:\n{full}");
+                assert!(full.contains("grok-q"), "{tag} {w}×{h}:\n{full}");
+
+                // Check Grok meter cell inks in the rightmost column.
+                let grok_start = if one { (w - 1) * 3 / 4 } else { w / 2 };
+                let grok_row = &pic.canvas.row(meter_y + 1)[grok_start..];
+                let meter_bottom_y = (meter_y + 3).min(h - 1);
+                let grok_bottom = &pic.canvas.row(meter_bottom_y)[grok_start..];
+                let cells = grok_row.iter().chain(grok_bottom);
+                let grok_text: String = cells.map(|c| c.ch).collect();
+                match tag {
+                    "stale-zero" | "renewed" => {
+                        // No stale alarm, no red zero, no pace alert, no renewal mark ┃.
+                        assert!(
+                            grok_row
+                                .iter()
+                                .all(|c| !matches!(c.ink, Ink::Fault | Ink::Alert(_) | Ink::Mark)),
+                            "{tag} {w}×{h}"
+                        );
+                        assert!(
+                            grok_bottom.iter().all(|c| c.ink != Ink::Fault),
+                            "{tag} {w}×{h}"
+                        );
+                    }
+                    "null-period" => {
+                        assert!(grok_text.contains(if h == 16 { " pl " } else { " plan " }));
+                        assert!(grok_text.contains(" 7d00h "));
+                        // 45% fresh durationless uses ordinary calm Ink::Tone, no pace alert, no mark.
+                        assert!(
+                            grok_row.iter().any(|c| matches!(c.ink, Ink::Tone(_))),
+                            "{tag} {w}×{h}"
+                        );
+                        assert!(
+                            grok_row
+                                .iter()
+                                .all(|c| !matches!(c.ink, Ink::Fault | Ink::Alert(_) | Ink::Mark)),
+                            "{tag} {w}×{h}"
+                        );
+                    }
+                    "weekly" => {
+                        // The mark and the time, in one row of meters and in two. The bars
+                        // of the lowest window are too short for the mark.
+                        assert!(grok_text.contains(" 7d ") && grok_text.contains(" 3d12h "));
+                        let mark = grok_row.iter().any(|c| c.ink == Ink::Mark);
+                        assert_eq!(mark, h != 16, "{tag} {w}×{h}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn limits_views_distinguish_zero_sub_one_missing_and_stale_without_stale_alarm() {
+        let grok_zero = mk_provider(
+            "grok",
+            Status::Ok,
+            Some(NOW),
+            vec![mk_win("plan", "plan", Some(0.0), Some(NOW + 3_600_000))],
+        );
+        let grok_sub_one = mk_provider(
+            "grok",
+            Status::Ok,
+            Some(NOW),
+            vec![mk_win("plan", "plan", Some(0.4), Some(NOW + 3_600_000))],
+        );
+        let grok_missing = mk_provider("grok", Status::Unknown, None, vec![]);
+        let grok_stale_zero = mk_provider(
+            "grok",
+            Status::Stale,
+            Some(NOW - 15 * 60_000),
+            vec![mk_win("plan", "plan", Some(0.0), Some(NOW + 3_600_000))],
+        );
+
+        let c_zero = limits::compact(std::slice::from_ref(&grok_zero), NOW, 80);
+        assert!(
+            c_zero.plain().contains("grok plan 0% mało"),
+            "{}",
+            c_zero.plain()
+        );
+        assert!(c_zero.render(true).contains("\x1b[0;33m"));
+
+        let c_sub = limits::compact(std::slice::from_ref(&grok_sub_one), NOW, 80);
+        assert!(
+            c_sub.plain().contains("grok plan <1% mało"),
+            "{}",
+            c_sub.plain()
+        );
+
+        let c_miss = limits::compact(std::slice::from_ref(&grok_missing), NOW, 80);
+        // Grok takes no space before its first reading.
+        assert_eq!(c_miss.plain(), "");
+
+        let c_stale = limits::compact(std::slice::from_ref(&grok_stale_zero), NOW, 80);
+        assert!(
+            c_stale.plain().contains("grok plan 0% ↻1h00 sprzed 15:00"),
+            "{}",
+            c_stale.plain()
+        );
+        assert!(!c_stale.plain().contains("mało"));
+        assert!(!c_stale.render(true).contains("\x1b[0;33m"));
+
+        // --once snapshot / provider detail consistency.
+        let p_stale = limits::provider(&grok_stale_zero, NOW, 80);
+        assert!(
+            p_stale[0]
+                .1
+                .contains("Limit grok · nieaktualny, sprzed 15:00")
+        );
+        assert_eq!(p_stale[1].0, DIM);
+        assert!(!p_stale[1].1.contains("mało"));
+        assert!(p_stale[1].1.contains("0%"));
+
+        let p_sub = limits::provider(&grok_sub_one, NOW, 80);
+        assert_eq!(p_sub[1].0, WARN);
+        assert!(p_sub[1].1.contains("<1% mało"));
+
+        let p_miss = limits::provider(&grok_missing, NOW, 80);
+        assert_eq!(p_miss[0].1, "Limit grok · nieznany");
     }
 }

@@ -528,7 +528,7 @@ fn managers_route_new_work_automatically_within_user_constraints() {
             let init = c.request("initialize", json!({}));
             let guide = init["instructions"].as_str().unwrap();
             for phrase in [
-                "Quota: default to the installed provider with the largest weekly headroom",
+                "Quota: default to the installed provider with the largest known headroom",
                 "Choose a behind provider only when its model is clearly better for this task",
                 "already having an open agent there is not a reason for a new separate task",
                 "On quota_choice, either route to a higher-headroom alternative",

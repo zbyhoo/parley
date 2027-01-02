@@ -13,6 +13,8 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod grok;
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
@@ -120,12 +122,16 @@ const TIGHT_RESET_MIN_MS: u64 = 15 * 60_000;
 const TIGHT_FORECAST_MAX_MIN: f64 = 60.0;
 const FAST_REFRESH_MAX_PERCENT: f64 = 60.0;
 const TIMEOUT: Duration = Duration::from_secs(3);
+const GROK_TIMEOUT: Duration = Duration::from_secs(12);
+const GROK_VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_BYTES: usize = 256 * 1024;
+const DIAGNOSTIC_BYTES: usize = 8 * 1024;
 const MAX_WINDOWS: usize = 256;
 const BACKOFF_MS: u64 = 6 * INTERVAL_MS;
 // Direct readings of Claude limits. Events have their own claude.json.
 const USAGE: &str = "claude-usage";
-const ACTIVE: [&str; 3] = ["agy", "codex", USAGE];
+const FAST_MODELS: [&str; 3] = ["agy", "codex", USAGE];
+const ACTIVE: [&str; 4] = ["agy", "codex", super::grok::BACKEND, USAGE];
 pub(super) const ACTION: &str = "Keep active turns running. Route new work to another suitable installed CLI, largest headroom first. Spawn if needed. Ask first if user choices, privacy or cost conflict. Otherwise act now and report afterward.";
 const TIGHT_ACTION: &str = "Keep active turns running. Route queued and new work to another suitable provider, largest headroom first. Do not start new large tasks here.";
 const BEHIND_ACTION: &str = "Prefer a higher-headroom alternative; use this provider only with quota_reason if its model is clearly better, user-named, or finishing work.";
@@ -152,6 +158,8 @@ pub(super) enum Reason {
     Expired,
     RateLimited,
     Rejected,
+    GrokNoLogin,
+    GrokNoUsage,
 }
 
 impl std::fmt::Display for Reason {
@@ -167,13 +175,34 @@ impl Reason {
         if let Some(&reason) = error.downcast_ref::<Self>() {
             return reason;
         }
-        match error.downcast_ref::<io::Error>().map(io::Error::kind) {
-            Some(io::ErrorKind::NotFound) => Self::NotInstalled,
-            Some(io::ErrorKind::TimedOut) => Self::Timeout,
-            Some(io::ErrorKind::InvalidData) => Self::InvalidFormat,
-            _ if error.is::<serde_json::Error>() => Self::InvalidFormat,
-            _ => Self::Failed,
+        if let Some(kind) = error.downcast_ref::<io::Error>().map(io::Error::kind) {
+            return match kind {
+                io::ErrorKind::NotFound => Self::NotInstalled,
+                io::ErrorKind::TimedOut => Self::Timeout,
+                io::ErrorKind::InvalidData => Self::InvalidFormat,
+                _ => Self::Failed,
+            };
         }
+        if error.is::<serde_json::Error>() {
+            return Self::InvalidFormat;
+        }
+        for cause in error.chain() {
+            if let Some(&reason) = cause.downcast_ref::<Self>() {
+                return reason;
+            }
+            if let Some(io_err) = cause.downcast_ref::<io::Error>() {
+                return match io_err.kind() {
+                    io::ErrorKind::NotFound => Self::NotInstalled,
+                    io::ErrorKind::TimedOut => Self::Timeout,
+                    io::ErrorKind::InvalidData => Self::InvalidFormat,
+                    _ => Self::Failed,
+                };
+            }
+            if cause.is::<serde_json::Error>() {
+                return Self::InvalidFormat;
+            }
+        }
+        Self::Failed
     }
 
     pub(super) fn message(self) -> &'static str {
@@ -189,28 +218,32 @@ impl Reason {
             Self::Expired => "logowanie Claude Code wygasło, uruchom Claude Code",
             Self::RateLimited => "serwer ogranicza zapytania, następna próba po 30 min",
             Self::Rejected => "serwer odrzucił zapytanie",
+            Self::GrokNoLogin => "brak logowania Groka, uruchom grok",
+            Self::GrokNoUsage => "konto Groka nie udostępnia pomiaru limitu planu",
         }
     }
 }
 
 impl Provider {
-    // An older Claude reading also explains why it was not refreshed.
+    // An older Claude or Grok reading also explains why it was not refreshed.
     pub(super) fn unknown_reason(&self) -> Option<Reason> {
         let stale_claude = self.backend == "claude" && self.status == Status::Stale;
-        if self.status != Status::Unknown && !stale_claude {
+        let stale_grok = self.backend == super::grok::BACKEND && self.status == Status::Stale;
+        if self.status != Status::Unknown && !stale_claude && !stale_grok {
             return None;
         }
         match self.backend.as_str() {
             "claude" => cache_dir()
                 .and_then(|dir| Record::load(&dir, USAGE)?.failure)
                 .or((!stale_claude).then_some(Reason::NoEvent)),
-            "agy" | "codex" => Record::load(&cache_dir()?, &self.backend)?.failure,
+            "agy" | "codex" | "grok" => Record::load(&cache_dir()?, &self.backend)?.failure,
             _ => None,
         }
     }
 }
 
-// Persist only measurements, sanitized labels, timestamps and failure codes.
+// Persist measurements, sanitized labels, timestamps, failure codes and an
+// opaque, cycle-specific key for Grok. No raw account identifiers.
 // Attempts (including failed reads) are throttled independently of successes.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Record {
@@ -219,6 +252,8 @@ struct Record {
     windows: Vec<Window>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failure: Option<Reason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grok_cycle: Option<grok::Cycle>,
     // Claude may update a single window without refreshing its siblings.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     observed: BTreeMap<String, u64>,
@@ -400,6 +435,10 @@ impl Record {
 
     fn update_behind(&mut self, backend: &str, at: u64) {
         let is_agy = backend == "agy";
+        let is_grok = backend == super::grok::BACKEND;
+        if is_grok && self.failure.is_some() {
+            return;
+        }
         let mut pools: BTreeSet<String> = BTreeSet::new();
         for w in &self.windows {
             pools.insert(if is_agy {
@@ -413,11 +452,15 @@ impl Record {
         for pool_key in pools {
             let Some((w, h, seen)) = longest_window_in(
                 &self.windows,
-                |win| !is_agy || win.scope == pool_key,
+                |win| {
+                    (!is_agy || win.scope == pool_key) && (!is_grok || win.time_left(at).is_some())
+                },
                 |win| observed.get(&win.scope).copied().or(read_at),
                 at,
             ) else {
-                if let Some(prev) = self.behind.get(&pool_key)
+                if is_grok {
+                    self.behind.remove(&pool_key);
+                } else if let Some(prev) = self.behind.get(&pool_key)
                     && prev.resets_at_ms.is_some_and(|end| end <= at)
                 {
                     self.behind.remove(&pool_key);
@@ -611,11 +654,12 @@ impl Record {
             let oldest = known().filter_map(seen).min();
             self.read_at_ms = oldest.or(read);
         }
+        let failed_grok = backend == super::grok::BACKEND && self.failure.is_some();
         let status = match self.read_at_ms {
             _ if backend == "pi" => Status::Local,
             None => Status::Unknown,
             _ if self.windows.is_empty() => Status::Unknown,
-            Some(ts) if partial || !recent(ts, at) => Status::Stale,
+            Some(ts) if partial || failed_grok || !recent(ts, at) => Status::Stale,
             _ => Status::Ok,
         };
         let keys: BTreeSet<_> = self.windows.iter().map(Window::key).collect();
@@ -660,6 +704,7 @@ pub fn cached() -> Vec<Provider> {
         ("agy", "agy usage --json"),
         ("codex", "account/rateLimits/read"),
         ("claude", "rate_limit_event"),
+        (super::grok::BACKEND, "grok usage --json"),
         ("pi", "local"),
     ]
     .into_iter()
@@ -802,12 +847,40 @@ impl Window {
 }
 
 impl Provider {
+    fn is_grok(&self) -> bool {
+        self.backend == super::grok::BACKEND
+    }
+
+    fn grok_window_eligible(&self, w: &Window, at: u64) -> bool {
+        self.status == Status::Ok
+            && self
+                .window_read_at(w)
+                .is_some_and(|t| t <= at && recent(t, at))
+            && w.remaining_percent
+                .is_some_and(|n| n.is_finite() && (0.0..=100.0).contains(&n))
+            && w.resets_at_ms.is_some_and(|end| end > at)
+    }
+
+    pub(crate) fn grok_eligible(&self, at: u64) -> bool {
+        !self.is_grok()
+            || (!self.windows.is_empty()
+                && self
+                    .windows
+                    .iter()
+                    .all(|w| self.grok_window_eligible(w, at)))
+    }
+
     fn window_read_at(&self, w: &Window) -> Option<u64> {
         self.observed.get(&w.scope).copied().or(self.read_at_ms)
     }
 
     // A measured shortage remains relevant until a new reading or a reset.
+    // For Grok, only a fresh eligible measurement may report low or exhausted.
     pub fn low_window(&self, w: &Window, at: u64) -> bool {
+        if self.is_grok() {
+            return self.grok_window_eligible(w, at)
+                && self.window_read_at(w).is_some_and(|t| w.is_low(t));
+        }
         let read = self.window_read_at(w);
         match w.resets_at_ms {
             Some(end) => end > at && read.is_some_and(|t| t <= at && w.is_low(t)),
@@ -932,6 +1005,9 @@ impl Provider {
     }
 
     pub(super) fn short_window_state(&self, at: u64) -> Option<ShortState> {
+        if !self.grok_eligible(at) {
+            return None;
+        }
         let state = self
             .windows
             .iter()
@@ -982,6 +1058,9 @@ impl Provider {
     /// The smallest measured remainder, if this provider can take new work.
     /// It says nothing about the order of providers, see `alternatives`.
     fn spare(&self, at: u64) -> Option<f64> {
+        if !self.grok_eligible(at) {
+            return None;
+        }
         let estimate = self.estimated(at);
         if self.status != Status::Ok && !estimate {
             return None;
@@ -1103,6 +1182,9 @@ impl Provider {
     }
 
     pub fn tightest(&self, at: u64) -> Option<&Window> {
+        if !self.grok_eligible(at) {
+            return None;
+        }
         self.windows.iter().min_by_key(|w| {
             let percent = w.remaining_percent.unwrap_or(f64::INFINITY);
             let low = self.low_window(w, at);
@@ -1141,10 +1223,24 @@ fn longest_window_in(
 }
 
 impl Provider {
+    fn exhausted_window(&self, at: u64) -> Option<&Window> {
+        let w = self.tightest(at)?;
+        (self.low_window(w, at) && w.remaining_percent == Some(0.0)).then_some(w)
+    }
+
     /// Longest window (> 24 h) and its headroom at `at`, if valid and not renewed.
     fn longest_window(&self, at: u64) -> Option<(&Window, f64)> {
-        longest_window_in(&self.windows, |_| true, |w| self.window_read_at(w), at)
-            .map(|(w, h, _)| (w, h))
+        if !self.grok_eligible(at) {
+            return None;
+        }
+        let is_grok = self.is_grok();
+        longest_window_in(
+            &self.windows,
+            |w| !is_grok || w.time_left(at).is_some(),
+            |w| self.window_read_at(w),
+            at,
+        )
+        .map(|(w, h, _)| (w, h))
     }
 
     /// Headroom of the longest window (> 24 h), null when missing or unknown.
@@ -1158,7 +1254,7 @@ impl Provider {
     /// enters at headroom <= -5 on a reliable (Ok) reading and exits at >= 0
     /// or after the longest window resets. Decided strictly from shared quota state.
     pub fn is_behind(&self, at: u64) -> bool {
-        if self.status != Status::Ok {
+        if self.status != Status::Ok || !self.grok_eligible(at) {
             return false;
         }
         let Some((w, h_raw)) = self.longest_window(at) else {
@@ -1201,19 +1297,36 @@ impl Provider {
 
     /// Every window with its own headroom, for the manager.
     pub(super) fn pace(&self, at: u64) -> Vec<Value> {
+        if !self.grok_eligible(at) {
+            return Vec::new();
+        }
+        let is_grok = self.is_grok();
         self.windows
             .iter()
             .map(|w| {
                 let reset = w.resets_at_ms.and_then(|t| t.checked_sub(at));
+                let headroom = if is_grok && w.time_left(at).is_none() {
+                    None
+                } else {
+                    w.headroom(at).map(|n| n.round() as i64)
+                };
                 json!({"window":w.duration_ms().map(|_| w.period()),
                     "remaining_percent":w.remaining_percent,
                     "reset_in_s":reset.map(|ms| ms.div_ceil(1000)),
-                    "headroom":w.headroom(at).map(|n| n.round() as i64)})
+                    "headroom":headroom})
             })
             .collect()
     }
 
     pub(super) fn summary(&self, at: u64) -> Value {
+        if self.is_grok() && !self.grok_eligible(at) {
+            let status = match self.status {
+                Status::Unknown => "unknown",
+                _ if self.windows.iter().all(|w| w.remaining_percent.is_none()) => "unknown",
+                _ => "stale",
+            };
+            return json!({"status": status});
+        }
         let Some(w) = self.tightest(at) else {
             return json!({"status":self.status});
         };
@@ -1341,8 +1454,8 @@ pub(super) enum ChoiceOutcome {
     Choice(Value),
 }
 
-/// Single shared check for behind-pace assignments across spawn, set_team,
-/// update (model/backend change), send, round and templates.
+/// Single shared check for exhausted and behind-pace assignments across spawn,
+/// set_team, update (model/backend change), send, round and templates.
 /// Parley never judges a non-empty quota_reason and never counts exceptions.
 pub(super) fn evaluate_choices(
     targets: &[ChoiceTarget<'_>],
@@ -1354,6 +1467,66 @@ pub(super) fn evaluate_choices(
     let mut need_choice = Vec::new();
     let mut notes = Vec::new();
     for target in targets {
+        if let Some((pool, ex_w)) = pools
+            .iter()
+            .filter(|p| p.backend == target.backend && p.serves(target.model, &pools))
+            .find_map(|p| Some((p, p.exhausted_window(at)?)))
+        {
+            if normalize_reason(target.reason).is_some() {
+                continue;
+            }
+            let alts: Vec<_> = alternatives(&pools, at, |b| config::installed(b, registry))
+                .into_iter()
+                .filter(|(q, _)| q.label() != pool.label())
+                .collect();
+            let reset = ex_w.resets_at_ms.and_then(|t| t.checked_sub(at));
+            let mut entry = json!({
+                "agent": target.agent,
+                "backend": target.backend,
+                "model": target.model,
+                "pool": pool.label(),
+                "status": "exhausted",
+                "window": ex_w.duration_ms().map(|_| ex_w.period()),
+                "remaining_percent": ex_w.remaining_percent,
+                "reset_in_s": reset.map(|ms| ms.div_ceil(1000)),
+                "headroom": pool.headroom(at),
+            });
+            if let Some(scope) = pool.scope() {
+                entry["scope"] = json!(scope);
+            }
+            if let Some(short) = pool.short_window_state(at) {
+                entry["short_window"] = json!(short.as_str());
+            }
+            let alt_rows: Vec<Value> = alts
+                .iter()
+                .map(|(q, _)| {
+                    let qw = q
+                        .longest_window(at)
+                        .map(|(w, _)| w)
+                        .or_else(|| q.tightest(at));
+                    let mut row = json!({
+                        "provider": q.label(),
+                        "backend": q.backend,
+                        "headroom": q.headroom(at),
+                        "remaining_percent": qw.and_then(|w| w.remaining_percent),
+                        "window": qw.and_then(|w| w.duration_ms().map(|_| w.period())),
+                    });
+                    if let Some(scope) = q.scope() {
+                        row["scope"] = json!(scope);
+                    }
+                    if let Some(short) = q.short_window_state(at) {
+                        row["short_window"] = json!(short.as_str());
+                    }
+                    if q.estimated(at) {
+                        row["age_s"] = json!(q.read_at_ms.map(|t| at.saturating_sub(t) / 1000));
+                    }
+                    row
+                })
+                .collect();
+            entry["alternatives"] = json!(alt_rows);
+            need_choice.push(entry);
+            continue;
+        }
         let Some(pool) = pools
             .iter()
             .filter(|p| p.backend == target.backend && p.serves(target.model, &pools))
@@ -1775,7 +1948,7 @@ fn alert_behind(
 }
 
 pub(super) fn needs_fast_refresh(p: &Provider, at: u64) -> bool {
-    matches!(p.backend.as_str(), "agy" | "codex")
+    matches!(p.backend.as_str(), "agy" | "codex" | "grok")
         && p.windows.iter().any(|w| {
             w.is_short()
                 && !w.renewed(p.window_read_at(w), at)
@@ -1789,7 +1962,7 @@ pub(super) fn fast_backends(team: &Team, providers: &[Provider], at: u64) -> Vec
     let pools = split(providers);
     let mut fast = BTreeSet::new();
     for p in &pools {
-        if !matches!(p.backend.as_str(), "agy" | "codex") {
+        if !matches!(p.backend.as_str(), "agy" | "codex" | "grok") {
             continue;
         }
         let running = team
@@ -1812,7 +1985,7 @@ pub(super) fn fast_backends(team: &Team, providers: &[Provider], at: u64) -> Vec
 }
 
 fn interval_for(backend: &str, fast: &[String]) -> u64 {
-    if matches!(backend, "agy" | "codex") && fast.iter().any(|b| b == backend) {
+    if matches!(backend, "agy" | "codex" | "grok") && fast.iter().any(|b| b == backend) {
         FAST_INTERVAL_MS
     } else {
         INTERVAL_MS
@@ -1858,7 +2031,7 @@ pub(super) fn refresh_in_background_for(fast: &[String]) {
     }
     let fast: Vec<String> = fast
         .iter()
-        .filter(|b| matches!(b.as_str(), "agy" | "codex"))
+        .filter(|b| matches!(b.as_str(), "agy" | "codex" | "grok"))
         .cloned()
         .collect();
     let _ = std::thread::Builder::new().spawn(move || {
@@ -1874,22 +2047,60 @@ pub(super) fn refresh_in_background_for(fast: &[String]) {
     });
 }
 
+fn ready(dir: &Path, backend: &str, at: u64) -> bool {
+    Record::load(dir, backend).is_some_and(|r| {
+        r.waiting(at) && (r.failure.is_some() || r.read_at_ms >= Some(r.attempted_at_ms))
+    })
+}
+
 // A probe saves its attempt before it has a result. In that case the
 // helper waits on the existing writer lock and reuses the result.
+// Slow Grok reads (3–6 s) never stall `models` once faster providers are ready.
 pub(super) fn refresh_for_models() -> Option<std::sync::mpsc::Receiver<()>> {
     let dir = session::private_dir("quota").ok()?;
-    let at = now();
-    if ACTIVE.iter().all(|backend| {
-        Record::load(&dir, backend).is_some_and(|r| {
-            r.waiting(at) && (r.failure.is_some() || r.read_at_ms >= Some(r.attempted_at_ms))
-        })
-    }) {
+    refresh_for_models_with(dir, now(), || run_refresh(&[]))
+}
+
+fn refresh_for_models_with(
+    dir: PathBuf,
+    at: u64,
+    start: impl FnOnce() + Send + 'static,
+) -> Option<std::sync::mpsc::Receiver<()>> {
+    let fast_ready = FAST_MODELS.iter().all(|b| ready(&dir, b, at));
+    let grok_ready = ready(&dir, super::grok::BACKEND, at);
+    if fast_ready {
+        if !grok_ready {
+            let _ = std::thread::Builder::new().spawn(start);
+        }
         return None;
     }
     let (tx, rx) = std::sync::mpsc::channel();
+    if grok_ready {
+        std::thread::Builder::new()
+            .spawn(move || {
+                start();
+                let _ = tx.send(());
+            })
+            .ok()?;
+        return Some(rx);
+    }
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let finished = done.clone();
     std::thread::Builder::new()
         .spawn(move || {
-            run_refresh(&[]);
+            start();
+            finished.store(true, Ordering::Release);
+        })
+        .ok()?;
+    std::thread::Builder::new()
+        .spawn(move || {
+            let deadline = Instant::now() + TIMEOUT;
+            while Instant::now() < deadline {
+                if done.load(Ordering::Acquire) || FAST_MODELS.iter().all(|b| ready(&dir, b, at)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
             let _ = tx.send(());
         })
         .ok()?;
@@ -1900,7 +2111,10 @@ fn run_refresh(fast: &[String]) {
     if let Ok(exe) = super::current_exe() {
         // Pass the owner's PID before spawn. The server may already be
         // gone by the time the helper initializes its first probe.
-        let mut cmd = Command::new(exe);
+        let mut cmd = Command::new(&exe);
+        if super::grok::original(&mut cmd).is_err() {
+            cmd = Command::new(&exe);
+        }
         super::strip_hook_env(&mut cmd);
         let _ = cmd
             .args(["team", "refresh-quota", &std::process::id().to_string()])
@@ -2005,6 +2219,7 @@ fn refresh_all(parent: libc::pid_t, manual: bool, fast: &[String]) {
         parent: Some(parent),
     };
     let budget = long.within(TIMEOUT);
+    let grok_budget = long.within(GROK_TIMEOUT);
     if budget.check().is_ok()
         && let Ok(dir) = session::private_dir("quota")
     {
@@ -2015,11 +2230,15 @@ fn refresh_all(parent: libc::pid_t, manual: bool, fast: &[String]) {
                 scope.spawn(move || {
                     let _ = if backend == USAGE {
                         let budget = if manual { long } else { budget };
-                        update(dir, backend, manual, interval, budget, || {
+                        update(dir, backend, manual, interval, budget, |_| {
                             claude_usage(dir, &Access::current(), manual, budget)
                         })
+                    } else if backend == super::grok::BACKEND {
+                        update(dir, backend, manual, interval, grok_budget, |record| {
+                            fetch_grok(grok_budget, record)
+                        })
                     } else {
-                        update(dir, backend, manual, interval, budget, || {
+                        update(dir, backend, manual, interval, budget, |_| {
                             fetch(backend, budget)
                         })
                     };
@@ -2049,7 +2268,7 @@ fn update(
     manual: bool,
     interval_ms: u64,
     budget: Budget,
-    read: impl FnOnce() -> Result<(Vec<Window>, u64)>,
+    read: impl FnOnce(&mut Record) -> Result<(Vec<Window>, u64)>,
 ) -> Result<()> {
     let _lock = writer_lock(dir, backend, budget)?;
     let mut record = Record::load(dir, backend).unwrap_or_default();
@@ -2060,9 +2279,13 @@ fn update(
         return Ok(());
     }
     record.attempted_at_ms = at;
-    record.failure = None;
+    // Keep a failed Grok measurement stale while its replacement is in flight.
+    if backend != super::grok::BACKEND {
+        record.failure = None;
+    }
     record.save(dir, backend)?;
-    match read() {
+    record.failure = None;
+    match read(&mut record) {
         Ok((windows, read_at)) if backend == USAGE => record.merge_claude(windows, read_at),
         Ok((windows, read_at)) => {
             let old_windows = std::mem::take(&mut record.windows);
@@ -2080,7 +2303,13 @@ fn update(
             record.trim_history();
             record.update_behind(backend, read_at);
         }
-        Err(error) => record.failure = Some(Reason::classify(&error)),
+        Err(error) => {
+            let reason = Reason::classify(&error);
+            if matches!(reason, Reason::GrokNoLogin | Reason::GrokNoUsage) {
+                record.grok_cycle = None;
+            }
+            record.failure = Some(reason);
+        }
     }
     record.save(dir, backend)
 }
@@ -2773,9 +3002,96 @@ fn capture(cmd: &mut Command, budget: Budget) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-// Returns the windows and the time when they were measured.
-fn fetch(backend: &str, budget: Budget) -> Result<(Vec<Window>, u64)> {
-    let mut cmd = Command::new(backend);
+fn capture_with_stderr(
+    cmd: &mut Command,
+    budget: Budget,
+) -> Result<(Vec<u8>, Vec<u8>, Option<libc::c_int>)> {
+    budget.check()?;
+    super::strip_hook_env(cmd);
+    let mut child = ChildGroup::spawn(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
+    let mut stdout_pipe = child.0.stdout.take().context("missing stdout")?;
+    let mut stderr_pipe = child.0.stderr.take().context("missing stderr")?;
+    let mut stdout_open = true;
+    let mut stderr_open = true;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut buf = [0u8; 4096];
+    while stdout_open || stderr_open {
+        budget.check()?;
+        let mut fds = [
+            libc::pollfd {
+                fd: stdout_pipe.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stderr_pipe.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let (ptr, len) = match (stdout_open, stderr_open) {
+            (true, true) => (fds.as_mut_ptr(), 2),
+            (true, false) => (fds.as_mut_ptr(), 1),
+            (false, true) => (fds[1..].as_mut_ptr(), 1),
+            (false, false) => break,
+        };
+        let ready = unsafe { libc::poll(ptr, len, 50) };
+        if ready == -1 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
+        if ready == 0 {
+            continue;
+        }
+        if stdout_open && fds[0].revents != 0 {
+            match stdout_pipe.read(&mut buf) {
+                Ok(0) => stdout_open = false,
+                Ok(n) => {
+                    ensure!(
+                        stdout.len().saturating_add(n) <= MAX_BYTES,
+                        io::Error::from(io::ErrorKind::FileTooLarge)
+                    );
+                    stdout.extend_from_slice(&buf[..n]);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        if stderr_open && fds[1].revents != 0 {
+            match stderr_pipe.read(&mut buf) {
+                Ok(0) => stderr_open = false,
+                Ok(n) => {
+                    let keep = DIAGNOSTIC_BYTES.saturating_sub(stderr.len()).min(n);
+                    if keep > 0 {
+                        stderr.extend_from_slice(&buf[..keep]);
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    drop(stdout_pipe);
+    drop(stderr_pipe);
+    let exit_code = loop {
+        budget.check()?;
+        if let Some(info) = child.exited()? {
+            break (info.si_code == libc::CLD_EXITED).then(|| unsafe { info.si_status() });
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    Ok((stdout, stderr, exit_code))
+}
+
+fn strip_parley_env(cmd: &mut Command) {
     for key in [
         "PARLEY_SELF",
         "PARLEY_DIR",
@@ -2790,6 +3106,44 @@ fn fetch(backend: &str, budget: Budget) -> Result<(Vec<Window>, u64)> {
     ] {
         cmd.env_remove(key);
     }
+}
+
+fn fetch_grok(budget: Budget, record: &mut Record) -> Result<(Vec<Window>, u64)> {
+    budget.check()?;
+    let exe = super::find_argv0(
+        Some(std::ffi::OsStr::new(super::grok::BACKEND)),
+        std::env::var_os("PATH").as_deref(),
+        std::env::current_dir().ok().as_deref(),
+    )
+    .ok_or(Reason::NotInstalled)?;
+    let version_budget = budget.within(GROK_VERSION_TIMEOUT);
+    super::grok::version_with(|cmd| {
+        strip_parley_env(cmd);
+        capture(cmd, version_budget)
+    })?;
+    budget.check()?;
+    let mut cmd = Command::new(&exe);
+    strip_parley_env(&mut cmd);
+    super::grok::original(&mut cmd)?;
+    cmd.args(["usage", "--json"]);
+    let auth = std::env::var_os("PARLEY_GROK_AUTH_PATH")
+        .or_else(|| std::env::var_os("GROK_AUTH_PATH"))
+        .map(PathBuf::from)
+        .or_else(|| {
+            super::grok::catalog::source()
+                .ok()
+                .map(|dir| dir.join("auth.json"))
+        });
+    let profile = || auth.as_deref().and_then(grok::profile);
+    let before = profile();
+    let sample = grok::run(&mut cmd, budget, now)?;
+    Ok(sample.merge(record, before.filter(|key| Some(*key) == profile())))
+}
+
+// Returns the windows and the time when they were measured.
+fn fetch(backend: &str, budget: Budget) -> Result<(Vec<Window>, u64)> {
+    let mut cmd = Command::new(backend);
+    strip_parley_env(&mut cmd);
     if backend == "agy" {
         let bytes = capture(cmd.args(["usage", "--json"]), budget)?;
         let data: Value = serde_json::from_slice(&bytes)?;
@@ -4745,7 +5099,7 @@ mod tests {
                 parent: None,
             };
             let cache = self.path("cache");
-            update(&cache, USAGE, manual, INTERVAL_MS, budget, || {
+            update(&cache, USAGE, manual, INTERVAL_MS, budget, |_| {
                 let result = claude_usage(&cache, &self.access, manual, budget);
                 if let Err(error) = &result {
                     assert!(!format!("{error:?} {error:#}").contains("CANARY"));
@@ -5292,5 +5646,824 @@ mod tests {
         let clipped = normalize_reason(Some(&long)).unwrap();
         assert_eq!(clipped.chars().count(), MAX_QUOTA_REASON_CHARS);
         assert!(clipped.ends_with('…'));
+    }
+}
+
+#[cfg(test)]
+mod grok_quota {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const T0: u64 = 1_893_456_000_000; // 2030-01-01T00:00:00Z
+    const WEEK_MS: u64 = 7 * 24 * 3_600_000;
+
+    fn fixture_json() -> Value {
+        json!({
+            "status": "ok",
+            "plan": "fixture",
+            "period": null,
+            "usedPercent": 42.25,
+            "resetsAt": "2030-01-08T00:00:00Z",
+            "payAsYouGo": {"mode": "disabled"},
+            "partialFailure": null
+        })
+    }
+
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    fn provider_from(window: Window, read_at: u64, at: u64, failure: Option<Reason>) -> Provider {
+        let mut r = Record {
+            attempted_at_ms: at,
+            read_at_ms: Some(read_at),
+            windows: vec![window],
+            failure,
+            ..Default::default()
+        };
+        r.update_behind("grok", read_at);
+        r.provider("grok", "grok usage --json", at)
+    }
+
+    #[test]
+    fn synthetic_fixture_weekly_timing_and_monthly_rollover() {
+        assert_eq!(timestamp("2030-01-01T00:00:00Z"), Some(T0));
+        let expected_reset = timestamp("2030-01-08T00:00:00Z").unwrap();
+        let w = grok::parse(&fixture_json(), T0).unwrap();
+        assert_eq!(w.scope, "plan");
+        assert_eq!(w.label, "plan");
+        assert_eq!(w.remaining_percent, Some(57.75));
+        assert_eq!(w.resets_at_ms, Some(expected_reset));
+        assert_eq!(w.duration_ms(), None);
+
+        let p = provider_from(w.clone(), T0, T0, None);
+        assert!(p.status == Status::Ok);
+        assert!(p.grok_eligible(T0));
+        assert_eq!(p.spare(T0), Some(57.75));
+        assert_eq!(p.headroom(T0), None);
+        assert_eq!(p.short_window_state(T0), None);
+        assert!(!p.is_behind(T0));
+        assert!(low(&p, T0).is_none());
+        assert_eq!(p.summary(T0)["status"], "ok");
+        assert_eq!(p.summary(T0)["headroom"], Value::Null);
+        let serialized = serde_json::to_string(&p).unwrap();
+        assert!(
+            !serialized.contains("fixture")
+                && !serialized.contains("payAsYouGo")
+                && !serialized.contains("disabled")
+        );
+
+        // Weekly with usable timing supports headroom and behind-pace.
+        let mut weekly_val = fixture_json();
+        weekly_val["period"] = json!("weekly");
+        weekly_val["usedPercent"] = json!(25.0);
+        weekly_val["resetsAt"] = json!("2030-01-07T02:00:00Z"); // ~87% of week left
+        let weekly_w = grok::parse(&weekly_val, T0).unwrap();
+        assert_eq!(weekly_w.label, "7 dni");
+        assert_eq!(weekly_w.duration_ms(), Some(WEEK_MS));
+        let weekly_p = provider_from(weekly_w, T0, T0, None);
+        assert!(weekly_p.headroom(T0).is_some_and(|h| h <= BEHIND_ENTER));
+        assert!(weekly_p.is_behind(T0));
+        assert_eq!(weekly_p.summary(T0)["status"], "behind");
+
+        // Weekly with out-of-range reset (> 7 days + jitter) must not synthesize headroom or behind.
+        let mut far_weekly = fixture_json();
+        far_weekly["period"] = json!("weekly");
+        far_weekly["usedPercent"] = json!(50.0);
+        far_weekly["resetsAt"] = json!("2030-01-12T00:00:00Z"); // 11 days away
+        let far_w = grok::parse(&far_weekly, T0).unwrap();
+        assert_eq!(far_w.time_left(T0), None);
+        let far_p = provider_from(far_w, T0, T0, None);
+        assert_eq!(far_p.headroom(T0), None);
+        assert!(!far_p.is_behind(T0));
+        assert_eq!(far_p.pace(T0)[0]["headroom"], Value::Null);
+        assert!(far_p.behind_latch.is_empty());
+
+        // Monthly stays durationless (no invented 30-day cycle) and invalidates on rollover.
+        let mut monthly_val = fixture_json();
+        monthly_val["period"] = json!("monthly");
+        monthly_val["resetsAt"] = json!("2030-02-01T00:00:00Z");
+        let monthly_w = grok::parse(&monthly_val, T0).unwrap();
+        assert_eq!(monthly_w.label, "miesiąc");
+        assert_eq!(monthly_w.duration_ms(), None);
+        let monthly_end = monthly_w.resets_at_ms.unwrap();
+        let monthly_p = provider_from(monthly_w.clone(), T0, T0, None);
+        assert_eq!(monthly_p.headroom(T0), None);
+        assert!(!monthly_p.is_behind(T0));
+        assert_eq!(monthly_p.spare(T0), Some(57.75));
+
+        let rolled = provider_from(monthly_w, monthly_end - 60_000, monthly_end, None);
+        assert!(rolled.status == Status::Stale);
+        assert!(!rolled.grok_eligible(monthly_end));
+        assert_eq!(rolled.windows[0].remaining_percent, None);
+        assert_eq!(rolled.windows[0].resets_at_ms, None);
+        assert!(low(&rolled, monthly_end).is_none());
+        assert_eq!(rolled.spare(monthly_end), None);
+        assert_eq!(rolled.summary(monthly_end)["status"], "unknown");
+
+        // Unrecognized period stays durationless ("plan").
+        let mut custom = fixture_json();
+        custom["period"] = json!("quarterly");
+        let custom_w = grok::parse(&custom, T0).unwrap();
+        assert_eq!(custom_w.label, "plan");
+        assert_eq!(custom_w.duration_ms(), None);
+    }
+
+    #[test]
+    fn null_fields_status_only_partial_failure_and_malformed_values() {
+        for status in [
+            "managedByTeam",
+            "apiKey",
+            "modelEndpoint",
+            "selfMetered",
+            "noBillingData",
+        ] {
+            let err = grok::parse(&json!({"status": status}), T0).err().unwrap();
+            let reason = Reason::classify(&err);
+            assert_eq!(reason, Reason::GrokNoUsage, "{status}");
+            assert!(!reason.message().contains("Claude"));
+        }
+
+        for missing in [
+            json!({"status":"ok","usedPercent":null,"resetsAt":"2030-01-08T00:00:00Z"}),
+            json!({"status":"ok","usedPercent":42.25,"resetsAt":null}),
+            json!({"status":"ok"}),
+        ] {
+            let err = grok::parse(&missing, T0).err().unwrap();
+            assert_eq!(Reason::classify(&err), Reason::GrokNoUsage, "{missing}");
+        }
+
+        for partial in [json!(true), json!("timeout"), json!({"part":"plan"})] {
+            let mut v = fixture_json();
+            v["partialFailure"] = partial;
+            let err = grok::parse(&v, T0).err().unwrap();
+            assert_eq!(Reason::classify(&err), Reason::Failed, "{v}");
+        }
+
+        for bad in [
+            json!([]),
+            json!(null),
+            json!({}),
+            json!({"status":"unexpected","usedPercent":10,"resetsAt":"2030-01-08T00:00:00Z"}),
+            json!({"status":"ok","usedPercent":-0.1,"resetsAt":"2030-01-08T00:00:00Z"}),
+            json!({"status":"ok","usedPercent":100.1,"resetsAt":"2030-01-08T00:00:00Z"}),
+            json!({"status":"ok","usedPercent":"42","resetsAt":"2030-01-08T00:00:00Z"}),
+            json!({"status":"ok","usedPercent":42,"resetsAt":"2030-01-01T00:00:00Z"}),
+            json!({"status":"ok","usedPercent":42,"resetsAt":"2029-12-31T23:59:59Z"}),
+            json!({"status":"ok","usedPercent":42,"resetsAt":"not-a-date"}),
+            json!({"status":"ok","usedPercent":42,"resetsAt":1894060800}),
+            json!({"status":"ok","period":7,"usedPercent":42,"resetsAt":"2030-01-08T00:00:00Z"}),
+        ] {
+            let err = grok::parse(&bad, T0).err().unwrap();
+            assert_eq!(Reason::classify(&err), Reason::InvalidFormat, "{bad}");
+        }
+    }
+
+    #[test]
+    fn null_period_is_bound_to_the_confirmed_cycle_and_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        let budget = Budget {
+            deadline: Instant::now() + Duration::from_secs(8),
+            parent: None,
+        };
+        let auth = cache.join("mock-profile");
+        let probe = |period: Value, reset: &str, account: Option<&str>| {
+            let mut data = fixture_json();
+            data["period"] = period;
+            data["resetsAt"] = json!(reset);
+            if let Some(id) = account {
+                data["accountId"] = json!(id);
+            }
+            let cli = script(cache, "grok", &format!("echo '{data}'"));
+            update(cache, "grok", false, 0, budget, |record| {
+                let sample = grok::run(&mut Command::new(cli), budget, || T0).unwrap();
+                Ok(sample.merge(record, grok::profile(&auth)))
+            })
+            .unwrap();
+            let saved = Record::load(cache, "grok").unwrap();
+            assert!(!serde_json::to_string(&saved).unwrap().contains("PRIVATE"));
+            saved.windows[0].label.clone()
+        };
+        let reset = "2030-01-08T00:00:00Z";
+        let a = Some("PRIVATE-A");
+        assert_eq!(probe(json!("weekly"), reset, a), "7 dni");
+        assert_eq!(probe(Value::Null, "2030-01-08T00:01:00Z", a), "7 dni");
+        // Drift is measured against the explicit reading, not the last null.
+        assert_eq!(probe(Value::Null, "2030-01-08T00:01:01Z", a), "plan");
+        probe(json!("weekly"), reset, a);
+        assert_eq!(probe(Value::Null, reset, Some("PRIVATE-B")), "plan");
+        probe(json!("monthly"), reset, a);
+        assert_eq!(probe(Value::Null, reset, a), "miesiąc");
+        assert_eq!(probe(Value::Null, "2030-02-08T00:00:00Z", a), "plan");
+        probe(json!("weekly"), reset, None);
+        assert_eq!(probe(Value::Null, reset, None), "plan");
+        std::fs::write(&auth, "fixture").unwrap();
+        probe(json!("weekly"), reset, None);
+        assert_eq!(probe(Value::Null, reset, None), "7 dni");
+        tempfile::NamedTempFile::new_in(cache)
+            .unwrap()
+            .persist(&auth)
+            .unwrap();
+        assert_eq!(probe(Value::Null, reset, None), "plan");
+    }
+
+    #[test]
+    fn signed_out_stderr_never_leaks_and_mentions_grok_not_claude() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = Budget {
+            deadline: Instant::now() + Duration::from_secs(5),
+            parent: None,
+        };
+        let signed_out = script(
+            dir.path(),
+            "signed_out",
+            "printf 'Error: Not logged in. SECRET_CANARY\\n' >&2\nexit 1",
+        );
+        let err = grok::run(&mut Command::new(&signed_out), budget, || T0)
+            .err()
+            .unwrap();
+        let reason = Reason::classify(&err);
+        assert_eq!(reason, Reason::GrokNoLogin);
+        assert!(reason.message().contains("Grok") || reason.message().contains("grok"));
+        assert!(!reason.message().contains("Claude"));
+        assert!(!format!("{err:?} {err:#}").contains("SECRET_CANARY"));
+
+        // Unrelated exit 1 with empty stdout stays generic Failed.
+        let other = script(
+            dir.path(),
+            "other_err",
+            "printf 'network unreachable\\n' >&2\nexit 1",
+        );
+        let err = grok::run(&mut Command::new(&other), budget, || T0)
+            .err()
+            .unwrap();
+        assert_eq!(Reason::classify(&err), Reason::Failed);
+
+        for (msg, expected) in [
+            ("login service: network unreachable", Reason::Failed),
+            ("login timed out after 401 ms", Reason::Failed),
+            ("login failed after 429 ms", Reason::Failed),
+            ("connection reset, try to sign in again", Reason::Failed),
+            (
+                "HTTP 429: too many requests during login",
+                Reason::RateLimited,
+            ),
+            ("HTTP 401 Unauthorized", Reason::GrokNoLogin),
+        ] {
+            let cli = script(
+                dir.path(),
+                "diagnostic",
+                &format!("echo '{msg}' >&2\nexit 1"),
+            );
+            let err = grok::run(&mut Command::new(cli), budget, || T0)
+                .err()
+                .unwrap();
+            assert_eq!(Reason::classify(&err), expected, "{msg}");
+        }
+
+        // Exit 1 with non-empty stdout is not misclassified as signed-out.
+        let noisy = script(
+            dir.path(),
+            "noisy",
+            "printf '{\"status\":\"error\"}\\n'\nprintf 'not logged in\\n' >&2\nexit 1",
+        );
+        let err = grok::run(&mut Command::new(&noisy), budget, || T0)
+            .err()
+            .unwrap();
+        assert_eq!(Reason::classify(&err), Reason::Failed);
+
+        // Large stderr (> DIAGNOSTIC_BYTES) does not deadlock a successful read.
+        let big_stderr = script(
+            dir.path(),
+            "big_stderr",
+            &format!(
+                "awk 'BEGIN {{ for (i=0; i<2000; i++) printf \"0123456789abcdef\" }}' >&2\nprintf '%s\\n' '{}'",
+                fixture_json()
+            ),
+        );
+        let sample = grok::run(&mut Command::new(&big_stderr), budget, || T0).unwrap();
+        assert_eq!(sample.at, T0);
+        assert_eq!(sample.window.remaining_percent, Some(57.75));
+    }
+
+    #[test]
+    fn delayed_cold_success_timeout_and_parent_death() {
+        let dir = tempfile::tempdir().unwrap();
+        let delayed = script(
+            dir.path(),
+            "delayed",
+            &format!("/bin/sleep 0.15\nprintf '%s\\n' '{}'", fixture_json()),
+        );
+        let ok_budget = Budget {
+            deadline: Instant::now() + GROK_TIMEOUT,
+            parent: Some(unsafe { libc::getppid() }),
+        };
+        let sample = grok::run(&mut Command::new(&delayed), ok_budget, || T0).unwrap();
+        assert_eq!(sample.at, T0);
+        assert_eq!(sample.window.remaining_percent, Some(57.75));
+
+        // Timeout terminates both leader and grandchild in its process group.
+        let pids_file = dir.path().join("hang.pids");
+        let hang = script(
+            dir.path(),
+            "hang",
+            &format!(
+                "trap '' TERM INT HUP\n/bin/sleep 30 &\necho \"$$ $!\" > '{}'\nwait",
+                pids_file.display()
+            ),
+        );
+        let short_budget = Budget {
+            deadline: Instant::now() + Duration::from_millis(250),
+            parent: None,
+        };
+        let err = grok::run(&mut Command::new(&hang), short_budget, || T0)
+            .err()
+            .unwrap();
+        assert_eq!(Reason::classify(&err), Reason::Timeout);
+        if let Ok(text) = std::fs::read_to_string(&pids_file) {
+            for pid in text.split_whitespace() {
+                let pid = pid.parse::<i32>().unwrap();
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(2) {
+                    if unsafe { libc::kill(pid, 0) } == -1
+                        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+            }
+        }
+
+        // Parent death cancels immediately without launching the script.
+        let marker = dir.path().join("should_not_exist");
+        let never = script(
+            dir.path(),
+            "never",
+            &format!(
+                ": > '{}'\nprintf '%s\\n' '{}'",
+                marker.display(),
+                fixture_json()
+            ),
+        );
+        let dead_parent = Budget {
+            deadline: Instant::now() + Duration::from_secs(5),
+            parent: Some(unsafe { libc::getppid() }.wrapping_add(1)),
+        };
+        assert!(grok::run(&mut Command::new(&never), dead_parent, || T0).is_err());
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn cache_reload_after_initial_failure_and_stale_grok_neutrality() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        let budget = Budget {
+            deadline: Instant::now() + Duration::from_secs(5),
+            parent: None,
+        };
+
+        // Initial failure preserves Record::load invariant (read_at_ms None, windows empty).
+        update(cache, "grok", false, INTERVAL_MS, budget, |_| {
+            Err(Reason::GrokNoLogin.into())
+        })
+        .unwrap();
+        let first = Record::load(cache, "grok").unwrap();
+        assert_eq!(first.read_at_ms, None);
+        assert!(first.windows.is_empty());
+        assert_eq!(first.failure, Some(Reason::GrokNoLogin));
+        let p0 = first.provider("grok", "grok usage --json", T0);
+        assert!(p0.status == Status::Unknown);
+        assert!(!p0.grok_eligible(T0));
+
+        // Rewind throttle and record a fresh exhausted reading (0%).
+        let mut r = Record::load(cache, "grok").unwrap();
+        r.attempted_at_ms = 1;
+        r.save(cache, "grok").unwrap();
+        let mut zero_val = fixture_json();
+        zero_val["usedPercent"] = json!(100.0);
+        let zero_w = grok::parse(&zero_val, T0).unwrap();
+        update(cache, "grok", false, INTERVAL_MS, budget, |_| {
+            Ok((vec![zero_w.clone()], T0))
+        })
+        .unwrap();
+        let good = Record::load(cache, "grok").unwrap();
+        assert_eq!(good.read_at_ms, Some(T0));
+        assert_eq!(good.failure, None);
+        assert_eq!(good.windows.len(), 1);
+
+        // Subsequent failure while T0 is STILL RECENT must keep T0, keep window,
+        // and mark the retained Grok reading Stale and completely neutral.
+        let mut r = Record::load(cache, "grok").unwrap();
+        r.attempted_at_ms = 1;
+        r.save(cache, "grok").unwrap();
+        update(cache, "grok", false, INTERVAL_MS, budget, |_| {
+            Err(Reason::Timeout.into())
+        })
+        .unwrap();
+        let failed = Record::load(cache, "grok").unwrap();
+        assert_eq!(failed.read_at_ms, Some(T0)); // Age was NOT refreshed.
+        assert_eq!(failed.failure, Some(Reason::Timeout));
+        assert_eq!(failed.windows.len(), 1);
+        let t_recent = T0 + 60_000;
+        assert!(recent(T0, t_recent));
+        let stale = failed.provider("grok", "grok usage --json", t_recent);
+        assert!(stale.status == Status::Stale);
+        assert!(!stale.grok_eligible(t_recent));
+        assert!(!stale.low_window(&stale.windows[0], t_recent));
+        assert!(low(&stale, t_recent).is_none());
+        assert_eq!(stale.spare(t_recent), None);
+        assert!(stale.tightest(t_recent).is_none());
+        assert_eq!(stale.short_window_state(t_recent), None);
+        assert_eq!(stale.headroom(t_recent), None);
+        assert!(stale.pace(t_recent).is_empty());
+        assert!(!stale.is_behind(t_recent));
+        assert_eq!(stale.summary(t_recent)["status"], "stale");
+
+        let mut retry = Record::load(cache, "grok").unwrap();
+        retry.attempted_at_ms = 1;
+        retry.save(cache, "grok").unwrap();
+        update(cache, "grok", false, INTERVAL_MS, budget, |_| {
+            let pending = Record::load(cache, "grok").unwrap();
+            assert!(pending.provider("grok", "test", t_recent).status == Status::Stale);
+            Err(Reason::RateLimited.into())
+        })
+        .unwrap();
+        let limited = Record::load(cache, "grok").unwrap();
+        assert_eq!(limited.read_at_ms, Some(T0));
+        assert!(limited.waiting(limited.attempted_at_ms + BACKOFF_MS - 1));
+        assert!(!limited.waiting(limited.attempted_at_ms + BACKOFF_MS));
+        assert!(limited.provider("grok", "test", t_recent).status == Status::Stale);
+
+        // Even an Ok-tagged Grok reading whose timestamp aged out at `at` is neutral.
+        let mut aged = provider_from(zero_w, T0, T0, None);
+        assert!(aged.status == Status::Ok);
+        let t_old = T0 + INTERVAL_MS;
+        assert!(!aged.grok_eligible(t_old));
+        assert!(!aged.low_window(&aged.windows[0], t_old));
+        assert_eq!(aged.summary(t_old)["status"], "stale");
+        aged.status = Status::Ok;
+        assert!(low(&aged, t_old).is_none());
+    }
+
+    #[test]
+    fn zero_near_zero_and_healthy_routing_alongside_other_providers() {
+        let mut reg = config::Registry::new();
+        for b in ["codex", "claude", "grok"] {
+            reg.insert(
+                b.into(),
+                serde_json::from_value(json!({"command": "/bin/sh"})).unwrap(),
+            );
+        }
+        let codex_ok = Record {
+            windows: vec![Window {
+                scope: "primary".into(),
+                label: "7 dni".into(),
+                remaining_percent: Some(80.0),
+                resets_at_ms: Some(T0 + WEEK_MS / 2), // headroom +30
+            }],
+            read_at_ms: Some(T0),
+            ..Default::default()
+        }
+        .provider("codex", "test", T0);
+        let claude_behind = Record {
+            windows: vec![Window {
+                scope: "seven_day".into(),
+                label: "7 dni".into(),
+                remaining_percent: Some(50.0),
+                resets_at_ms: Some(T0 + WEEK_MS * 8 / 10), // headroom -30
+            }],
+            read_at_ms: Some(T0),
+            ..Default::default()
+        }
+        .provider("claude", "test", T0);
+
+        // Fresh 0% -> exhausted, excluded from alternatives, emits quota_exhausted.
+        let mut z = fixture_json();
+        z["usedPercent"] = json!(100.0);
+        let grok_zero = provider_from(grok::parse(&z, T0).unwrap(), T0, T0, None);
+        assert!(grok_zero.low_window(&grok_zero.windows[0], T0));
+        assert_eq!(grok_zero.summary(T0)["status"], "exhausted");
+        assert_eq!(grok_zero.spare(T0), None);
+        let mut events = Events::default();
+        assert!(alert(
+            &mut events,
+            &grok_zero,
+            &grok_zero.windows[0],
+            T0,
+            &[]
+        ));
+        assert_eq!(events.pending[0].event.code, "quota_exhausted");
+        assert!(
+            events.pending[0]
+                .event
+                .summary
+                .starts_with("grok (plan): zostało 0%")
+        );
+
+        // Fresh near-zero (99.5% and 99.9% used) -> low, NOT exhausted, excluded from alternatives.
+        for used in [99.5, 99.9, 99.999, 100.0_f64.next_down()] {
+            let mut nz = fixture_json();
+            nz["usedPercent"] = json!(used);
+            let gp = provider_from(grok::parse(&nz, T0).unwrap(), T0, T0, None);
+            assert!(gp.windows[0].remaining_percent.unwrap() > 0.0);
+            assert!(gp.low_window(&gp.windows[0], T0));
+            assert_eq!(gp.summary(T0)["status"], "low");
+            assert_eq!(gp.spare(T0), None);
+            assert!(matches!(
+                evaluate_choices(
+                    &[ChoiceTarget {
+                        agent: "g",
+                        backend: "grok",
+                        model: None,
+                        reason: None
+                    }],
+                    &[gp],
+                    &reg,
+                    T0
+                ),
+                ChoiceOutcome::Proceed { .. }
+            ));
+        }
+
+        // Fresh healthy durationless Grok participates in alternatives with unknown headroom,
+        // ordered after providers with known headroom >= 0, serves all models,
+        // and does not enter behind_alternatives in evaluate_choices.
+        let grok_ok = provider_from(grok::parse(&fixture_json(), T0).unwrap(), T0, T0, None);
+        assert!(grok_ok.serves(Some("grok-4.7"), std::slice::from_ref(&grok_ok)));
+        assert!(grok_ok.serves(None, std::slice::from_ref(&grok_ok)));
+        let pair = [grok_ok.clone(), codex_ok.clone()];
+        let alts = alternatives(&pair, T0, |_| true);
+        let labels: Vec<_> = alts.iter().map(|(p, _)| p.label()).collect();
+        assert_eq!(labels, ["codex", "grok"]);
+        assert_eq!(grok_ok.mention(T0), "grok (zapas nieznany)");
+
+        // When Claude is behind and only durationless Grok is present -> no headroom>=0 alt -> Proceed with note.
+        let ChoiceOutcome::Proceed { notes } = evaluate_choices(
+            &[ChoiceTarget {
+                agent: "a",
+                backend: "claude",
+                model: None,
+                reason: None,
+            }],
+            &[claude_behind.clone(), grok_ok],
+            &reg,
+            T0,
+        ) else {
+            panic!("durationless grok must not trigger headroom-based choice");
+        };
+        assert_eq!(notes.len(), 1);
+
+        // Weekly Grok with headroom >= 0 DOES participate in evaluate_choices alternatives.
+        let mut weekly_ok = fixture_json();
+        weekly_ok["period"] = json!("weekly");
+        weekly_ok["usedPercent"] = json!(10.0); // 90% left
+        weekly_ok["resetsAt"] = json!("2030-01-04T12:00:00Z"); // 50% time left -> headroom +40
+        let grok_weekly_ok = provider_from(grok::parse(&weekly_ok, T0).unwrap(), T0, T0, None);
+        assert_eq!(grok_weekly_ok.headroom(T0), Some(40));
+        let ChoiceOutcome::Choice(choice) = evaluate_choices(
+            &[ChoiceTarget {
+                agent: "a",
+                backend: "claude",
+                model: None,
+                reason: None,
+            }],
+            &[claude_behind, grok_weekly_ok],
+            &reg,
+            T0,
+        ) else {
+            panic!("weekly grok with headroom >= 0 should be offered as alternative");
+        };
+        assert_eq!(choice["entries"][0]["alternatives"][0]["provider"], "grok");
+        assert_eq!(choice["entries"][0]["alternatives"][0]["headroom"], 40);
+    }
+
+    #[test]
+    fn fresh_zero_blocks_new_work_while_stale_zero_does_not() {
+        let mut reg = config::Registry::new();
+        for b in ["codex", "grok"] {
+            reg.insert(
+                b.into(),
+                serde_json::from_value(json!({"command": "/bin/sh"})).unwrap(),
+            );
+        }
+        let codex_ok = Record {
+            windows: vec![Window {
+                scope: "primary".into(),
+                label: "7 dni".into(),
+                remaining_percent: Some(80.0),
+                resets_at_ms: Some(T0 + WEEK_MS / 2),
+            }],
+            read_at_ms: Some(T0),
+            ..Default::default()
+        }
+        .provider("codex", "test", T0);
+
+        let mut z = fixture_json();
+        z["usedPercent"] = json!(100.0);
+        let zero_w = grok::parse(&z, T0).unwrap();
+        let grok_fresh_zero = provider_from(zero_w.clone(), T0, T0, None);
+        let target = ChoiceTarget {
+            agent: "g",
+            backend: "grok",
+            model: Some("grok-4.7"),
+            reason: None,
+        };
+
+        // Fresh 0% with period=null blocks new work and suggests healthy alternatives.
+        let ChoiceOutcome::Choice(choice) =
+            evaluate_choices(&[target], &[grok_fresh_zero.clone(), codex_ok], &reg, T0)
+        else {
+            panic!("fresh 0% grok must block new work");
+        };
+        assert_eq!(choice["code"], "quota_choice");
+        assert_eq!(choice["action_taken"], false);
+        assert_eq!(choice["entries"][0]["status"], "exhausted");
+        assert_eq!(choice["entries"][0]["remaining_percent"], 0.0);
+        assert_eq!(choice["entries"][0]["alternatives"][0]["provider"], "codex");
+
+        // Fresh 0% also blocks when no alternative provider is available.
+        let ChoiceOutcome::Choice(choice_solo) = evaluate_choices(
+            &[ChoiceTarget {
+                agent: "g",
+                backend: "grok",
+                model: Some("grok-4.7"),
+                reason: None,
+            }],
+            std::slice::from_ref(&grok_fresh_zero),
+            &reg,
+            T0,
+        ) else {
+            panic!("fresh 0% grok must block even without alternatives");
+        };
+        assert_eq!(choice_solo["entries"][0]["status"], "exhausted");
+        assert_eq!(choice_solo["entries"][0]["alternatives"], json!([]));
+
+        // Explicit quota_reason allows proceeding.
+        assert!(matches!(
+            evaluate_choices(
+                &[ChoiceTarget {
+                    agent: "g",
+                    backend: "grok",
+                    model: Some("grok-4.7"),
+                    reason: Some("użytkownik wskazał Groka"),
+                }],
+                std::slice::from_ref(&grok_fresh_zero),
+                &reg,
+                T0,
+            ),
+            ChoiceOutcome::Proceed { .. }
+        ));
+
+        // Stale 0% measurement must NOT block new work.
+        let grok_stale_zero = provider_from(zero_w, T0, T0 + 60_000, Some(Reason::Timeout));
+        assert!(grok_stale_zero.status == Status::Stale);
+        assert!(matches!(
+            evaluate_choices(
+                &[ChoiceTarget {
+                    agent: "g",
+                    backend: "grok",
+                    model: Some("grok-4.7"),
+                    reason: None,
+                }],
+                &[grok_stale_zero],
+                &reg,
+                T0 + 60_000,
+            ),
+            ChoiceOutcome::Proceed { .. }
+        ));
+
+        // Option::context(io::Error::InvalidData) still classifies as InvalidFormat.
+        let ctx_err: Result<()> = None.context(io::Error::from(io::ErrorKind::InvalidData));
+        assert_eq!(
+            Reason::classify(&ctx_err.unwrap_err()),
+            Reason::InvalidFormat
+        );
+        let chained: Result<()> = Err(io::Error::from(io::ErrorKind::TimedOut)).context("wrapped");
+        assert_eq!(Reason::classify(&chained.unwrap_err()), Reason::Timeout);
+    }
+
+    #[test]
+    fn slow_grok_never_stalls_models_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        let save_ok = |backend: &str, at: u64| {
+            Record {
+                attempted_at_ms: at,
+                read_at_ms: Some(at),
+                windows: vec![Window {
+                    scope: "p".into(),
+                    label: "5 h".into(),
+                    remaining_percent: Some(90.0),
+                    resets_at_ms: Some(at + 3_600_000),
+                }],
+                ..Default::default()
+            }
+            .save(cache, backend)
+            .unwrap();
+        };
+
+        // Case 1: Only Grok is stale -> returns None immediately without blocking,
+        // while still scheduling background refresh.
+        for b in FAST_MODELS {
+            save_ok(b, T0);
+        }
+        let (bg_tx, bg_rx) = std::sync::mpsc::channel();
+        let rx = refresh_for_models_with(cache.to_path_buf(), T0, move || {
+            let _ = bg_tx.send(());
+        });
+        assert!(rx.is_none());
+        bg_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Case 2: Fast providers and Grok are all stale; fast providers finish quickly
+        // while Grok is blocked on a gate -> rx returns immediately before Grok completes.
+        let dir2 = tempfile::tempdir().unwrap();
+        let cache2 = dir2.path().to_path_buf();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let cache_bg = cache2.clone();
+        let rx = refresh_for_models_with(cache2, T0, move || {
+            for b in FAST_MODELS {
+                Record {
+                    attempted_at_ms: T0,
+                    read_at_ms: Some(T0),
+                    windows: vec![Window {
+                        scope: "p".into(),
+                        label: "5 h".into(),
+                        remaining_percent: Some(90.0),
+                        resets_at_ms: Some(T0 + 3_600_000),
+                    }],
+                    ..Default::default()
+                }
+                .save(&cache_bg, b)
+                .unwrap();
+            }
+            let _ = gate_rx.recv_timeout(Duration::from_secs(5));
+            let _ = done_tx.send(());
+        })
+        .unwrap();
+        let started = Instant::now();
+        rx.recv_timeout(Duration::from_millis(800)).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(800));
+        // Release slow Grok gate so the background thread exits cleanly.
+        let _ = gate_tx.send(());
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn both_version_and_usage_commands_strip_parley_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = r#"test -z "${PARLEY_SELF+x}${PARLEY_DIR+x}${PARLEY_RUN+x}${PARLEY_PROJECT+x}${PARLEY_LAUNCH+x}${PARLEY_WAKE+x}${PARLEY_COORDINATOR+x}${PARLEY_PENDING_REQUESTS+x}${PARLEY_LOG+x}${PARLEY_WORKER+x}${PARLEY_HOOK_SESSION+x}${PARLEY_HOOK_ACCESS+x}""#;
+        let fake = script(
+            dir.path(),
+            "grok",
+            &format!(
+                "{guard}\nif [ \"$1\" = \"--version\" ]; then\n  printf 'grok 2.0.31 [unified]\\n'\nelse\n  printf '%s\\n' '{}'\nfi",
+                fixture_json()
+            ),
+        );
+        let budget = Budget {
+            deadline: Instant::now() + Duration::from_secs(5),
+            parent: None,
+        };
+        let dirty = |cmd: &mut Command| {
+            for key in [
+                "PARLEY_SELF",
+                "PARLEY_DIR",
+                "PARLEY_RUN",
+                "PARLEY_PROJECT",
+                "PARLEY_LAUNCH",
+                "PARLEY_WAKE",
+                "PARLEY_COORDINATOR",
+                "PARLEY_PENDING_REQUESTS",
+                "PARLEY_LOG",
+                "PARLEY_WORKER",
+                "PARLEY_HOOK_SESSION",
+                "PARLEY_HOOK_ACCESS",
+            ] {
+                cmd.env(key, "LEAK");
+            }
+        };
+
+        // Version command path strips all PARLEY_* + PARLEY_HOOK_*.
+        let mut ver_cmd = Command::new(&fake);
+        dirty(&mut ver_cmd);
+        strip_parley_env(&mut ver_cmd);
+        ver_cmd.arg("--version");
+        let out = capture(&mut ver_cmd, budget).unwrap();
+        assert_eq!(out, b"grok 2.0.31 [unified]\n");
+
+        // Usage command path strips all PARLEY_* + PARLEY_HOOK_*.
+        let mut usage_cmd = Command::new(&fake);
+        dirty(&mut usage_cmd);
+        strip_parley_env(&mut usage_cmd);
+        usage_cmd.args(["usage", "--json"]);
+        let sample = grok::run(&mut usage_cmd, budget, || T0).unwrap();
+        assert_eq!(sample.window.remaining_percent, Some(57.75));
     }
 }

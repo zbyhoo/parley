@@ -153,24 +153,33 @@ impl Profile {
             _ => ("nieznany", "brak danych"),
         };
         let model = match self.reported_model.or(self.model) {
+            Some(m) if m.eq_ignore_ascii_case("default") || m.eq_ignore_ascii_case("domyślny") => {
+                "nieustalony".into()
+            }
             Some(m) if model_id(&m) => m,
             Some(_) => "—".into(),
             None => "nieustalony".into(),
         };
         let level = |s: &&str| {
             !s.is_empty()
+                && !s.eq_ignore_ascii_case("default")
+                && !s.eq_ignore_ascii_case("domyślny")
                 && s.len() <= 32
                 && s.bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
         };
-        let effort = super::super::effort_label(
-            &self.backend,
-            &model,
-            self.reported_effort.as_deref().filter(level),
-            self.effort.as_deref().filter(level),
-            self.effort_supported,
-        )
-        .to_owned();
+        let effort = if self.effort_supported == Some(false) {
+            "brak".to_owned()
+        } else {
+            super::super::effort_label(
+                &self.backend,
+                &model,
+                self.reported_effort.as_deref().filter(level),
+                self.effort.as_deref().filter(level),
+                self.effort_supported,
+            )
+            .to_owned()
+        };
         Some(Agent {
             name: self.name,
             metrics: self.metrics,
@@ -225,6 +234,7 @@ impl From<String> for Action {
             "błąd połączenia" | "błąd narzędzia" => "próba nieudana",
             "przygotowuje narzędzie" => "przygotowanie narzędzia",
             "kończy krok" => "koniec kroku",
+            "szuka narzędzia" | "używa narzędzia" => "użycie narzędzia",
             _ if verb == "czyta" => "odczyt pliku",
             _ if verb == "edytuje" || s.starts_with("edycja · ") => "edycja pliku",
             _ if verb == "zapisuje" => "zapis pliku",
@@ -517,6 +527,27 @@ impl Row {
     }
 }
 
+fn coordinator_activity(row: &Row, agents: &[Agent]) -> (&'static str, &'static str, bool) {
+    if !row.live {
+        return (row.state(), "hooki / zapis", false);
+    }
+    let active_work = agents
+        .iter()
+        .any(|a| a.metrics.running || matches!(a.state, "w toku" | "w kolejce" | "czeka"));
+    let waiting_decision = agents.iter().any(|a| {
+        matches!(
+            a.state,
+            "ma pytanie" | "wymaga zgody" | "wymaga wyboru modelu"
+        )
+    });
+    match (active_work, waiting_decision) {
+        (true, true) => ("w toku", "praca zespołu · czeka decyzja", true),
+        (true, false) => ("w toku", "praca zespołu w toku", true),
+        (false, true) => ("czeka", "oczekuje na decyzję", true),
+        (false, false) => (row.state(), "hooki / zapis", false),
+    }
+}
+
 impl Catalog {
     /// Empty for a session that is or may be private.
     pub(in crate::team::monitor) fn summary(&mut self, row: &Row, history: bool) -> Vec<String> {
@@ -534,18 +565,24 @@ impl Catalog {
         if !project_key(&row.key) || !valid_id(&row.id) {
             return r;
         }
-        if matches!(row.host, "codex" | "claude" | "pi")
+        if matches!(row.host, "codex" | "claude" | "grok" | "pi")
             || !row.saved.is_empty()
             || row.source == "interaktywna"
         {
+            let (state, action, running) = coordinator_activity(row, &r.agents);
+            let metrics = Metrics {
+                running,
+                ..Default::default()
+            };
             r.agents.push(Agent {
                 name: "Koordynator".into(),
                 cli: row.host.into(),
                 model: "—".into(),
                 role: "sesja".into(),
-                state: row.state(),
-                action: "hooki / zapis",
+                state,
+                action,
                 origin: Origin::Coordinator,
+                metrics,
                 ..Default::default()
             });
         }
@@ -1118,5 +1155,74 @@ mod tests {
         write("selected", pid, start);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(row.read_board::<Entry>(dir, source).is_none());
+    }
+
+    #[test]
+    fn grok_screen_manager_stays_busy_for_active_work_and_decisions() {
+        let live_row = Row {
+            key: "1234567890abcdef".into(),
+            id: "abcdef012345".into(),
+            host: "grok",
+            source: "interaktywna",
+            live: true,
+            ..Row::default()
+        };
+
+        // Settled model prompt with active worker stays visually busy, same as Claude/Codex.
+        let running = Agent {
+            name: "worker".into(),
+            state: "w toku",
+            metrics: Metrics {
+                running: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            coordinator_activity(&live_row, std::slice::from_ref(&running)),
+            ("w toku", "praca zespołu w toku", true)
+        );
+
+        // Waiting decision keeps manager busy.
+        let asking = Agent {
+            name: "worker".into(),
+            state: "ma pytanie",
+            ..Default::default()
+        };
+        assert_eq!(
+            coordinator_activity(&live_row, std::slice::from_ref(&asking)),
+            ("czeka", "oczekuje na decyzję", true)
+        );
+
+        // Settled team with no active work or waiting decisions returns to idle hook state.
+        let done = Agent {
+            name: "worker".into(),
+            state: "ukończono",
+            ..Default::default()
+        };
+        assert_eq!(
+            coordinator_activity(&live_row, std::slice::from_ref(&done)),
+            ("aktywna", "hooki / zapis", false)
+        );
+
+        // Fixed Grok effort renders as "brak", never "domyślny"/"default".
+        let item: Entry = serde_json::from_value(json!({
+            "info": {
+                "name": "GrokWorker",
+                "backend": "grok",
+                "model": "grok-4.7",
+                "effort_supported": false,
+                "status": "running"
+            },
+            "activity": {
+                "events": [[1, "szuka narzędzia"]]
+            }
+        }))
+        .unwrap();
+        let agent = item.agent(true, &mut History::default()).unwrap();
+        assert_eq!(agent.cli, "grok");
+        assert_eq!(agent.model, "grok-4.7");
+        assert_eq!(agent.effort, "brak");
+        assert_eq!(agent.action, "użycie narzędzia");
     }
 }

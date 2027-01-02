@@ -5,12 +5,13 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const PROGRAMS: [&str; 14] = [
+const PROGRAMS: [&str; 15] = [
     "agy",
     "claude",
     "codex",
     "curl",
     "git",
+    "grok",
     "herdr",
     "launchctl",
     "notify-send",
@@ -341,7 +342,7 @@ fn removed_commands_only_allow_clean_daemon_exit() {
 
 #[test]
 fn only_a_leading_flag_of_a_coordinator_belongs_to_parley() {
-    for host in ["codex", "claude", "pi"] {
+    for host in ["codex", "claude", "grok", "pi"] {
         let f = Fixture::new();
         fs::create_dir(f.path("home").join(".parley-test-no-notifications")).unwrap();
         // Its catalog is refreshed in a detached process.
@@ -355,16 +356,29 @@ fn only_a_leading_flag_of_a_coordinator_belongs_to_parley() {
             assert!(text.contains("--private") && text.contains(&format!("{host} --help")));
         }
         assert!(!f.path("started").exists());
+        if host != "grok" {
+            fs::remove_file(f.path("bin/grok")).unwrap();
+        }
         let runtime = f.guard_runtime();
         for args in [
             vec![host, "--", "--help"],
             vec![host, "--model", "--help"],
-            vec![host, "exec", "--help"],
+            vec![
+                host,
+                if host == "grok" { "models" } else { "exec" },
+                "--help",
+            ],
         ] {
-            f.run(&args);
-            let meta = fs::symlink_metadata(&runtime.0).unwrap();
-            assert!(meta.is_dir());
-            assert_eq!(meta.mode() & 0o7777, 0o700);
+            let out = f.run(&args);
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            if host == "grok" {
+                // With pipes the launcher hands control directly to Grok.
+                assert!(!runtime.0.exists());
+            } else {
+                let meta = fs::symlink_metadata(&runtime.0).unwrap();
+                assert!(meta.is_dir());
+                assert_eq!(meta.mode() & 0o7777, 0o700);
+            }
             let started = fs::read_to_string(f.path("started")).unwrap_or_default();
             assert!(
                 started
@@ -374,12 +388,14 @@ fn only_a_leading_flag_of_a_coordinator_belongs_to_parley() {
             );
             fs::remove_file(f.path("started")).unwrap();
         }
-        assert!(
-            fs::read_dir(&runtime.0)
-                .unwrap()
-                .flatten()
-                .any(|entry| entry.path().extension().is_some_and(|ext| ext == "route"))
-        );
+        if host != "grok" {
+            assert!(
+                fs::read_dir(&runtime.0)
+                    .unwrap()
+                    .flatten()
+                    .any(|entry| entry.path().extension().is_some_and(|ext| ext == "route"))
+            );
+        }
         drop(runtime);
         assert!(!f.runtime().exists());
     }
@@ -427,5 +443,18 @@ fn agents_topic_explains_new_agent_default_and_cleanup() {
     assert!(text.contains("force: true"));
     assert!(text.contains("udane tury trwałych agentów"));
     assert!(text.contains("context_hint"));
+    f.untouched();
+}
+
+#[test]
+fn grok_matrix_help_has_no_side_effects() {
+    let f = Fixture::new();
+    let text = f.text(&["grok", "--help"]);
+    assert!(text.contains("grok --help") && text.contains("--permission-mode plan"));
+    let doc = f.json(&["help", "--json"]);
+    assert!(names(&doc).contains(&"grok".into()));
+    assert!(!doc.to_string().contains("wake-grok"));
+    assert!(f.text(&["help", "models"]).contains("grok-4.7"));
+    assert!(f.text(&["help", "quota"]).contains("grok usage --json"));
     f.untouched();
 }

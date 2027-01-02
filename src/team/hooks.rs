@@ -1,6 +1,7 @@
 //! Per-launch coordinator hooks. Worker transcripts come from the existing
 //! stream parser; never register a hook in the user's global configuration.
-use super::{config, journal, mcp, memory, monitor, project, quota, session, wake};
+use super::route::grok as grok_route;
+use super::{config, grok, journal, mcp, memory, monitor, project, quota, session, wake};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -176,6 +177,10 @@ pub fn attach(
         cmd.env(FALLBACK_EXE, canonical);
     } else {
         cmd.env_remove(FALLBACK_EXE);
+    }
+    // The hooks of Grok are in its profile.
+    if host == "grok" {
+        return Ok(());
     }
     let mode = if private { " --role-only" } else { "" };
     let mut hooks = json!({});
@@ -629,8 +634,244 @@ fn finish_turn(host: &str, id: &str, native: &str, turn: &str, input: &Value) ->
     memory::finish(id, native, turn, answer, &input["model"], messages)
 }
 
+/// Hooks for the generated Grok profile. Only the one before a team tool may
+/// stop anything, also when it fails.
+pub(super) fn grok_handlers(exe: &super::ExePaths) -> Result<Value> {
+    let command = |event| hook_command(exe, grok::BACKEND, "", event);
+    // When the program is missing, this form ends with 127 or 0. Only a hook
+    // with failClosed stops a call then. Exit 2 would stop any call or message.
+    let observe = command("PostToolUse")?;
+    let plain = || json!({"type":"command","command":observe,"timeout":5});
+    let mut hooks = json!({});
+    for event in [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PostToolUseFailure",
+        "PermissionDenied",
+        "Stop",
+        "StopCancelled",
+        "StopFailure",
+        "SessionEnd",
+    ] {
+        hooks[event] = json!([{"hooks":[plain()]}]);
+    }
+    hooks["PostToolUse"] =
+        json!([{"matcher":"^(mcp__)?parley_team__|^use_tool$","hooks":[plain()]}]);
+    // Grok tests a negation only against its own name, which has no mcp__.
+    hooks["PreToolUse"] = json!([
+        {"matcher":"^(mcp__)?parley_team__","hooks":[
+            {"type":"command","command":command("PreToolUse")?,"timeout":5,"failClosed":true}]},
+        {"matcher":"^(?!parley_team__)","hooks":[plain()]}
+    ]);
+    Ok(hooks)
+}
+
+/// One event of Grok under the names that the other hosts use.
+struct GrokEvent {
+    input: Value,
+    name: String,
+    /// The team tool that the model calls.
+    tool: Option<String>,
+    nested: bool,
+    /// Two spellings of a field contradict each other.
+    conflict: bool,
+}
+
+impl GrokEvent {
+    fn new(raw: &Value) -> Self {
+        let plain = |name: &str| name.replace('_', "").to_ascii_lowercase();
+        let mut input = json!({});
+        let mut conflict = false;
+        for (snake, camel) in [
+            ("session_id", "sessionId"),
+            ("prompt_id", "promptId"),
+            ("permission_mode", "permissionMode"),
+            ("tool_name", "toolName"),
+            ("tool_input", "toolInput"),
+            ("tool_use_id", "toolUseId"),
+            ("last_assistant_message", "lastAssistantMessage"),
+        ] {
+            let (a, b) = (&raw[snake], &raw[camel]);
+            conflict |= !a.is_null() && !b.is_null() && a != b;
+            input[snake] = if a.is_null() { b } else { a }.clone();
+        }
+        for key in ["prompt", "reason", "model"] {
+            input[key] = raw[key].clone();
+        }
+        let (a, b) = (&raw["hook_event_name"], &raw["hookEventName"]);
+        let (a, b) = (a.as_str().unwrap_or(""), b.as_str().unwrap_or(""));
+        conflict |= !a.is_empty() && !b.is_empty() && plain(a) != plain(b);
+        let given = plain(if a.is_empty() { b } else { a });
+        let name = GROK_EVENTS.iter().find(|name| plain(name) == given);
+        let args = &input["tool_input"];
+        let (a, b) = (&args["tool_name"], &args["toolName"]);
+        conflict |= !a.is_null() && !b.is_null() && a != b;
+        let tool = [&raw["tool_name"], &raw["toolName"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .find(|name| grok::parley_tool(name, args))
+            .map(|name| {
+                let name = match name {
+                    "use_tool" => args["tool_name"].as_str().or(args["toolName"].as_str()),
+                    name => Some(name),
+                };
+                let name = name.unwrap_or_default();
+                name.rsplit_once("parley_team__")
+                    .map_or(name, |(_, name)| name)
+                    .to_owned()
+            });
+        let nested = [
+            "agent_id",
+            "agentId",
+            "subagent_id",
+            "subagentId",
+            "agent_type",
+            "agentType",
+            "subagent_type",
+            "subagentType",
+        ]
+        .iter()
+        .any(|key| !matches!(&raw[*key], Value::Null) && raw[*key] != "");
+        Self {
+            input,
+            name: name.copied().unwrap_or_default().into(),
+            tool,
+            nested,
+            conflict,
+        }
+    }
+
+    /// Always an answer that Grok can read. Only a team tool is ever refused.
+    fn answer(&self) -> Value {
+        let out = if self.nested {
+            Err(anyhow::anyhow!("Only the manager can use the team."))
+        } else if self.conflict {
+            Err(anyhow::anyhow!("conflicting hook fields"))
+        } else {
+            self.apply()
+        };
+        let (deny, notice) = match out {
+            Ok(Some(seen)) => (seen.deny, seen.notice),
+            Ok(None) => (
+                self.tool.as_ref().map(|_| grok_route::UNAVAILABLE.into()),
+                None,
+            ),
+            Err(e) => (
+                self.tool
+                    .as_ref()
+                    .map(|_| format!("{} {e:#}", grok_route::UNAVAILABLE)),
+                None,
+            ),
+        };
+        if let Some(reason) = deny.filter(|_| self.name == "PreToolUse") {
+            return json!({"hookSpecificOutput":{"hookEventName":"PreToolUse",
+                "permissionDecision":"deny","permissionDecisionReason":reason}});
+        }
+        notice.map_or_else(|| json!({}), |text| json!({"systemMessage":text}))
+    }
+
+    fn apply(&self) -> Result<Option<grok_route::Seen>> {
+        let native = self.input["session_id"].as_str().unwrap_or("");
+        let turn = self.input["prompt_id"].as_str().unwrap_or("");
+        let event = self.name.as_str();
+        if std::env::var_os(super::route::KEY).is_none() || !session::valid_id(native) {
+            return Ok(None);
+        }
+        let prompt = self.input["prompt"].as_str().unwrap_or("");
+        let automatic = ["<system-reminder>", "<task-notification>"]
+            .iter()
+            .any(|tag| prompt.trim_start().starts_with(tag))
+            || wake::is_signal(grok::BACKEND, prompt);
+        let Some(seen) = grok_route::hook(&grok_route::Event {
+            name: event,
+            native,
+            input: &self.input,
+            tool: self.tool.as_deref(),
+            automatic,
+        })?
+        else {
+            return Ok(None);
+        };
+        if session::private() || seen.unavailable || seen.deny.is_some() || seen.id.is_empty() {
+            return Ok(Some(seen));
+        }
+        // The team works without the memory and the presence too.
+        let _ = self.record(&seen, native, turn, prompt, automatic);
+        Ok(Some(seen))
+    }
+
+    fn record(
+        &self,
+        seen: &grok_route::Seen,
+        native: &str,
+        turn: &str,
+        prompt: &str,
+        automatic: bool,
+    ) -> Result<()> {
+        let (id, model) = (&seen.id, &self.input["model"]);
+        let mut activity = json!({"at":project::now(),"status":"idle","model":model});
+        let mut row = json!({"team":id,"session":native,"turn":turn,"agent":"coordinator",
+            "backend":grok::BACKEND,"model":model,"ts_ms":project::now()});
+        match self.name.as_str() {
+            "UserPromptSubmit" if seen.begun => {
+                activity["status"] = json!("working");
+                if automatic {
+                    row["kind"] = json!("wake");
+                } else {
+                    row["question"] = json!(prompt);
+                }
+                // Without its ID the end could not be matched.
+                if !turn.is_empty() {
+                    memory::begin(id, &row)?;
+                }
+            }
+            "PreToolUse" => {
+                let name = self.input["tool_name"].as_str().unwrap_or("");
+                activity["status"] = json!("working");
+                activity["tool"] = json!(name.chars().take(60).collect::<String>());
+            }
+            "Stop" | "StopCancelled" | "StopFailure" => {
+                if let Some(unprompted) = seen.ended {
+                    if unprompted {
+                        row["kind"] = json!("wake");
+                        memory::begin(id, &row)?;
+                    }
+                    finish_turn(grok::BACKEND, id, native, turn, &self.input)?;
+                }
+            }
+            _ => return Ok(()),
+        }
+        project::write(&format!("live-{id}.json"), &activity)
+    }
+}
+
+const GROK_EVENTS: [&str; 10] = [
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "PermissionDenied",
+    "Stop",
+    "StopCancelled",
+    "StopFailure",
+    "SessionEnd",
+];
+
 pub fn run(host: &str, role_only: bool, sync_stop: bool) -> Result<()> {
     if std::env::var_os("PARLEY_WORKER").is_some() {
+        return Ok(());
+    }
+    if host == grok::BACKEND {
+        // Exit 2 would stop an ordinary tool or a message of the user.
+        let Ok(input) = serde_json::from_reader(std::io::stdin().take(8 * 1024 * 1024)) else {
+            std::process::exit(1);
+        };
+        println!("{}", GrokEvent::new(&input).answer());
+        return Ok(());
+    }
+    // Grok also reads the settings of Claude and Cursor.
+    if std::env::var("PARLEY_GROK_MANAGER").as_deref() == Ok("1") {
         return Ok(());
     }
     ensure!(super::launcher::HOSTS.contains(&host), "unknown CLI");
@@ -967,6 +1208,87 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn grok_route_events_keep_one_meaning() {
+        // The form that the guide describes, with both spellings.
+        let call = json!({"hook_event_name":"PreToolUse","hookEventName":"pre_tool_use",
+            "session_id":"00000000-0000-4000-8000-000000000001","permission_mode":"default",
+            "toolUseId":"fixture-1","tool_name":"parley_team__list",
+            "tool_input":{"tool_name":"parley_team__list","tool_input":{}}});
+        let e = GrokEvent::new(&call);
+        assert!(e.name == "PreToolUse" && !e.conflict && !e.nested);
+        assert_eq!(e.tool.as_deref(), Some("list"));
+        assert_eq!(e.input["tool_use_id"], "fixture-1");
+        let denied = |v: &Value| {
+            GrokEvent::new(v).answer()["hookSpecificOutput"]["permissionDecision"] == "deny"
+        };
+        // Without a window of Parley there is no team.
+        assert!(denied(&call));
+        let with = |key: &str, value: &str| {
+            let mut v = call.clone();
+            v[key] = json!(value);
+            v
+        };
+        assert!(GrokEvent::new(&with("sessionId", "other")).conflict);
+        for key in ["agent_type", "subagentType", "agent_id"] {
+            let nested = with(key, "explore");
+            assert!(GrokEvent::new(&nested).nested && denied(&nested));
+        }
+        for (name, input) in [
+            (
+                "run_terminal_command",
+                json!({"command":"parley_team__list"}),
+            ),
+            ("use_tool", json!({"tool_name":"linear__save"})),
+            ("search_tool", json!({"query":"parley_team__list"})),
+        ] {
+            let mut v = with("sessionId", "other");
+            v["tool_name"] = json!(name);
+            v["tool_input"] = input;
+            assert_eq!(GrokEvent::new(&v).answer(), json!({}), "{name}");
+        }
+        let mut wrapped = with("tool_name", "use_tool");
+        wrapped["tool_input"] = json!({"toolName":"mcp__parley_team__spawn"});
+        assert_eq!(GrokEvent::new(&wrapped).tool.as_deref(), Some("spawn"));
+        assert!(denied(&wrapped));
+        wrapped["tool_input"]["tool_name"] = json!("linear__save");
+        assert!(GrokEvent::new(&wrapped).conflict);
+        for v in [
+            json!({}),
+            json!([1]),
+            json!({"hookEventName":"user_prompt_submit"}),
+        ] {
+            assert_eq!(GrokEvent::new(&v).answer(), json!({}));
+        }
+    }
+
+    #[test]
+    fn grok_route_only_the_gate_can_fail_closed() {
+        let missing = crate::team::ExePaths {
+            stable: "/nonexistent/parley".into(),
+            canonical: Some("/nonexistent/v1/parley".into()),
+        };
+        let hooks = grok_handlers(&missing).unwrap();
+        assert_eq!(hooks.as_object().unwrap().len(), GROK_EVENTS.len());
+        for (event, groups) in hooks.as_object().unwrap() {
+            for group in groups.as_array().unwrap() {
+                let hook = &group["hooks"][0];
+                let gate = hook["failClosed"] == true;
+                assert_eq!(
+                    gate,
+                    group["matcher"] == "^(mcp__)?parley_team__",
+                    "{event}"
+                );
+                let out = Command::new("/bin/sh")
+                    .args(["-c", hook["command"].as_str().unwrap()])
+                    .env_remove(FALLBACK_EXE)
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.success(), !gate, "{event}");
+            }
+        }
     }
 
     #[test]

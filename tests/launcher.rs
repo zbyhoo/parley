@@ -1,5 +1,13 @@
 //! No credentials, native session data or network access required.
 mod common;
+#[path = "common/grok.rs"]
+pub mod grok;
+#[path = "launcher/grok_window.rs"]
+mod grok_window;
+#[path = "common/stdio.rs"]
+mod stdio;
+#[path = "common/grok_window.rs"]
+pub mod window;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -7,6 +15,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use window::pty;
 
 fn parley(root: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_parley"));
@@ -91,7 +100,7 @@ fn catalog_uses_local_sources_and_refreshes_missing_agy() {
     assert_eq!(catalog["codex"]["installed"], false);
     assert_eq!(catalog["claude"]["models"], json!(["claude-test"]));
     assert_eq!(catalog["pi"]["models"], json!(["local"]));
-    for backend in ["claude", "codex", "pi", "agy"] {
+    for backend in ["agy", "claude", "codex", "grok", "pi"] {
         let search = catalog[backend]["web_search"].as_str().unwrap();
         assert_eq!(search.contains("built in"), backend != "pi", "{search}");
     }
@@ -283,26 +292,6 @@ fn interactive(d: &Path, args: &[&str], env: &[(&str, &str)]) {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-}
-
-fn pty() -> (fs::File, fs::File) {
-    use std::os::fd::FromRawFd;
-    let (mut master, mut slave) = (-1, -1);
-    unsafe {
-        assert_eq!(
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut()
-            ),
-            0
-        );
-    }
-    let _master = unsafe { fs::File::from_raw_fd(master) };
-    let slave = unsafe { fs::File::from_raw_fd(slave) };
-    (_master, slave)
 }
 
 #[test]
@@ -765,7 +754,7 @@ fn manager_role_reaches_mcp_and_resumed_coordinators_in_both_modes() {
                 "Queue only dependent steps",
                 "Check web_search before promising online research",
                 "recheck fixes",
-                "largest weekly headroom",
+                "largest known headroom",
                 "behind provider",
                 "already having an open agent there is not a reason",
                 "Unknown does not mean full",

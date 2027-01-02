@@ -843,7 +843,7 @@ mod tests {
             ..Default::default()
         };
         for (w, h, expected) in [
-            (132, 28, "agy 60% sprzed 05h00"),
+            (132, 28, "agy sprzed 05h00"),
             (80, 12, "codex 3% mało"),
             (38, 28, "codex 3% mało"),
             (38, 10, ""),
