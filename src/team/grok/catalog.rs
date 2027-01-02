@@ -258,7 +258,18 @@ fn grok_worker_catalog_retry() -> Result<()> {
     assert!(refresh_locked(&path, soon(), fail).is_err());
     let lock = journal::open(&path.with_extension("lock"), true)?;
     lock.set_modified(std::time::SystemTime::now() - Duration::from_secs(31))?;
-    refresh_locked(&path, None, || Ok(()))?;
+    // A process forked by a parallel test holds the inherited lock until exec,
+    // and an automatic refresh then rightly skips its turn.
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut probed = false;
+    while !probed && Instant::now() < until {
+        refresh_locked(&path, None, || {
+            probed = true;
+            Ok(())
+        })?;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(probed, "no retry after the cooldown");
     assert_eq!(lock.metadata()?.len(), 0);
     // Another process is reading it.
     lock.lock()?;
