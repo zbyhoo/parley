@@ -124,6 +124,9 @@ pub struct Snapshot {
     pub coordinator: String,
     #[serde(default)]
     pub custom_limits: bool,
+    /// True in snapshots written with `Job::results` FIFO delivery tracking.
+    #[serde(default)]
+    pub delivery_queue: bool,
     pub parallel: Option<usize>,
     pub depth: Option<usize>,
     /// The last work of the team. Missing in older snapshots.
@@ -284,7 +287,19 @@ impl Store {
                         .context("team turn counter exhausted")?,
                 );
                 if !job.profile.persistent {
-                    job.history.clear();
+                    job.clear_ephemeral_snapshot_fields();
+                } else {
+                    let mut last_turn = 0;
+                    for entry in &job.results {
+                        ensure!(
+                            entry.turn > last_turn
+                                && entry.turn <= job.turn
+                                && entry.payload.is_object()
+                                && (entry.result.is_some() || entry.turn == job.turn),
+                            "invalid saved pending result"
+                        );
+                        last_turn = entry.turn;
+                    }
                 }
                 job.history.drain(..job.history.len().saturating_sub(20));
             }
@@ -313,7 +328,7 @@ impl Store {
             .iter()
             .map(|j| {
                 if j.profile.persistent {
-                    json!(j)
+                    j.snapshot_json()
                 } else {
                     let mut role = Job::new(j.next_profile().clone());
                     role.turn = j.turn;
@@ -334,6 +349,7 @@ impl Store {
             data["grok_source"] = json!(super::grok::catalog::source()?);
         }
         data["custom_limits"] = json!(true);
+        data["delivery_queue"] = json!(true);
         data["jobs"] = json!(records);
         {
             let mut writer = std::io::BufWriter::new(&mut file);

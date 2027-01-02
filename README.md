@@ -186,29 +186,35 @@ zmian, testy i przeglądy domyślnie zleca agentom Parley. To instrukcja
 dla zarządcy. Nadal ma własne narzędzia i może sam wykonać krok, którego
 nie da się przekazać agentowi.
 
-- Przy większym zadaniu zarządca może zlecić różnym dostawcom niezależne
-  badanie tego samego problemu, a potem poprosić ich o porównanie wniosków.
-  Przedstawia jeden plan i kwestie wymagające decyzji.
+- Przy zadaniach wielowariantowych, niepewnych lub ryzykownych, gdy dostępne
+  są co najmniej dwa CLI, zarządca może zlecić panelowi niezależne badanie tego
+  samego problemu, a potem porównanie wniosków. Przedstawia jeden plan i kwestie
+  wymagające decyzji. Przy małych lub niepodzielnych zadaniach nie dzieli pracy
+  na zbędne fazy — wystarcza jeden agent i testy.
 - Niezależne prace ruszają równolegle. Agenci pracują w tym samym katalogu.
   Parley nie tworzy im osobnych kopii i nie blokuje edytowanych plików.
   Przydziel im rozłączne zakresy pracy.
 - Zmiany domyślnie sprawdza agent z innego CLI. Gdy dostępne jest tylko
   jedno CLI, przegląd może wykonać inny agent tego samego dostawcy.
-  Drobne zadanie może wykonać jeden agent.
+  Złożone lub ryzykowne zadania i merytoryczne przeglądy dostają najmocniejszy
+  odpowiedni model i poziom `high`, lekki przegląd niskiego ryzyka może użyć
+  poziomu `medium`, a trywialne zmiany mogą pominąć przegląd.
 - Nowe, osobne zadanie domyślnie dostaje nowego agenta (`spawn`) z czystym
   kontekstem i krótką nazwą od zadania (np. `poprawka-budzenia`), a nie od CLI,
-  modelu ani dawnej roli. Gdy w zespole ktoś już pracuje lub ma zostać, panel
-  również uruchamia się przez `spawn` z tym samym zadaniem zamiast `set_team`.
-  Do istniejącego agenta (`send`) zarządca wraca tylko wtedy, gdy potrzebny jest
-  jego kontekst (poprawki lub pytania do jego własnej pracy, dokończenie,
-  ponowne sprawdzenie uwag). Zmiana modelu, `effort` lub roli przez `update`
-  zachowuje rozmowę (nową sesję zaczyna `clear_memory: true` albo zmiana
-  backendu). Po odebraniu wyniku zarządca sam usuwa (`remove`) niepotrzebnych
-  agentów, których stworzył; `remove` domyślnie chroni agentów pracujących,
-  z kolejką, wstrzymanych, czekających na dzieci, z pytaniem lub nieodebranym
-  wynikiem (wyjątek: `force: true` na prośbę użytkownika). W zwykłej sesji
-  (bez `--private`) przy włączonej pamięci projektu udane tury trwałych agentów
-  pozostają w pamięci projektu.
+  modelu ani dawnej roli; nie kolejkuje się niezwiązanych zadań na zajętym
+  agencie. Gdy w zespole ktoś już pracuje lub ma zostać, panel również uruchamia
+  się przez `spawn` z tym samym zadaniem zamiast `set_team`. Zarządca sprawdza
+  katalog modeli (`models`) tylko wtedy, gdy lista lub limity są nieznane albo
+  nieaktualne. Do istniejącego agenta (`send`) zarządca wraca tylko wtedy, gdy
+  potrzebny jest jego kontekst (poprawki lub pytania do jego własnej pracy,
+  dokończenie, ponowne sprawdzenie uwag). Zmiana modelu, `effort` lub roli
+  przez `update` zachowuje rozmowę (nową sesję zaczyna `clear_memory: true`
+  albo zmiana backendu). Po odebraniu wyniku zarządca sam usuwa (`remove`)
+  niepotrzebnych agentów, których stworzył; `remove` domyślnie chroni agentów
+  pracujących, z kolejką, wstrzymanych, czekających na dzieci, z pytaniem lub
+  nieodebranym wynikiem (wyjątek: `force: true` na prośbę użytkownika). W zwykłej
+  sesji (bez `--private`) przy włączonej pamięci projektu udane tury trwałych
+  agentów pozostają w pamięci projektu.
 - Możesz ograniczyć liczbę agentów, wybór dostawcy i koszt albo poprosić
   o samo przygotowanie zespołu. Role bez zadań czekają na polecenie.
 
@@ -733,6 +739,26 @@ m.in. czas, liczbę wywołań narzędzi i raportowane tokeny. Brak pomiaru
 nie oznacza zera. Liczniki dotyczą agentów i zależą od danych zwróconych
 przez CLI. Nie obejmują całego kosztu rozmowy z zarządcą.
 
+W sesjach nieprywatnych dziennik (`parley logs`) zapisuje też bez treści
+rozmów dwa rodzaje zdarzeń związanych z czasem obsługi:
+
+- `user_handling` — pomiar po stronie zarządcy z podziałem na `stage`:
+  `first_response` (`first_response_ms` do pierwszej odpowiedzi, gdy praca
+  trwa w tle lub czekają nieodebrane wyniki) oraz `final` (`final_response_ms`
+  od wiadomości użytkownika do końcowej odpowiedzi; przy wznowieniu przez
+  budzenie także `last_turn_ms` i `async_resumed: true`). Brak `final` **nie
+  oznacza braku odpowiedzi** — pojawia się, gdy korelacja zostanie przerwana
+  (np. przez wcześniejszą pracę w tle, przerwanie lub błąd tury), użytkownik
+  wyśle kolejne wiadomości przed zakończeniem sprawy, w trybie bez budzenia
+  albo w Groku po budzeniu (Grok mierzy odpowiedź synchroniczną lub
+  `first_response`, bez przypisywania asynchronicznego `final` po wznowieniu).
+  W takich sytuacjach zarejestrowane czasy mogą być zaniżone względem
+  pełnego czasu zakończenia wszystkich zadań.
+- `result_delivered` — zdarzenie dla konkretnego agenta i tury (`turn`,
+  `status`, `delivered_ms`, `delivery_delay_ms`), pokazujące opóźnienie
+  pierwszego faktycznego odbioru wyniku lub pytania przez imienne
+  `wait({"name": ...})` względem zakończenia tury agenta.
+
 ## Powrót do pracy
 
 W tym samym katalogu `parley sessions` pokazuje zapisane sesje, od ostatnio
@@ -975,7 +1001,7 @@ rozmowie wystarczy, że opiszesz zarządcy, co chcesz zrobić.
 | `list` | Krótki stan zespołu, m.in. czas pracy `work_ms`, czas ciszy `silent_ms`, liczba narzędzi `tools` i powtórzeń `repeats`. |
 | `inspect` | Ostatnie operacje (`operations`), podsumowania tur (`turns`) albo oczyszczony podgląd wyniku (`result`). |
 | `wait` | Odbiór zdarzeń całego zespołu lub wyniku wskazanego agenta. |
-| `update` | Zmiana profilu lub ustawień; zmiana modelu, `effort` lub roli zachowuje rozmowę, nową sesję otwiera `clear_memory: true` lub zmiana backendu. |
+| `update` | Zmiana profilu lub ustawień; zmiana modelu, `effort` lub roli zachowuje rozmowę, nową sesję otwiera `clear_memory: true` lub zmiana backendu. Zmiana `persistent` wymaga zakończenia lub zatrzymania aktywnej/zakolejkowanej/wstrzymanej pracy i odebrania zaległych wyników przez `wait(name)` (włączenie trwałości czyści też wcześniejszy efemeryczny raport rundy przed `round(consult)`). |
 | `stop`, `remove` | Zatrzymanie pracy z zachowaniem roli albo usunięcie niepotrzebnego agenta po odebraniu wyniku (`remove` odmawia dla pracujących, z kolejką, wstrzymanych, czekających na dzieci, z pytaniem lub nieodebranym wynikiem, chyba że podano `force: true` na prośbę użytkownika; w zwykłej sesji przy włączonej pamięci projektu udane tury trwałych agentów zostają w pamięci projektu). |
 
 Od 1.0 `list()` zwraca skrót. W odpowiedzi nadal są `agents`, `settings`
@@ -985,8 +1011,12 @@ wciąż zwraca pełną tablicę.
 
 `inspect({"name":"anna","section":"operations","limit":5})` pokazuje
 najnowsze wpisy jako pierwsze. Domyślny limit to 5, dopuszczalne
-wartości to 1–20. Podgląd wyniku może być skrócony. Gdy agent czeka
-na decyzję, treść pytania odczytasz tylko przez `wait({"name":"anna"})`.
+wartości to 1–20. Podgląd wyniku może być skrócony. Imienne
+`wait({"name":"anna"})` odbiera w kolejności FIFO najstarszą nieodebraną
+turę tego agenta (wynik, pytanie, błąd lub limit) i potwierdza tylko tę
+jedną turę; kolejne wywołania zwracają następne nieodebrane tury po kolei.
+Gdy agent czeka na decyzję, treść pytania odczytasz tylko przez
+`wait({"name":"anna"})`.
 
 Przy integracji czytaj także drugi blok tekstowy odpowiedzi MCP.
 Może zawierać zdarzenia, przypomnienie o kolejce i powiadomienia
@@ -994,11 +1024,11 @@ o zgłoszeniach. W Groku może też zawierać stan budzenia `wake`.
 W Groku `wait()` odpowiada od razu. W innych CLI czeka do 30 sekund przy dwóch pierwszych pustych
 przekroczeniach czasu, potem do 90 sekund (z poszanowaniem krótszego limitu
 klienta), i wraca od razu przy pierwszym zdarzeniu. `wait({"ack":[42]})`
-potwierdza obsłużone zdarzenie. `yield_turn`
+potwierdza obsłużone zdarzenie, ale samo `ack` ani podgląd nie dostarczają
+tekstu odpowiedzi lub pytania i nie oznaczają ich przeczytania. `yield_turn`
 (`reason: "user_decision" | "user_requested_no_wait"`) pozwala zarządcy
 zakończyć turę mimo pracujących agentów i obowiązuje do następnej prawdziwej
-wiadomości użytkownika. Podgląd ani samo
-potwierdzenie nie oznaczają przeczytania pytania. Po odczycie pytania
+wiadomości użytkownika. Po odczycie pytania
 pierwszy `send` do tego agenta ma zawierać odpowiedź użytkownika.
 
 Do współpracy w projekcie służą `activity`, `message` i `inbox`, a do

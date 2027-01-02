@@ -1078,6 +1078,7 @@ fn peer_delivery_is_scoped_and_limited_and_queued_work_survives() {
     );
     c.call("stop", json!({"name":"sender"}));
     assert_eq!(c.call("wait", json!({"name":"receiver"}))["status"], "done");
+    assert_eq!(c.call("wait", json!({"name":"receiver"}))["status"], "done");
     let input = fs::read_to_string(d.join("receiver.last")).unwrap();
     assert!(input.contains("one") && input.contains("two"), "{input}");
 }
@@ -2638,8 +2639,10 @@ esac
     receiver["persistent"] = json!(false);
     c.call("spawn", json!({"agents":[sender,receiver]}));
     assert_eq!(c.call("wait", json!({"name":"sender"}))["result"], "sent");
-    let r = c.call("wait", json!({"name":"receiver"}));
-    assert_eq!(r["result"].as_str().unwrap().len(), 70003);
+    for _ in 0..35 {
+        let r = c.call("wait", json!({"name":"receiver"}));
+        assert_eq!(r["result"].as_str().unwrap().len(), 70003);
+    }
     assert!(
         fs::read_to_string(d.join("received"))
             .unwrap()
@@ -2850,8 +2853,10 @@ fn an_answer_runs_before_earlier_work_and_stop_discards_a_question() {
     fs::write(d.join("release"), "").unwrap();
     asked(&c.call("wait", json!({"name":"editor"})), 1);
     c.call("send", json!({"name":"editor","message":"the-answer"}));
-    let state = c.call("wait", json!({"name":"editor"}));
-    assert_eq!(state["result"], "response-editor");
+    for _ in 0..2 {
+        let state = c.call("wait", json!({"name":"editor"}));
+        assert_eq!(state["result"], "response-editor");
+    }
     // The last turn is the earlier work, with the answer already in its history.
     let input = fs::read_to_string(d.join("editor.last")).unwrap();
     let (history, task) = input.split_once("Current task from").unwrap();
@@ -3009,10 +3014,12 @@ fn a_message_sent_before_reading_a_question_is_not_an_answer() {
     assert_eq!(state["status"], "running");
     assert!(state["question"].is_null() && state["note"].is_null());
     // The restored question can interrupt this wait while queued turns run.
-    assert_eq!(
-        c.wait_with_alarm("wait", "editor", "editor", "question")["status"],
-        "done"
-    );
+    for _ in 0..3 {
+        assert_eq!(
+            c.wait_with_alarm("wait", "editor", "editor", "question")["status"],
+            "done"
+        );
+    }
     let input = fs::read_to_string(d.join("editor.last")).unwrap();
     let place = |text: &str| input.find(text).unwrap();
     assert!(place("the-answer") < place("early-one"));
@@ -3044,7 +3051,9 @@ fn settings_can_change_during_a_turn_with_queued_messages() {
     });
     c.call("update", json!({"name":"receiver","effort":"fast"}));
     fs::write(d.join("peer-release"), "").unwrap();
-    c.call("wait", json!({"name":"receiver"}));
+    for _ in 0..3 {
+        assert_eq!(c.call("wait", json!({"name":"receiver"}))["status"], "done");
+    }
     assert_eq!(
         fs::read_to_string(d.join("receiver.flags")).unwrap(),
         "edit\nsecond\nfast\n"
@@ -5116,8 +5125,8 @@ fn events_history_is_bounded_and_survives_reuse_and_resume() {
         c.call("send", json!({"name":"role","message":"hello"}));
     }
     until(|| c.call("list", json!({}))["agents"][0]["status"] == "done");
-    let last = c.call("wait", json!({"name":"role"}));
-    assert_eq!(last["turn"], 21);
+    let first = c.call("wait", json!({"name":"role"}));
+    assert_eq!(first["turn"], 1);
     drop(c);
     let mut c = fixture(d);
     c.bind("turns");
@@ -5131,8 +5140,9 @@ fn events_history_is_bounded_and_survives_reuse_and_resume() {
     assert_eq!(items[19]["turn"], 2);
     let page = c.event_page(json!({}));
     assert_eq!(page["remaining"], 10);
-    assert_eq!(page["events"][0]["turn"], 1);
-    c.call("remove", json!({"name":"role"}));
+    assert_eq!(page["events"][0]["turn"], 2);
+    c.reject("remove", json!({"name":"role"}));
+    c.call("remove", json!({"name":"role","force":true}));
     let mut p = profile("role");
     p["task"] = json!("forbidden");
     c.call("spawn", json!({"agents":[p]}));

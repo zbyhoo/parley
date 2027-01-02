@@ -100,9 +100,16 @@ pub(super) struct TurnSummary {
 }
 
 impl Pending {
+    pub fn matches_agent(&self, job: &Job) -> bool {
+        self.source_agent.as_ref().or(self.event.agent.as_ref()) == Some(&job.profile.name)
+    }
+
+    pub fn matches_turn(&self, job: &Job, turn: u64) -> bool {
+        self.event.turn == turn && self.matches_agent(job)
+    }
+
     pub fn matches(&self, job: &Job) -> bool {
-        self.event.turn == job.turn
-            && self.source_agent.as_ref().or(self.event.agent.as_ref()) == Some(&job.profile.name)
+        self.matches_turn(job, job.turn)
     }
 }
 

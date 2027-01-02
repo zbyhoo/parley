@@ -81,9 +81,10 @@ nawet po błędzie.
 | Powiadomienie o zgłoszeniu | `requests[].notice` | `request_list({"ack":[9]})` |
 
 Te trzy rodzaje wpisów mają osobną numerację. Potwierdzaj tylko obsłużone wpisy.
-W obu tablicach `ack` podaj od 1 do 10 dodatnich numerów. W `wait` numery
-muszą być różne, w `request_list` mogą się powtarzać. Po potwierdzeniu
-`wait` kontynuuje oczekiwanie poza Grokiem.
+Samo `ack` nie dostarcza tekstu odpowiedzi ani pytania i nie oznacza ich
+odebrania ani przeczytania. W obu tablicach `ack` podaj od 1 do 10 dodatnich
+numerów. W `wait` numery muszą być różne, w `request_list` mogą się powtarzać.
+Po potwierdzeniu `wait` kontynuuje oczekiwanie poza Grokiem.
 
 ## 3. Oczekiwanie, pytania i wznowienie
 
@@ -121,16 +122,22 @@ Launcher Codexa ustawia `tool_timeout_sec=75` dla `parley_team`, co daje
 45 sekund zapasu na obsługę wywołania.
 
 **Pytanie wymaga imiennego `wait`.** Otrzymasz `question: true` i treść
-pytania w `result`. Samo `ack` ani podgląd nie oznaczają odczytu.
-Zapytaj użytkownika. Pierwszy `send` do tego agenta po odczycie ma przekazać
-odpowiedź użytkownika. Wcześniejsze wiadomości czekają w kolejce.
+pytania w `result`. Samo `ack` ani podgląd (`inspect`) nie dostarczają tekstu
+i nie oznaczają odczytu. Zapytaj użytkownika. Pierwszy `send` do tego agenta
+po odczycie ma przekazać odpowiedź użytkownika. Wcześniejsze wiadomości czekają
+w kolejce.
 
-Imienne `wait` zwraca odpowiedź agenta w `result`, jeśli jest dostępna.
-Po dostarczeniu wyniku automatycznie potwierdza tylko zdarzenie kończące
-bieżącą turę (`result`, `question`, `error` lub `limit`). Ostrzeżenia
+Imienne `wait({"name":"anna"})` odbiera w kolejności FIFO najstarszą
+nieodebraną zakończoną turę agenta (wynik, pytanie, błąd lub limit) i zwraca
+jej odpowiedź w `result`, jeśli jest dostępna. Po dostarczeniu automatycznie
+potwierdza wyłącznie zdarzenie kończące tę jedną turę (oraz oznacza ewentualne
+pytanie tej tury jako przeczytane). Kolejne wywołania `wait({"name":"anna"})`
+odbierają następne nieodebrane tury po kolei; gdy w kolejce agenta zbierze się
+zbyt wiele nieodebranych wyników, `wait()` zgłasza `uncollected`, a kolejne
+zadania w kolejce czekają na odbiór wcześniejszych. Ostrzeżenia
 `permission_denied`, `silence` i `loop` potwierdź osobno przez `wait` z `ack`.
-Sprawdź `turn` przed przypisaniem wyniku do zdarzenia. Dla starszej tury
-poszukaj podsumowania w `inspect`.
+Sprawdź `turn` przed przypisaniem wyniku do zdarzenia. Podgląd starszej
+aktywności lub wyniku znajdziesz w `inspect`.
 
 Po wznowieniu wracają zapisane, niepotwierdzone zdarzenia. Przed
 `send({"name":"anna","resume_pending":true})` sprawdź skutki przerwanej

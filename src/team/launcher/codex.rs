@@ -304,7 +304,11 @@ fn parse(file: &str) -> Option<Settings> {
 
 // Rewrite an explicit override in place, including after 'exec'. Do not touch
 // any arguments unless we can preserve the original setting.
-pub(super) fn manager(cmd: &mut std::process::Command, cli: &mut [String]) -> Option<()> {
+pub(super) fn manager(
+    cmd: &mut std::process::Command,
+    cli: &mut [String],
+    resumed: bool,
+) -> Option<()> {
     let mut cwd = std::env::current_dir().ok()?;
     let mut profile = None;
     let mut direct = None;
@@ -375,6 +379,9 @@ pub(super) fn manager(cmd: &mut std::process::Command, cli: &mut [String]) -> Op
         cli[i].replace_range(start.., &value);
     } else {
         cmd.arg("-c").arg(format!("developer_instructions={value}"));
+    }
+    if !resumed {
+        cmd.env("PARLEY_GUIDE_IN_SYSTEM", "1");
     }
     Some(())
 }

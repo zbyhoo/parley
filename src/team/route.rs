@@ -91,6 +91,9 @@ pub(super) struct Turn {
     /// have got their answers, None that memory has never been off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     private_gen: Option<u64>,
+    /// Active user-handling timing state for reliable manager-response metrics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handling: Option<Handling>,
 }
 
 /// An event of the coordinator and when its hook was launched, if known.
@@ -193,6 +196,170 @@ impl Turn {
     fn finish(&mut self) -> bool {
         self.finalized_gen.replace(self.turn_gen) != Some(self.turn_gen)
     }
+
+    pub(super) fn has_handling(&self) -> bool {
+        self.handling.is_some()
+    }
+
+    pub(super) fn clear_handling(&mut self) {
+        self.handling = None;
+    }
+
+    pub(super) fn begin_handling(&mut self, now: u64, allow_async_final: bool) {
+        self.handling = Some(Handling {
+            user_gen: self.user_gen,
+            started_ms: now,
+            active_turn_gen: self.turn_gen,
+            turn_started_ms: now,
+            in_wake: false,
+            allow_async_final,
+            first_response_ms: None,
+            wake_resumes: 0,
+            continuations: 0,
+        });
+    }
+
+    pub(super) fn keep_handling_same_turn(&mut self, is_wake: bool) {
+        let matches = self
+            .handling
+            .as_ref()
+            .is_some_and(|h| h.in_wake == is_wake && h.first_response_ms.is_some() == is_wake);
+        if matches && let Some(h) = &mut self.handling {
+            h.user_gen = self.user_gen;
+            h.active_turn_gen = self.turn_gen;
+        } else {
+            self.handling = None;
+        }
+    }
+
+    pub(super) fn resume_handling(&mut self, now: u64) {
+        let valid = self.handling.as_ref().is_some_and(|h| {
+            h.allow_async_final && h.user_gen == self.user_gen && h.first_response_ms.is_some()
+        });
+        if valid && let Some(h) = &mut self.handling {
+            h.active_turn_gen = self.turn_gen;
+            h.turn_started_ms = now;
+            h.in_wake = true;
+            h.wake_resumes = h.wake_resumes.saturating_add(1);
+        } else {
+            self.handling = None;
+        }
+    }
+
+    pub(super) fn finish_handling(
+        &mut self,
+        now: u64,
+        wake: bool,
+        pending: bool,
+        agents_busy: bool,
+        pending_wake: bool,
+        aborted: bool,
+    ) -> Option<journal::UserHandling> {
+        if aborted || self.ended_gen == Some(self.turn_gen) || self.interrupted || pending {
+            self.handling = None;
+            return None;
+        }
+        let h = self.handling.as_mut()?;
+        if h.user_gen != self.user_gen || h.active_turn_gen != self.turn_gen {
+            return None;
+        }
+        let Some(elapsed_ms) = now.checked_sub(h.started_ms) else {
+            self.handling = None;
+            return None;
+        };
+        let pending_work = agents_busy || pending_wake;
+        if !h.in_wake {
+            if h.first_response_ms.is_some() {
+                return None;
+            }
+            h.first_response_ms = Some(elapsed_ms);
+            let continuations = h.continuations;
+            if pending_work {
+                // Agents are still working or have uncollected results awaiting wake:
+                // report the confirmed first-response segment, and keep state only when
+                // this prompt owns the async resumption (no pre-existing work).
+                if !wake || !h.allow_async_final {
+                    self.handling = None;
+                }
+                return Some(journal::UserHandling {
+                    stage: "first_response",
+                    first_response_ms: elapsed_ms,
+                    final_response_ms: None,
+                    last_turn_ms: None,
+                    async_resumed: None,
+                    agents_busy,
+                    pending_wake,
+                    wake_resumes: 0,
+                    continuations,
+                });
+            }
+            self.handling = None;
+            return Some(journal::UserHandling {
+                stage: "final",
+                first_response_ms: elapsed_ms,
+                final_response_ms: Some(elapsed_ms),
+                last_turn_ms: None,
+                async_resumed: Some(false),
+                agents_busy: false,
+                pending_wake: false,
+                wake_resumes: 0,
+                continuations,
+            });
+        }
+        // Asynchronous wake resumption turn.
+        if pending_work {
+            // Intermediate wake response while agents are still running or results remain uncollected.
+            return None;
+        }
+        let first_response_ms = h.first_response_ms?;
+        let last_turn_ms = now.checked_sub(h.turn_started_ms);
+        let wake_resumes = h.wake_resumes;
+        let continuations = h.continuations;
+        self.handling = None;
+        Some(journal::UserHandling {
+            stage: "final",
+            first_response_ms,
+            final_response_ms: Some(elapsed_ms),
+            last_turn_ms,
+            async_resumed: Some(true),
+            agents_busy: false,
+            pending_wake: false,
+            wake_resumes,
+            continuations,
+        })
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Per-user-message timing state kept atomically in `.route`.
+/// Tracks only confirmed segments without storing any message content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Hash))]
+struct Handling {
+    user_gen: u64,
+    started_ms: u64,
+    active_turn_gen: u64,
+    turn_started_ms: u64,
+    #[serde(default)]
+    in_wake: bool,
+    #[serde(default = "default_true")]
+    allow_async_final: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_response_ms: Option<u64>,
+    #[serde(default)]
+    wake_resumes: u32,
+    #[serde(default)]
+    continuations: u32,
+}
+
+fn is_synthetic_prompt(host: &str, text: &str) -> bool {
+    host == "claude"
+        && ["<system-reminder>", "<task-notification>"]
+            .iter()
+            .any(|tag| text.trim_start().starts_with(tag))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,6 +375,7 @@ pub(super) enum SyncStop {
         id: String,
         unavailable: bool,
         finalize: bool,
+        metric: Option<journal::UserHandling>,
     },
 }
 
@@ -217,6 +385,7 @@ pub(super) enum AsyncStop {
         id: String,
         unavailable: bool,
         finalize: bool,
+        metric: Option<journal::UserHandling>,
     },
 }
 
@@ -365,6 +534,8 @@ pub(super) struct Seen {
     /// The message came during a turn, which can still pass it to the next one,
     /// or memory must not keep it.
     pub hidden: bool,
+    /// Reliable user-handling latency metric emitted when a turn finalizes.
+    pub metric: Option<journal::UserHandling>,
 }
 
 fn write(path: &Path, route: &Route) -> Result<()> {
@@ -590,6 +761,9 @@ impl Route {
         if let Origin::New(id) = origin {
             self.turn.advance(false, Some(id));
             self.turn.mark(h);
+            // Unprompted turns (e.g. Claude shell commands or queued follow-ups)
+            // have no reliable prompt timestamp and are not Parley wakeups.
+            self.turn.handling = None;
             if h.born.is_none() && self.turn.private_gen.is_some() {
                 // It can also be an earlier turn with a private message.
                 self.turn.hide();
@@ -597,6 +771,31 @@ impl Route {
             self.phase = Phase::Working(Some(id));
         }
         origin == Origin::Old
+    }
+
+    fn begin_handling(&mut self, now: u64, allow_async_final: bool) {
+        self.turn.begin_handling(now, allow_async_final);
+    }
+
+    fn resume_handling(&mut self, now: u64) {
+        self.turn.resume_handling(now);
+    }
+
+    fn finish_handling(
+        &mut self,
+        now: u64,
+        agents_busy: bool,
+        pending_wake: bool,
+        aborted: bool,
+    ) -> Option<journal::UserHandling> {
+        self.turn.finish_handling(
+            now,
+            self.wake,
+            self.pending,
+            agents_busy,
+            pending_wake,
+            aborted,
+        )
     }
 
     fn foreign(&self, native: &str) -> bool {
@@ -632,17 +831,27 @@ impl Route {
                 id: self.current.id.clone(),
                 unavailable: self.current.unavailable.is_some(),
                 finalize: false,
+                metric: None,
             }
         })
     }
 
     /// The synchronous handler has not answered in time, so Claude has ended the
     /// turn without it.
-    fn give_up(&mut self, h: &Hook, end: End) -> AsyncStop {
+    fn give_up(&mut self, h: &Hook, end: End, activity: Option<&Activity>) -> AsyncStop {
+        self.give_up_at(h, end, activity, super::project::now())
+    }
+
+    fn give_up_at(
+        &mut self,
+        h: &Hook,
+        end: End,
+        activity: Option<&Activity>,
+        now: u64,
+    ) -> AsyncStop {
         if let Some(outcome) = self.verdict(h, end) {
             return outcome;
         }
-        let now = super::project::now();
         self.turn.expect_continuation = false;
         // Later Stops of this turn count on from here.
         self.turn.sync_count = end.1;
@@ -650,16 +859,38 @@ impl Route {
         self.turn.timed_out_ms = now;
         self.observe(h);
         self.active = now;
+        let finalize = self.turn.finish();
+        let metric = if finalize {
+            self.finish_handling(
+                now,
+                activity.is_some_and(Activity::working),
+                activity.is_some_and(Activity::has_pending_wake),
+                false,
+            )
+        } else {
+            None
+        };
         AsyncStop::Wake {
             id: self.current.id.clone(),
             unavailable: self.current.unavailable.is_some(),
-            finalize: self.turn.finish(),
+            finalize,
+            metric,
         }
     }
 
     /// Change the route after an event of the coordinator. None asks to wait for
     /// the hook that announces this chat.
     fn apply(&mut self, path: &Path, h: &Hook, expired: bool) -> Result<Option<Option<Seen>>> {
+        self.apply_at(path, h, expired, super::project::now())
+    }
+
+    fn apply_at(
+        &mut self,
+        path: &Path,
+        h: &Hook,
+        expired: bool,
+        now: u64,
+    ) -> Result<Option<Option<Seen>>> {
         let Hook {
             native,
             event,
@@ -676,6 +907,7 @@ impl Route {
         let mut finalize = false;
         let mut stale_turn = false;
         let mut queued = false;
+        let mut metric = None;
         if self.current.native != native {
             if !start && !(prompt && self.current.native.is_empty()) {
                 let wait = prompt || event == "PreToolUse";
@@ -693,18 +925,35 @@ impl Route {
             } else if prompt {
                 self.turn.active_turn_id = turn_id_hash(input);
             }
+            if prompt {
+                let text = input["prompt"].as_str().unwrap_or("");
+                if !super::wake::is_signal(&self.host, text)
+                    && !is_synthetic_prompt(&self.host, text)
+                {
+                    let pre_existing = !path.as_os_str().is_empty()
+                        && activity_at(path, &self.current.id).is_some_and(|a| a.pending_work());
+                    self.begin_handling(now, !pre_existing);
+                } else {
+                    self.turn.handling = None;
+                }
+            } else {
+                self.turn.handling = None;
+            }
         } else if event == "SessionEnd"
             && matches!(input["reason"].as_str(), Some("clear" | "resume"))
         {
             self.pending = true;
+            self.turn.handling = None;
         } else if prompt {
             let text = input["prompt"].as_str().unwrap_or("");
             let is_wake = super::wake::is_signal(&self.host, text);
+            let synthetic = !is_wake && is_synthetic_prompt(&self.host, text);
             let expected = std::mem::take(&mut self.turn.expect_continuation);
             let incoming_tid = turn_id_hash(input);
             let forced = expected && text.trim() == CONTINUE_REASON;
             continuation =
                 forced && (incoming_tid.is_none() || incoming_tid == self.turn.active_turn_id);
+            let was_working = matches!(self.phase, Phase::Working(_));
             self.pending = false;
             self.leaving = None;
             if self.phase == Phase::Detached {
@@ -716,16 +965,55 @@ impl Route {
                 let count = self.turn.forced;
                 self.turn.advance(false, incoming_tid);
                 self.turn.forced = count;
+                if let Some(h) = self
+                    .turn
+                    .handling
+                    .as_mut()
+                    .filter(|h| h.user_gen == self.turn.user_gen)
+                {
+                    h.active_turn_gen = self.turn.turn_gen;
+                } else {
+                    self.turn.handling = None;
+                }
             } else if !continuation {
                 // A turn can be over before the hook of a queued message.
                 queued =
                     claude && incoming_tid.is_some() && !matches!(self.origin(h), Origin::New(_));
                 if !queued {
+                    let same_turn_repeat = !claude
+                        && incoming_tid.is_some()
+                        && incoming_tid == self.turn.active_turn_id
+                        && was_working;
+                    let pre_existing_work = self
+                        .turn
+                        .handling
+                        .as_ref()
+                        .is_some_and(|h| h.first_response_ms.is_some())
+                        || (!path.as_os_str().is_empty()
+                            && activity_at(path, &self.current.id)
+                                .is_some_and(|a| a.pending_work()));
                     self.turn.advance(!is_wake, incoming_tid);
                     self.turn.mark(h);
-                } else if !is_wake {
-                    self.turn.user_gen = self.turn.user_gen.saturating_add(1).max(1);
-                    self.turn.forced = 0;
+                    if same_turn_repeat {
+                        // Repeated Codex UserPromptSubmit in the same turn_id must not
+                        // reset the clock or double-count a wake resumption.
+                        self.turn.keep_handling_same_turn(is_wake);
+                    } else if is_wake {
+                        self.resume_handling(now);
+                    } else if synthetic || (was_working && incoming_tid.is_none()) {
+                        // Overlapping prompt without a turn ID or synthetic reminder:
+                        // cannot reliably attribute the next Stop.
+                        self.turn.handling = None;
+                    } else {
+                        self.begin_handling(now, !pre_existing_work);
+                    }
+                } else {
+                    if !is_wake {
+                        self.turn.user_gen = self.turn.user_gen.saturating_add(1).max(1);
+                        self.turn.forced = 0;
+                    }
+                    // Overlapping/queued prompt under the same turn ID is ambiguous.
+                    self.turn.handling = None;
                 }
                 stale_turn = queued
                     && (incoming_tid != self.turn.active_turn_id
@@ -735,12 +1023,14 @@ impl Route {
             self.pending = false;
             self.leaving = None;
             self.turn.advance(true, turn_id_hash(input));
+            self.turn.handling = None;
         } else if start {
             self.pending = false;
             self.leaving = None;
             if input["source"] != "compact" {
                 self.turn.advance(true, None);
                 self.turn.mark(h);
+                self.turn.handling = None;
             }
         } else if event == "PreToolUse" {
             stale_turn = self.is_old(h);
@@ -758,22 +1048,36 @@ impl Route {
                 self.turn.ended_gen = Some(self.turn.turn_gen);
                 self.turn.expect_continuation = false;
                 self.turn.interrupted |= event == "Interrupt";
+                self.turn.handling = None;
             }
         } else if event == "Stop" {
             stale_turn = self.is_old(h);
             if !stale_turn {
-                if input["aborted"] == true {
+                let aborted = input["aborted"] == true;
+                if aborted {
                     self.turn.ended_gen = Some(self.turn.turn_gen);
                 }
                 self.turn.expect_continuation = false;
                 finalize = self.turn.finish();
+                if finalize {
+                    let act =
+                        (!aborted && self.turn.handling.is_some() && !path.as_os_str().is_empty())
+                            .then(|| activity_at(path, &self.current.id))
+                            .flatten();
+                    metric = self.finish_handling(
+                        now,
+                        act.as_ref().is_some_and(Activity::working),
+                        act.as_ref().is_some_and(Activity::has_pending_wake),
+                        aborted,
+                    );
+                }
             }
         }
         if !continuation && !stale_turn {
             self.observe(h);
         }
         if !stale_turn {
-            self.active = super::project::now();
+            self.active = now;
         }
         Ok(Some(Some(Seen {
             id: self.current.id.clone(),
@@ -784,11 +1088,22 @@ impl Route {
             finalize,
             stale: stale_turn,
             hidden: queued,
+            metric,
         })))
     }
 
     /// The synchronous Stop handler decides whether the turn goes on.
     fn end_sync(&mut self, h: &Hook, activity: Option<&Activity>, started: u64) -> SyncStop {
+        self.end_sync_at(h, activity, started, super::project::now())
+    }
+
+    fn end_sync_at(
+        &mut self,
+        h: &Hook,
+        activity: Option<&Activity>,
+        started: u64,
+        now: u64,
+    ) -> SyncStop {
         if self.foreign(h.native) || self.is_old(h) {
             return SyncStop::Foreign;
         }
@@ -798,9 +1113,9 @@ impl Route {
                 id: self.current.id.clone(),
                 unavailable: self.current.unavailable.is_some(),
                 finalize: false,
+                metric: None,
             };
         }
-        let now = super::project::now();
         let decision = should_continue(self, activity, &self.current.id, h.native, false, now);
         self.turn.sync_count = self.turn.sync_count.saturating_add(1);
         self.turn.last_sync_continue = matches!(decision, StopDecision::Continue);
@@ -814,16 +1129,35 @@ impl Route {
                 }
                 self.turn.forced = self.turn.forced.saturating_add(1);
                 self.turn.expect_continuation = true;
+                if let Some(h) = self
+                    .turn
+                    .handling
+                    .as_mut()
+                    .filter(|h| h.active_turn_gen == self.turn.turn_gen)
+                {
+                    h.continuations = h.continuations.saturating_add(1);
+                }
                 SyncStop::Continue
             }
             StopDecision::End(_) => {
                 self.turn.expect_continuation = false;
                 self.observe(h);
                 let finalize = self.turn.finish();
+                let metric = if finalize {
+                    self.finish_handling(
+                        now,
+                        activity.is_some_and(Activity::working),
+                        activity.is_some_and(Activity::has_pending_wake),
+                        false,
+                    )
+                } else {
+                    None
+                };
                 SyncStop::End {
                     id: self.current.id.clone(),
                     unavailable: self.current.unavailable.is_some(),
                     finalize,
+                    metric,
                 }
             }
         }
@@ -956,6 +1290,7 @@ impl Route {
         self.phase = Default::default();
         self.server = None;
         self.turn.advance(true, None);
+        self.turn.handling = None;
         Ok(match (back, notice) {
             (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
             (a, b) => a.or(b),
@@ -1159,7 +1494,15 @@ pub(super) fn stop_async_wait(
     }
     // Sync handler exceeded its 2 s timeout (killed by Claude) or never ran:
     // Claude ended the turn, so mark Stopped, finalize memory once and arm wake.
-    edit(&path, |r| Ok(r.give_up(&h, end)))
+    edit(&path, |r| {
+        let activity = r
+            .turn
+            .handling
+            .is_some()
+            .then(|| activity_at(&path, &r.current.id))
+            .flatten();
+        Ok(r.give_up(&h, end, activity.as_ref()))
+    })
 }
 
 /// Pre-settlement continuation gate for Pi (`agent_before_settle`).
@@ -1183,6 +1526,7 @@ pub(super) fn before_settle(
         r.active = now;
         if aborted {
             r.turn.ended_gen = Some(r.turn.turn_gen);
+            r.turn.handling = None;
             return Ok(StopDecision::End("aborted"));
         }
         let activity = activity_at(&path, &r.current.id);
@@ -1194,6 +1538,14 @@ pub(super) fn before_settle(
                 r.turn.forced_waits = waits;
             }
             r.turn.forced = r.turn.forced.saturating_add(1);
+            if let Some(handling) = r
+                .turn
+                .handling
+                .as_mut()
+                .filter(|handling| handling.active_turn_gen == r.turn.turn_gen)
+            {
+                handling.continuations = handling.continuations.saturating_add(1);
+            }
         }
         Ok(decision)
     })
@@ -1225,6 +1577,9 @@ pub(super) struct Activity {
     /// User-turn generation when `yielded` was recorded.
     #[serde(default)]
     pub yielded_gen: u64,
+    /// True when uncollected team events await a future wake even if no agent is busy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_wake: bool,
 }
 
 impl Activity {
@@ -1233,8 +1588,16 @@ impl Activity {
         self.pid > 0 && unsafe { libc::kill(self.pid as i32, 0) } == 0
     }
 
-    fn working(&self) -> bool {
+    pub(super) fn working(&self) -> bool {
         self.busy && self.alive()
+    }
+
+    pub(super) fn has_pending_wake(&self) -> bool {
+        self.pending_wake && self.alive()
+    }
+
+    pub(super) fn pending_work(&self) -> bool {
+        self.alive() && (self.busy || self.pending_wake)
     }
 }
 
@@ -1484,6 +1847,7 @@ mod tests {
             waits: 0,
             yielded: None,
             yielded_gen: 0,
+            pending_wake: false,
         }
     }
 
@@ -1578,8 +1942,10 @@ mod tests {
             *at = 1;
         }
         // Nothing else of the route changes there.
+        let saved_handling = route.turn.handling.take();
         let mut h = DefaultHasher::new();
         (&route.turn, &route.phase, route.pending, rest).hash(&mut h);
+        route.turn.handling = saved_handling;
         h.finish()
     }
 
@@ -1641,7 +2007,7 @@ mod tests {
                 Step::Claimed(end) => match r.verdict(&h, end) {
                     None if !quiet => return false,
                     None => {
-                        r.give_up(&h, end);
+                        r.give_up(&h, end, None);
                         r.turn.timed_out_ms = 0;
                         Step::Sends
                     }
@@ -1914,7 +2280,7 @@ mod tests {
                 (Step::Claimed(end), _) => match r.verdict(&h, *end) {
                     None if !quiet => return false,
                     None => {
-                        let outcome = r.give_up(&h, *end);
+                        let outcome = r.give_up(&h, *end, None);
                         r.turn.timed_out_ms = 0;
                         match outcome {
                             AsyncStop::Wake { finalize: true, .. } => Step::Finishes,
@@ -2261,6 +2627,7 @@ mod tests {
                 waits,
                 yielded: None,
                 yielded_gen: 0,
+                pending_wake: false,
             };
             let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
             serde_json::to_writer(&file, &act).unwrap();
@@ -2285,6 +2652,7 @@ mod tests {
                     waits: n,
                     yielded: None,
                     yielded_gen: 0,
+                    pending_wake: false,
                 };
                 let file = tempfile::NamedTempFile::new_in(&writer_dir).unwrap();
                 serde_json::to_writer(&file, &act).unwrap();
@@ -2322,6 +2690,7 @@ mod tests {
                 waits: 0,
                 yielded: None,
                 yielded_gen: 0,
+                pending_wake: false,
             };
             let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
             serde_json::to_writer(&file, &act).unwrap();
@@ -2345,6 +2714,7 @@ mod tests {
                 waits: 0,
                 yielded: None,
                 yielded_gen: 0,
+                pending_wake: false,
             };
             let file = tempfile::NamedTempFile::new_in(&bg_dir).unwrap();
             serde_json::to_writer(&file, &act).unwrap();
@@ -2363,6 +2733,844 @@ mod tests {
                 super::super::project::now()
             ),
             StopDecision::Continue
+        );
+    }
+
+    #[test]
+    fn user_handling_distinguishes_sync_and_async_wake_responses() {
+        use serde_json::json;
+        let mut r = sample_route();
+        r.wake = true;
+        r.phase = Phase::Unknown;
+        let prompt = |id: &str, text: &str| json!({"prompt_id": id, "prompt": text});
+        let stop = |id: &str| json!({"prompt_id": id});
+
+        // 1. Synchronous turn with no busy agents -> single final metric.
+        let p1 = prompt("p1", "hello");
+        r.apply_at(
+            Path::new(""),
+            &Hook {
+                native: "chat-1",
+                event: "UserPromptSubmit",
+                input: &p1,
+                born: Some(1),
+            },
+            true,
+            1_000,
+        )
+        .unwrap();
+        let s1 = stop("p1");
+        let SyncStop::End {
+            finalize, metric, ..
+        } = r.end_sync_at(
+            &Hook {
+                native: "chat-1",
+                event: "Stop",
+                input: &s1,
+                born: Some(2),
+            },
+            None,
+            2_400,
+            2_500,
+        )
+        else {
+            panic!("expected End");
+        };
+        assert!(finalize);
+        assert_eq!(
+            metric,
+            Some(journal::UserHandling {
+                stage: "final",
+                first_response_ms: 1_500,
+                final_response_ms: Some(1_500),
+                last_turn_ms: None,
+                async_resumed: Some(false),
+                agents_busy: false,
+                pending_wake: false,
+                wake_resumes: 0,
+                continuations: 0,
+            })
+        );
+
+        // 2. Async wake flow: first response while busy -> intermediate busy wake (no final)
+        //    -> second wake when idle -> final response with both first and final durations.
+        let p2 = prompt("p2", "spawn team");
+        r.apply_at(
+            Path::new(""),
+            &Hook {
+                native: "chat-1",
+                event: "UserPromptSubmit",
+                input: &p2,
+                born: Some(3),
+            },
+            true,
+            10_000,
+        )
+        .unwrap();
+        let busy = sample_activity(12_000);
+        let s2 = stop("p2");
+        let SyncStop::End {
+            finalize, metric, ..
+        } = r.end_sync_at(
+            &Hook {
+                native: "chat-1",
+                event: "Stop",
+                input: &s2,
+                born: Some(4),
+            },
+            Some(&busy),
+            11_900,
+            12_000,
+        )
+        else {
+            panic!("expected End");
+        };
+        assert!(finalize);
+        assert_eq!(
+            metric,
+            Some(journal::UserHandling {
+                stage: "first_response",
+                first_response_ms: 2_000,
+                final_response_ms: None,
+                last_turn_ms: None,
+                async_resumed: None,
+                agents_busy: true,
+                pending_wake: false,
+                wake_resumes: 0,
+                continuations: 0,
+            })
+        );
+
+        // Wake 1 arrives, manager spawns another agent -> still busy at Stop -> no final yet.
+        let w1 = prompt("w1", super::super::wake::SIGNAL);
+        r.apply_at(
+            Path::new(""),
+            &Hook {
+                native: "chat-1",
+                event: "UserPromptSubmit",
+                input: &w1,
+                born: Some(5),
+            },
+            true,
+            30_000,
+        )
+        .unwrap();
+        let sw1 = stop("w1");
+        let SyncStop::End {
+            finalize, metric, ..
+        } = r.end_sync_at(
+            &Hook {
+                native: "chat-1",
+                event: "Stop",
+                input: &sw1,
+                born: Some(6),
+            },
+            Some(&busy),
+            32_900,
+            33_000,
+        )
+        else {
+            panic!("expected End");
+        };
+        assert!(finalize);
+        assert_eq!(metric, None);
+
+        // Wake 2 arrives, all agents done -> final metric emitted.
+        let w2 = prompt("w2", super::super::wake::SIGNAL);
+        r.apply_at(
+            Path::new(""),
+            &Hook {
+                native: "chat-1",
+                event: "UserPromptSubmit",
+                input: &w2,
+                born: Some(7),
+            },
+            true,
+            50_000,
+        )
+        .unwrap();
+        let mut idle = busy.clone();
+        idle.busy = false;
+        let sw2 = stop("w2");
+        let SyncStop::End {
+            finalize, metric, ..
+        } = r.end_sync_at(
+            &Hook {
+                native: "chat-1",
+                event: "Stop",
+                input: &sw2,
+                born: Some(8),
+            },
+            Some(&idle),
+            53_400,
+            53_500,
+        )
+        else {
+            panic!("expected End");
+        };
+        assert!(finalize);
+        assert_eq!(
+            metric,
+            Some(journal::UserHandling {
+                stage: "final",
+                first_response_ms: 2_000,
+                final_response_ms: Some(43_500),
+                last_turn_ms: Some(3_500),
+                async_resumed: Some(true),
+                agents_busy: false,
+                pending_wake: false,
+                wake_resumes: 2,
+                continuations: 0,
+            })
+        );
+
+        // 3. A stray wake after finalization is NOT attributed to the finished prompt.
+        let w3 = prompt("w3", super::super::wake::SIGNAL);
+        r.apply_at(
+            Path::new(""),
+            &Hook {
+                native: "chat-1",
+                event: "UserPromptSubmit",
+                input: &w3,
+                born: Some(9),
+            },
+            true,
+            60_000,
+        )
+        .unwrap();
+        let sw3 = stop("w3");
+        let SyncStop::End { metric, .. } = r.end_sync_at(
+            &Hook {
+                native: "chat-1",
+                event: "Stop",
+                input: &sw3,
+                born: Some(10),
+            },
+            Some(&idle),
+            61_000,
+            61_000,
+        ) else {
+            panic!("expected End");
+        };
+        assert_eq!(metric, None);
+    }
+
+    #[test]
+    fn user_handling_rejects_cancellations_overlaps_unprompted_and_duplicates() {
+        use serde_json::json;
+        let prompt = |id: &str, text: &str| json!({"prompt_id": id, "prompt": text});
+        let stop = |id: &str| json!({"prompt_id": id});
+
+        // 1. Forced continuation (Codex fallback with new turn_id) preserves start time
+        //    and counts continuations without premature emission.
+        let mut r = sample_route();
+        r.host = "codex".into();
+        r.wake = false;
+        r.phase = Phase::Unknown;
+        let p1 = json!({"turn_id": "t1", "prompt": "work"});
+        r.apply_at(
+            Path::new(""),
+            &Hook {
+                native: "chat-1",
+                event: "UserPromptSubmit",
+                input: &p1,
+                born: Some(1),
+            },
+            true,
+            1_000,
+        )
+        .unwrap();
+        let busy = sample_activity(3_000);
+        let s1 = json!({"turn_id": "t1"});
+        assert!(matches!(
+            r.end_sync_at(
+                &Hook {
+                    native: "chat-1",
+                    event: "Stop",
+                    input: &s1,
+                    born: Some(2),
+                },
+                Some(&busy),
+                2_900,
+                3_000,
+            ),
+            SyncStop::Continue
+        ));
+        let cont = json!({"turn_id": "t2", "prompt": CONTINUE_REASON});
+        r.apply_at(
+            Path::new(""),
+            &Hook {
+                native: "chat-1",
+                event: "UserPromptSubmit",
+                input: &cont,
+                born: Some(3),
+            },
+            true,
+            3_100,
+        )
+        .unwrap();
+        let mut idle = busy.clone();
+        idle.busy = false;
+        let s2 = json!({"turn_id": "t2"});
+        let SyncStop::End { metric, .. } = r.end_sync_at(
+            &Hook {
+                native: "chat-1",
+                event: "Stop",
+                input: &s2,
+                born: Some(4),
+            },
+            Some(&idle),
+            7_900,
+            8_000,
+        ) else {
+            panic!("expected End");
+        };
+        assert_eq!(
+            metric,
+            Some(journal::UserHandling {
+                stage: "final",
+                first_response_ms: 7_000,
+                final_response_ms: Some(7_000),
+                last_turn_ms: None,
+                async_resumed: Some(false),
+                agents_busy: false,
+                pending_wake: false,
+                wake_resumes: 0,
+                continuations: 1,
+            })
+        );
+
+        // 2. Fallback mode ending while agents are still busy (e.g. asked) emits only
+        //    first_response and clears state so no later wake can attach.
+        let p2 = json!({"turn_id": "t3", "prompt": "ask"});
+        r.apply_at(
+            Path::new(""),
+            &Hook {
+                native: "chat-1",
+                event: "UserPromptSubmit",
+                input: &p2,
+                born: Some(5),
+            },
+            true,
+            10_000,
+        )
+        .unwrap();
+        let mut asked = sample_activity(12_000);
+        asked.asked = true;
+        let s3 = json!({"turn_id": "t3"});
+        let SyncStop::End { metric, .. } = r.end_sync_at(
+            &Hook {
+                native: "chat-1",
+                event: "Stop",
+                input: &s3,
+                born: Some(6),
+            },
+            Some(&asked),
+            11_900,
+            12_000,
+        ) else {
+            panic!("expected End");
+        };
+        assert_eq!(
+            metric,
+            Some(journal::UserHandling {
+                stage: "first_response",
+                first_response_ms: 2_000,
+                final_response_ms: None,
+                last_turn_ms: None,
+                async_resumed: None,
+                agents_busy: true,
+                pending_wake: false,
+                wake_resumes: 0,
+                continuations: 0,
+            })
+        );
+        assert!(r.turn.handling.is_none());
+
+        // 3. Interrupt / StopFailure / aborted cancels measurement; subsequent Stop emits None.
+        let mut r = sample_route();
+        r.wake = true;
+        r.phase = Phase::Unknown;
+        for cancel_event in ["Interrupt", "StopFailure"] {
+            let pid = format!("cancel-{cancel_event}");
+            let p = prompt(&pid, "do thing");
+            r.apply_at(
+                Path::new(""),
+                &Hook {
+                    native: "chat-1",
+                    event: "UserPromptSubmit",
+                    input: &p,
+                    born: Some(10),
+                },
+                true,
+                20_000,
+            )
+            .unwrap();
+            let c = stop(&pid);
+            r.apply_at(
+                Path::new(""),
+                &Hook {
+                    native: "chat-1",
+                    event: cancel_event,
+                    input: &c,
+                    born: Some(11),
+                },
+                true,
+                21_000,
+            )
+            .unwrap();
+            let SyncStop::End { metric, .. } = r.end_sync_at(
+                &Hook {
+                    native: "chat-1",
+                    event: "Stop",
+                    input: &c,
+                    born: Some(12),
+                },
+                None,
+                21_900,
+                22_000,
+            ) else {
+                panic!("expected End");
+            };
+            assert_eq!(metric, None, "{cancel_event}");
+        }
+
+        // 4. Overlapping queued prompt on Claude invalidates measurement.
+        let p = prompt("q1", "first");
+        r.apply_at(
+            Path::new(""),
+            &Hook {
+                native: "chat-1",
+                event: "UserPromptSubmit",
+                input: &p,
+                born: Some(20),
+            },
+            true,
+            30_000,
+        )
+        .unwrap();
+        let queued = prompt("q1", "second while working");
+        r.apply_at(
+            Path::new(""),
+            &Hook {
+                native: "chat-1",
+                event: "UserPromptSubmit",
+                input: &queued,
+                born: Some(21),
+            },
+            true,
+            31_000,
+        )
+        .unwrap();
+        let sq = stop("q1");
+        let SyncStop::End { metric, .. } = r.end_sync_at(
+            &Hook {
+                native: "chat-1",
+                event: "Stop",
+                input: &sq,
+                born: Some(22),
+            },
+            None,
+            31_900,
+            32_000,
+        ) else {
+            panic!("expected End");
+        };
+        assert_eq!(metric, None);
+
+        // 5. Dual Stop race (async give_up wins, then zombie sync Stop arrives) -> at most one metric.
+        let p = prompt("race1", "check race");
+        r.apply_at(
+            Path::new(""),
+            &Hook {
+                native: "chat-1",
+                event: "UserPromptSubmit",
+                input: &p,
+                born: Some(30),
+            },
+            true,
+            40_000,
+        )
+        .unwrap();
+        let sr = stop("race1");
+        let h_async = Hook {
+            native: "chat-1",
+            event: "Stop",
+            input: &sr,
+            born: Some(31),
+        };
+        let end = r.claim(&h_async).unwrap();
+        let AsyncStop::Wake {
+            finalize, metric, ..
+        } = r.give_up_at(&h_async, end, None, 43_000)
+        else {
+            panic!("expected Wake");
+        };
+        assert!(finalize);
+        assert_eq!(metric.as_ref().map(|m| m.first_response_ms), Some(3_000));
+        // Zombie sync Stop started before timeout -> finalize=false, metric=None.
+        let SyncStop::End {
+            finalize, metric, ..
+        } = r.end_sync_at(&h_async, None, 40_500, 43_500)
+        else {
+            panic!("expected End");
+        };
+        assert!(!finalize);
+        assert_eq!(metric, None);
+
+        // 6. Unprompted Claude turn (Origin::New on Stop) emits None.
+        let su = stop("unprompted-1");
+        let SyncStop::End { metric, .. } = r.end_sync_at(
+            &Hook {
+                native: "chat-1",
+                event: "Stop",
+                input: &su,
+                born: Some(40),
+            },
+            None,
+            50_000,
+            50_000,
+        ) else {
+            panic!("expected End");
+        };
+        assert_eq!(metric, None);
+
+        // 7. Synthetic Claude <task-notification> prompt is not measured as a user prompt.
+        let syn = prompt("syn-1", "<task-notification>done</task-notification>");
+        r.apply_at(
+            Path::new(""),
+            &Hook {
+                native: "chat-1",
+                event: "UserPromptSubmit",
+                input: &syn,
+                born: Some(50),
+            },
+            true,
+            60_000,
+        )
+        .unwrap();
+        let ss = stop("syn-1");
+        let SyncStop::End { metric, .. } = r.end_sync_at(
+            &Hook {
+                native: "chat-1",
+                event: "Stop",
+                input: &ss,
+                born: Some(51),
+            },
+            None,
+            61_000,
+            61_000,
+        ) else {
+            panic!("expected End");
+        };
+        assert_eq!(metric, None);
+    }
+
+    #[test]
+    fn user_handling_rejects_cross_prompt_wake_pending_result_final_and_codex_repeat() {
+        use serde_json::json;
+        let prompt = |id: &str, text: &str| json!({"prompt_id": id, "prompt": text});
+        let stop = |id: &str| json!({"prompt_id": id});
+
+        // 1. Prompt A spawns agents -> independent prompt B arrives while A is working ->
+        //    B gets first_response only and clears state; A's later wake is NOT attributed to B.
+        let mut r = sample_route();
+        r.wake = true;
+        r.phase = Phase::Unknown;
+        let pa = prompt("a1", "start agents");
+        r.apply_at(
+            Path::new(""),
+            &Hook {
+                native: "chat-1",
+                event: "UserPromptSubmit",
+                input: &pa,
+                born: Some(1),
+            },
+            true,
+            1_000,
+        )
+        .unwrap();
+        let busy = sample_activity(2_000);
+        let sa = stop("a1");
+        let SyncStop::End { metric, .. } = r.end_sync_at(
+            &Hook {
+                native: "chat-1",
+                event: "Stop",
+                input: &sa,
+                born: Some(2),
+            },
+            Some(&busy),
+            1_900,
+            2_000,
+        ) else {
+            panic!("expected End");
+        };
+        assert_eq!(metric.as_ref().map(|m| m.stage), Some("first_response"));
+
+        // Independent prompt B arrives while A's agents are still working.
+        let pb = prompt("b1", "quick unrelated question");
+        r.apply_at(
+            Path::new(""),
+            &Hook {
+                native: "chat-1",
+                event: "UserPromptSubmit",
+                input: &pb,
+                born: Some(3),
+            },
+            true,
+            5_000,
+        )
+        .unwrap();
+        let sb = stop("b1");
+        let SyncStop::End { metric, .. } = r.end_sync_at(
+            &Hook {
+                native: "chat-1",
+                event: "Stop",
+                input: &sb,
+                born: Some(4),
+            },
+            Some(&busy),
+            6_400,
+            6_500,
+        ) else {
+            panic!("expected End");
+        };
+        assert_eq!(
+            metric,
+            Some(journal::UserHandling {
+                stage: "first_response",
+                first_response_ms: 1_500,
+                final_response_ms: None,
+                last_turn_ms: None,
+                async_resumed: None,
+                agents_busy: true,
+                pending_wake: false,
+                wake_resumes: 0,
+                continuations: 0,
+            })
+        );
+        // A's wake arrives later -> must NOT be attributed to B.
+        let wa = prompt("wa1", super::super::wake::SIGNAL);
+        r.apply_at(
+            Path::new(""),
+            &Hook {
+                native: "chat-1",
+                event: "UserPromptSubmit",
+                input: &wa,
+                born: Some(5),
+            },
+            true,
+            20_000,
+        )
+        .unwrap();
+        let mut idle = busy.clone();
+        idle.busy = false;
+        let swa = stop("wa1");
+        let SyncStop::End { metric, .. } = r.end_sync_at(
+            &Hook {
+                native: "chat-1",
+                event: "Stop",
+                input: &swa,
+                born: Some(6),
+            },
+            Some(&idle),
+            21_000,
+            21_000,
+        ) else {
+            panic!("expected End");
+        };
+        assert_eq!(metric, None);
+
+        // 2. Ready uncollected result (busy=false, pending_wake=true) at Stop excludes final
+        //    until the wake collects it.
+        let p2 = prompt("p-pending", "fast agent");
+        r.apply_at(
+            Path::new(""),
+            &Hook {
+                native: "chat-1",
+                event: "UserPromptSubmit",
+                input: &p2,
+                born: Some(10),
+            },
+            true,
+            30_000,
+        )
+        .unwrap();
+        let mut pending_only = idle.clone();
+        pending_only.pending_wake = true;
+        let sp2 = stop("p-pending");
+        let SyncStop::End { metric, .. } = r.end_sync_at(
+            &Hook {
+                native: "chat-1",
+                event: "Stop",
+                input: &sp2,
+                born: Some(11),
+            },
+            Some(&pending_only),
+            31_400,
+            31_500,
+        ) else {
+            panic!("expected End");
+        };
+        assert_eq!(
+            metric,
+            Some(journal::UserHandling {
+                stage: "first_response",
+                first_response_ms: 1_500,
+                final_response_ms: None,
+                last_turn_ms: None,
+                async_resumed: None,
+                agents_busy: false,
+                pending_wake: true,
+                wake_resumes: 0,
+                continuations: 0,
+            })
+        );
+        // Wake collects result -> now pending_wake=false -> emits final.
+        let wp2 = prompt("w-pending", super::super::wake::SIGNAL);
+        r.apply_at(
+            Path::new(""),
+            &Hook {
+                native: "chat-1",
+                event: "UserPromptSubmit",
+                input: &wp2,
+                born: Some(12),
+            },
+            true,
+            35_000,
+        )
+        .unwrap();
+        let swp2 = stop("w-pending");
+        let SyncStop::End { metric, .. } = r.end_sync_at(
+            &Hook {
+                native: "chat-1",
+                event: "Stop",
+                input: &swp2,
+                born: Some(13),
+            },
+            Some(&idle),
+            36_900,
+            37_000,
+        ) else {
+            panic!("expected End");
+        };
+        assert_eq!(
+            metric,
+            Some(journal::UserHandling {
+                stage: "final",
+                first_response_ms: 1_500,
+                final_response_ms: Some(7_000),
+                last_turn_ms: Some(2_000),
+                async_resumed: Some(true),
+                agents_busy: false,
+                pending_wake: false,
+                wake_resumes: 1,
+                continuations: 0,
+            })
+        );
+
+        // 3. Repeated Codex UserPromptSubmit in the same turn_id (both initial and wake)
+        //    preserves the original start timestamp and wake_resumes count.
+        let mut rc = sample_route();
+        rc.host = "codex".into();
+        rc.wake = true;
+        rc.phase = Phase::Unknown;
+        let cp1 = json!({"turn_id": "ct1", "prompt": "codex task"});
+        rc.apply_at(
+            Path::new(""),
+            &Hook {
+                native: "chat-1",
+                event: "UserPromptSubmit",
+                input: &cp1,
+                born: Some(1),
+            },
+            true,
+            100_000,
+        )
+        .unwrap();
+        // Repeated UserPromptSubmit in same turn_id 3s later must NOT reset started_ms!
+        rc.apply_at(
+            Path::new(""),
+            &Hook {
+                native: "chat-1",
+                event: "UserPromptSubmit",
+                input: &cp1,
+                born: Some(2),
+            },
+            true,
+            103_000,
+        )
+        .unwrap();
+        let cs1 = json!({"turn_id": "ct1"});
+        let SyncStop::End { metric, .. } = rc.end_sync_at(
+            &Hook {
+                native: "chat-1",
+                event: "Stop",
+                input: &cs1,
+                born: Some(3),
+            },
+            Some(&busy),
+            104_900,
+            105_000,
+        ) else {
+            panic!("expected End");
+        };
+        assert_eq!(metric.as_ref().map(|m| m.first_response_ms), Some(5_000));
+
+        // Wake turn with repeated UserPromptSubmit in same turn_id must NOT reset turn_started_ms
+        // or increment wake_resumes twice!
+        let cw1 = json!({"turn_id": "cw1", "prompt": super::super::wake::SIGNAL});
+        rc.apply_at(
+            Path::new(""),
+            &Hook {
+                native: "chat-1",
+                event: "UserPromptSubmit",
+                input: &cw1,
+                born: Some(4),
+            },
+            true,
+            120_000,
+        )
+        .unwrap();
+        rc.apply_at(
+            Path::new(""),
+            &Hook {
+                native: "chat-1",
+                event: "UserPromptSubmit",
+                input: &cw1,
+                born: Some(5),
+            },
+            true,
+            122_000,
+        )
+        .unwrap();
+        let csw1 = json!({"turn_id": "cw1"});
+        let SyncStop::End { metric, .. } = rc.end_sync_at(
+            &Hook {
+                native: "chat-1",
+                event: "Stop",
+                input: &csw1,
+                born: Some(6),
+            },
+            Some(&idle),
+            123_900,
+            124_000,
+        ) else {
+            panic!("expected End");
+        };
+        assert_eq!(
+            metric,
+            Some(journal::UserHandling {
+                stage: "final",
+                first_response_ms: 5_000,
+                final_response_ms: Some(24_000),
+                last_turn_ms: Some(4_000),
+                async_resumed: Some(true),
+                agents_busy: false,
+                pending_wake: false,
+                wake_resumes: 1,
+                continuations: 0,
+            })
         );
     }
 }

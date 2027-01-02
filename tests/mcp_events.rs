@@ -737,21 +737,39 @@ fn list_details_inspection_and_recovery_from_invalid_json() {
 }
 
 #[test]
-fn delivery_acknowledges_only_the_latest_turn_and_history_stays_available() {
+fn delivery_acknowledges_each_turn_fifo_and_history_stays_available() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = Client::new(&mut server(dir.path()));
     c.spawn("A", "PASS_TEST");
     let (_, page) = c.call("wait", json!({}));
     assert_eq!(page["events"][0]["kind"], "result");
+    let first_turn = page["events"][0]["turn"].as_u64().unwrap();
     c.call("send", json!({"name":"A","message":"another turn"}));
-    let (result, both) = c.call("wait", json!({"name":"A"}));
+    let start = Instant::now();
+    while c.call("wait", json!({})).1["events"]
+        .as_array()
+        .unwrap()
+        .len()
+        < 2
+    {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (first, both) = c.call("wait", json!({"name":"A"}));
+    assert_eq!(first["turn"], first_turn);
     assert_eq!(both["events"].as_array().unwrap().len(), 2);
+    let (_, remaining) = c.call("wait", json!({}));
+    assert_eq!(remaining["events"].as_array().unwrap().len(), 1);
+    let second_turn = remaining["events"][0]["turn"].as_u64().unwrap();
+    assert!(second_turn > first_turn);
+    let (second, _) = c.call("wait", json!({"name":"A"}));
+    assert_eq!(second["turn"], second_turn);
     let turns = c
         .call("inspect", json!({"name":"A","section":"turns","limit":1}))
         .0;
-    assert_eq!(turns["items"][0]["turn"], result["turn"]);
+    assert_eq!(turns["items"][0]["turn"], second["turn"]);
     assert_eq!(turns["truncated"], true);
-    assert_eq!(c.call("wait", json!({})).1, page);
+    assert_eq!(c.call("wait", json!({})).0["status"], "idle");
 }
 
 fn manager_lock(home: &Path) -> Option<fs::File> {
@@ -2816,4 +2834,1056 @@ echo '{"type":"turn.completed"}'
     let priv_text = String::from_utf8(priv_logs.stdout).unwrap();
     assert!(priv_text.contains("\"quota_reason\":true"), "{priv_text}");
     assert!(!priv_text.contains("TAJNY_POWOD_123"), "{priv_text}");
+}
+
+fn fifo_server(dir: &Path) -> Command {
+    let codex = dir.join("codex");
+    if !codex.exists() {
+        fs::write(
+            &codex,
+            r#"#!/bin/sh
+test "$PARLEY_WORKER" = 1 || exit 1
+input=$(cat)
+echo '{"type":"thread.started","thread_id":"fixture"}'
+line=$(printf '%s\n' "$input" | tail -n 1)
+case "$line" in
+  BLOCK*) exec sleep 45 ;;
+  DELAY:*)
+    rest=${line#DELAY:}
+    gate=${rest%%:*}
+    reply=${rest#*:}
+    : > "$HOME/$gate.started"
+    while test ! -f "$HOME/$gate"; do sleep 0.02; done
+    printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$reply" ;;
+  LARGE:*)
+    tag=${line#LARGE:}
+    printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s:' "$tag"
+    printf '%070000d' 0 | tr 0 'Z'
+    echo '"}}' ;;
+  ASK:*)
+    q=${line#ASK:}
+    printf '{"type":"item.completed","item":{"type":"agent_message","text":"{\\"parley\\":1,\\"confirm\\":\\"%s\\"}"}}\n' "$q" ;;
+  FAIL:*)
+    gate=${line#FAIL:}
+    if [ "$gate" != "now" ]; then
+      : > "$HOME/$gate.started"
+      while test ! -f "$HOME/$gate"; do sleep 0.02; done
+    fi
+    exit 2 ;;
+  ROUTE:*)
+    rest=${line#ROUTE:}
+    to=${rest%%:*}
+    msg=${rest#*:}
+    printf '{"type":"item.completed","item":{"type":"agent_message","text":"{\\"parley\\":1,\\"answer\\":\\"routed\\",\\"send\\":[{\\"to\\":\\"%s\\",\\"message\\":\\"%s\\"}]}"}}\n' "$to" "$msg" ;;
+  DELEGATE:*)
+    rest=${line#DELEGATE:}
+    child=${rest%%:*}
+    task=${rest#*:}
+    printf '{"type":"item.completed","item":{"type":"agent_message","text":"{\\"parley\\":1,\\"answer\\":\\"delegated\\",\\"spawn\\":[{\\"name\\":\\"%s\\",\\"role\\":\\"helper\\",\\"task\\":\\"%s\\"}]}"}}\n' "$child" "$task" ;;
+  DELAY_DELEGATE:*)
+    rest=${line#DELAY_DELEGATE:}
+    gate=${rest%%:*}
+    rest=${rest#*:}
+    child=${rest%%:*}
+    task=${rest#*:}
+    : > "$HOME/$gate.started"
+    while test ! -f "$HOME/$gate"; do sleep 0.02; done
+    printf '{"type":"item.completed","item":{"type":"agent_message","text":"{\\"parley\\":1,\\"answer\\":\\"delegated\\",\\"spawn\\":[{\\"name\\":\\"%s\\",\\"role\\":\\"helper\\",\\"task\\":\\"%s\\"}]}"}}\n' "$child" "$task" ;;
+  BURST:*)
+    rest=${line#BURST:}
+    to=${rest%%:*}
+    n=${rest#*:}
+    items=""
+    i=1
+    while [ "$i" -le "$n" ]; do
+      [ -n "$items" ] && items="$items,"
+      items="$items{\\\"to\\\":\\\"$to\\\",\\\"message\\\":\\\"LARGE:P$i\\\"}"
+      i=$((i + 1))
+    done
+    printf '{"type":"item.completed","item":{"type":"agent_message","text":"{\\"parley\\":1,\\"answer\\":\\"bursted\\",\\"send\\":[%s]}"}}\n' "$items" ;;
+  REPLY:*)
+    reply=${line#REPLY:}
+    printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$reply" ;;
+  *)
+    case "$input" in
+      *"Child results"*)
+        printf '{"type":"item.completed","item":{"type":"agent_message","text":"synthesized"}}\n' ;;
+      *)
+        printf '{"type":"item.completed","item":{"type":"agent_message","text":"default"}}\n' ;;
+    esac ;;
+esac
+echo '{"type":"turn.completed"}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    server(dir)
+}
+
+fn wait_file(path: &Path) {
+    let start = Instant::now();
+    while !path.exists() {
+        assert!(start.elapsed() < Duration::from_secs(5), "missing {path:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_event_count(c: &mut Client, count: usize) -> Value {
+    let start = Instant::now();
+    loop {
+        let (_, page) = c.call("wait", json!({}));
+        if page["events"]
+            .as_array()
+            .is_some_and(|evs| evs.len() >= count)
+        {
+            return page;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "{page}");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn journal_rows(home: &Path) -> Vec<Value> {
+    let out = Command::new(env!("CARGO_BIN_EXE_parley"))
+        .env_clear()
+        .envs(common::env(home))
+        .env("PATH", home)
+        .current_dir(home)
+        .args(["logs", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn fifo_delivery_returns_turn_a_during_turn_b_handles_three_turns_large_payload_and_logs_metric_once()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut c = Client::new(&mut fifo_server(home));
+    c.bind();
+
+    // 1. A finishes (large 70 KB response), B starts and stays running.
+    c.spawn("W", "LARGE:TURN_A_SECRET");
+    wait_event_count(&mut c, 1);
+    c.call(
+        "send",
+        json!({"name":"W","message":"DELAY:turn_b:ANSWER_B"}),
+    );
+    wait_file(&home.join("turn_b.started"));
+    assert_eq!(
+        c.call("list", json!({"name":"W"})).0["agents"][0]["status"],
+        "running"
+    );
+
+    // wait(name="W") returns full Turn A immediately even while Turn B is running!
+    let (res_a, _) = c.call("wait", json!({"name":"W"}));
+    assert_eq!(res_a["turn"], 1);
+    assert_eq!(res_a["status"], "done");
+    let text_a = res_a["result"].as_str().unwrap();
+    assert!(text_a.starts_with("TURN_A_SECRET:"));
+    assert_eq!(text_a.len(), "TURN_A_SECRET:".len() + 70_000);
+    // B is still running; Turn A's event is already acked.
+    assert_eq!(
+        c.call("list", json!({"name":"W"})).0["agents"][0]["status"],
+        "running"
+    );
+
+    // Release Turn B and collect it.
+    fs::write(home.join("turn_b"), "").unwrap();
+    let (res_b, _) = c.call("wait", json!({"name":"W"}));
+    assert_eq!(res_b["turn"], 2);
+    assert_eq!(res_b["status"], "done");
+    assert_eq!(res_b["result"], "ANSWER_B");
+    assert_eq!(c.call("wait", json!({})).0["status"], "idle");
+
+    // 2. Three consecutive turns (3, 4, 5) finish before any collection -> strict FIFO.
+    for (i, tag) in [(1, "FIFO_ONE"), (2, "FIFO_TWO"), (3, "FIFO_THREE")] {
+        c.call("send", json!({"name":"W","message":format!("REPLY:{tag}")}));
+        wait_event_count(&mut c, i);
+    }
+    let page = wait_event_count(&mut c, 3);
+    assert_eq!(page["events"].as_array().unwrap().len(), 3);
+    for (expected_turn, expected_text, remaining_after) in
+        [(3, "FIFO_ONE", 2), (4, "FIFO_TWO", 1), (5, "FIFO_THREE", 0)]
+    {
+        let (res, _) = c.call("wait", json!({"name":"W"}));
+        assert_eq!(res["turn"], expected_turn);
+        assert_eq!(res["status"], "done");
+        assert_eq!(res["result"], expected_text);
+        let (status, rest) = c.call("wait", json!({}));
+        if remaining_after == 0 {
+            assert_eq!(status["status"], "idle");
+            assert!(rest.is_null());
+        } else {
+            assert_eq!(rest["events"].as_array().unwrap().len(), remaining_after);
+        }
+    }
+
+    // 3. Fallback repeat wait on idle agent still returns latest result,
+    //    and does NOT emit a duplicate delivery metric.
+    let (fallback, _) = c.call("wait", json!({"name":"W"}));
+    assert_eq!(fallback["turn"], 5);
+    assert_eq!(fallback["result"], "FIFO_THREE");
+    drop(c);
+
+    // 4. Verify content-free `result_delivered` journal metric emitted once per turn.
+    let rows = journal_rows(home);
+    let delivered: Vec<_> = rows
+        .iter()
+        .filter(|r| r["event"] == "result_delivered")
+        .collect();
+    assert_eq!(delivered.len(), 5, "{delivered:?}");
+    let turns: Vec<u64> = delivered
+        .iter()
+        .map(|r| r["turn"].as_u64().unwrap())
+        .collect();
+    assert_eq!(turns, vec![1, 2, 3, 4, 5]);
+    for row in &delivered {
+        assert_eq!(row["agent"], "W");
+        assert_eq!(row["status"], "done");
+        assert!(row["delivered_ms"].as_u64().is_some(), "{row}");
+        assert!(row["delivery_delay_ms"].as_u64().is_some(), "{row}");
+        let serialized = row.to_string();
+        for secret in [
+            "TURN_A_SECRET",
+            "ANSWER_B",
+            "FIFO_ONE",
+            "FIFO_TWO",
+            "FIFO_THREE",
+            "ZZZZ",
+        ] {
+            assert!(!serialized.contains(secret), "{serialized}");
+        }
+    }
+}
+
+#[test]
+fn ack_alone_and_wait_with_ack_preserve_uncollected_content_and_protect_remove_and_set_team() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut c = Client::new(&mut fifo_server(home));
+    c.bind();
+
+    // 1. Turn 1 finishes; coordinator acks the event WITHOUT calling wait(name).
+    c.spawn("W", "REPLY:KEEP_AFTER_ACK");
+    let page = wait_event_count(&mut c, 1);
+    let ev1 = page["events"][0]["id"].as_u64().unwrap();
+    assert_eq!(c.call("wait", json!({"ack":[ev1]})).0["status"], "idle");
+
+    // Protection must still refuse remove and set_team while Turn 1 is uncollected.
+    let rm_err = c.reject("remove", json!({"name":"W"}));
+    assert!(
+        rm_err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("has an unread result"),
+        "{rm_err}"
+    );
+    let st_err = c.reject(
+        "set_team",
+        json!({
+            "replace":["W"],
+            "agents":[{"name":"N","role":"new","backend":"codex","model":"fixture","effort":"high"}]
+        }),
+    );
+    assert!(
+        st_err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unread result"),
+        "{st_err}"
+    );
+
+    // Starting Turn 2 after ack must STILL preserve Turn 1 and deliver it during Turn 2.
+    c.call("send", json!({"name":"W","message":"DELAY:t2:SECOND_TURN"}));
+    wait_file(&home.join("t2.started"));
+    let (res1, _) = c.call("wait", json!({"name":"W"}));
+    assert_eq!(res1["turn"], 1);
+    assert_eq!(res1["result"], "KEEP_AFTER_ACK");
+
+    // 2. Release Turn 2, then call wait(name="W", ack=[ev2]) together -> content must NOT be lost!
+    fs::write(home.join("t2"), "").unwrap();
+    let page2 = wait_event_count(&mut c, 1);
+    let ev2 = page2["events"][0]["id"].as_u64().unwrap();
+    let (res2, empty) = c.call("wait", json!({"name":"W","ack":[ev2]}));
+    assert_eq!(res2["turn"], 2);
+    assert_eq!(res2["result"], "SECOND_TURN");
+    assert!(empty.is_null(), "{empty}");
+
+    // Now that both results were delivered, set_team and remove succeed.
+    let (replaced, _) = c.call(
+        "set_team",
+        json!({
+            "replace":["W"],
+            "agents":[{"name":"N","role":"new","backend":"codex","model":"fixture","effort":"high"}]
+        }),
+    );
+    assert_eq!(replaced["removed"], json!(["W"]));
+    c.call("remove", json!({"name":"N"}));
+}
+
+#[test]
+fn unflushed_fifo_delivery_does_not_consume_result_or_log_metric() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut c = Client::new(
+        fifo_server(home)
+            .env("PARLEY_RUN", "manager")
+            .stderr(Stdio::null()),
+    );
+    c.bind();
+    c.spawn("W", "REPLY:FIRST_SURVIVES");
+    wait_event_count(&mut c, 1);
+    c.call(
+        "send",
+        json!({"name":"W","message":"REPLY:SECOND_SURVIVES"}),
+    );
+    wait_event_count(&mut c, 2);
+
+    // Break stdout mid-write on wait(name="W") -> must NOT consume Turn 1 or log metric.
+    c.send(json!({"id":"x".repeat(2 * 1024 * 1024),"method":"tools/call","params":{"name":"wait","arguments":{"name":"W"}}}));
+    assert!(!c.1.as_mut().unwrap().fill_buf().unwrap().is_empty());
+    drop(c.1.take());
+    drop(c.0.stdin.take());
+    assert!(!c.0.wait().unwrap().success());
+    drop(c);
+
+    // No delivery metric recorded before flush succeeded.
+    assert!(
+        journal_rows(home)
+            .iter()
+            .all(|r| r["event"] != "result_delivered")
+    );
+
+    // Reconnect: both Turn 1 and Turn 2 deliver in FIFO order!
+    let mut c = Client::new(fifo_server(home).env("PARLEY_RUN", "manager"));
+    c.bind();
+    let (r1, _) = c.call("wait", json!({"name":"W"}));
+    assert_eq!(r1["turn"], 1);
+    assert_eq!(r1["result"], "FIRST_SURVIVES");
+    let (r2, _) = c.call("wait", json!({"name":"W"}));
+    assert_eq!(r2["turn"], 2);
+    assert_eq!(r2["result"], "SECOND_SURVIVES");
+    assert_eq!(c.call("wait", json!({})).0["status"], "idle");
+    drop(c);
+
+    let delivered: Vec<_> = journal_rows(home)
+        .into_iter()
+        .filter(|r| r["event"] == "result_delivered")
+        .collect();
+    assert_eq!(delivered.len(), 2, "{delivered:?}");
+    assert_eq!(delivered[0]["turn"], 1);
+    assert_eq!(delivered[1]["turn"], 2);
+}
+
+#[test]
+fn fifo_preserves_questions_errors_routing_and_stop_semantics() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut c = Client::new(&mut fifo_server(home));
+    c.bind();
+
+    // 1. Uncollected Turn 1 result followed by Turn 2 question:
+    //    1st wait delivers Turn 1 without marking Turn 2's question seen.
+    c.spawn("Q", "REPLY:BEFORE_QUESTION");
+    wait_event_count(&mut c, 1);
+    c.call("send", json!({"name":"Q","message":"ASK:Deploy now?"}));
+    wait_event_count(&mut c, 2);
+    // Sending before reading either still queues behind the unread question.
+    assert_eq!(
+        c.call("send", json!({"name":"Q","message":"REPLY:QUEUED_EARLY"}))
+            .0["queued"],
+        1
+    );
+    let (r1, _) = c.call("wait", json!({"name":"Q"}));
+    assert_eq!(r1["turn"], 1);
+    assert_eq!(r1["result"], "BEFORE_QUESTION");
+    assert!(r1.get("question").is_none());
+    // Question is STILL unread -> another send still queues behind it!
+    assert_eq!(
+        c.call("send", json!({"name":"Q","message":"REPLY:STILL_EARLY"}))
+            .0["queued"],
+        2
+    );
+    // 2nd wait delivers Turn 2's question and marks it seen.
+    let (r2, _) = c.call("wait", json!({"name":"Q"}));
+    assert_eq!(r2["turn"], 2);
+    assert_eq!(r2["question"], true);
+    assert_eq!(r2["result"], "Deploy now?");
+    // Now coordinator's answer runs FIRST (ahead of queued messages).
+    c.call("send", json!({"name":"Q","message":"REPLY:USER_ANSWER"}));
+    let (r3, _) = c.call("wait", json!({"name":"Q"}));
+    assert_eq!(r3["result"], "USER_ANSWER");
+    c.call("stop", json!({"name":"Q"}));
+    // Drain at most the 2 queued turns if they already finished before stop.
+    let mut last_turn = r3["turn"].as_u64().unwrap();
+    for _ in 0..3 {
+        let (st, _) = c.call("wait", json!({"name":"Q"}));
+        let turn = st["turn"].as_u64().unwrap_or(0);
+        if st["status"] == "stopped" || turn == last_turn {
+            break;
+        }
+        last_turn = turn;
+    }
+    assert_eq!(c.call("wait", json!({})).0["status"], "idle");
+
+    // 2. Failed Turn 1 followed by running Turn 2: Turn 1 error delivers during Turn 2.
+    c.spawn("E", "FAIL:now");
+    wait_event_count(&mut c, 1);
+    c.call("send", json!({"name":"E","message":"DELAY:e2:RECOVERED"}));
+    wait_file(&home.join("e2.started"));
+    let (err1, _) = c.call("wait", json!({"name":"E"}));
+    assert_eq!(err1["status"], "failed");
+    fs::write(home.join("e2"), "").unwrap();
+    let (ok2, _) = c.call("wait", json!({"name":"E"}));
+    assert_eq!(ok2["status"], "done");
+    assert_eq!(ok2["result"], "RECOVERED");
+
+    // 3. Peer routing onto B does not lose B's uncollected Turn 1 result.
+    c.call(
+        "spawn",
+        json!({"agents":[
+            {"name":"B","backend":"codex","model":"fixture","effort":"high","task":"REPLY:B_OWN_RESULT"},
+            {"name":"A","backend":"codex","model":"fixture","effort":"high","peers":["B"]}
+        ]}),
+    );
+    wait_event_count(&mut c, 1);
+    c.call("send", json!({"name":"A","message":"ROUTE:B:BLOCK"}));
+    let (a_res, _) = c.call("wait", json!({"name":"A"}));
+    assert_eq!(a_res["status"], "done");
+    assert_eq!(a_res["result"], "routed");
+    // B is now running A's routed BLOCK task, yet B's own Turn 1 delivers immediately!
+    let (b_res, _) = c.call("wait", json!({"name":"B"}));
+    assert_eq!(b_res["status"], "done");
+    assert_eq!(b_res["result"], "B_OWN_RESULT");
+    c.call("stop", json!({"name":"B"}));
+
+    // 4. Stopping Turn 2 preserves uncollected Turn 1; force:true removes despite unread.
+    c.spawn("S", "REPLY:SURVIVES_STOP");
+    wait_event_count(&mut c, 1);
+    c.call("send", json!({"name":"S","message":"BLOCK"}));
+    c.call("stop", json!({"name":"S"}));
+    c.reject("remove", json!({"name":"S"}));
+    let (s_res, _) = c.call("wait", json!({"name":"S"}));
+    assert_eq!(s_res["status"], "done");
+    assert_eq!(s_res["result"], "SURVIVES_STOP");
+    c.call("remove", json!({"name":"S"}));
+}
+
+#[test]
+fn resume_preserves_persistent_fifo_upgrades_legacy_snapshot_and_keeps_ephemeral_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let snap_path = home.join(".local/state/parley/teams/saved.json");
+    let mut c = Client::new(&mut fifo_server(home));
+    c.bind();
+
+    // 1. Persistent agent P: Turn 1 done, Turn 2 running -> restart -> Turn 1 survives!
+    c.spawn("P", "REPLY:PERSIST_TURN_1");
+    wait_event_count(&mut c, 1);
+    c.call(
+        "send",
+        json!({"name":"P","message":"DELAY:p2:PERSIST_TURN_2"}),
+    );
+    wait_file(&home.join("p2.started"));
+
+    // 2. Ephemeral agent E (persistent=false): Turn 1 done, Turn 2 running ->
+    //    FIFO works in memory, update(persistent=true) is rejected while active/uncollected,
+    //    and nothing ephemeral ever touches disk!
+    c.call(
+        "spawn",
+        json!({"agents":[{"name":"E","backend":"codex","model":"fixture","effort":"high","persistent":false,"task":"REPLY:EPHEMERAL_CANARY_1"}]}),
+    );
+    wait_event_count(&mut c, 2);
+    c.call(
+        "send",
+        json!({"name":"E","message":"DELAY:e_run:EPHEMERAL_TURN_2"}),
+    );
+    wait_file(&home.join("e_run.started"));
+    c.reject("update", json!({"name":"E","persistent":true}));
+    let disk_before = fs::read_to_string(&snap_path).unwrap();
+    assert!(
+        !disk_before.contains("EPHEMERAL_CANARY_1"),
+        "ephemeral turn leaked to snapshot: {disk_before}"
+    );
+    // Still deliverable in-session in FIFO order while Turn 2 runs!
+    let (e1, _) = c.call("wait", json!({"name":"E"}));
+    assert_eq!(e1["result"], "EPHEMERAL_CANARY_1");
+    fs::write(home.join("e_run"), "").unwrap();
+    let (e2, _) = c.call("wait", json!({"name":"E"}));
+    assert_eq!(e2["result"], "EPHEMERAL_TURN_2");
+    // Once idle and collected, switching persistent=true succeeds cleanly without leaking prior data.
+    c.call("update", json!({"name":"E","persistent":true}));
+
+    // 3. Second ephemeral agent E2 finishes uncollected BEFORE restart -> must stay off disk!
+    c.call(
+        "spawn",
+        json!({"agents":[{"name":"E2","backend":"codex","model":"fixture","effort":"high","persistent":false,"task":"REPLY:EPHEMERAL_CANARY_2"}]}),
+    );
+    wait_event_count(&mut c, 2); // P's turn 1 + E2's turn
+
+    // 4. Persistent agent L finishes Turn 1; we will strip `results` to simulate a legacy snapshot.
+    c.spawn("L", "REPLY:LEGACY_TURN_1");
+    wait_event_count(&mut c, 3);
+    drop(c);
+
+    let raw = fs::read_to_string(&snap_path).unwrap();
+    assert!(!raw.contains("EPHEMERAL_CANARY_1"));
+    assert!(!raw.contains("EPHEMERAL_CANARY_2"));
+
+    // Simulate a legacy snapshot (pre-FIFO: no `delivery_queue`, no `results` on L).
+    let mut snap: Value = serde_json::from_str(&raw).unwrap();
+    snap.as_object_mut().unwrap().remove("delivery_queue");
+    for job in snap["jobs"].as_array_mut().unwrap() {
+        if job["profile"]["name"] == "L" {
+            job.as_object_mut().unwrap().remove("results");
+        }
+    }
+    fs::write(&snap_path, snap.to_string()).unwrap();
+
+    // Resume server!
+    let mut c = Client::new(&mut fifo_server(home));
+    c.bind();
+
+    // P has Turn 2 paused (with an "interrupted" alarm), yet wait(name="P") delivers Turn 1 immediately!
+    assert_eq!(
+        c.call("list", json!({"name":"P"})).0["agents"][0]["status"],
+        "paused"
+    );
+    let (p1, p_page) = c.call("wait", json!({"name":"P"}));
+    assert_eq!(p1["status"], "done");
+    assert_eq!(p1["result"], "PERSIST_TURN_1");
+    let interrupted_id = p_page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "interrupted" && e["agent"] == "P")
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    c.call("stop", json!({"name":"P"}));
+
+    // Legacy snapshot agent L: even if Turn 2 starts BEFORE wait(name="L"),
+    // legacy Turn 1 was backfilled and is delivered intact (even while the alarm is pending)!
+    c.call(
+        "send",
+        json!({"name":"L","message":"DELAY:l2:LEGACY_TURN_2"}),
+    );
+    wait_file(&home.join("l2.started"));
+    let (l1, _) = c.call("wait", json!({"name":"L"}));
+    assert_eq!(l1["status"], "done");
+    assert_eq!(l1["result"], "LEGACY_TURN_1");
+    // Once Turn 1 is drained and Turn 2 is running, the pending alarm interrupts wait(name="L").
+    let (interrupted, _) = c.call("wait", json!({"name":"L"}));
+    assert_eq!(interrupted["interrupted"], true);
+    fs::write(home.join("l2"), "").unwrap();
+    let (l2, _) = c.call("wait", json!({"name":"L","ack":[interrupted_id]}));
+    assert_eq!(l2["status"], "done");
+    assert_eq!(l2["result"], "LEGACY_TURN_2");
+
+    // Ephemeral agent E2 was NOT restored with its ephemeral result!
+    let (e2_after, _) = c.call("wait", json!({"name":"E2"}));
+    assert_eq!(e2_after["status"], "idle");
+    assert!(e2_after.get("result").is_none(), "{e2_after}");
+}
+
+#[test]
+fn ephemeral_to_persistent_never_persists_task_round_report_or_delegated_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let snap_path = home.join(".local/state/parley/teams/saved.json");
+    let mut c = Client::new(&mut fifo_server(home));
+    c.bind();
+
+    // 1. Ephemeral panel participant finishes an independent round -> round_report + activity.task.
+    c.call(
+        "set_team",
+        json!({
+            "replace":[],
+            "shared_role":"panel",
+            "agents":[{"name":"R","backend":"codex","model":"fixture","effort":"high","persistent":false}]
+        }),
+    );
+    c.call(
+        "round",
+        json!({"phase":"independent","brief":"REPLY:EPHEM_PANEL_CANARY"}),
+    );
+    let (r_res, _) = c.call("wait", json!({"name":"R"}));
+    assert_eq!(r_res["result"], "EPHEM_PANEL_CANARY");
+
+    // 2. Ephemeral standalone agent with uncollected Turn 1: update(persistent=true) is refused
+    //    until collected, and after collection leaves no ephemeral data on disk.
+    c.call(
+        "spawn",
+        json!({"agents":[{"name":"E","backend":"codex","model":"fixture","effort":"high","persistent":false,"task":"REPLY:EPHEM_TASK_CANARY"}]}),
+    );
+    wait_event_count(&mut c, 1);
+    let err = c.reject("update", json!({"name":"E","persistent":true}));
+    assert!(
+        err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("wait(name=E)"),
+        "{err}"
+    );
+    assert_eq!(
+        c.call("wait", json!({"name":"E"})).0["result"],
+        "EPHEM_TASK_CANARY"
+    );
+
+    // 3. Ephemeral parent running before delegation: update(persistent=true) is refused while
+    //    running (preventing `current.text` leak during delegation), and after completion &
+    //    collection toggling both parent and awaited child leaves no ephemeral data on disk.
+    c.call(
+        "spawn",
+        json!({"agents":[{"name":"P","backend":"codex","model":"fixture","effort":"high","persistent":false,"delegate":true,"task":"DELAY_DELEGATE:d_gate:C:REPLY:EPHEM_CHILD_CANARY"}]}),
+    );
+    wait_file(&home.join("d_gate.started"));
+    let busy_err = c.reject("update", json!({"name":"P","persistent":true}));
+    assert!(
+        busy_err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("before changing persistence"),
+        "{busy_err}"
+    );
+    fs::write(home.join("d_gate"), "").unwrap();
+    let (p_res, _) = c.call("wait", json!({"name":"P"}));
+    assert_eq!(p_res["status"], "done");
+
+    // Toggle all idle collected roles to persistent=true -> checkpoint must NOT write ephemeral data!
+    for name in ["R", "E", "P", "C"] {
+        c.call("update", json!({"name":name,"persistent":true}));
+    }
+    let disk = fs::read_to_string(&snap_path).unwrap();
+    for secret in [
+        "EPHEM_PANEL_CANARY",
+        "EPHEM_TASK_CANARY",
+        "EPHEM_CHILD_CANARY",
+        "DELAY_DELEGATE",
+    ] {
+        assert!(!disk.contains(secret), "leaked {secret}: {disk}");
+    }
+
+    // round(consult) after enabling persistence must NOT carry the prior ephemeral report into
+    // activity.task / current.text (ephemeral round_report was cleared on false->true).
+    let consult_err = c.reject(
+        "round",
+        json!({"phase":"consult","brief":"compare reports"}),
+    );
+    assert!(
+        consult_err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("no completed reports"),
+        "{consult_err}"
+    );
+
+    // Even after a subsequent persistent turn on R, its old ephemeral report stays off disk.
+    c.call("send", json!({"name":"R","message":"REPLY:PERSIST_NEXT"}));
+    assert_eq!(
+        c.call("wait", json!({"name":"R"})).0["result"],
+        "PERSIST_NEXT"
+    );
+    let disk2 = fs::read_to_string(&snap_path).unwrap();
+    assert!(!disk2.contains("EPHEM_PANEL_CANARY"), "{disk2}");
+    assert!(disk2.contains("PERSIST_NEXT"), "{disk2}");
+}
+
+#[test]
+fn legacy_snapshot_with_queued_turn_preserves_uncollected_a_across_resume_stop_and_remove() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let snap_path = home.join(".local/state/parley/teams/saved.json");
+    let mut c = Client::new(&mut fifo_server(home));
+    c.bind();
+
+    // Finish Turn 1 on L, then block max_parallel=1 with H so Turn 2 stays queued in L's inbox.
+    c.spawn("L", "REPLY:LEGACY_A_KEPT");
+    wait_event_count(&mut c, 1);
+    c.call("update", json!({"max_parallel":1}));
+    c.spawn("H", "BLOCK");
+    c.call("send", json!({"name":"L","message":"BLOCK"}));
+    assert_eq!(
+        c.call("list", json!({"name":"L"})).0["agents"][0]["status"],
+        "queued"
+    );
+    drop(c);
+
+    // Strip `delivery_queue` and `results` to simulate a legacy snapshot where L has
+    // uncollected Turn 1 (`result: "LEGACY_A_KEPT"`) and queued Turn 2 (`inbox`).
+    let mut snap: Value = serde_json::from_str(&fs::read_to_string(&snap_path).unwrap()).unwrap();
+    snap.as_object_mut().unwrap().remove("delivery_queue");
+    for job in snap["jobs"].as_array_mut().unwrap() {
+        job.as_object_mut().unwrap().remove("results");
+    }
+    fs::write(&snap_path, snap.to_string()).unwrap();
+
+    // Resume: L becomes paused on queued Turn 2, yet Turn 1 is backfilled into FIFO!
+    let mut c = Client::new(&mut fifo_server(home));
+    c.bind();
+    assert_eq!(
+        c.call("list", json!({"name":"L"})).0["agents"][0]["status"],
+        "paused"
+    );
+    // Stopping paused Turn 2 must preserve Turn 1, and remove/set_team must still refuse!
+    c.call("stop", json!({"name":"L"}));
+    c.call("stop", json!({"name":"H"}));
+    let rm_err = c.reject("remove", json!({"name":"L"}));
+    assert!(
+        rm_err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("has an unread result"),
+        "{rm_err}"
+    );
+    let st_err = c.reject(
+        "set_team",
+        json!({
+            "replace":["H","L"],
+            "agents":[{"name":"N","role":"new","backend":"codex","model":"fixture","effort":"high"}]
+        }),
+    );
+    assert!(
+        st_err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unread"),
+        "{st_err}"
+    );
+
+    // wait(name="L") delivers Turn 1 intact; afterwards remove succeeds!
+    let (res, _) = c.call("wait", json!({"name":"L"}));
+    assert_eq!(res["turn"], 1);
+    assert_eq!(res["status"], "done");
+    assert_eq!(res["result"], "LEGACY_A_KEPT");
+    c.call("remove", json!({"name":"L"}));
+}
+
+#[test]
+fn new_snapshot_after_save_outage_flush_and_recovery_does_not_resurrect_delivered_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let teams = home.join(".local/state/parley/teams");
+    let moved = home.join("moved");
+    let mut c = Client::new(&mut fifo_server(home));
+    c.bind();
+
+    c.spawn("W", "REPLY:DELIVERED_ONCE");
+    wait_event_count(&mut c, 1);
+
+    // Cause save outage, then deliver Turn 1: stdout flush succeeds, `results` is popped in
+    // memory, but `ack_events` rolls back Event 1 and appends `save_error`.
+    fs::rename(&teams, &moved).unwrap();
+    let (r1, _) = c.call("wait", json!({"name":"W"}));
+    assert_eq!(r1["turn"], 1);
+    assert_eq!(r1["result"], "DELIVERED_ONCE");
+
+    // Recover disk and checkpoint -> snapshot has `delivery_queue: true`, empty `results`,
+    // and leftover Event 1 + `save_error` in `events.pending`.
+    fs::rename(&moved, &teams).unwrap();
+    c.call("update", json!({"max_depth":4}));
+    drop(c);
+
+    let snap: Value =
+        serde_json::from_str(&fs::read_to_string(teams.join("saved.json")).unwrap()).unwrap();
+    assert_eq!(snap["delivery_queue"], true);
+    assert!(snap["jobs"][0].get("results").is_none(), "{snap}");
+    let pending_ids: Vec<Value> = snap["events"]["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["event"]["id"].clone())
+        .collect();
+    assert!(!pending_ids.is_empty(), "{snap}");
+
+    // Restart: new-format snapshot must NOT resurrect Turn 1 into FIFO from leftover Event 1!
+    let mut c = Client::new(&mut fifo_server(home));
+    c.bind();
+    c.call("wait", json!({"ack": pending_ids}));
+    c.call("send", json!({"name":"W","message":"DELAY:t2:TURN_TWO"}));
+    wait_file(&home.join("t2.started"));
+    fs::write(home.join("t2"), "").unwrap();
+    let (r2, _) = c.call("wait", json!({"name":"W"}));
+    assert_eq!(r2["turn"], 2);
+    assert_eq!(r2["result"], "TURN_TWO");
+}
+
+#[test]
+fn uncollected_failed_turn_is_protected_from_remove_and_set_team() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut c = Client::new(&mut fifo_server(home));
+    c.bind();
+
+    c.spawn("F", "FAIL:now");
+    let page = wait_event_count(&mut c, 1);
+    let ev_id = page["events"][0]["id"].as_u64().unwrap();
+
+    // Ordinary remove and set_team refuse while failed turn is uncollected.
+    let rm_err = c.reject("remove", json!({"name":"F"}));
+    assert!(
+        rm_err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("has an unread error"),
+        "{rm_err}"
+    );
+    c.reject(
+        "set_team",
+        json!({
+            "replace":["F"],
+            "agents":[{"name":"N","role":"new","backend":"codex","model":"fixture","effort":"high"}]
+        }),
+    );
+
+    // Even after acking the error event alone, remove and set_team still refuse.
+    c.call("wait", json!({"ack":[ev_id]}));
+    c.reject("remove", json!({"name":"F"}));
+    c.reject(
+        "set_team",
+        json!({
+            "replace":["F"],
+            "agents":[{"name":"N","role":"new","backend":"codex","model":"fixture","effort":"high"}]
+        }),
+    );
+
+    // Collecting via wait(name="F") unlocks both set_team and remove.
+    let (failed, _) = c.call("wait", json!({"name":"F"}));
+    assert_eq!(failed["status"], "failed");
+    c.call(
+        "set_team",
+        json!({
+            "replace":["F"],
+            "agents":[{"name":"F2","role":"retry","backend":"codex","model":"fixture","effort":"high"}]
+        }),
+    );
+    c.call("send", json!({"name":"F2","message":"FAIL:now"}));
+    wait_event_count(&mut c, 1);
+    c.reject("remove", json!({"name":"F2"}));
+    c.call("remove", json!({"name":"F2","force":true}));
+}
+
+#[test]
+fn flow_control_caps_uncollected_backlog_with_clear_signal_and_resumes_without_deadlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut c = Client::new(&mut fifo_server(home));
+    c.bind();
+
+    // 1. A->B works even with a 70 KB response; accumulating 4x70 KB (>= 256 KiB) triggers
+    //    backpressure on the next coordinator send with a clear actionable error.
+    c.spawn("W", "LARGE:B1");
+    wait_event_count(&mut c, 1);
+    for (idx, tag) in [(2, "B2"), (3, "B3"), (4, "B4")] {
+        c.call("send", json!({"name":"W","message":format!("LARGE:{tag}")}));
+        wait_event_count(&mut c, idx);
+    }
+    let blocked = c.reject("send", json!({"name":"W","message":"LARGE:B5"}));
+    let msg = blocked["content"][0]["text"].as_str().unwrap();
+    assert!(
+        msg.contains("uncollected results") && msg.contains("wait(name=W)"),
+        "{msg}"
+    );
+
+    // Draining 1 result immediately unblocks send, and all 5 deliver in strict FIFO order.
+    let (r1, _) = c.call("wait", json!({"name":"W"}));
+    assert!(r1["result"].as_str().unwrap().starts_with("B1:"));
+    assert_eq!(r1["result"].as_str().unwrap().len(), "B1:".len() + 70_000);
+    c.call("send", json!({"name":"W","message":"LARGE:B5"}));
+    for tag in ["B2", "B3", "B4", "B5"] {
+        let (r, _) = c.call("wait", json!({"name":"W"}));
+        let text = r["result"].as_str().unwrap();
+        assert!(
+            text.starts_with(&format!("{tag}:")),
+            "{tag} vs {}",
+            &text[..16]
+        );
+        assert_eq!(text.len(), tag.len() + 1 + 70_000);
+    }
+    c.call("remove", json!({"name":"W"}));
+
+    // 2. Peer burst of 6x70 KB: scheduler holds queued turns at 4x70 KB with `backlog_full`,
+    //    unnamed wait() after ack never deadlocks (reports `uncollected`), and wait(name="R")
+    //    streams all 6 full responses in FIFO order!
+    c.call(
+        "spawn",
+        json!({"agents":[
+            {"name":"R","backend":"codex","model":"fixture","effort":"high"},
+            {"name":"S","backend":"codex","model":"fixture","effort":"high","peers":["R"],"task":"BURST:R:6"}
+        ]}),
+    );
+    assert_eq!(c.call("wait", json!({"name":"S"})).0["result"], "bursted");
+    let start = Instant::now();
+    loop {
+        let row = &c.call("list", json!({"name":"R"})).0["agents"][0];
+        if row["backlog_full"] == true {
+            assert_eq!(row["status"], "queued");
+            assert_eq!(row["queued"], 2);
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "{row}");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    // Acking all 4 events without collecting must NOT cause unnamed wait() to block/timeout!
+    let page = wait_event_count(&mut c, 4);
+    let ids: Vec<Value> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].clone())
+        .collect();
+    let (idle, _) = c.call("wait", json!({"ack": ids}));
+    assert_eq!(idle["status"], "idle");
+    assert_eq!(idle["uncollected"], json!(["R"]));
+    assert_eq!(idle["hint"], "wait(name=R)");
+
+    // Collecting drains the backlog and automatically resumes the held 2 turns -> all 6 delivered!
+    for i in 1..=6 {
+        let (r, _) = c.call("wait", json!({"name":"R"}));
+        let prefix = format!("P{i}:");
+        let text = r["result"].as_str().unwrap();
+        assert!(text.starts_with(&prefix), "{prefix} vs {}", &text[..16]);
+        assert_eq!(text.len(), prefix.len() + 70_000);
+    }
+    assert_eq!(c.call("wait", json!({})).0["status"], "idle");
+}
+
+#[test]
+fn ack_and_persistence_disable_cannot_drop_backlog_and_agent_named_team_respects_flow_control() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut c = Client::new(&mut fifo_server(home));
+    c.bind();
+
+    // 1. Agent literally named "team" sends BURST:W:10 -> MUST NOT bypass flow control!
+    //    W must stop at 4 uncollected (280 KB) with 6 queued and `backlog_full: true`.
+    c.call(
+        "spawn",
+        json!({"agents":[
+            {"name":"W","backend":"codex","model":"fixture","effort":"high"},
+            {"name":"team","backend":"codex","model":"fixture","effort":"high","peers":["W"],"task":"BURST:W:10"}
+        ]}),
+    );
+    assert_eq!(
+        c.call("wait", json!({"name":"team"})).0["result"],
+        "bursted"
+    );
+    let start = Instant::now();
+    loop {
+        let row = &c.call("list", json!({"name":"W"})).0["agents"][0];
+        if row["backlog_full"] == true {
+            assert_eq!(row["status"], "queued");
+            assert_eq!(row["queued"], 6, "{row}");
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "{row}");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // 2. Acking all 4 events + update(persistent:false) MUST be rejected while queued or
+    //    uncollected results exist, so restart never loses them!
+    let page = wait_event_count(&mut c, 4);
+    let ids: Vec<Value> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].clone())
+        .collect();
+    let (idle, _) = c.call("wait", json!({"ack": ids}));
+    assert_eq!(idle["uncollected"], json!(["W"]));
+    let busy_err = c.reject("update", json!({"name":"W","persistent":false}));
+    assert!(
+        busy_err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("before changing persistence"),
+        "{busy_err}"
+    );
+
+    // Even after stopping the 6 queued turns, the 4 uncollected results still block persistent:false!
+    c.call("stop", json!({"name":"W"}));
+    let unread_err = c.reject("update", json!({"name":"W","persistent":false}));
+    assert!(
+        unread_err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("wait(name=W)"),
+        "{unread_err}"
+    );
+
+    // Restart server: all 4 uncollected 70 KB results survive and deliver in FIFO order!
+    drop(c);
+    let mut c = Client::new(&mut fifo_server(home));
+    c.bind();
+    for i in 1..=4 {
+        let (r, _) = c.call("wait", json!({"name":"W"}));
+        let prefix = format!("P{i}:");
+        let text = r["result"].as_str().unwrap();
+        assert!(text.starts_with(&prefix), "{prefix} vs {}", &text[..16]);
+        assert_eq!(text.len(), prefix.len() + 70_000);
+    }
+    // Now idle & fully collected -> update(persistent:false) succeeds!
+    let (updated, _) = c.call("update", json!({"name":"W","persistent":false}));
+    assert_eq!(updated["persistent"], false);
+}
+
+#[test]
+fn resumed_ephemeral_drops_orphaned_result_event_allows_persistence_toggle_and_keeps_alarms() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let snap_path = home.join(".local/state/parley/teams/saved.json");
+    let mut c = Client::new(&mut fifo_server(home));
+    c.bind();
+
+    // 1. Ephemeral agent finishes two turns without collection (orphaned results),
+    //    and a second ephemeral agent fails (important error alarm must survive restart!).
+    c.call(
+        "spawn",
+        json!({"agents":[
+            {"name":"E","backend":"codex","model":"fixture","effort":"high","persistent":false,"task":"REPLY:EPHEM_SECRET_1"},
+            {"name":"EF","backend":"codex","model":"fixture","effort":"high","persistent":false,"task":"FAIL:now"}
+        ]}),
+    );
+    wait_event_count(&mut c, 2);
+    c.call("send", json!({"name":"E","message":"REPLY:EPHEM_SECRET_2"}));
+    wait_event_count(&mut c, 3);
+    drop(c);
+
+    let disk = fs::read_to_string(&snap_path).unwrap();
+    assert!(!disk.contains("EPHEM_SECRET_1") && !disk.contains("EPHEM_SECRET_2"));
+
+    // 2. Restart: E's orphaned result events are pruned, EF's error alarm is preserved!
+    let mut c = Client::new(&mut fifo_server(home));
+    c.bind();
+    let (e_wait, page) = c.call("wait", json!({"name":"E"}));
+    assert_eq!(e_wait["status"], "idle");
+    assert!(e_wait.get("result").is_none(), "{e_wait}");
+    let events = page["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "only EF error alarm should remain: {page}");
+    assert_eq!(events[0]["agent"], "EF");
+    assert_eq!(events[0]["kind"], "error");
+
+    // 3. update(persistent:true) succeeds immediately on both E and EF without needing ack!
+    let (e_upd, _) = c.call("update", json!({"name":"E","persistent":true}));
+    assert_eq!(e_upd["persistent"], true);
+    let (ef_upd, _) = c.call("update", json!({"name":"EF","persistent":true}));
+    assert_eq!(ef_upd["persistent"], true);
+
+    // EF's error alarm is STILL present until explicitly acknowledged.
+    let (_, still) = c.call("wait", json!({}));
+    assert_eq!(still["events"][0]["agent"], "EF");
+    assert_eq!(still["events"][0]["kind"], "error");
+    assert_eq!(
+        c.call("wait", json!({"ack":[still["events"][0]["id"]]})).0["status"],
+        "idle"
+    );
 }

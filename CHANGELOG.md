@@ -27,6 +27,18 @@
   Dotyczy to też zakazów, które Grok rozumie inaczej niż Claude Code lub Pi.
   [Lista ograniczeń](README.md#uprawnienia-i-pytania).
 - Jeśli masz własny adapter `grok`, [zmień jego nazwę](docs/compatibility.md#grok-build-i-własny-adapter-grok).
+- Lżejsze instrukcje zarządcy (zwięzłe podpowiedzi między turami, odpytywanie
+  `models` tylko przy nieznanych lub nieaktualnych danych, panele przy
+  uzasadnieniu i brak zbędnych faz przy małych zadaniach) z zachowaniem
+  niezależnej kontroli zmian przez inne CLI oraz rozdziału zadań bez
+  kolejkowania niezwiązanej pracy na zajętych agentach.
+- Imienne `wait({"name": ...})` odbiera nieodebrane zakończone tury agenta
+  w kolejności FIFO (najstarszą jako pierwszą, po jednej na wywołanie);
+  samo `ack` ani podgląd nie dostarczają tekstu odpowiedzi ani pytania i nie
+  oznaczają ich odczytu.
+- Dziennik nieprywatnych sesji (`parley logs`) zapisuje pomiary
+  `user_handling` (`first_response`, `final`) oraz `result_delivered`
+  (`delivery_delay_ms` przy pierwszym odbiorze przez imienne `wait`).
 
 ## 2.8.1 (2027-01-01)
 

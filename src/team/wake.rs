@@ -1176,10 +1176,27 @@ pub(super) fn grok_wait(args: &[String]) -> Result<()> {
     }
 }
 
+fn single_result_agent(events: &super::events::Events, no_requests: bool) -> Option<&str> {
+    if !no_requests || events.pending.len() != 1 {
+        return None;
+    }
+    let p = &events.pending[0];
+    let e = &p.event;
+    if e.kind != "result" || e.turn == 0 || p.source_agent.is_some() {
+        return None;
+    }
+    let name = e.agent.as_deref()?;
+    (name.len() <= 64 && super::validate_name(name).is_ok()).then_some(name)
+}
+
 pub(super) fn context(team: &str, native: &str) -> String {
     if excluded() || !super::route::public(team) {
         return String::new();
     }
+    let notices = requests::notices(team);
+    let has_work = requests::has_work(team);
+    let no_requests =
+        matches!(&notices, Ok(items) if items.is_empty()) && matches!(has_work, Ok(false));
     let mut text = String::new();
     if let Ok(events) = session::pending_events(team, native)
         && !events.pending.is_empty()
@@ -1198,12 +1215,18 @@ pub(super) fn context(team: &str, native: &str) -> String {
                 "code":e.code,"may_have_changed_files":e.may_have_changed_files}),
             );
         }
-        text.push_str(&format!(
-            "\nParley · Pending events (preview only, call wait()): {}",
-            json!({"events":page,"remaining":events.pending.len()-page.len()})
-        ));
+        let body = json!({"events":page,"remaining":events.pending.len()-page.len()});
+        if let Some(name) = single_result_agent(&events, no_requests) {
+            text.push_str(&format!(
+                "\nParley · Pending events (preview only, may be stale; call wait(name={name}) without ack, check returned FIFO turn and both response blocks, and still check request_list on notices/requests): {body}"
+            ));
+        } else {
+            text.push_str(&format!(
+                "\nParley · Pending events (preview only, call wait()): {body}"
+            ));
+        }
     }
-    if let Ok(notices) = requests::notices(team)
+    if let Ok(notices) = notices
         && !notices.is_empty()
     {
         text.push_str(&format!(
@@ -1211,7 +1234,7 @@ pub(super) fn context(team: &str, native: &str) -> String {
             json!(notices)
         ));
     }
-    if requests::has_work(team).unwrap_or(false) {
+    if has_work.unwrap_or(false) {
         text.push_str("\nParley · Check request_list for queued or unfinished requests. Check ownership and prior progress before continuing.");
     }
     text
@@ -2554,5 +2577,82 @@ fn grok_wake_needs_a_plain_path() {
         "/a;b/parley",
     ] {
         assert!(helper(path).is_none(), "{path}");
+    }
+}
+
+#[test]
+fn single_result_shortcut_requires_one_unshortened_result_without_requests() {
+    use super::events::Events;
+    use crate::team::{Job, Task};
+
+    let make_job = |name: &str, turn: u64| {
+        let mut job = Job::new(Task {
+            name: name.into(),
+            ..Default::default()
+        });
+        job.turn = turn;
+        job
+    };
+
+    // Positive: single result with full valid ASCII identifier (up to 64 bytes) and no requests.
+    for name in ["worker-1.a_b", &"a".repeat(64)] {
+        let mut events = Events::default();
+        events.push(Some(&make_job(name, 1)), "result", "completed");
+        assert_eq!(single_result_agent(&events, true), Some(name));
+        // Pending request notice or work disables the shortcut.
+        assert_eq!(single_result_agent(&events, false), None);
+    }
+
+    // Negative: shortened identifier (> 64 bytes -> source_agent set and ellipsis in agent).
+    let long = "x".repeat(65);
+    let mut shortened = Events::default();
+    shortened.push(Some(&make_job(&long, 1)), "result", "completed");
+    assert!(shortened.pending[0].source_agent.is_some());
+    assert_eq!(single_result_agent(&shortened, true), None);
+
+    // Negative: truncated display name even if source_agent is absent (e.g. legacy snapshot).
+    shortened.pending[0].source_agent = None;
+    assert_eq!(single_result_agent(&shortened, true), None);
+
+    // Negative: unshortened-looking ASCII > 64 bytes, reserved "all", invalid chars, missing agent, or turn 0.
+    for bad in [
+        Some("x".repeat(65)),
+        Some("all".into()),
+        Some(String::new()),
+        Some("bad name".into()),
+        Some("a,ack=[1]".into()),
+        None,
+    ] {
+        let mut events = Events::default();
+        events.push(Some(&make_job("ok", 1)), "result", "completed");
+        events.pending[0].event.agent = bad;
+        assert_eq!(single_result_agent(&events, true), None);
+    }
+    let mut zero_turn = Events::default();
+    zero_turn.push(Some(&make_job("ok", 0)), "result", "completed");
+    assert_eq!(single_result_agent(&zero_turn, true), None);
+
+    // Negative: multiple results or result + another event.
+    let mut multi = Events::default();
+    multi.push(Some(&make_job("one", 1)), "result", "completed");
+    multi.push(Some(&make_job("two", 1)), "result", "completed");
+    assert_eq!(single_result_agent(&multi, true), None);
+
+    // Negative: question or any alarm kind.
+    for kind in [
+        "question",
+        "error",
+        "limit",
+        "quota",
+        "permission_denied",
+        "silence",
+        "loop",
+        "interrupted",
+        "unavailable",
+        "save_error",
+    ] {
+        let mut events = Events::default();
+        events.push(Some(&make_job("alpha", 1)), kind, "test");
+        assert_eq!(single_result_agent(&events, true), None, "{kind}");
     }
 }

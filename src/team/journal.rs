@@ -305,6 +305,81 @@ impl Journal {
     }
 }
 
+/// Minimal user-handling latency metric written to the team's JSONL journal.
+/// Never carries prompt text, responses, tool arguments, or secrets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct UserHandling {
+    pub stage: &'static str,
+    pub first_response_ms: u64,
+    pub final_response_ms: Option<u64>,
+    pub last_turn_ms: Option<u64>,
+    pub async_resumed: Option<bool>,
+    pub agents_busy: bool,
+    pub pending_wake: bool,
+    pub wake_resumes: u32,
+    pub continuations: u32,
+}
+
+/// Append one coordinator-level `user_handling` metric row to `<team_id>.jsonl`.
+/// Skips private sessions and `PARLEY_LOG=0`. Never prints to stdout/stderr so
+/// it stays safe inside JSON and `asyncRewake` hooks.
+pub(super) fn record_user_handling(
+    id: &str,
+    coordinator: &str,
+    native: &str,
+    metric: &UserHandling,
+) {
+    if !session::valid_id(id)
+        || session::private()
+        || std::env::var("PARLEY_LOG").as_deref() == Ok("0")
+    {
+        return;
+    }
+    let Ok(mut file) = directory().and_then(|d| open(&d.join(format!("{id}.jsonl")), true)) else {
+        return;
+    };
+    let mut row = json!({
+        "version": 1,
+        "parley_version": env!("CARGO_PKG_VERSION"),
+        "team_id": id,
+        "shared": session::shared(id),
+        "private": false,
+        "coordinator": coordinator,
+        "coordinator_session_id": native,
+        "ts_ms": SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+        "event": "user_handling",
+        "stage": metric.stage,
+        "first_response_ms": metric.first_response_ms,
+    });
+    if let Some(ms) = metric.final_response_ms {
+        row["final_response_ms"] = json!(ms);
+    }
+    if let Some(ms) = metric.last_turn_ms {
+        row["last_turn_ms"] = json!(ms);
+    }
+    if let Some(resumed) = metric.async_resumed {
+        row["async_resumed"] = json!(resumed);
+    }
+    if metric.agents_busy {
+        row["agents_busy"] = json!(true);
+    }
+    if metric.pending_wake {
+        row["pending_wake"] = json!(true);
+    }
+    if metric.wake_resumes > 0 {
+        row["wake_resumes"] = json!(metric.wake_resumes);
+    }
+    if metric.continuations > 0 {
+        row["continuations"] = json!(metric.continuations);
+    }
+    let mut line = row.to_string();
+    line.push('\n');
+    let _ = file.write_all(line.as_bytes());
+}
+
 fn profile(p: &Task) -> Value {
     json!({"role":p.role,"parent":p.parent,"backend":p.backend,"model":p.model,
         "effort":p.effort,"persistent":p.persistent,
@@ -409,6 +484,15 @@ fn format_row(row: &Value) -> String {
         "quota_reason",
         "spawn_ms",
         "duration_ms",
+        "stage",
+        "first_response_ms",
+        "final_response_ms",
+        "last_turn_ms",
+        "async_resumed",
+        "agents_busy",
+        "pending_wake",
+        "wake_resumes",
+        "continuations",
         "exit_code",
         "tools",
         "changes",
@@ -548,4 +632,40 @@ fn legacy_times_accumulate_completed_turns_until_the_role_is_recreated() {
         &mut times,
     );
     assert_eq!(times["a"].ms, 0);
+}
+
+#[test]
+fn user_handling_format_and_worklog_isolation() {
+    let row = json!({
+        "ts_ms": 1_700_000_000_123u64,
+        "team_id": "team1",
+        "coordinator": "claude",
+        "coordinator_session_id": "sess-1",
+        "event": "user_handling",
+        "stage": "final",
+        "first_response_ms": 1200,
+        "final_response_ms": 15400,
+        "last_turn_ms": 2300,
+        "async_resumed": true,
+        "wake_resumes": 2,
+        "continuations": 1,
+    });
+    let formatted = format_row(&row);
+    assert!(formatted.contains("user_handling"), "{formatted}");
+    assert!(formatted.contains("stage=\"final\""), "{formatted}");
+    assert!(formatted.contains("first_response_ms=1200"), "{formatted}");
+    assert!(formatted.contains("final_response_ms=15400"), "{formatted}");
+    assert!(formatted.contains("last_turn_ms=2300"), "{formatted}");
+    assert!(formatted.contains("async_resumed=true"), "{formatted}");
+    assert!(formatted.contains("wake_resumes=2"), "{formatted}");
+    assert!(formatted.contains("continuations=1"), "{formatted}");
+    assert!(formatted.contains("session=sess-1"), "{formatted}");
+
+    // WorkLog only aggregates subagent turn_finished rows and ignores user_handling.
+    let mut times = HashMap::new();
+    let mut pos = 0;
+    let line = format!("{row}\n");
+    read_times(line.as_bytes(), &mut pos, &mut times);
+    assert!(times.is_empty());
+    assert_eq!(pos as usize, line.len());
 }

@@ -2,7 +2,9 @@
 //! nothing about the calling chat. The hook that runs before a team tool admits
 //! the call, and the server answers from the team of the admitted chat. Nothing
 //! here ever holds back a message or another tool.
-use super::{Phase, Route, Turn, edit, env_path, journal, monitor, read, shell, turn_id_hash};
+use super::{
+    Phase, Route, Turn, activity_at, edit, env_path, journal, monitor, read, shell, turn_id_hash,
+};
 use crate::team::{grok, launcher::access::Access, project, requests, session, wake};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -81,6 +83,8 @@ pub(in crate::team) struct Seen {
     pub begun: bool,
     /// A turn has just ended, and whether it had no prompt.
     pub ended: Option<bool>,
+    /// Reliable user-handling latency metric emitted when a turn finalizes.
+    pub metric: Option<journal::UserHandling>,
 }
 
 impl Chats {
@@ -155,8 +159,19 @@ impl Route {
         born: Option<u64>,
         observe: Observe,
     ) -> Result<Option<Seen>> {
+        self.event_at(path, e, born, observe, project::now())
+    }
+
+    fn event_at(
+        &mut self,
+        path: &Path,
+        e: &Event,
+        born: Option<u64>,
+        observe: Observe,
+        now: u64,
+    ) -> Result<Option<Seen>> {
         let mut chats = self.grok.take().unwrap_or_default();
-        let seen = self.change(&mut chats, path, e, born, observe);
+        let seen = self.change(&mut chats, path, e, born, observe, now);
         self.grok = Some(chats);
         seen
     }
@@ -168,6 +183,7 @@ impl Route {
         e: &Event,
         born: Option<u64>,
         observe: Observe,
+        now: u64,
     ) -> Result<Option<Seen>> {
         let native = e.native;
         let id = turn_id_hash(e.input);
@@ -186,6 +202,7 @@ impl Route {
                     && *phase == Phase::Detached
                 {
                     turn.changed = born.unwrap_or(turn.changed);
+                    turn.clear_handling();
                     *phase = Phase::Unknown;
                 }
             }
@@ -205,9 +222,21 @@ impl Route {
                 if elsewhere {
                     seen.notice = self.switch(chats, path, native)?;
                 }
+                let was_working = matches!(self.phase, Phase::Working(_));
                 let turn = &mut self.turn;
                 turn.advance(!e.automatic, id);
                 turn.changed = born.unwrap_or(turn.changed);
+                if e.automatic || (was_working && id.is_none()) {
+                    // Grok resumes from background helpers via PARLEY_READY rather than
+                    // a verifiable UserPromptSubmit wake boundary, so automatic prompts
+                    // and overlapping prompts without an ID are not attributed.
+                    turn.clear_handling();
+                } else {
+                    // Grok reliably measures synchronous completion and first_response
+                    // (when background work or uncollected results remain), never an
+                    // inferred async final across background helper output.
+                    turn.begin_handling(now, false);
+                }
                 self.phase = Phase::Working(id);
                 chats.drain(native);
                 seen.begun = true;
@@ -223,7 +252,10 @@ impl Route {
                 }
                 if !matches!(self.phase, Phase::Working(_)) {
                     // Grok goes on by itself, e.g. after work in the background.
+                    // Without a prompt hook we cannot reliably distinguish a Parley
+                    // wake from another background command or know its start time.
                     self.turn.advance(false, None);
+                    self.turn.clear_handling();
                     self.phase = Phase::Working(None);
                 }
                 seen.deny = self.start_helper(chats, path, e.input, call)?;
@@ -241,6 +273,10 @@ impl Route {
                 if done && reason != "end_turn" {
                     return Ok(None);
                 }
+                let chat_id = std::iter::once(&self.current)
+                    .chain(&self.previous)
+                    .find(|c| c.native == native)
+                    .map(|c| c.id.clone());
                 let Some((turn, phase)) = self.turn_of(chats, native) else {
                     return Ok(None);
                 };
@@ -253,20 +289,36 @@ impl Route {
                     // A turn that used no tools and had no prompt.
                     Some(id) if !working && done && active != Some(id) => {
                         turn.advance(false, Some(id));
+                        turn.clear_handling();
                     }
                     None if working && !before(turn) => {}
                     _ => return Ok(None),
                 }
                 if !done {
                     turn.ended_gen = Some(turn.turn_gen);
+                    turn.clear_handling();
                 }
                 turn.changed = born.unwrap_or(turn.changed);
                 *phase = if e.name == "StopCancelled" {
-                    Phase::GrokCancelled(project::now())
+                    Phase::GrokCancelled(now)
                 } else {
-                    Phase::Stopped(project::now())
+                    Phase::Stopped(now)
                 };
-                seen.ended = (turn.finish() && done).then_some(id.is_some() && active != id);
+                let finalized = turn.finish() && done;
+                seen.ended = finalized.then_some(id.is_some() && active != id);
+                if finalized && turn.has_handling() {
+                    let act = (!path.as_os_str().is_empty())
+                        .then(|| chat_id.as_deref().and_then(|team| activity_at(path, team)))
+                        .flatten();
+                    seen.metric = turn.finish_handling(
+                        now,
+                        false,
+                        false,
+                        act.as_ref().is_some_and(super::Activity::working),
+                        act.as_ref().is_some_and(super::Activity::has_pending_wake),
+                        false,
+                    );
+                }
                 if !done {
                     chats.arming.remove(native);
                 }
@@ -278,6 +330,7 @@ impl Route {
                         return Ok(None);
                     }
                     turn.changed = born.unwrap_or(turn.changed);
+                    turn.clear_handling();
                     *phase = Phase::Detached;
                 }
                 // Opening the chat again reports its start.
@@ -1330,5 +1383,249 @@ mod tests {
         route.coordinator = Some(1);
         route.pid = 2;
         assert!(!route.hosts(std::process::id()));
+    }
+
+    #[test]
+    fn grok_user_handling_metrics_respect_boundaries_and_cancellations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("1-x.route");
+        let mut route = window("team-a", A);
+        route.wake = true;
+        let ok = |_: &str, _: &str| Ok(());
+        let set_activity = |busy: bool, pending_wake: bool| {
+            let act = super::super::Activity {
+                pid: std::process::id(),
+                jobs: true,
+                busy,
+                worked: true,
+                asked: false,
+                questions: vec![],
+                heartbeat_ms: 100_000,
+                waits: 0,
+                yielded: None,
+                yielded_gen: 0,
+                pending_wake,
+            };
+            let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            serde_json::to_writer(&file, &act).unwrap();
+            file.persist(path.with_extension("team-a.activity"))
+                .unwrap();
+        };
+        let send =
+            |route: &mut Route, name: &str, born: u64, now: u64, automatic: bool, input: Value| {
+                let mut e = event(name, A, &input);
+                e.automatic = automatic;
+                route.event_at(&path, &e, Some(born), &ok, now).unwrap()
+            };
+
+        // 1. Sync turn -> single final metric; duplicate Stop and non-end_turn Stop emit None.
+        set_activity(false, false);
+        send(
+            &mut route,
+            "UserPromptSubmit",
+            1,
+            1_000,
+            false,
+            json!({"prompt_id":"p1","prompt":"hello"}),
+        );
+        let s1 = send(
+            &mut route,
+            "Stop",
+            2,
+            2_600,
+            false,
+            json!({"prompt_id":"p1","reason":"end_turn"}),
+        )
+        .unwrap();
+        assert_eq!(
+            s1.metric,
+            Some(journal::UserHandling {
+                stage: "final",
+                first_response_ms: 1_600,
+                final_response_ms: Some(1_600),
+                last_turn_ms: None,
+                async_resumed: Some(false),
+                agents_busy: false,
+                pending_wake: false,
+                wake_resumes: 0,
+                continuations: 0,
+            })
+        );
+        assert!(
+            send(
+                &mut route,
+                "Stop",
+                3,
+                2_700,
+                false,
+                json!({"prompt_id":"p1","reason":"end_turn"}),
+            )
+            .is_none()
+        );
+        assert!(
+            send(
+                &mut route,
+                "Stop",
+                4,
+                2_800,
+                false,
+                json!({"prompt_id":"p1","reason":"session_close"}),
+            )
+            .is_none()
+        );
+
+        // 2. First response while busy OR with ready uncollected result (pending_wake):
+        //    Grok limits measurement to first_response and does not treat synthetic SIGNAL
+        //    as a real Grok wake (Grok helpers wake via PARLEY_READY background output).
+        set_activity(false, true);
+        send(
+            &mut route,
+            "UserPromptSubmit",
+            5,
+            10_000,
+            false,
+            json!({"prompt_id":"p2","prompt":"spawn"}),
+        );
+        let first = send(
+            &mut route,
+            "Stop",
+            6,
+            12_200,
+            false,
+            json!({"prompt_id":"p2","reason":"end_turn"}),
+        )
+        .unwrap();
+        assert_eq!(
+            first.metric,
+            Some(journal::UserHandling {
+                stage: "first_response",
+                first_response_ms: 2_200,
+                final_response_ms: None,
+                last_turn_ms: None,
+                async_resumed: None,
+                agents_busy: false,
+                pending_wake: true,
+                wake_resumes: 0,
+                continuations: 0,
+            })
+        );
+        send(
+            &mut route,
+            "UserPromptSubmit",
+            7,
+            30_000,
+            true,
+            json!({"prompt_id":"w1","prompt":wake::SIGNAL}),
+        );
+        set_activity(false, false);
+        let synthetic_wake_stop = send(
+            &mut route,
+            "Stop",
+            8,
+            33_400,
+            false,
+            json!({"prompt_id":"w1","reason":"end_turn"}),
+        )
+        .unwrap();
+        assert_eq!(synthetic_wake_stop.metric, None);
+
+        // 3. Unprompted background continuation (PreToolUse when not working) clears handling.
+        set_activity(true, false);
+        send(
+            &mut route,
+            "UserPromptSubmit",
+            9,
+            40_000,
+            false,
+            json!({"prompt_id":"p3","prompt":"bg"}),
+        );
+        let first3 = send(
+            &mut route,
+            "Stop",
+            10,
+            41_000,
+            false,
+            json!({"prompt_id":"p3","reason":"end_turn"}),
+        )
+        .unwrap();
+        assert_eq!(
+            first3.metric.as_ref().map(|m| m.stage),
+            Some("first_response")
+        );
+        send(
+            &mut route,
+            "PreToolUse",
+            11,
+            45_000,
+            false,
+            json!({"tool_use_id":"u1","tool_name":"run_terminal_command"}),
+        );
+        set_activity(false, false);
+        let unprompted = send(
+            &mut route,
+            "Stop",
+            12,
+            46_000,
+            false,
+            json!({"prompt_id":"bg-1","reason":"end_turn"}),
+        )
+        .unwrap();
+        assert_eq!(unprompted.metric, None);
+
+        // 4. StopCancelled and StopFailure clear handling and emit no metric.
+        for (idx, cancel) in ["StopCancelled", "StopFailure"].into_iter().enumerate() {
+            let b = 20 + (idx as u64) * 5;
+            let pid = format!("c-{cancel}");
+            send(
+                &mut route,
+                "UserPromptSubmit",
+                b,
+                50_000 + (idx as u64) * 5_000,
+                false,
+                json!({"prompt_id":pid,"prompt":"abort"}),
+            );
+            let cancelled = send(
+                &mut route,
+                cancel,
+                b + 1,
+                51_000 + (idx as u64) * 5_000,
+                false,
+                json!({"prompt_id":pid}),
+            )
+            .unwrap();
+            assert_eq!(cancelled.metric, None, "{cancel}");
+            assert!(
+                send(
+                    &mut route,
+                    "Stop",
+                    b + 2,
+                    51_500 + (idx as u64) * 5_000,
+                    false,
+                    json!({"prompt_id":pid,"reason":"end_turn"}),
+                )
+                .is_none(),
+                "{cancel}"
+            );
+        }
+
+        // 5. Synthetic <task-notification> prompt is not measured as a real user prompt.
+        send(
+            &mut route,
+            "UserPromptSubmit",
+            30,
+            60_000,
+            true,
+            json!({"prompt_id":"syn-1","prompt":"<task-notification>done</task-notification>"}),
+        );
+        let syn_stop = send(
+            &mut route,
+            "Stop",
+            31,
+            61_000,
+            false,
+            json!({"prompt_id":"syn-1","reason":"end_turn"}),
+        )
+        .unwrap();
+        assert_eq!(syn_stop.metric, None);
     }
 }

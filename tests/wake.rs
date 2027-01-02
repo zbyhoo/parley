@@ -1121,3 +1121,249 @@ fn legacy_worker_cannot_start_a_second_team_or_wake_server() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot start a team server"));
     assert!(!host.socket.exists());
 }
+
+#[test]
+fn single_result_preview_shortcut_applies_only_to_clean_single_result() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let host = Host::new(d, "claude");
+    launch(d, &["sessions"]);
+    let path = d.join(format!(".local/state/parley/teams/{ID}.json"));
+    let cwd = d.canonicalize().unwrap();
+
+    let write_pending = |coordinator: &str, pending: Value| {
+        let next_id = pending.as_array().unwrap().len() as u64 + 1;
+        let data = json!({
+            "id": ID,
+            "version": 1,
+            "cwd": cwd,
+            "parley_id": "host",
+            "coordinator": coordinator,
+            "jobs": [],
+            "events": {"pending": pending, "next_id": next_id, "next_turn": next_id}
+        });
+        fs::write(&path, data.to_string()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let entry = |id: u64,
+                 agent: Option<&str>,
+                 source_agent: Option<&str>,
+                 turn: u64,
+                 kind: &str,
+                 code: &str| {
+        let mut row = json!({
+            "event": {
+                "id": id,
+                "ts_ms": 1,
+                "agent": agent,
+                "turn": turn,
+                "kind": kind,
+                "code": code,
+                "summary": "PRIVATE_CANARY",
+                "hint": "PRIVATE_CANARY",
+                "may_have_changed_files": false
+            }
+        });
+        if let Some(src) = source_agent {
+            row["source_agent"] = json!(src);
+        }
+        row
+    };
+    let hook_context = |event: &str, prompt: &str| -> String {
+        let mut c = host.command();
+        c.args(["team", "hook", "claude"]);
+        let mut child = c.spawn().unwrap();
+        writeln!(
+            child.stdin.take().unwrap(),
+            "{}",
+            json!({
+                "session_id": ID,
+                "hook_event_name": event,
+                "source": "startup",
+                "prompt": prompt,
+                "turn_id": "test"
+            })
+        )
+        .unwrap();
+        let out = finish(child);
+        assert!(out.status.success(), "{out:?}");
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        value["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    // Positive: single result with full unshortened identifier (regular & 64-byte boundary) and no requests.
+    let max_name = "a".repeat(64);
+    for name in ["worker-1.a_b", max_name.as_str()] {
+        write_pending(
+            "claude",
+            json!([entry(1, Some(name), None, 2, "result", "completed")]),
+        );
+        let original = fs::read(&path).unwrap();
+        for (event, prompt) in [
+            ("SessionStart", "PRIVATE_CANARY"),
+            ("UserPromptSubmit", SIGNAL),
+        ] {
+            let text = hook_context(event, prompt);
+            assert!(!text.contains("PRIVATE_CANARY"), "{text}");
+            let line = text
+                .lines()
+                .find(|l| l.contains("Pending events"))
+                .unwrap_or_else(|| panic!("missing Pending events: {text}"));
+            assert!(
+                line.contains(&format!("call wait(name={name}) without ack")),
+                "{line}"
+            );
+            assert!(line.contains("preview only, may be stale"), "{line}");
+            assert!(line.contains("FIFO turn"), "{line}");
+            assert!(line.contains("both response blocks"), "{line}");
+            assert!(line.contains("request_list"), "{line}");
+            assert!(!line.contains("ack="), "{line}");
+            let parsed: Value = serde_json::from_str(&line[line.find('{').unwrap()..]).unwrap();
+            assert_eq!(parsed["remaining"], 0);
+            assert_eq!(parsed["events"].as_array().unwrap().len(), 1);
+            assert_eq!(parsed["events"][0]["agent"], name);
+            assert_eq!(parsed["events"][0]["turn"], 2);
+            assert_eq!(parsed["events"][0]["kind"], "result");
+        }
+        // Private hook still omits all pending event previews.
+        let private = finish(host.hook("UserPromptSubmit", ID, true));
+        assert!(
+            !String::from_utf8(private.stdout)
+                .unwrap()
+                .contains("Pending events")
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    // Negative: shortened name (with and without source_agent), multiple results, alarms, question, mixed.
+    let long = "x".repeat(65);
+    let shortened = format!("{}…", &long[..61]);
+    let negative_cases = [
+        (
+            "shortened_with_source",
+            json!([entry(
+                1,
+                Some(&shortened),
+                Some(&long),
+                1,
+                "result",
+                "completed"
+            )]),
+        ),
+        (
+            "shortened_without_source",
+            json!([entry(1, Some(&shortened), None, 1, "result", "completed")]),
+        ),
+        (
+            "multiple_results",
+            json!([
+                entry(1, Some("one"), None, 1, "result", "completed"),
+                entry(2, Some("two"), None, 1, "result", "completed"),
+            ]),
+        ),
+        (
+            "alarm_error",
+            json!([entry(1, Some("one"), None, 1, "error", "exit_nonzero")]),
+        ),
+        (
+            "alarm_quota",
+            json!([entry(1, None, None, 0, "quota", "quota_low")]),
+        ),
+        (
+            "question",
+            json!([entry(
+                1,
+                Some("one"),
+                None,
+                1,
+                "question",
+                "confirmation_required"
+            )]),
+        ),
+        (
+            "result_and_alarm",
+            json!([
+                entry(1, Some("one"), None, 1, "result", "completed"),
+                entry(
+                    2,
+                    Some("two"),
+                    None,
+                    1,
+                    "permission_denied",
+                    "permission_denied"
+                ),
+            ]),
+        ),
+    ];
+    for (label, pending) in negative_cases {
+        write_pending("claude", pending);
+        let text = hook_context("UserPromptSubmit", SIGNAL);
+        let line = text
+            .lines()
+            .find(|l| l.contains("Pending events"))
+            .unwrap_or_else(|| panic!("{label}: missing Pending events: {text}"));
+        assert!(
+            line.starts_with("Parley · Pending events (preview only, call wait()): {"),
+            "{label}: {line}"
+        );
+        assert!(!line.contains("wait(name="), "{label}: {line}");
+        assert!(!line.contains("without ack"), "{label}: {line}");
+    }
+
+    // Negative: Grok hook never emits pending event preview or wait(name=...) shortcut.
+    write_pending(
+        "grok",
+        json!([entry(1, Some("worker"), None, 1, "result", "completed")]),
+    );
+    for event in ["SessionStart", "UserPromptSubmit"] {
+        let mut child = host.command();
+        child.args(["team", "hook", "grok"]);
+        let mut proc = child.spawn().unwrap();
+        writeln!(
+            proc.stdin.take().unwrap(),
+            "{}",
+            json!({"hook_event_name": event, "session_id": ID, "prompt": "hi"})
+        )
+        .unwrap();
+        let out = finish(proc);
+        assert!(out.status.success(), "{event}: {out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(!stdout.contains("Pending events"), "{event}: {stdout}");
+        assert!(!stdout.contains("wait(name="), "{event}: {stdout}");
+    }
+
+    // Negative: single result + pending request notice -> normal call wait() + request_list notice.
+    write_pending(
+        "claude",
+        json!([entry(1, Some("worker"), None, 1, "result", "completed")]),
+    );
+    incoming(&host);
+    let with_notice = hook_context("UserPromptSubmit", SIGNAL);
+    let line = with_notice
+        .lines()
+        .find(|l| l.contains("Pending events"))
+        .unwrap();
+    assert!(
+        line.starts_with("Parley · Pending events (preview only, call wait()): {"),
+        "{line}"
+    );
+    assert!(!line.contains("wait(name="), "{line}");
+    assert!(with_notice.contains("Check request_list. Pending notices:"));
+
+    // Negative: single result + queued/unfinished request without notice -> normal call wait() + request_list work hint.
+    sql(d, "DELETE FROM notices;");
+    let with_work = hook_context("UserPromptSubmit", SIGNAL);
+    let line = with_work
+        .lines()
+        .find(|l| l.contains("Pending events"))
+        .unwrap();
+    assert!(
+        line.starts_with("Parley · Pending events (preview only, call wait()): {"),
+        "{line}"
+    );
+    assert!(!line.contains("wait(name="), "{line}");
+    assert!(with_work.contains("Check request_list for queued or unfinished requests."));
+}

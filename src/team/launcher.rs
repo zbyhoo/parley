@@ -504,6 +504,7 @@ fn host_command(host: &str, private: bool) -> Command {
         .env_remove("PARLEY_HOOK_SESSION")
         .env_remove("PARLEY_HOOK_BINDING")
         .env_remove("PARLEY_HOOK_ACCESS")
+        .env_remove("PARLEY_GUIDE_IN_SYSTEM")
         .env_remove(access::OPTIONS)
         .env_remove("PARLEY_WAKE")
         .env_remove("PARLEY_PENDING_REQUESTS")
@@ -1067,7 +1068,7 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
     if let Some(path) = &channel {
         cmd.env("PARLEY_WAKE", path);
     }
-    if host == "codex" && codex::manager(&mut cmd, &mut cli).is_none() {
+    if host == "codex" && codex::manager(&mut cmd, &mut cli, resume.is_some()).is_none() {
         eprintln!(
             "Parley · zachowuję ustawienia developer_instructions Codexa. Rola zarządcy może nie dotrzeć."
         );

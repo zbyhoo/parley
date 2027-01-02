@@ -1803,9 +1803,8 @@ fn manager_role_survives_session_events_and_private_hooks_are_stateless() {
                 );
                 assert!(context.contains("start independent work in parallel"));
                 for phrase in [
-                    "cross-provider research and planning",
-                    "one round independent for parallel",
-                    "round consult to compare and challenge",
+                    "Use cross-provider panels when warranted",
+                    "round independent then round consult",
                     "review the plan before implementation",
                     "assign code review to a different CLI",
                     "Spread work across suitable providers",
@@ -1836,11 +1835,13 @@ fn manager_role_survives_session_events_and_private_hooks_are_stateless() {
                 assert!(context.contains(consent));
                 assert!(context.contains("same provider"));
                 assert!(!context.contains("cross-CLI review"));
-                assert!(!context.contains("joint research and planning"));
+                assert!(!context.contains("panels only when warranted"));
             } else {
                 assert!(context.contains("cross-CLI review"));
-                assert!(context.contains("joint research and planning"));
+                assert!(context.contains("panels only when warranted"));
                 assert!(!context.contains("Private session."));
+                assert!(!context.contains("parley requests unlink"));
+                assert!(!context.contains("memory_search"));
             }
             assert!(!context.contains("PRIVATE_CANARY"));
             for key in ["agent_id", "subagent_id"] {
