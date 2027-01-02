@@ -1155,6 +1155,63 @@ fn results_do_not_interrupt_and_a_later_alarm_precedes_the_full_first_page() {
 }
 
 #[test]
+fn mail_interrupts_once_and_is_visible_without_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut receiver = Client::new(server(dir.path()).env("PARLEY_RUN", "manager"));
+    receiver.call("inbox", json!({}));
+    let mut peer = Client::new(server_with_id(dir.path(), "peer").env("PARLEY_RUN", "peer"));
+    let send = |peer: &mut Client| {
+        assert_eq!(
+            peer.call(
+                "message",
+                json!({"session":"manager","message":"PRIVATE_MAIL"})
+            )
+            .0["queued"],
+            true
+        );
+    };
+    send(&mut peer);
+    let (page, _) = receiver.call("wait", json!({}));
+    assert_eq!(page, json!({"status":"events","mail":1,"hint":"inbox()"}));
+    let (idle, _) = receiver.call("wait", json!({}));
+    assert_eq!(
+        idle,
+        json!({"status":"idle","mail":1,"open_questions":[],"paused":[]})
+    );
+    receiver.call("inbox", json!({"ack":1}));
+    receiver.spawn("A", "DELAY_TEST");
+    receiver.send(
+        json!({"id":2,"method":"tools/call","params":{"name":"wait","arguments":{"name":"A"}}}),
+    );
+    send(&mut peer);
+    let reply = receiver.read();
+    let progress: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(progress["interrupted"], true);
+    assert_eq!(progress["mail"], 1);
+    assert_eq!(progress["hint"], "inbox()");
+    receiver.send(
+        json!({"id":3,"method":"tools/call","params":{"name":"wait","arguments":{"name":"A"}}}),
+    );
+    assert_eq!(receiver.request("ping", json!({})), json!({}));
+    fs::write(dir.path().join("release"), "").unwrap();
+    let reply = receiver.read();
+    assert_eq!(reply["id"], 3);
+    assert!(reply.to_string().contains("done!"));
+    receiver.spawn("B", "PASS_TEST");
+    let (_, page) = receiver.call("wait", json!({}));
+    assert_eq!(page["events"][0]["agent"], "B");
+    send(&mut peer);
+    let (result, _) = receiver.call("wait", json!({"name":"B"}));
+    assert_eq!(result["result"], "done!");
+    assert!(result["interrupted"].is_null());
+    assert_eq!(
+        result["untrusted_peer_messages"].as_array().unwrap().len(),
+        2
+    );
+}
+
+#[test]
 fn wait_and_inbox_return_only_the_first_page_of_untrusted_mail() {
     let dir = tempfile::tempdir().unwrap();
     let mut receiver = Client::new(server(dir.path()).env("PARLEY_RUN", "manager"));

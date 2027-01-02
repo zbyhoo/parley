@@ -1857,6 +1857,85 @@ def answers():
 "#;
 
 #[test]
+fn mail_wakes_fresh_codex_before_its_first_tool_call() {
+    let body = r#"
+enable()
+first="12345678-9abc-4def-8abc-123456789abc"
+pathlib.Path("codex").write_text('#!/bin/sh\ntest "$1" = queue || exit 1\nprintf "%s\\n" "$@" >> delivered\n')
+s=server()
+rpc(s,"ping")
+assert not route()["current"]["native"]
+hook(first,source="startup")
+hook(first,"UserPromptSubmit",prompt="hello",turn_id="one")
+hook(first,"Stop",turn_id="one")
+before=route()["turn"]["user_gen"]
+env={k:os.environ[k] for k in ["HOME","TEST_PARLEY_RUNTIME","PATH"]}
+env["PARLEY_RUN"]="peer"
+peer=subprocess.Popen([exe,"team","serve","--id","peer"],env=env,
+    stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+assert call(peer,None,"message",session=launch,message="MAIL_CANARY")["queued"]
+finish(peer)
+path=pathlib.Path("delivered")
+until(lambda: path.exists() and "inbox()" in path.read_text())
+args=path.read_text().splitlines()
+assert args[:4]==["queue","--thread",first,"--message"] and len(args)==5,args
+assert "MAIL_CANARY" not in args[4]
+hook(first,"UserPromptSubmit",prompt=args[4],turn_id="two")
+assert route()["turn"]["user_gen"]==before
+# The reservation can expire while the manager is still working.
+db=sqlite3.connect(next(pathlib.Path(".local/state/parley/projects").rglob("mail.sqlite")))
+with db: db.execute("UPDATE mail_wakes SET reserved=1")
+time.sleep(1.3)
+assert db.execute("SELECT notified FROM mail_wakes").fetchone()==(0,)
+page=call(s,first,"wait")
+assert page==dict(status="events",mail=1,hint="inbox()"),page
+assert call(s,first,"wait")["status"]=="idle"
+hook(first,"Stop",turn_id="two")
+time.sleep(1.3)
+assert db.execute("SELECT lease,notified FROM mail_wakes").fetchone()==("seen",0)
+assert path.read_text().splitlines()==args
+db.close()
+finish(s)
+"#;
+    scenario("codex", false, &[], &format!("{WAKE}{body}"));
+}
+
+#[test]
+fn mail_wakes_claude_and_interrupts_first_wait_with_a_running_agent() {
+    let body = r#"
+import select
+enable()
+s=server()
+hook(first,source="startup")
+prompt("delegate","one")
+spawn(s,first)
+a=end_turn(first,"one","delegated")
+parked(a)
+env={k:os.environ[k] for k in ["HOME","TEST_PARLEY_RUNTIME","PATH"]}
+env["PARLEY_RUN"]="peer"
+peer=subprocess.Popen([exe,"team","serve","--id","peer"],env=env,
+    stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+assert call(peer,None,"message",session=launch,message="MAIL_CANARY")["queued"]
+peer.stdin.close()
+assert peer.wait(5)==0
+try:
+    text=woken_text(a)
+    assert "inbox()" in prompt(text,"two")
+    s.stdin.write(json.dumps(dict(jsonrpc="2.0",method="tools/call",id=7,
+        params=dict(name="wait",arguments={})))+"\n")
+    s.stdin.flush()
+    ready=select.select([s.stdout],[],[],2)[0]
+    if ready:
+        page=json.loads(json.loads(s.stdout.readline())["result"]["content"][0]["text"])
+finally:
+    finish(s)
+assert ready,"first wait blocked on the agent"
+assert page==dict(status="events",mail=1,hint="inbox()"),page
+"#;
+    scenario("claude", false, &[], &format!("{WAKE}{body}"));
+}
+
+#[test]
 fn free_manager_ends_turn_and_wakes_on_completion_and_error_when_wake_enabled() {
     for (fail_worker, late) in [(false, false), (true, false), (false, true)] {
         let body = r#"

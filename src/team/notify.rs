@@ -116,6 +116,7 @@ pub(super) fn attention(project: &str, agent: Option<&str>, kind: &str) -> bool 
         return display(&format!("{project} · {what}, {hint}"));
     }
     let label = match kind {
+        "mail" => "nowa wiadomość z innej sesji",
         "reply" => "odpowiedź na zgłoszenie",
         "requests" => "zgłoszenia wymagają uwagi",
         "attention" => "zespół i zgłoszenia wymagają uwagi",

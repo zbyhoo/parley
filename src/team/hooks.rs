@@ -778,11 +778,12 @@ impl GrokEvent {
             return Ok(None);
         }
         let prompt = self.input["prompt"].as_str().unwrap_or("");
-        let automatic = ["<system-reminder>", "<task-notification>"]
-            .iter()
-            .any(|tag| prompt.trim_start().starts_with(tag))
+        let automatic = prompt.trim() == "PARLEY_READY"
+            || ["<system-reminder>", "<task-notification>"]
+                .iter()
+                .any(|tag| prompt.trim_start().starts_with(tag))
             || wake::is_signal(grok::BACKEND, prompt);
-        let Some(seen) = grok_route::hook(&grok_route::Event {
+        let Some(mut seen) = grok_route::hook(&grok_route::Event {
             name: event,
             native,
             input: &self.input,
@@ -794,6 +795,18 @@ impl GrokEvent {
         };
         if session::private() || seen.unavailable || seen.deny.is_some() || seen.id.is_empty() {
             return Ok(Some(seen));
+        }
+        if seen.begun && event == "UserPromptSubmit" {
+            if !automatic && !prompt.trim().is_empty() {
+                project::user_prompt(&seen.id);
+            }
+            if project::inbox_count(&seen.id).unwrap_or(0) > 0 {
+                let notice = seen.notice.get_or_insert_with(String::new);
+                if !notice.is_empty() {
+                    notice.push(' ');
+                }
+                notice.push_str("Parley · Czeka poczta. Sprawdź inbox().");
+            }
         }
         // The team works without the memory and the presence too.
         let _ = self.record(&seen, native, turn, prompt, automatic);
@@ -1161,6 +1174,8 @@ fn run_inner(
     if event != "Stop" {
         let phase = if event == "SessionEnd" || same_clear {
             "Detach"
+        } else if signal && host == "codex" {
+            "WakePrompt"
         } else {
             event
         };
@@ -1170,7 +1185,16 @@ fn run_inner(
     let mut memory_result = Ok(());
     match event {
         "SessionStart" | "UserPromptSubmit" => {
-            context.push_str(&wake::context(&id, native));
+            if prompt.is_some_and(|p| {
+                !signal
+                    && !p.trim().is_empty()
+                    && p.trim() != super::route::CONTINUE_REASON
+                    && !super::route::is_synthetic_prompt(host, p)
+            }) {
+                project::user_prompt(&id);
+            }
+            let mail = project::mail_status(&id).unwrap_or_default();
+            context.push_str(&wake::context(&id, native, mail.count));
             if event == "SessionStart"
                 && std::env::var("PARLEY_PENDING_REQUESTS").as_deref() == Ok("1")
             {

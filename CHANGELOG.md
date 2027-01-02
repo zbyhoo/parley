@@ -2,6 +2,10 @@
 
 ## Niewydane
 
+- Wiadomość z innej sesji w tym samym projekcie budzi bezczynnego
+  zarządcę Claude Code, Codexa i Pi, a w Groku działa z uruchomionym
+  pomocnikiem. `wait()` podaje liczbę wiadomości. Po trzech budzeniach
+  samą pocztą lub bez nasłuchu Parley powiadamia użytkownika.
 - Monitor pokazuje czas do odnowy krótkiego i długiego okna limitu przy
   paskach w widoku zespołu i obok `↻` w widoku globalnym.
 - W węższym oknie monitor układa trzy lub więcej kart limitów w dwóch

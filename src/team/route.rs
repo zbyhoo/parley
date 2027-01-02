@@ -355,7 +355,7 @@ struct Handling {
     continuations: u32,
 }
 
-fn is_synthetic_prompt(host: &str, text: &str) -> bool {
+pub(super) fn is_synthetic_prompt(host: &str, text: &str) -> bool {
     host == "claude"
         && ["<system-reminder>", "<task-notification>"]
             .iter()
@@ -921,7 +921,9 @@ impl Route {
                 let _ = monitor::retarget(self.launcher, &self.current.id, path);
             }
             if was_empty && (prompt || (start && input["source"] != "compact")) {
-                self.turn.advance(true, turn_id_hash(input));
+                let signal = prompt
+                    && super::wake::is_signal(&self.host, input["prompt"].as_str().unwrap_or(""));
+                self.turn.advance(!signal, turn_id_hash(input));
             } else if prompt {
                 self.turn.active_turn_id = turn_id_hash(input);
             }
@@ -1179,7 +1181,8 @@ impl Route {
     pub fn reflects(&self, event: &str, turn: &str) -> bool {
         let id = turn_id_hash(&serde_json::json!({"turn_id":turn}));
         if self.host != "claude" {
-            return id.is_none_or(|id| !self.turn.replaced.contains(&id));
+            return (event != "Stop" || !self.turn.interrupted)
+                && id.is_none_or(|id| !self.turn.replaced.contains(&id));
         }
         (id.is_none() || id == self.turn.active_turn_id)
             && match event {

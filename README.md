@@ -395,8 +395,10 @@ bez pracy agentów nie wywołuje powiadomienia.
 
 Jeśli zarządcy nie można obudzić, Parley sygnalizuje pytanie wymagające
 Twojej decyzji lub problem wymagający uwagi, nawet gdy inny agent nadal
-pracuje. Kilka powodów naraz daje jeden komunikat. Wiadomości między
-agentami i zespołami pozostają w skrzynkach bez osobnych powiadomień.
+pracuje. Kilka zdarzeń zespołu naraz daje jeden komunikat. Gdy wiadomość z innej
+sesji nie może obudzić zarządcy, Parley powiadamia Cię raz o czekającej
+poczcie, bez treści i nazwy nadawcy. Wiadomości między agentami pozostają
+w skrzynkach bez osobnych powiadomień.
 To samo pytanie nie powtarza się, ale nie ukrywa późniejszych problemów
 ani wyników. Wstrzymani agenci nie opóźniają informacji o końcu pracy.
 
@@ -897,9 +899,23 @@ są osobne.
 
 Zarządcy mogą sprawdzić aktywność i ostatnio zgłoszone pliki (`activity`)
 oraz zostawić sobie wiadomość (`message`). Edycje przez powłokę mogą
-pozostać niewidoczne. Zwykła wiadomość nie zleca pracy ani nie budzi
-czatu. `inbox` pokazuje do 10 wiadomości i liczbę pozostałych
-(`remaining`). Odbiorca potwierdza pojedynczą wiadomość przez `ack`.
+pozostać niewidoczne. W interaktywnej sesji Claude Code, Codexa lub Pi
+wiadomość budzi bezczynnego zarządcę także wtedy, gdy nie ma agentów.
+W Groku budzi go działający pomocnik. Parley nie uruchamia go na stałe
+tylko dla poczty. Bez nasłuchu dostajesz powiadomienie zgodnie z ustawieniem
+`parley notify`, a zarządca zobaczy przypomnienie przy następnej turze.
+
+Zarządca sprawdza `inbox()` i od razu mówi Ci, która sesja na co czeka.
+Skrzynka pokazuje do 10 wiadomości i liczbę pozostałych (`remaining`).
+Odbiorca potwierdza obsłużone wpisy pojedynczo przez `inbox({"ack":3})`.
+Wiadomość nie zleca pracy, nie daje zgody ani nie upoważnia do wysłania
+zgłoszenia. Na same informacje i potwierdzenia zarządca nie odpowiada.
+
+Parley łączy serię wiadomości w jeden sygnał. Żeby dwie sesje nie budziły
+się bez końca, sama poczta może obudzić każdą z nich najwyżej trzy razy,
+dopóki nie napiszesz w niej kolejnej wiadomości. Potem Parley powiadamia
+Ciebie. Wyniki, pytania i alarmy agentów oraz zgłoszenia z innych
+projektów nadal mogą obudzić zarządcę.
 
 ## Prywatność
 

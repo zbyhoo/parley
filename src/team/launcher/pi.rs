@@ -103,7 +103,10 @@ fn shutdown(cmd: &Command, child: &ChildGroup, grace: Duration) {
 
 const GRACE: Duration = Duration::from_millis(300);
 
-pub(super) fn run(cmd: &mut Command) -> Result<()> {
+pub(super) fn run(
+    cmd: &mut Command,
+    startup: Option<crate::team::wake::StartupMail>,
+) -> Result<()> {
     let mut terminal = unsafe {
         let owner = libc::tcgetpgrp(libc::STDIN_FILENO);
         if owner != -1 {
@@ -132,6 +135,9 @@ pub(super) fn run(cmd: &mut Command) -> Result<()> {
         return Ok(());
     }
     let child = ChildGroup::spawn(cmd).context("starting Pi")?;
+    if let Some(mail) = startup {
+        mail.started();
+    }
     crate::team::route::pi_child(cmd, child.group() as u32)?;
     loop {
         if interrupted() {

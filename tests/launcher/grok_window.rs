@@ -122,6 +122,76 @@ fn grok_matrix_start_and_resume() {
 }
 
 #[test]
+fn mail_does_not_hide_grok_helper_during_spawn_or_inbox() {
+    if env::var_os("GROK_FIXTURE").is_none() {
+        let temp = tempfile::tempdir().unwrap();
+        grok::install(temp.path());
+        window(temp.path(), &["grok", "--no-monitor"], true);
+        return;
+    }
+    let (a, mut s) = start();
+    let mut peer = Client::start(
+        Command::new(env!("CARGO_BIN_EXE_parley"))
+            .env_clear()
+            .env("HOME", env::var_os("HOME").unwrap())
+            .env(
+                "TEST_PARLEY_RUNTIME",
+                env::var_os("TEST_PARLEY_RUNTIME").unwrap(),
+            )
+            .env("PARLEY_RUN", "peer")
+            .args(["team", "serve", "--id", "peer"]),
+    );
+    let target = env::var("PARLEY_RUN").unwrap();
+    let mut send = || {
+        let reply = peer.request(
+            "tools/call",
+            json!({"name":"message","arguments":{"session":target,"message":"CANARY"}}),
+        );
+        assert_eq!(reply["isError"], false, "{reply}");
+    };
+    send();
+    let mut agent = role();
+    agent["task"] = json!("GATED");
+    let (_, page) = call(&mut s, &a, "spawn", json!({"agents":[agent]}));
+    let command = page["wake"]["command"].as_str().expect("wake command");
+    assert_eq!(page["mail"], 1);
+    let (inbox, page) = call(&mut s, &a, "inbox", json!({}));
+    assert_eq!(inbox["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(page["wake"]["command"], command);
+    assert!(page["mail"].is_null());
+    for _ in 0..10 {
+        send();
+    }
+    let (inbox, page) = call(&mut s, &a, "inbox", json!({}));
+    assert_eq!(inbox["remaining"], 1);
+    assert_eq!(page["mail"], 1);
+    assert_eq!(page["wake"]["command"], command);
+    let (_, page) = call(&mut s, &a, "inbox", json!({"ack":1}));
+    assert!(page["mail"].is_null());
+    assert_eq!(page["wake"]["command"], command);
+    hook(&a, "Stop", json!({"prompt_id":"first"}));
+    send();
+    let notice = hook(
+        &a,
+        "UserPromptSubmit",
+        json!({"prompt_id":"wake","prompt":"PARLEY_READY"}),
+    );
+    assert!(
+        notice["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("inbox()")
+    );
+    let (page, block) = call(&mut s, &a, "wait", json!({}));
+    assert_eq!(page["status"], "events");
+    assert_eq!(page["mail"], 11);
+    assert_eq!(page["hint"], "inbox()");
+    assert_eq!(block["wake"]["command"], command);
+    fs::write("release", "").unwrap();
+    call(&mut s, &a, "stop", json!({"name":"reader"}));
+}
+
+#[test]
 fn grok_matrix_switch_and_wake() {
     if env::var_os("GROK_FIXTURE").is_none() {
         let temp = tempfile::tempdir().unwrap();

@@ -1280,11 +1280,13 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
                 if let Some(id) = resume {
                     cmd.args(["--session", id]);
                 }
-                if !private {
-                    super::wake::startup(&mut cmd, &run_id, &cli, read_only, resume);
-                }
+                let startup = if private {
+                    None
+                } else {
+                    super::wake::startup(&mut cmd, &run_id, &cli, read_only, resume)
+                };
                 start_session();
-                let result = pi::run(cmd.args(&cli));
+                let result = pi::run(cmd.args(&cli), startup);
                 if let Ok(Some(dir)) = monitor::existing_directory() {
                     let _ = std::fs::remove_file(dir.join(format!("{}.host", std::process::id())));
                 }
@@ -1293,9 +1295,11 @@ fn launch(host: &str, cli: &[String], saved: Option<&session::Resume>, auto: boo
         }
         _ => unreachable!(),
     }
-    if !private {
-        super::wake::startup(&mut cmd, &run_id, &cli, read_only, resume);
-    }
+    let _startup = if private {
+        None
+    } else {
+        super::wake::startup(&mut cmd, &run_id, &cli, read_only, resume)
+    };
     start_session();
     Err(cmd.args(&cli).exec()).with_context(|| format!("starting {host}"))
 }

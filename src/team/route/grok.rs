@@ -775,6 +775,7 @@ impl Helper {
     fn unread(&self) -> bool {
         session::pending_events(&self.team, &self.native).map_or(true, |e| !e.pending.is_empty())
             || requests::notices(&self.team).map_or(true, |n| !n.is_empty())
+            || project::mail_status(&self.team).map_or(true, |mail| mail.unseen > 0)
     }
 }
 
