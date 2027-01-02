@@ -1,11 +1,11 @@
 # Zmiany w Parley
 
-## Niewydane
+## 2.9.0 (2027-01-02)
 
 - Wiadomość z innej sesji w tym samym projekcie budzi bezczynnego
-  zarządcę Claude Code, Codexa i Pi, a w Groku działa z uruchomionym
-  pomocnikiem. `wait()` podaje liczbę wiadomości. Po trzech budzeniach
-  samą pocztą lub bez nasłuchu Parley powiadamia użytkownika.
+  zarządcę w Claude Code, Codexie i Pi, a w Groku tylko wtedy, gdy działa
+  pomocnik. `wait()` podaje liczbę niepotwierdzonych wiadomości. Po trzech
+  wybudzeniach samą pocztą lub przy braku nasłuchu Parley powiadamia użytkownika.
 - Monitor pokazuje czas do odnowy krótkiego i długiego okna limitu przy
   paskach w widoku zespołu i obok `↻` w widoku globalnym.
 - W węższym oknie monitor układa trzy lub więcej kart limitów w dwóch
@@ -36,7 +36,7 @@
   uzasadnieniu i brak zbędnych faz przy małych zadaniach) z zachowaniem
   niezależnej kontroli zmian przez inne CLI oraz rozdziału zadań bez
   kolejkowania niezwiązanej pracy na zajętych agentach.
-- Imienne `wait({"name": ...})` odbiera nieodebrane zakończone tury agenta
+- Imienne `wait({"name": ...})` zwraca nieodebrane wyniki zakończonych tur agenta
   w kolejności FIFO (najstarszą jako pierwszą, po jednej na wywołanie);
   samo `ack` ani podgląd nie dostarczają tekstu odpowiedzi ani pytania i nie
   oznaczają ich odczytu.
